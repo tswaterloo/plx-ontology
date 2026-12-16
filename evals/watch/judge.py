@@ -70,11 +70,11 @@ def verdict(system: str, text: str, spend: Spend, check: str, *, binary: str = "
             run: Callable[[list[str], str, float], Optional[dict]] = _run) -> Optional[dict]:
     """The JSON object the model answers ``text`` with under ``system``; None when the turn
     failed or its answer holds no JSON object."""
-    from operating.card_text import mask_served
     argv = [binary, "-p", "--setting-sources", "", "--tools", "", "--no-session-persistence",
             "--max-turns", "1", "--output-format", "json", "--model", MODEL, "--system-prompt", system]
     started = time.monotonic()
-    reply = run(argv, mask_served(text), SECONDS)
+    from operating.card_text import spawn_model   # the one masked model entry
+    reply = spawn_model(run, argv, text, SECONDS)
     spend.add(check, reply, time.monotonic() - started)
     if not reply or reply.get("is_error") or not isinstance(reply.get("result"), str):
         return None

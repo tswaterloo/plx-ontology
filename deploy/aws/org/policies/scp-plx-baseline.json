@@ -1,0 +1,89 @@
+{
+ "Version": "2012-10-17",
+ "Statement": [
+  {
+   "Sid": "NoLeavingTheOrg",
+   "Effect": "Deny",
+   "Action": "organizations:LeaveOrganization",
+   "Resource": "*"
+  },
+  {
+   "Sid": "NoRootUser",
+   "Effect": "Deny",
+   "Action": "*",
+   "Resource": "*",
+   "Condition": {
+    "StringLike": {
+     "aws:PrincipalArn": "arn:aws:iam::*:root"
+    }
+   }
+  },
+  {
+   "Sid": "NoLoggingChanges",
+   "Effect": "Deny",
+   "Action": [
+    "cloudtrail:StopLogging",
+    "cloudtrail:DeleteTrail",
+    "cloudtrail:UpdateTrail",
+    "cloudtrail:PutEventSelectors",
+    "cloudtrail:PutInsightSelectors",
+    "guardduty:DeleteDetector",
+    "guardduty:UpdateDetector",
+    "guardduty:DisassociateFromAdministratorAccount",
+    "guardduty:DisassociateFromMasterAccount",
+    "guardduty:StopMonitoringMembers",
+    "config:DeleteConfigurationRecorder",
+    "config:StopConfigurationRecorder",
+    "config:DeleteDeliveryChannel"
+   ],
+   "Resource": "*"
+  },
+  {
+   "Sid": "NoIamUsersOrAccessKeys",
+   "Effect": "Deny",
+   "Action": [
+    "iam:CreateUser",
+    "iam:CreateAccessKey",
+    "iam:CreateLoginProfile"
+   ],
+   "Resource": "*"
+  },
+  {
+   "Sid": "OneRegion",
+   "Effect": "Deny",
+   "NotAction": [
+    "iam:*",
+    "organizations:*",
+    "sts:*",
+    "sso:*",
+    "account:*",
+    "support:*",
+    "budgets:*",
+    "ce:*",
+    "cur:*",
+    "health:*",
+    "trustedadvisor:*",
+    "route53:*",
+    "route53domains:*",
+    "cloudfront:*",
+    "waf:*",
+    "wafv2:*",
+    "shield:*",
+    "globalaccelerator:*",
+    "pricing:*",
+    "billing:*",
+    "aws-portal:*",
+    "tax:*",
+    "payments:*",
+    "freetier:*",
+    "notifications:*"
+   ],
+   "Resource": "*",
+   "Condition": {
+    "StringNotEquals": {
+     "aws:RequestedRegion": "us-east-1"
+    }
+   }
+  }
+ ]
+}

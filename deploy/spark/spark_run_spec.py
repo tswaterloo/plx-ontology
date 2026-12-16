@@ -71,6 +71,8 @@ def build(argv: Sequence[str], environ: Mapping[str, str], *,
             "cwd": environ["SPEC_CWD"], "state": environ["SPEC_STATE"],
             "stale_ok": environ.get("SPEC_STALE_OK") == "1",
             "pg": environ.get("SPEC_PG", "standby"),
+            **({"pg_sessions": int(environ["SPEC_PG_SESSIONS"])}
+               if environ.get("SPEC_PG_SESSIONS") else {}),   # unset: the remote's default
             "sandbox": environ.get("SPEC_SANDBOX", "auto"),
             "name": environ["SPEC_NAME"], "ship": ship, "out": out, "env": env,
             "cmd": cmd}

@@ -1,5 +1,6 @@
 "use client";
 
+import { ShareAnswerItems } from "@/components/shared/share-from-answer";
 import { BarChart3, Bookmark, Brain, Check, Copy, CornerDownRight, Download, Ellipsis, FileText, ListChecks, Mail, Pin, RotateCw, ShieldAlert, ShieldCheck, StickyNote, Workflow } from "@/lib/icons";
 import { pinToHome } from "@/lib/home-pins";
 import { tableToMarkdown } from "@/lib/ask-port";
@@ -14,6 +15,7 @@ import { CiteScope, splitCites, CiteMarks, type FigureClick } from "@/lib/citati
 import { parseStructuredOptions, StructuredOptionsCards } from "./answer-parts";
 import { amountColumns, groupAmountCell, colLabel, formatCellValue, isIdColumn, isMonthStartColumn, isRecordNumber, RecordCell } from "@/components/answer-format";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { plural} from "@/lib/format";
 import { useReveal } from "@/lib/reveal";
@@ -40,15 +42,17 @@ import { ErrorNotice } from "./ui/notice";
 import { Sheet } from "./ui/sheet";
 import { useViewingAs } from "./view-as";
 import { useAuth } from "@/components/auth";
+import { wordFileId } from "./living-doc/origin";
+
+// the living document (TipTap) loads only when an answer has one open
+const LivingDoc = dynamic(() => import("./living-doc/living-doc").then((m) => m.LivingDoc), { ssr: false });
 import { isOpsReader } from "@/components/shell-access";
 import { cn } from "@/lib/cn";
 import { inlines, splitTables, type Segment } from "@/lib/markdown";
 export { splitTables, type Segment };
 import { Inlines, RichText, checked, normalizeCurrencyTrailingZeros } from "./rich-text";
 import { recordIndexKeys } from "@/lib/record-match";
-import { artifactsFromAnswer, filterHiddenTableColumns, knownAnswerRecords, type CanvasArtifact, type Cited } from "./ask-answer-helpers";
-import { reportHref } from "@/lib/api";
-export { reportHref };
+import { artifactsFromAnswer, fileArtifact, filterHiddenTableColumns, knownAnswerRecords, type CanvasArtifact, type Cited } from "./ask-answer-helpers";
 export { artifactsFromAnswer, knownAnswerRecords, type CanvasArtifact, type Cited };
 
 /** ``written``: a table the answer wrote (its cells' **bold** is bold, never shown as asterisks); else rows as read from the records, shown as they are. */
@@ -934,7 +938,7 @@ function SaveAnswerButton({ question, conversationId, className }: { question: s
       className={`${className}${on ? " border-border bg-surface-2/80 text-fg" : ""}`}
     >
       <Bookmark className={`size-3.5 shrink-0${on ? " fill-current" : ""}`} strokeWidth={2} aria-hidden />
-      <span>{on ? "Saved" : "Save"}</span>
+      <span>{on ? "In your sidebar" : "Save to sidebar"}</span>
     </button>
   );
 }
@@ -1158,6 +1162,8 @@ export function SimpleAnswer({
   priorRecords?: ReadonlySet<string>;
 }) {
   const viewing = useViewingAs();
+  // the answer itself opened as a living document (Edit as document)
+  const [docOpen, setDocOpen] = useState(false);
   // written out from the top as it comes (``useReveal``: the reply reaches the browser whole).
   // While still in "thinking" phase without a final answer, keep any narration inside Progress rather than leaking CoT outside.
   // the work reading again after words were shown as the answer: those words stay where
@@ -1252,9 +1258,13 @@ export function SimpleAnswer({
     () => Boolean(!busy && answer?.direct_answer && parseStructuredOptions(answer.direct_answer)),
     [busy, answer?.direct_answer],
   );
+  // the table the answer shows the person (one it wrote): only then do the CSV actions apply
+  // (12-15 walk: Copy CSV, Download CSV and Export to Excel on an answer with no table, which
+  // exported the rows a query read behind it)
   const primaryTable = useMemo(() => {
     if (busy || !answer || answer.clarify || answer.assistant_unavailable) return null;
-    return extractAllTables(answer, answerQuestion || undefined, undefined, undefined)[0] ?? null;
+    // a table it wrote, else its chart's data (the rows its queries read are not shown)
+    return extractAllTables({ ...answer, cited: [] }, answerQuestion || undefined, undefined, undefined)[0] ?? null;
   }, [answer, answerQuestion, busy]);
 
   const handleCopyMenuCsv = async () => {
@@ -1433,7 +1443,19 @@ export function SimpleAnswer({
     const plain = lead.trim() && !/^\s*(?:[|>#`]|[-*•]\s|\d+[.)]\s)/.test(lead) && !/\[\[chart:\d+\]\]/.test(lead);
     return plain ? { lead, rest: cut > 0 ? t.slice(cut + 2) : "" } : { lead: "", rest: t };
   }, [markedText]);
-  const made = answer && !busy ? <MadeCards answer={answer} open={openMade} onOpen={openContext} /> : null;
+  // a made file opens in the side panel, the same deliverable as when the answer ended and
+  // after a reload (12-15: a card opened a full page, a reload drew an editable grid in the
+  // chat, the end of the answer opened the panel: three views of one workbook)
+  const openCard = (v: ContextView) => {
+    const doc = v.k === "file" ? answer?.documents?.[v.i] : undefined;
+    // with no side panel beside the answer (an answer outside Ask) its own sheet shows it
+    if (!doc || !doc.download_url || !onOpenArtifact) return openContext(v);
+    onOpenArtifact(fileArtifact(doc, answerQuestion));
+  };
+  const openFileIndex = (answer?.documents ?? []).findIndex((d) => activeArtifactId === `doc:${d.download_url}`);
+  const made = answer && !busy
+    ? <MadeCards answer={answer} open={openFileIndex >= 0 ? viewKey({ k: "file", i: openFileIndex }) : openMade} onOpen={openCard} />
+    : null;
   const answerText = (t: string, withCharts: boolean) => (
     <AnswerText
       text={t}
@@ -1585,6 +1607,12 @@ export function SimpleAnswer({
           )}
         </div>
       )}
+      {canExport && !viewing && !answer.clarify && (answer.direct_answer ?? "").trim() && (
+        <button type="button" onClick={() => { setDocOpen(true); setMoreOpen(false); }} aria-pressed={docOpen} data-testid="edit-as-document" className={actionClass}>
+          <FileText className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+          <span>Edit as document</span>
+        </button>
+      )}
       <SaveAnswerButton question={answerQuestion} conversationId={answer.conversation_id} className={actionClass} />
       <ShareAnswerButton conversationId={answer.conversation_id} answer={answer} question={answerQuestion} className={actionClass} />
     </>
@@ -1594,6 +1622,17 @@ export function SimpleAnswer({
     <article className="ask-answer min-w-0 max-w-full space-y-4 [overflow-wrap:anywhere]" aria-busy={busy} data-testid="simple-answer">
       {progress}
       {briefBody}
+      {answer && !busy && !viewing && (answer.documents ?? []).map((d) => {
+        const fid = wordFileId(d);
+        return fid ? <LivingDoc key={fid} origin={{ file_id: fid, conversation_id: answer.conversation_id ?? null }} name={d.name} quietIfNotFound /> : null;
+      })}
+      {docOpen && answer && !viewing && (
+        <LivingDoc
+          origin={{ markdown: answer.direct_answer, answer_id: answer.answer_id, conversation_id: answer.conversation_id ?? null }}
+          name={answerQuestion || "Answer"}
+          onClose={() => setDocOpen(false)}
+        />
+      )}
       {answer && !answer.assistant_unavailable && (
         <footer className="ask-footer-bar flex flex-wrap items-center gap-1 border-t border-border/60 pt-2.5" data-testid="simple-answer-footer">
           {!inlineActions && contextAction}
@@ -1654,6 +1693,7 @@ export function SimpleAnswer({
                     testId="answer-copy-md-menu"
                     className={MENU_ITEM_BTN}
                   />
+                  <ShareAnswerItems answer={answer as unknown as Parameters<typeof ShareAnswerItems>[0]["answer"]} className={MENU_ITEM_BTN} />
                   {primaryTable && (
                     <>
                       <button
@@ -1680,7 +1720,7 @@ export function SimpleAnswer({
                       </button>
                     </>
                   )}
-                  {canExport && (
+                  {canExport && (primaryTable || activeCharts.length > 0) && (
                     <ExcelExportButton
                       title={answer.question || "Workbench answer"}
                       label="Export to Excel"

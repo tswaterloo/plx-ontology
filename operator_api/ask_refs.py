@@ -71,10 +71,12 @@ from .ask_refs_figures import (  # noqa: F401 - re-exported: the reference API i
     EVIDENCE_TOOLS, MONTHS, TZ, Backing, _NUMBER, _SKIP_BLOCKS, _as_date, _number, _numbers_in,
     _parsed, _plain, backing, signs, typed)
 from .ask_refs_cells import (  # noqa: F401 - re-exported: the reference API is one module
-    CURRENCY_PLACES, MAYBE_WITHHELD, NO_UNIT_COLUMN, NOT_RECORDED, UNIT_NOT_KNOWN, UNIT_NOT_RECORDED, WITHHELD,
+    CURRENCY_PLACES, MAYBE_WITHHELD, as_figure, code_columns, partner_currency, NO_UNIT_COLUMN, NOT_RECORDED, UNIT_NOT_KNOWN, UNIT_NOT_RECORDED, WITHHELD,
     RefError, UnitsMixed, Value, _ISO_CURRENCY_CODES, _cell_currency, _cell_value, _infer_col_currency,
     _infer_col_unit, _money_col, _profile_single_currency, _profile_unit, _unquote_col,
     cell_value, empty_words, is_quantity, row_currency, unit_column, view_empty)
+
+LOG = logging.getLogger("operator_api.ask_refs")
 
 _SENT_END = re.compile(
     r"(?:(?<=[.!?])|(?<=[.!?]\*\*)|(?<=[.!?][\"')\]])|(?<=[.!?]\*\*[\"')\]]))\s+(?=[A-Z0-9*{\"'(\[])"
@@ -305,7 +307,7 @@ class Result:
             total = self.total
             raise RefError(f"only {len(self.rows)} of {total if total is not None else 'more'}"
                            f" rows of {rid} were shown to you: count or sum them with a query "
-                           "(WHERE, GROUP BY)")
+                           "(WHERE, GROUP BY)", kind="unread_row")
         keys = self.keys(sel)
         return [n for n, cells in sorted(self.rows.items()) if row_matches(cells, keys)]
 
@@ -343,17 +345,17 @@ class Result:
                 f" (you were shown {len(self.rows)} of its "
                 f"{self.total if self.total is not None else 'more'} rows: page it or name the "
                 "row another way)")
-            raise RefError(f"no row of {rid} has {said}{more}")
+            raise RefError(f"no row of {rid} has {said}{more}", kind="unread_row")
         if len(hits) > 1:
             raise RefError(f"{len(hits)} rows of {rid} have {said}: add a key that tells them "
-                           "apart (a line, system or source column)")
+                           "apart (a line, system or source column)", kind="ambiguous_row")
         if not self.held_all() and not self._unique(sel, self.rows[hits[0]]):
             raise RefError(
                 f"{said} names row {hits[0]} of the {len(self.rows)} rows of {rid} shown to "
                 f"you, but whether another of its "
                 f"{self.total if self.total is not None else 'other'} rows has it too is not "
                 f"known: write {rid}#row={hits[0]} or name it by a column whose values all "
-                "differ")
+                "differ", kind="unread_row")
         return hits[0]
 
     def _unique(self, sel: "Selector", cells: Sequence[Any]) -> bool:
@@ -386,7 +388,7 @@ class Result:
         for idx, col in enumerate(self.columns):
             if col.casefold() == low:
                 return idx
-        raise RefError(f"no column {name}")
+        raise RefError(f"no column {name}", kind="missing_column")
 
     def numeric(self, name: str) -> bool:
         """Whether the column is a number column (its profile sums it, or says why not);
@@ -413,7 +415,7 @@ class Result:
             got = next((c for c in cols if isinstance(c, Mapping)
                         and _col_text(c).casefold() == low), None)
         if got is None:
-            raise RefError(f"no column {name}")
+            raise RefError(f"no column {name}", kind="missing_column")
         return got
 
 
@@ -438,7 +440,7 @@ def selector(text: str) -> Selector:
         m = _SEL_PAIR.match(inner, pos)
         if m is None or m.end() == pos:
             raise RefError("a row is named [<column>=<value>, ...]; a value holding , [ ] & = "
-                           'or " is quoted ([<column>="a, b"])')
+                           'or " is quoted ([<column>="a, b"])', kind="grammar")
         pos = m.end()
         if m.group("null"):
             out.append((m.group("key"), None))
@@ -446,10 +448,10 @@ def selector(text: str) -> Selector:
         value = re.sub(r"\\(.)", r"\1", m.group("q")) if m.group("q") is not None \
             else m.group("bare").strip()
         if not value.strip():
-            raise RefError(f"{_unquote_col(m.group('key'))}= names no value")
+            raise RefError(f"{_unquote_col(m.group('key'))}= names no value", kind="grammar")
         out.append((m.group("key"), value))
     if not out:
-        raise RefError("a row is named [<column>=<value>, ...]")
+        raise RefError("a row is named [<column>=<value>, ...]", kind="grammar")
     return tuple(out)
 
 
@@ -494,8 +496,8 @@ def resolve(rid: str, found: Mapping[str, "Result"]) -> str:
     if len(hits) == 1:
         return hits[0]
     if not hits:
-        raise RefError(f"{rid} is not a result you got in this answer")
-    raise RefError(f"{len(hits)} results start with {rid}: write more of its id")
+        raise RefError(f"{rid} is not a result you got in this answer", kind="no_result")
+    raise RefError(f"{len(hits)} results start with {rid}: write more of its id", kind="no_result")
 
 
 def lookup(rid: str, found: Mapping[str, "Result"]) -> Optional["Result"]:
@@ -525,29 +527,15 @@ def _view_columns(views: Iterable[str]) -> Optional[dict[str, frozenset[str]]]:
     return {k: frozenset(v) for k, v in out.items()}
 
 
-QUOTE_TOOL = "plx.quote"   # a priced draft's document is results too (``quote_api.quote_results``)
-
-
-def is_quote(event: Mapping[str, Any]) -> bool:
-    return str(event.get("name") or "").split("__")[-1].replace(".", "_") \
-        == QUOTE_TOOL.replace(".", "_")
-
-
 def results_of(event: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     """The results a tool call gave, as ``plx.sql`` shapes one (``result``, ``columns``,
-    ``rows``, ``profile``): a ``plx.sql`` or table read's own answer, or the parts of a
-    ``plx.quote`` answer about one priced draft (``results``: its header, lines, taxes and
-    totals; an older answer's ``lines``); none for any other call or a failed one."""
+    ``rows``, ``profile``): a ``plx.sql`` or table read's own answer; none for any other
+    call or a failed one."""
     if event.get("type") != "tool_call" or event.get("is_error"):
         return []
     name = str(event.get("name") or "")
     got = _parsed(event.get("result"))
-    if is_quote(event):
-        if not isinstance(got, Mapping):
-            return []
-        parts = got.get("results") if isinstance(got.get("results"), list) \
-            else [got.get("lines")]
-    elif name in (SQL_TOOL, DOC_TOOL):
+    if name in (SQL_TOOL, DOC_TOOL):
         parts = [got]
     else:
         return []
@@ -557,8 +545,8 @@ def results_of(event: Mapping[str, Any]) -> list[Mapping[str, Any]]:
 
 def results(events: Sequence[Mapping[str, Any]]) -> dict[str, Result]:
     """Every ``plx.sql`` result the session got, by id: its columns, the rows it showed
-    (by their row number in the whole result; a page adds its rows) and its profile; a
-    priced quote draft's document too (``results_of``)."""
+    (by their row number in the whole result; a page adds its rows) and its profile
+    (``results_of``)."""
     out: dict[str, Result] = {}
     for event in events:
         for got in results_of(event):
@@ -688,7 +676,7 @@ class _Parser:
             m = _TOKEN.match(text, at)
             if m is None or m.end() == at:
                 if text[at:].strip():
-                    raise RefError(f"cannot read {text[at:at + 20]!r}")
+                    raise RefError(f"cannot read {text[at:at + 20]!r}", kind="grammar")
                 break
             at = m.end()
             kind = next(k for k in ("ref", "num", "name", "op") if m.group(k))
@@ -703,7 +691,7 @@ class _Parser:
     def take(self, op: Optional[str] = None) -> tuple[str, Any]:
         kind, m = self.peek()
         if kind is None or (op is not None and (kind != "op" or m.group("op") != op)):
-            raise RefError(f"expected {op or 'more'}")
+            raise RefError(f"expected {op or 'more'}", kind="grammar")
         self.i += 1
         return kind, m
 
@@ -759,21 +747,21 @@ class _Parser:
             rid, res, row, sel, col = self.ref(m)
             if col is None:
                 raise RefError(f"cannot read {m.group(0).strip()!r}: a result or row is no "
-                               "figure (name a column)")
+                               "figure (name a column)", kind="grammar")
             if row is None and sel is None:
                 raise RefError(f"{m.group(0).strip()} is a whole column: name its row "
-                               f"({rid}[<key>=<value>].<column> or #row=N) or use sum, min, max")
+                               f"({rid}[<key>=<value>].<column> or #row=N) or use sum, min, max", kind="grammar")
             if sel is not None:
                 row = res.one(sel, rid)
             elif row not in res.rows:
-                raise RefError(f"row {row} of {rid} was not shown to you (page it first)")
+                raise RefError(f"row {row} of {rid} was not shown to you (page it first)", kind="unread_row")
             self.row_currencies.append(row_currency(res, res.rows[row], col))
             return cell_value(res, res.rows[row], col)
         if kind == "name" and m.group("name") == "today":
             return Value(date=self.today)
         if kind == "name" and m.group("name") in FUNCS:
             return self.call(m.group("name"))
-        raise RefError(f"cannot read {m.group(0).strip()!r}")
+        raise RefError(f"cannot read {m.group(0).strip()!r}", kind="grammar")
 
     def call(self, name: str) -> Value:
         self.take("(")
@@ -783,18 +771,18 @@ class _Parser:
             b = self.expr()
             self.take(")")
             if a.date is None or b.date is None:
-                raise RefError("days() takes two dates (date cells or today)")
+                raise RefError("days() takes two dates (date cells or today)", kind="grammar")
             return Value(number=Decimal((b.date - a.date).days), unit="days")
         kind, m = self.take()
         if kind != "ref":
-            raise RefError(f"{name}() takes a result: {name}(sql://<id>...)")
+            raise RefError(f"{name}() takes a result: {name}(sql://<id>...)", kind="grammar")
         rid, res, row, sel, col = self.ref(m)
         if row is not None:
-            raise RefError(f"{name}() reads a result or the rows a key names, never #row=N")
+            raise RefError(f"{name}() reads a result or the rows a key names, never #row=N", kind="grammar")
         if name == "excluded":
             if sel is not None or col is not None:
                 raise RefError("excluded() takes a measure's result and a parameter: "
-                               "excluded(sql://<id>, <parameter>)")
+                               "excluded(sql://<id>, <parameter>)", kind="grammar")
             self.take(",")
             pkind, pm = self.take()
             self.take(")")
@@ -809,13 +797,13 @@ class _Parser:
             self.i += 1
             ckind, cm = self.take()
             if ckind != "name":
-                raise RefError("the currency is a code: sum(sql://<id>.total, CAD)")
+                raise RefError("the currency is a code: sum(sql://<id>.total, CAD)", kind="currency")
             currency = cm.group("name")
         self.take(")")
         if name == "count":
             if col is not None or currency is not None:
                 raise RefError("count() takes a result: count(sql://<id>) or "
-                               "count(sql://<id>[<column>=<value>])")
+                               "count(sql://<id>[<column>=<value>])", kind="grammar")
             if sel is not None:
                 return Value(number=Decimal(len(self._rows(res, rid, sel))), unit="count")
             if res.aggregate:
@@ -826,13 +814,13 @@ class _Parser:
                                "({{sql://<id>#row=0.<column>}})")
             rows = res.profile.get("rows")
             if not isinstance(rows, int) or isinstance(rows, bool):
-                raise RefError("this result's exact row count is not known: count with a query")
+                raise RefError("this result's exact row count is not known: count with a query", kind="partial_profile")
             return Value(number=Decimal(rows), unit="count")
         if col is None:
-            raise RefError(f"{name}() takes a column: {name}(sql://<id>.<column>)")
+            raise RefError(f"{name}() takes a column: {name}(sql://<id>.<column>)", kind="grammar")
         if sel is not None:
             if name in ("distinct", "nulls"):
-                raise RefError(f"{name}() reads the whole result: no key")
+                raise RefError(f"{name}() reads the whole result: no key", kind="grammar")
             return self._over_rows(name, res, rid, sel, col, currency)
         try:
             return self._profiled(name, res, col, currency)
@@ -846,32 +834,71 @@ class _Parser:
     def _rows(self, res: Result, rid: str, sel: Selector) -> list[int]:
         rows = res.matching(sel, rid, whole=True)
         if not rows:
-            raise RefError(f"no row of {rid} has {_selector_text(sel)}")
+            raise RefError(f"no row of {rid} has {_selector_text(sel)}", kind="unread_row")
         return rows
 
     def _over_rows(self, name: str, res: Result, rid: str, sel: Selector, col: str,
                    currency: Optional[str]) -> Value:
         """sum/min/max/avg of ``col`` over the rows ``sel`` names (every row shown)."""
-        return self._figure(name, [cell_value(res, res.rows[n], col)
-                                   for n in self._rows(res, rid, sel)], col, currency)
+        rows = [res.rows[n] for n in self._rows(res, rid, sel)]
+        if _text_column(res, col):
+            return self._text_figure(name, res, rows, col, currency)
+        return self._figure(name, [cell_value(res, row, col) for row in rows], col, currency)
+
+    def _text_figure(self, name: str, res: Result, rows: Sequence[Sequence[Any]], col: str,
+                     currency: Optional[str]) -> Value:
+        """sum/min/max/avg of a text column's cells over ``rows`` (all shown), each the
+        figure its digits state (``_figure``: a cell that is no number refuses it). Its
+        currency is only the one its own partner column states (``partner_currency``);
+        rows whose partner, or any column of currency codes (``code_columns``), holds
+        different codes are never one figure; a currency named with no partner to read it
+        from is refused (name the rows with a key). Digits that read as yyyymmdd dates
+        have no smallest, largest or mean as a number."""
+        paired = [partner_currency(res, row, col) for row in rows]
+        if currency is not None:
+            if not any(paired):
+                raise RefError(f"no column states the currency of {_unquote_col(col)}: name "
+                               "its rows with a key ([<currency column>=" + currency + "])",
+                               kind="currency")
+            rows = [row for row, ccy in zip(rows, paired) if ccy == currency]
+            if not rows:
+                raise RefError(f"no {currency} rows among those", kind="currency")
+            paired = [currency] * len(rows)
+        if len(set(paired)) > 1:
+            raise RefError(f"those rows are in several currencies: name one, "
+                           f"{name}(sql://<id>.<column>, CAD)", kind="currency")
+        for idx in code_columns(res):
+            held = {_plain(row[idx]) for row in rows if idx < len(row)}
+            if len(held) > 1:
+                raise RefError(f"those rows hold different codes in {res.columns[idx]}: name "
+                               "the rows of one with a key", kind="currency")
+        cells = [cell_value(res, row, col) for row in rows]
+        if name != "sum" and cells and all(_yyyymmdd(v) for v in cells if not v.empty):
+            raise RefError(f"{_unquote_col(col)} holds dates written yyyymmdd: print one with "
+                           "| id, or read its earliest or latest as a date with a query",
+                           kind="not_a_number")
+        got = self._figure(name, cells, col, None)
+        ccy = paired[0] if paired else None
+        return replace(got, currency=got.currency or ccy) if got.number is not None else got
 
     def _figure(self, name: str, cells: Sequence[Value], col: str,
                 currency: Optional[str]) -> Value:
         """sum/min/max/avg of the cells of ``col`` of rows every one of which was shown: a
         sum over several currencies or units is its parts (``_split_sum``), any other figure
         across them is refused with why."""
-        vals = [v for v in cells if not v.empty]
+        # a number a text column holds is the figure its digits state (``as_figure``)
+        vals = [as_figure(v) for v in cells if not v.empty]
         if not vals:
-            raise RefError(f"every {_unquote_col(col)} of those rows is empty")
+            raise RefError(f"every {_unquote_col(col)} of those rows is empty", kind="empty_cell")
         if name in ("min", "max") and all(v.date is not None for v in vals):
             pick = min if name == "min" else max
             return Value(date=pick(v.date for v in vals))
         if any(v.number is None for v in vals):
-            raise RefError(f"{name}() takes a number column")
+            raise RefError(f"{name}() takes a number column", kind="not_a_number")
         if currency is not None:
             vals = [v for v in vals if v.currency == currency]
             if not vals:
-                raise RefError(f"no {currency} amounts in those rows")
+                raise RefError(f"no {currency} amounts in those rows", kind="currency")
         # one rule for every renderer (operating.figure_sums): rows in several currencies or
         # units, or with a currency or unit beside rows without one, are never one number
         quantities = any(v.qty_unit or v.unit_note for v in vals)
@@ -880,7 +907,7 @@ class _Parser:
         if why is not None:
             if name != "sum":   # a smallest, largest or mean across currencies or units has no split
                 raise RefError(why + (": name one with a key" if quantities else
-                                      ": name one, sum(sql://<id>[...].<column>, CAD)"))
+                                      ": name one, sum(sql://<id>[...].<column>, CAD)"), kind="currency")
             return _split_sum(vals, split, quantities)
         units = sorted({v.qty_unit for v in vals if v.qty_unit})
         nums = [v.number for v in vals]
@@ -902,7 +929,7 @@ class _Parser:
             raise RefError("this result's column figures cover only part of it ("
                            + str(_plain(res.profile.get("note")) or "the whole could not be "
                                  "counted") + "): read the figure with a query (COUNT, SUM, "
-                           "GROUP BY)")
+                           "GROUP BY)", kind="partial_profile")
         stat = res.stat(col_name)
         if name == "nulls" and res.profile.get("nulls_include_withheld"):
             raise RefError("this result's NULLs include cells withheld from this reader: "
@@ -912,11 +939,24 @@ class _Parser:
             if not isinstance(got, int) or isinstance(got, bool):
                 raise RefError(f"no {name} count for that column")
             return Value(number=Decimal(got), unit="count")
+        if _text_column(res, col_name):
+            # a text column (every Sage column is text): the profile figures no number of
+            # it, so the figure is made from its cells' digits when every row was shown, and
+            # a cell that is no number refuses it (``_figure``); never from some of the rows
+            if not res.held_all():
+                raise RefError(f"{name}() of a text column is made from its rows, and only "
+                               f"{len(res.rows)} of "
+                               f"{res.total if res.total is not None else 'more'} were shown "
+                               f"to you: read it with a query ({name.upper()} of the column "
+                               "cast to numeric)", kind="unread_row")
+            return self._text_figure(name, res, [row for _, row in sorted(res.rows.items())],
+                                     col_name, currency)
         raw = stat.get("sum" if name == "avg" else name)
         picked_ccy: Optional[str] = None
         if name in ("sum", "avg"):
             if raw is None:
-                raise RefError(str(_plain(stat.get("note")) or "that column is not summed"))
+                raise RefError(str(_plain(stat.get("note")) or "that column is not summed"),
+                               kind="not_summed")
             if isinstance(raw, list):
                 by = {str(_plain(x.get("currency"))): x.get("sum") for x in raw
                       if isinstance(x, Mapping)}
@@ -928,17 +968,17 @@ class _Parser:
                             for ccy, v in sorted(by.items())))
                     if len(by) != 1:
                         raise RefError("that sum is per currency (" + ", ".join(sorted(by))
-                                       + "): name one, sum(sql://<id>.<column>, CAD)")
+                                       + "): name one, sum(sql://<id>.<column>, CAD)", kind="currency")
                     picked_ccy = next(iter(by.keys()))
                     raw = by[picked_ccy]
                 elif currency not in by:
-                    raise RefError(f"no {currency} sum in that column")
+                    raise RefError(f"no {currency} sum in that column", kind="currency")
                 else:
                     picked_ccy = currency
                     raw = by[currency]
                 if name == "avg" and len(by) != 1:
                     raise RefError("an average over several currencies is no figure: read it "
-                                   "per currency with a query")
+                                   "per currency with a query", kind="currency")
             elif currency is not None:
                 # Allow an explicit currency tag on a scalar sum ONLY when the column name
                 # or a single-currency profile column unambiguously declares that exact currency
@@ -948,7 +988,7 @@ class _Parser:
                 if col_ccy == currency or (col_ccy is None and prof_ccy == currency):
                     picked_ccy = currency
                 else:
-                    raise RefError("that sum is not per currency")
+                    raise RefError("that sum is not per currency", kind="currency")
             else:
                 picked_ccy = _infer_col_currency(col_name) or _profile_single_currency(res, col_name)
         else:
@@ -958,12 +998,12 @@ class _Parser:
         cell = _cell_value(raw)
         if cell.number is None:
             if name == "avg":
-                raise RefError("avg() takes a number column")
+                raise RefError("avg() takes a number column", kind="not_a_number")
             return cell
         if name == "avg":
             rows, nulls = res.profile.get("rows"), stat.get("nulls")
             if not isinstance(rows, int) or not isinstance(nulls, int) or rows - nulls <= 0:
-                raise RefError("this result's row count is not known: average with a query")
+                raise RefError("this result's row count is not known: average with a query", kind="partial_profile")
             cell = replace(cell, number=cell.number / (rows - nulls), exact=False)
         qty_unit = unit_note = None
         if is_quantity(res, col_name):
@@ -997,23 +1037,25 @@ def _is_scalar_factor(v: Value) -> bool:
 def _arith(a: Value, b: Value, op: str) -> Value:
     if a.parts or b.parts:
         raise RefError("that sum is in several currencies or units, printed by its parts: "
-                       "no arithmetic on it")
+                       "no arithmetic on it", kind="currency")
+    # arithmetic reads a number a text column holds as that number (``as_figure``)
+    a, b = as_figure(a), as_figure(b)
     if a.number is None or b.number is None:
         empty = next((v for v in (a, b) if v.empty), None)
         if empty is not None:
-            raise RefError(f"that cell is empty ({empty.text}): no arithmetic on it")
-        raise RefError("arithmetic takes numbers")
+            raise RefError(f"that cell is empty ({empty.text}): no arithmetic on it", kind="empty_cell")
+        raise RefError("arithmetic takes numbers", kind="not_a_number")
     if not a.number.is_finite() or not b.number.is_finite():
-        raise RefError("arithmetic takes finite numbers")
+        raise RefError("arithmetic takes finite numbers", kind="not_a_number")
     if op in ("+", "-"):
         # CRITICAL SAFETY GUARD: reject mixed currencies (e.g. CAD + USD) or mismatched units
         if a.currency and b.currency and a.currency != b.currency:
-            raise RefError(f"cannot combine {a.currency} and {b.currency}")
+            raise RefError(f"cannot combine {a.currency} and {b.currency}", kind="currency")
         if not a.literal and not b.literal:
             if (a.currency is not None) != (b.currency is not None):
-                raise RefError("cannot combine figures with different currencies or units")
+                raise RefError("cannot combine figures with different currencies or units", kind="currency")
             if (a.money and b.unit in ("count", "days", "pct")) or (b.money and a.unit in ("count", "days", "pct")):
-                raise RefError("cannot combine money and non-money units")
+                raise RefError("cannot combine money and non-money units", kind="units")
             if a.unit != b.unit:
                 # Allow combining explicit count() with an untyped non-money cell (e.g. row count)
                 count_compat = (
@@ -1021,9 +1063,9 @@ def _arith(a: Value, b: Value, op: str) -> Value:
                     or (b.unit == "count" and a.unit is None and not a.money)
                 )
                 if not count_compat:
-                    raise RefError("cannot combine figures with different units")
+                    raise RefError("cannot combine figures with different units", kind="units")
         if a.qty_unit and b.qty_unit and _norm(a.qty_unit) != _norm(b.qty_unit):
-            raise RefError(f"cannot combine {a.qty_unit} and {b.qty_unit}")
+            raise RefError(f"cannot combine {a.qty_unit} and {b.qty_unit}", kind="units")
         n = a.number + b.number if op == "+" else a.number - b.number
         qty_unit = a.qty_unit or b.qty_unit
         return Value(
@@ -1038,7 +1080,7 @@ def _arith(a: Value, b: Value, op: str) -> Value:
         )
     if op == "*":
         if a.currency and b.currency:
-            raise RefError(f"cannot multiply {a.currency} by {b.currency}")
+            raise RefError(f"cannot multiply {a.currency} by {b.currency}", kind="currency")
         n = a.number * b.number
         if a.currency and _is_scalar_factor(b):
             ccy = a.currency
@@ -1056,7 +1098,7 @@ def _arith(a: Value, b: Value, op: str) -> Value:
         raise RefError("division by zero")
     if a.currency and b.currency:
         if a.currency != b.currency:
-            raise RefError(f"cannot divide {a.currency} by {b.currency}")
+            raise RefError(f"cannot divide {a.currency} by {b.currency}", kind="currency")
         ccy = None   # ratio of two same-currency figures (e.g. overdue / net) is dimensionless
     elif a.currency and _is_scalar_factor(b):
         ccy = a.currency
@@ -1294,8 +1336,10 @@ def read_ref(body: str, found: Mapping[str, Result], today: dt.date) -> Read:
     currencies its cells' rows state. ``| money``: the value is an amount, printed with its
     currency's decimals (every currency the host knows has 2: ``_ISO_CURRENCY_CODES``) and
     grouped; its currency is its own (a money column's, a sum's) or its row's, else the one
-    the writer names (``| money CAD``), which must agree; none known refuses it (never a
-    guess). ``| id``: a whole number printed as its digits (a code, a year)."""
+    the writer names (``| money CAD``), which must agree; none known: unknown, never a
+    guess. A number a text column holds (``Value.digits``) takes ``| money`` and ``| N`` as
+    the number it states. ``| id``: a whole number printed as its digits (a code, a year;
+    one a text column holds exactly as stored)."""
     expr, places, fmt, said = body, None, None, None
     # Markdown tables often escape the pipe inside ``{{expr \| 1}}``; accept both ``| N`` and ``\| N``.
     m = _FORMAT.search(body)
@@ -1310,35 +1354,42 @@ def read_ref(body: str, found: Mapping[str, Result], today: dt.date) -> Read:
     p = _Parser(expr, found, today)
     value = p.expr()
     if p.i != len(p.toks):
-        raise RefError(f"cannot read {p.toks[p.i][1].group(0).strip()!r}")
+        raise RefError(f"cannot read {p.toks[p.i][1].group(0).strip()!r}", kind="grammar")
+    if fmt == "id" and value.text is not None and value.digits is not None \
+            and value.digits.number == value.digits.number.to_integral_value():
+        # a code or year a text column holds: its digits exactly as stored ("0100" stays)
+        return Read(Value(text=value.text.strip()), places, fmt, tuple(p.row_currencies))
+    if fmt is not None:
+        # the writer formats it as a number: a number a text column holds is read as one
+        value = as_figure(value)
     if value.text is not None and places is not None:
-        raise RefError("decimal places go with a number")
+        raise RefError("decimal places go with a number", kind="not_a_number")
     rows = tuple(p.row_currencies)
     if fmt == "money":
         if value.number is None:
-            raise RefError("| money goes with an amount (a number)")
+            raise RefError("| money goes with an amount (a number)", kind="not_a_number")
         if value.unit in ("count", "days", "pct") or value.qty_unit or value.unit_note:
             raise RefError("| money goes with an amount, and that figure is a count, "
-                           "quantity or share")
+                           "quantity or share", kind="not_a_number")
         if said is not None and said not in _ISO_CURRENCY_CODES:
             raise RefError(f"{said} is no currency the host knows ("
-                           + ", ".join(sorted(_ISO_CURRENCY_CODES)) + ")")
+                           + ", ".join(sorted(_ISO_CURRENCY_CODES)) + ")", kind="currency")
         stated = {c for c in rows if c}
         if len(stated) > 1:
             raise RefError("its cells' rows are in different currencies ("
-                           + ", ".join(sorted(stated)) + ")")
-        own = value.currency or next(iter(stated), None)
+                           + ", ".join(sorted(stated)) + ")", kind="currency")
+        # a cell read as stored is in its row's currency; a figure computed from cells (a
+        # USD total times its rate is CAD) is in the currency its arithmetic carries
+        own = value.currency or (next(iter(stated), None) if value.exact else None)
         if own and said and own != said:
-            raise RefError(f"that amount is in {own}, not {said}")
-        ccy = own or said
-        if ccy is None:
-            raise RefError("| money needs the amount's currency and its row states none: "
-                           "select its currency column beside it, or write | money <CODE> "
-                           "with the currency the records you read hold")
-        value = replace(value, money=True, currency=ccy, said=True)
+            raise RefError(f"that amount is in {own}, not {said}", kind="currency")
+        # its currency when one is known; when the result states none the amount is still
+        # printed to the cent and its currency stays unknown, never guessed (the writer's
+        # words say it): refusing it blanked a figure the run read (live 12-14/15)
+        value = replace(value, money=True, currency=own or said, said=True)
     elif fmt == "id":
         if value.number is None or value.number != value.number.to_integral_value():
-            raise RefError("| id goes with a whole number (a code or a year)")
+            raise RefError("| id goes with a whole number (a code or a year)", kind="not_a_number")
         value = Value(text=format(value.number.to_integral_value(), "f"))
     return Read(value, places, fmt, rows)
 
@@ -1347,7 +1398,7 @@ def value_of(body: str, found: Mapping[str, Result], today: dt.date
              ) -> tuple[Value, Optional[int]]:
     """One reference's value as the host computes it (a number with its currency and
     whether it is money, a date or text) and the decimal places it asks for (``| N``),
-    unprinted: ``evaluate`` prints it into words, a made report places it (``report_layout``).
+    unprinted: ``evaluate`` prints it into words.
     Its format (``| money``, ``| id``): ``read_ref``."""
     got = read_ref(body, found, today)
     return got.value, got.places
@@ -1409,23 +1460,23 @@ def block(body: str, found: Mapping[str, Result]) -> Optional[BlockRef]:
         return None
     m = _BLOCK.match(body)
     if m is None or m.group("col"):
-        raise RefError(BLOCK_FORMS)
+        raise RefError(BLOCK_FORMS, kind="grammar")
     rid = resolve(m.group("rid"), found)
     res = found[rid]
     sel = selector(m.group("sel")) if m.group("sel") else None
     row = int(m.group("row")) if m.group("row") else None
     if m.group("kind") == "record":
         if m.group("cols") is not None:
-            raise RefError(BLOCK_FORMS)
+            raise RefError(BLOCK_FORMS, kind="grammar")
         if sel is not None:
             row = res.one(sel, rid)
         elif row is None:
-            raise RefError("a record card names its row: record(sql://<id>[<key>=<value>])")
+            raise RefError("a record card names its row: record(sql://<id>[<key>=<value>])", kind="grammar")
         elif row not in res.rows:
-            raise RefError(f"row {row} of {rid} was not shown to you (page it first)")
+            raise RefError(f"row {row} of {rid} was not shown to you (page it first)", kind="unread_row")
         return BlockRef("record", rid, res, row, None, ())
     if row is not None:
-        raise RefError("a table prints a result or the rows a key names, never #row=N")
+        raise RefError("a table prints a result or the rows a key names, never #row=N", kind="grammar")
     if sel is not None:
         res.keys(sel)
     cols: list[str] = []
@@ -1436,7 +1487,7 @@ def block(body: str, found: Mapping[str, Result]) -> Optional[BlockRef]:
         c = _COL_ITEM.match(text, pos)
         if c is None or c.end() == pos:
             raise RefError(f"cannot read the columns {text!r}: name each as the result does, "
-                           "separated by commas (a format after it: | money or | N)")
+                           "separated by commas (a format after it: | money or | N)", kind="grammar")
         name = res.columns[res.col(c.group("c"))]
         if name not in cols:
             cols.append(name)
@@ -1709,11 +1760,50 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
             except RefError as exc:
                 bad.append(f"{{{{{m.group(1).strip()}}}}}: {exc}")
                 put(UNRESOLVED)
+                if not stream:   # a stream flush is printed again by the final render
+                    LOG.warning(json.dumps({"ask_refs": "unresolved", "kind": exc.kind,
+                                            "ref": ref_shape(m.group(1)),
+                                            "in": "answer" if answer else
+                                            ("arguments" if results_only else "text")}))
         words(part[last:])
         place()   # the text's end (or a fence) ends the paragraph
     if after_block:
         pieces.append("\n")
     return "".join(pieces), bad
+
+
+def _yyyymmdd(value: Value) -> bool:
+    """Whether a text cell's digits read as a date written yyyymmdd (Sage's dates)."""
+    text = (value.text or "").strip()
+    if value.digits is None or len(text) != 8 or not text.isdigit():
+        return False
+    try:
+        dt.date(int(text[:4]), int(text[4:6]), int(text[6:]))
+    except ValueError:
+        return False
+    return True
+
+
+def _text_column(res: Result, col: str) -> bool:
+    """Whether the result's profile reads ``col`` as text (no sum, no number figure)."""
+    try:
+        stat = res.stat(col)
+    except RefError:
+        return False
+    return "sum" not in stat and stat.get("min") is None
+
+
+def ref_shape(body: str) -> str:
+    """A reference as the log says it: its results, rows, columns, functions and format,
+    with every value a key names replaced by "…" (``[idinvc=…]``), so no value of the data
+    is logged; a key that does not parse is "[…]"."""
+    def keys(m: Any) -> str:
+        try:
+            return "[" + ", ".join(f"{k} IS NULL" if v is None else f"{k}=…"
+                                   for k, v in selector(m.group(0))) + "]"
+        except RefError:
+            return "[…]"
+    return " ".join(re.sub(_SEL, keys, str(body or "")).split())
 
 
 _PARAGRAPH_END = re.compile(r"\n[ \t]*\n")
@@ -1800,7 +1890,6 @@ REF_REFUSED = "unresolved_reference"
 # the key under which ``rendering`` hands a document tool the session's own results (never
 # taken from the model's arguments: it is replaced or removed on every call)
 SESSION_RESULTS = "_plx_session_results"
-REPORT_ARGS = ("layout", "page", "slides")   # filled by the document tool itself
 
 
 # The tool arguments a person reads as prose (a message's subject and body, a change's
@@ -1854,22 +1943,9 @@ def rendering(tool: Any) -> Any:
             return tool.call({**given, SESSION_RESULTS: list(seen)})
         bad: list[str] = []
         found = results(seen)   # the results read once
-        if isinstance(arguments, Mapping) and any(k in arguments for k in REPORT_ARGS):
-            # a report's layout or designed page is filled by the tool from the same
-            # results, its words and figures kept as references until then
-            # (``report_layout``, ``report_page``); the session's results go with it under a
-            # key only the host sets
-            rest = {k: v for k, v in arguments.items()
-                    if k not in (*REPORT_ARGS, SESSION_RESULTS)}
-            printed = {**_printed_args(rest, found, bad),
-                       **{k: arguments[k] for k in REPORT_ARGS if k in arguments},
-                       SESSION_RESULTS: list(seen)}
-        else:
-            printed = _printed_args(arguments, found, bad)
-            if isinstance(printed, dict):
-                printed.pop(SESSION_RESULTS, None)
-                if str((getattr(tool, "spec", None) or {}).get("name") or "") == "plx.make_document":
-                    printed[SESSION_RESULTS] = list(seen)   # the document tool knows it is Ask's
+        printed = _printed_args(arguments, found, bad)
+        if isinstance(printed, dict):
+            printed.pop(SESSION_RESULTS, None)   # only the host sets it, never the model
         if bad:
             return {"ok": False, "error": REF_REFUSED, "references": bad,
                     "message": "these references do not resolve: write each from a result "

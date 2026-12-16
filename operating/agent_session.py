@@ -232,7 +232,7 @@ def parse_stream_json(lines: Iterable[str], catalog: Iterable[str],
                     name = by_normal.get(raw[len(prefix):], raw) if raw.startswith(prefix) \
                         else raw
                     event = {"seq": len(events), "type": "tool_call", "name": name,
-                             "arguments": block.get("input") or {}, "result": None,
+                             "arguments": call_args(block.get("input"))[0], "result": None,
                              "is_error": None}
                     events.append(event)
                     pending[str(block.get("id"))] = event
@@ -399,6 +399,60 @@ def _host_process(server: Sequence[str], env: Mapping[str, str] | None, cwd: str
 
 # The longest question an answer submission carries (``mcp_server``'s answer input).
 ASKED_QUESTION_CHARS = 4000
+
+# What each call is for, in the model's own words (owner 12-15: the Ask's steps read as canned
+# host labels, "Checking the business records", "That read failed"; Claude says what it is doing,
+# as a Bash call's ``description`` does). The gate lists it on every tool and takes it off each
+# call before anything else reads the call: the host never sees it, a call's cache key and budget
+# are the same with or without it. The run shows it as the call's step (``simple_ask``).
+INTENT_ARG = "intent"
+INTENT_SCHEMA = {
+    "type": "string",
+    "description": ("One short line in your own words saying what this call is for, as you would "
+                    "tell the person watching you work, naming what you look for (e.g. \"Looking "
+                    "up Westside's contract price for AC300\"). Shown to them as this step; not "
+                    "passed to the tool."),
+}
+
+
+def with_intent(tool: Mapping[str, Any]) -> dict[str, Any]:
+    """A tool's listing with ``INTENT_ARG`` among its arguments, asked of every call."""
+    schema = tool.get("inputSchema") if isinstance(tool.get("inputSchema"), Mapping) else None
+    if schema is None or schema.get("type", "object") != "object":
+        return dict(tool)
+    props = dict(schema.get("properties") or {})
+    if INTENT_ARG in props:
+        # a tool with an argument of that name: never listed twice; said, since a stream reader
+        # (``call_args``) takes the name off every call
+        logging.getLogger("operating.agent_session").error(
+            json.dumps({"tool_defines_intent_arg": str(tool.get("name"))[:80]}))
+        return dict(tool)
+    props[INTENT_ARG] = dict(INTENT_SCHEMA)
+    required = [*(schema.get("required") or []), INTENT_ARG]
+    return {**tool, "inputSchema": {**schema, "properties": props, "required": required}}
+
+
+def call_args(arguments: Any) -> "tuple[dict[str, Any], str | None]":
+    """A tool call's arguments as the model wrote them (a stream's ``tool_use`` input): the
+    arguments the tool receives (``INTENT_ARG`` taken off, as the gate takes it off before the
+    host) and the model's line for the call. Every reader of a raw ``tool_use`` input goes
+    through this, so no check, cache or refusal ever sees the line (12-15: plx.checking refused
+    every call for "unknown argument(s): intent" and the checks were dropped)."""
+    if not isinstance(arguments, Mapping):
+        return {}, None
+    said = arguments.get(INTENT_ARG)
+    rest = {k: v for k, v in arguments.items() if k != INTENT_ARG}
+    return rest, said if isinstance(said, str) else None
+
+
+def without_intent(params: Mapping[str, Any], listed: "set[str]") -> Mapping[str, Any]:
+    """A call's params with ``INTENT_ARG`` taken off its arguments, for a tool it was listed
+    on (``listed``: the tools whose listing the gate gave it)."""
+    args = params.get("arguments")
+    if params.get("name") not in listed or not isinstance(args, Mapping) \
+            or INTENT_ARG not in args:
+        return params
+    return {**params, "arguments": {k: v for k, v in args.items() if k != INTENT_ARG}}
 
 
 def asked_as(answer: Mapping[str, Any], question: str | None) -> dict[str, Any]:
@@ -715,8 +769,10 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
     a tainted session whose target was built from data is refused with ``taint.REFUSAL``,
     never forwarded or run (the refusal is logged as a refused call).
     ``breaker`` (``operating.session_breaker.Breaker``): told of every call the gate refuses
-    on a rule and every result that reaches the model; once it froze the session, every
-    call is answered with its ``session_frozen`` error and never runs.
+    on a rule (an outbound call held by the taint rule is recorded; the session goes on) and
+    every result that reaches the model (counted, never bounded); once it froze the session
+    (refused actions past the measured budget), every call is answered with its
+    ``session_frozen`` error and never runs.
     """
     import threading
     from operating import call_limits, host_peers
@@ -752,6 +808,7 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
     started = [0]                      # helpers started (``HOST_HELPER_STARTS``)
     finished = threading.Event()
     lock, listing, calls = threading.Lock(), set(), set()
+    intent_on: set[str] = set()   # the tools listed with ``INTENT_ARG`` (``with_intent``)
     told: list[bool] = []   # the host was told the session's question
     noted: dict[str, Any] = {}   # forwarded call -> the budget note its result carries
     answering: set[str] = set()  # forwarded answer-gate submissions (``Budget.after_answer``)
@@ -925,11 +982,19 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                     kept[cache_key] = json.loads(json.dumps(result))
         if message.get("id") in listing and isinstance(result, dict):
             listing.discard(message["id"])
-            result["tools"] = [sized(tool) for tool in [
+            listed_tools = [sized(tool) for tool in [
                 *(tool for tool in result.get("tools") or []
                   if isinstance(tool, Mapping) and tool.get("name") in allowed
                   and tool.get("name") not in local),
                 *(dict(tool.spec) for tool in local.values())]]
+            result["tools"] = []
+            for tool in listed_tools:
+                shown = with_intent(tool)
+                if shown is not tool and INTENT_ARG in (
+                        (shown.get("inputSchema") or {}).get("properties") or {}) and \
+                        INTENT_ARG not in ((tool.get("inputSchema") or {}).get("properties") or {}):
+                    intent_on.add(str(tool.get("name")))
+                result["tools"].append(shown)
             tell_channel()
             if question is not None and not told:
                 told.append(True)
@@ -1279,6 +1344,12 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
         if early is not None and message.get("method") == "notifications/initialized":
             continue
         params = message.get("params") if isinstance(message.get("params"), Mapping) else {}
+        if message.get("method") == "tools/call":
+            # what the call is for is the model's line to its person, never the tool's
+            bare = without_intent(params, intent_on)
+            if bare is not params:
+                params = bare
+                message = {**message, "params": params}
         unknown_aliases: list[str] = []
         if aliases is not None and message.get("method") == "tools/call" \
                 and "arguments" in params:
@@ -1341,7 +1412,8 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
             logging.getLogger("operating.agent_session").warning(json.dumps(
                 {"taint_refused": str(params.get("name")), "tainted_by": taint.sources[:5]}))
             if breaker is not None:
-                breaker.blocked(str(held_out.get("error") or ""))
+                breaker.blocked(str(held_out.get("error") or ""),
+                                str(params.get("name") or ""))
             if "id" in message:
                 emit({"jsonrpc": "2.0", "id": message["id"], "result": {
                     "content": [{"type": "text", "text": json.dumps(held_out)}],
@@ -2517,8 +2589,8 @@ def _stream(argv: list[str], cwd: str, env: dict[str, str], timeout: int,
     write NOTHING to its stream (a hung process), restarted by every line, not a limit on how
     long it works."""
     import threading
-    from operating.card_text import mask_served
-    argv = [mask_served(arg) for arg in argv]
+    from operating.card_text import mask_model
+    argv = [mask_model(arg) for arg in argv]
     child = subprocess.Popen(argv, cwd=cwd, env=env,
                              stdin=subprocess.DEVNULL if feed is None else subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -2527,7 +2599,7 @@ def _stream(argv: list[str], cwd: str, env: dict[str, str], timeout: int,
     if feed is not None:
         def write() -> None:
             try:
-                child.stdin.write(mask_served(feed()))
+                child.stdin.write(mask_model(feed()))
                 child.stdin.flush()
             except (OSError, ValueError):
                 pass
@@ -2651,9 +2723,9 @@ class WarmProcess:
 
     def __init__(self, argv: list[str], cwd: str, env: dict[str, str]) -> None:
         import threading
-        from operating.card_text import mask_served
-        self._mask = mask_served
-        self.argv = [mask_served(arg) for arg in argv]
+        from operating.card_text import mask_model
+        self._mask = mask_model
+        self.argv = [mask_model(arg) for arg in argv]
         self.child = subprocess.Popen(self.argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                       text=True, bufsize=1, start_new_session=True)
@@ -3033,6 +3105,9 @@ class ClaudeCodeAgent:
         # the question names records the Ask resolved: a text search waits for a record
         # read (``deep_investigation.Budget``); else text search is served at once
         self.records_named = False
+        # the service login the session runs for (``agent_environment``'s ``for_service``):
+        # its model calls are metered as that job; None: the unit's own (a person's)
+        self.for_service: str | None = None
         self.first_reads: list[tuple[str, dict[str, Any]]] = []
         self.follow_reads: Callable[..., Any] | None = None
         self.prefetch_heading: str | None = None
@@ -3313,7 +3388,9 @@ class ClaudeCodeAgent:
                 session.mkdir()
                 submission, finished, turn, ran = None, False, 0, None
                 attach = AttachCheck() if allowed else None
-                env = {**agent_environment(os.environ), "MCP_TIMEOUT": str(MCP_STARTUP_MS)}
+                env = {**agent_environment(os.environ,
+                                           for_service=getattr(self, "for_service", None)),
+                       "MCP_TIMEOUT": str(MCP_STARTUP_MS)}
                 # a tool result reaches the model whole up to the host's own bound
                 # (mcp_server_evidence.MAX_RESULT_BYTES): Claude Code's own cut (25,000 tokens by
                 # default) is set above it unless the environment sets one
@@ -3908,10 +3985,10 @@ def _prompt_filed(argv: list[str], work: Path) -> list[str]:
     file goes masked as the task does (``card_text.mask_served``)."""
     if "--system-prompt" not in argv[:-1]:
         return argv
-    from operating.card_text import mask_served
+    from operating.card_text import mask_model
     at = argv.index("--system-prompt")
     path = work / "system-prompt.txt"
-    path.write_text(mask_served(argv[at + 1]), encoding="utf-8")
+    path.write_text(mask_model(argv[at + 1]), encoding="utf-8")
     return [*argv[:at], "--system-prompt-file", str(path), *argv[at + 2:]]
 
 

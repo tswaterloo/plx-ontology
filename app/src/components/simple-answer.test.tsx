@@ -42,7 +42,6 @@ import { peekAssistPort, peekInsightsPort, clearAssistPort, clearInsightsPort } 
 import { applyEvent } from "@/lib/thread";
 import { readSidebarPins } from "@/lib/sidebar-pins";
 import type { Answer } from "@/lib/types";
-import { TurnSections } from "./turn-sections";
 import { AnswerCard, type Turn } from "./answer-card";
 import { withoutFigureMarks } from "@/lib/citations";
 import { AnswerContextPanel, figureSources } from "./answer-context";
@@ -114,7 +113,9 @@ describe("source identity and backed figures", () => {
     expect(sources[0].backs).toEqual([{ text, sentence: text, figures: ["18", "25"] }, ...extra.backs]);
     expect(sources[0].facts).toEqual([...first.facts, ...next.facts]);
     expect(sources[0].read_in).toEqual([0, 1]);
-    expect(answerMarks(text + " " + extra.backs[0].sentence, sources)).toBe(text + "⟦1⟧ " + extra.backs[0].sentence + "⟦1⟧");
+    // both anchors kept; one mark after the two sentences the same source backs (12-15 A2)
+    expect(answerMarks(text + " " + extra.backs[0].sentence, sources)).toBe(text + " " + extra.backs[0].sentence + "⟦1⟧");
+    expect(answerMarks(text + "\n\n" + extra.backs[0].sentence, sources)).toBe(text + "⟦1⟧\n\n" + extra.backs[0].sentence + "⟦1⟧");
     expect(first.backs[0].figures).toEqual(["18"]);
   });
 
@@ -533,12 +534,12 @@ describe("Ask chart placement and streaming", () => {
     expect(screen.queryByTestId("answer-save-btn")).toBeNull();
     await userEvent.click(screen.getByTestId("answer-more-actions"));
     const saveBtn = screen.getByTestId("answer-save-btn");
-    expect(saveBtn).toHaveTextContent("Save");
+    expect(saveBtn).toHaveTextContent("Save to sidebar");
     await userEvent.click(saveBtn);
-    expect(saveBtn).toHaveTextContent("Saved");
+    expect(saveBtn).toHaveTextContent("In your sidebar");
     expect(readSidebarPins().map((p) => [p.href, p.kind])).toEqual([["/ask?c=c1", "ask"]]);
     await userEvent.click(saveBtn);
-    expect(saveBtn).toHaveTextContent("Save");
+    expect(saveBtn).toHaveTextContent("Save to sidebar");
     expect(readSidebarPins()).toEqual([]);
 
     // Pin to Insights pins the chart (inside the same More menu)
@@ -571,9 +572,31 @@ describe("Ask chart placement and streaming", () => {
     expect(document.body).not.toHaveTextContent(/SELECT supplier|SQL/);
     unmount();
 
-    render(<AnswerCard turn={{ id: "t-busy", question: "q", phase: "thinking", streamed: "", simple: true, steps: ["Checking open POs", "Reading supplier emails"] }} />);
+    render(<AnswerCard turn={{ id: "t-busy", question: "q", phase: "thinking", streamed: "", simple: true, steps: ["Checking open POs", "Reading supplier emails"], startedMs: Date.now() - 42_000 }} />);
     expect(screen.getByTestId("progress-summary")).toHaveTextContent("Reading supplier emails");
-    expect(screen.getByTestId("progress-elapsed")).toHaveTextContent(/\d+s/);
+    expect(screen.getByTestId("progress-elapsed")).toHaveTextContent(/^4[23]s$/);
+  });
+
+  // 12-15 owner: "the timer keeps resetting"; the list showed the last 8 steps only
+  it("keeps the run's timer when the card turns simple, and folds every earlier step behind one click", async () => {
+    const started = Date.now() - 93_000;
+    const steps = Array.from({ length: 20 }, (_, i) => `Searching mail ${i + 1}`);
+    const turn: Turn = { id: "t-long", question: "q", phase: "thinking", streamed: "", steps, startedMs: started };
+    const { rerender } = render(<AnswerCard turn={turn} />);
+    expect(screen.getByTestId("progress-elapsed")).toHaveTextContent(/^9[34]s$/);
+    expect(screen.getByTestId("progress-summary")).toHaveTextContent("20 steps");
+    // a whole streamed answer turns the card simple (another component): same clock
+    rerender(<AnswerCard turn={{ ...turn, simple: true }} />);
+    expect(screen.getByTestId("progress-elapsed")).toHaveTextContent(/^9[34]s$/);
+    expect(screen.getByTestId("progress-earlier")).toHaveTextContent("13 earlier steps");
+    expect(within(screen.getByTestId("progress-steps")).getAllByRole("listitem")).toHaveLength(6);
+    await userEvent.click(screen.getByTestId("progress-earlier"));
+    const shown = within(screen.getByTestId("progress-steps")).getAllByRole("listitem").map((li) => li.textContent);
+    expect(shown).toHaveLength(19);
+    expect(shown[0]).toContain("Searching mail 1");
+    // a reopened run whose stream has not answered yet shows no count rather than 0s
+    rerender(<AnswerCard turn={{ ...turn, id: "t-reopened", startedMs: undefined }} />);
+    expect(screen.queryByTestId("progress-elapsed")).toBeNull();
   });
 
   it("shows no thought process over a finished answer, keeps the CSV actions in More, and opens its chart in the side panel", async () => {
@@ -870,8 +893,45 @@ describe("Ask chart placement and streaming", () => {
     const cards = screen.getAllByTestId("answer-made-card");
     expect(cards.map((c) => c.textContent)).toEqual([expect.stringContaining(doc1.name), expect.stringContaining(doc2.name)]);
     expect(screen.queryByTestId("simple-documents")).toBeNull();
+    // the same deliverable the side panel opened when the answer ended (12-15: a card opened a
+    // full page of its own, a reload drew an editable grid in the chat)
     await userEvent.click(cards[1]);
-    expect(onOpenArtifact.mock.calls[0][0]).toMatchObject({ kind: "context", title: doc2.name, context: { view: { k: "file", i: 1 } } });
+    expect(onOpenArtifact.mock.calls[0][0]).toMatchObject({ kind: "document", id: `doc:${doc2.download_url}`, title: doc2.name, documents: [doc2] });
+    expect(screen.queryByTestId("answer-sheets")).toBeNull();   // no workbook drawn in the chat
+  });
+
+  // 12-15: a run stopped after it kept a file: the file is kept with the turn, and its card
+  // opens it in the side panel as a finished answer's does (it was kept but never shown)
+  it("shows the files a stopped run had kept, each opening in the side panel", async () => {
+    const doc = { name: "customers.xlsx", kind: "xlsx", size: 2048, download_url: "/api/instruct/files/f_0123456789abcdef01234569" };
+    const onOpenArtifact = vi.fn();
+    for (const simple of [true, false]) {
+      onOpenArtifact.mockClear();
+      const { unmount } = render(<AnswerCard turn={{ id: "t-stop-file", question: "Make a workbook", phase: "error", streamed: "",
+        error: "Stopped.", stopped: true, simple, liveDocuments: [doc] }} onOpenArtifact={onOpenArtifact} />);
+      const card = within(screen.getByTestId("ended-files")).getByTestId("answer-made-card");
+      expect(card).toHaveTextContent("customers.xlsx");
+      await userEvent.click(card);
+      expect(onOpenArtifact.mock.calls[0][0]).toMatchObject({ kind: "document", id: `doc:${doc.download_url}` });
+      unmount();
+    }
+    // a stopped run that kept nothing shows no files
+    render(<AnswerCard turn={{ id: "t-stop", question: "q", phase: "error", streamed: "", error: "Stopped.", stopped: true }} onOpenArtifact={onOpenArtifact} />);
+    expect(screen.queryByTestId("ended-files")).toBeNull();
+  });
+
+  // 12-15 walk: Copy CSV, Download CSV and Export to Excel on an answer that shows no table
+  it("offers table actions only for a table or chart the answer shows, never for the rows its queries read", async () => {
+    const cited = [{ about: "Overdue POs", as_of: "2026-12-03", query: "SELECT po, amount FROM pos", records: 2,
+      columns: ["PO", "Amount"], rows: [["PO1001", "1200"], ["PO1002", "800"]] }];
+    render(<AnswerCard turn={{ id: "t-prose", question: "Which POs are overdue?", phase: "done", streamed: "",
+      answer: { ...simple, charts: [], direct_answer: "Two POs are overdue: PO1001 and PO1002.", cited } }} />);
+    await userEvent.click(screen.getByTestId("answer-more-actions"));
+    expect(screen.queryByTestId("answer-copy-csv-menu")).toBeNull();
+    expect(screen.queryByTestId("answer-download-csv-menu")).toBeNull();
+    expect(screen.queryByText("Export to Excel")).toBeNull();
+    // the save item says where it saves
+    expect(screen.getByTestId("answer-save-btn")).toHaveTextContent("Save to sidebar");
   });
 
   it("keeps the More menu open briefly to display 'Copied CSV' feedback before auto-closing", async () => {
@@ -890,19 +950,8 @@ describe("Ask chart placement and streaming", () => {
           streamed: "",
           answer: {
             ...simple,
-            cited: [
-              {
-                about: "Overdue POs",
-                as_of: "2026-12-03",
-                query: "SELECT po, amount FROM pos",
-                records: 2,
-                columns: ["PO", "Amount"],
-                rows: [
-                  ["PO1001", "1200"],
-                  ["PO1002", "800"],
-                ],
-              },
-            ],
+            charts: [],
+            direct_answer: "Two POs are overdue.\n\n| PO | Amount |\n|---|---|\n| PO1001 | 1200 |\n| PO1002 | 800 |",
           },
         }}
       />,
@@ -1127,136 +1176,8 @@ describe("Needs review panel (live chat 12-05: figures listed twice, green tick,
       return () => media.mockRestore();
     });
 
-    it("jumps by occurrence inside the chosen turn without changing a table or the URL", async () => {
-      const user = userEvent.setup();
-      const onJump = vi.fn();
-      const before = location.href;
-      const text = [
-        "Lead.", "## Fees", "**Not a section**", "| Name | Value |\n|---|---|\n| Sample | 8 |",
-        "```\n## Not a heading\n```", "### Fees", "See the figures.",
-      ].join("\n\n");
-      render(
-        <div className="ask-thread-scroll">
-          {["one", "two"].map((id) => (
-            <section className="ask-turn-enter" key={id} style={{ scrollMarginTop: 24 }}>
-              <h2>Question</h2>
-              <TurnSections onJump={onJump} />
-              <AnswerCard turn={{ id, question: "q", phase: "done", streamed: "",
-                answer: { ...simple, answer_id: id, direct_answer: text } }} />
-            </section>
-          ))}
-        </div>,
-      );
-      const thread = document.querySelector<HTMLElement>(".ask-thread-scroll")!;
-      Object.defineProperties(thread, { clientHeight: { value: 400 }, scrollHeight: { value: 1700 } });
-      thread.scrollTop = 100;
-      const second = thread.querySelectorAll<HTMLElement>(".ask-turn-enter")[1]!;
-      const heading = second.querySelector<HTMLElement>(".ask-prose > h3")!;
-      vi.spyOn(heading, "getBoundingClientRect").mockReturnValue({ top: 500 } as DOMRect);
-      const table = within(second).getByRole("table");
-      const horizontal = table.closest<HTMLElement>(".table-scroll")!;
-      horizontal.scrollLeft = 35;
-      const toggle = within(second).getByText("Sections");
-      await waitFor(() => expect(toggle).toBeVisible());
-      await user.click(toggle);
-      const control = toggle.closest("details")!;
-      const choices = await within(control).findAllByRole("button");
-      expect(choices).toHaveLength(2);
-      expect(choices[0]).toHaveAccessibleName("1. Fees");
-      expect(choices[1]).toHaveAccessibleName("2. Fees");
-      choices[1]!.focus();
-      await user.keyboard("{Enter}");
-      expect(heading).toHaveFocus();
-      expect(control.open).toBe(false);
-      expect(thread.scrollTop).toBe(576);
-      expect(horizontal.scrollLeft).toBe(35);
-      expect(onJump).toHaveBeenCalledTimes(1);
-      expect(location.href).toBe(before);
-    });
-
-    it("jumps to standalone bold labels when there is no outline, ignoring inline emphasis, lists and tables", async () => {
-      const user = userEvent.setup();
-      const onJump = vi.fn();
-      const text = [
-        "**A lead** with more text.", "**First**", "- **List item**", "**Second**",
-        "| Name | Amount |\n|---|---|\n| **Total** | 8 |", "A last paragraph.",
-      ].join("\n\n");
-      render(
-        <div className="ask-thread-scroll">
-          <section className="ask-turn-enter">
-            <TurnSections onJump={onJump} />
-            <AnswerCard turn={{ id: "turn", question: "q", phase: "done", streamed: "",
-              answer: { ...simple, direct_answer: text } }} />
-          </section>
-        </div>,
-      );
-      const toggle = screen.getByText("Sections");
-      await waitFor(() => expect(toggle).toBeVisible());
-      await user.click(toggle);
-      const control = toggle.closest("details")!;
-      const choices = await within(control).findAllByRole("button");
-      expect(choices.map((item) => item.getAttribute("aria-label"))).toEqual(["1. First", "2. Second"]);
-      await user.click(choices[1]!);
-      expect(screen.getByText("Second").closest("p")).toHaveFocus();
-      expect(control.open).toBe(false);
-      expect(onJump).toHaveBeenCalledTimes(1);
-    });
-
-    it("updates a mixed outline as final paragraphs gain or lose standalone emphasis", async () => {
-      const user = userEvent.setup();
-      const card = (label: string, bold: boolean) => (
-        <section className="ask-turn-enter">
-          <TurnSections onJump={vi.fn()} />
-          <div data-answer-complete="">
-            <div data-answer-prose="">
-              <div className="ask-prose">
-                <h2>Overview</h2>
-                <p data-standalone-bold={bold || undefined}><strong>{label}</strong></p>
-                <p>A paragraph</p>
-              </div>
-            </div>
-          </div>
-        </section>
-      );
-      const { rerender } = render(card("First", false));
-      const toggle = screen.getByText("Sections");
-      expect(toggle).not.toBeVisible();
-      rerender(card("First", true));
-      await waitFor(() => expect(toggle).toBeVisible());
-      await user.click(toggle);
-      expect(await screen.findByRole("button", { name: "2. First" })).toBeVisible();
-      rerender(card("Revised", true));
-      expect(await screen.findByRole("button", { name: "2. Revised" })).toBeVisible();
-      rerender(card("Revised", false));
-      await waitFor(() => expect(toggle).not.toBeVisible());
-    });
-
-    it("waits for final headings, closes on Escape and forgets replaced headings", async () => {
-      const user = userEvent.setup();
-      const onJump = vi.fn();
-      const card = (text: string, busy = false) => (
-        <section className="ask-turn-enter">
-          <TurnSections onJump={onJump} />
-          <AnswerCard turn={{ id: "turn", question: "q", phase: busy ? "streaming" : "done",
-            streamed: text, answer: { ...simple, direct_answer: text } }} />
-        </section>
-      );
-      const text = "## One\n\n## Two";
-      const { rerender } = render(card(text, true));
-      const toggle = screen.getByText("Sections");
-      expect(toggle).not.toBeVisible();
-      rerender(card(text));
-      await waitFor(() => expect(toggle).toBeVisible());
-      await user.click(toggle);
-      toggle.focus();
-      await user.keyboard("{Escape}");
-      expect(toggle).toHaveFocus();
-      expect(toggle.closest("details")!.open).toBe(false);
-      rerender(card("## One"));
-      await waitFor(() => expect(toggle).not.toBeVisible());
-      expect(onJump).not.toHaveBeenCalled();
-    });
-
+    // 12-15 walk A5: the floating "Sections" toggle over an answer was unclear; removed (an
+    // answer reads top to bottom as Claude's does)
     it("keeps embedded answers on the existing inline actions without desktop Ask controls", () => {
       renderEmbedded(<AnswerCard turn={{ id: "embedded", question: "q", phase: "done", streamed: "", answer }} />);
       const footer = within(screen.getByTestId("simple-answer-footer"));
@@ -2251,6 +2172,24 @@ describe("Ask QoL 2 (owner 12-09)", () => {
       answerMarks(body, orderSources([...originals]), () => true, fallback);
       expect(fallback.size).toBe(0);
     }
+  });
+
+  // 12-15 walk A2: "[1–2, 4] Sage has a customer price…" and the same marks back to back
+  it("puts one mark after the claims the same sources back, once per paragraph", () => {
+    const lead = "- **$66.50 is their contract price.**";
+    const body = "Sage has a customer price of $66.50 for Westside on AC300.";
+    const other = "List price is $77.50.";
+    const text = `${lead} ${body} ${other}\n- Next point.`;
+    const backs = (sentences: string[]) => sentences.map((sentence) => ({ text: sentence, sentence, figures: [] }));
+    const sources = orderSources([
+      { handle: "record://a", system: "Sage" as const, kind: "Price", title: "Contract price", backs: backs([lead, body]) },
+      { handle: "record://b", system: "Sage" as const, kind: "Price", title: "Price list", backs: backs([other]) },
+    ]);
+    const marked = answerMarks(text, sources);
+    expect(marked).toBe(`${lead} ${body}⟦1⟧ ${other}⟦2⟧\n- Next point.`);
+    // another paragraph keeps its own mark for the same sources
+    const two = `${body}\n\n${lead}`;
+    expect(answerMarks(two, sources).match(/⟦1⟧/g)).toHaveLength(2);
   });
 
   it("does not attach a positive amount to a negative, a URL, or inline code", () => {

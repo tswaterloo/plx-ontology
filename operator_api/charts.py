@@ -948,29 +948,24 @@ def _short(value: Decimal) -> str:
 
 # ---------------------------------------------------------------------------- files
 
-FILE_FORMATS = ("xlsx", "pptx", "docx", "pdf")
+FILE_FORMATS = ("xlsx",)
 
 
 def as_file(chart: Mapping[str, Any], fmt: str) -> bytes:
-    """``chart`` (a drawn chart the reader was shown, ``models.AskChart``) as a file of
-    ``fmt``: Excel (its rows and a native chart over them), PowerPoint (a slide), Word (a
-    page) or PDF; its words masked as every exported file's are. A chart larger than any
-    ``draw`` makes, or whose values do not line up with its labels, is refused."""
-    from operating import chart_docs, chart_ooxml, instruct_files
+    """``chart`` (a drawn chart the reader was shown, ``models.AskChart``) as a plain
+    workbook (``plain_files.export``): its rows as one sheet, typed, and a Sources sheet of
+    what it is drawn from; nothing designed (a designed file is the model's own, made in
+    Ask). Its words masked as every exported file's are. A chart whose values do not line
+    up with its labels, or any other format, is refused."""
+    from operating import plain_files
     if fmt not in FILE_FORMATS:
-        raise NotDrawn("Charts are made as xlsx, pptx, docx or pdf files.")
+        raise NotDrawn("A chart is saved as an Excel workbook of its rows (or a picture or "
+                       "CSV in the app); a designed document of it is made in Ask.")
     _check_shape(chart)
-    if fmt == "xlsx":
-        return chart_ooxml.xlsx(instruct_files._masked(chart))
-    if fmt == "pptx":
-        masked = instruct_files._masked(chart)
-        return chart_docs.pptx([{"title": masked.get("title") or "", "lines": [],
-                                 "chart": masked}])
     try:
-        return instruct_files.make(fmt, "", [chart])
-    except instruct_files.FileRefused as refused:
-        raise NotDrawn("A PDF can't be made on this server." if refused.code ==
-                       "pdf_unavailable" else "That chart can't be made as a file.") from None
+        return plain_files.export(title=str(chart.get("title") or "Chart"), charts=[chart])
+    except ValueError as why:
+        raise NotDrawn(str(why)) from None
 
 
 def _check_shape(chart: Mapping[str, Any]) -> None:

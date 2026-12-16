@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
-Four files are generated from sources and committed (AUD-17):
+The files generated from sources and committed (AUD-17):
 
 * ``operator_api/openapi.json``      ``python3 -m operator_api openapi --write`` (the models)
 * ``operating/typed_graph/models.py`` and ``operating/app_tables/rows.py``
                                      ``python3 tools/gen_models.py`` (the ontology schema)
 * ``app/src/lib/openapi.d.ts``       ``node scripts/gen-api.mjs`` in ``app/`` (openapi.json)
+* ``prisma/schema.prisma``           ``python3 tools/gen_prisma.py pg --scratch-cluster`` (the
+                                     Postgres migrations, built in a throwaway cluster)
 
 The lander does it:
 
@@ -20,7 +22,11 @@ The landing's ``openapi --check`` and ``gen-api --check`` stay as the verify aft
 A generator whose source is not in the tree (a test repo, an old tree) is skipped. The
 TypeScript file is regenerated only when its inputs (openapi.json, the generator, the app's
 package files) or the file itself differ from ``--base`` (main: consistent by the same
-check), or always without ``--base``; it needs node and an ``app/node_modules`` (hard-linked
+check), or always without ``--base``; the Prisma schema likewise only when the migrations, its
+generator or the file differ from ``--base`` (12-15: four landings added migrations 0131-0136
+and left it naming the old digest, red on main). Its throwaway cluster needs a Postgres
+server with pgvector (``PLX_PG_BINDIR``, else an installed one, ``gen_prisma._pg_bindir``);
+none: the generator fails and the landing refuses with its reason. The TypeScript step needs node and an ``app/node_modules`` (hard-linked
 from ``--node-modules`` for the run, removed after). Generators run without credential
 variables.
 
@@ -28,7 +34,9 @@ variables.
     python3 tools/api_contracts.py regen --tree DIR [--commit] [--base REF] ...
 
 Exit 0: merged / regenerated (one line says what); 1: conflict or generator failure (one
-line says which files or which generator); 2: usage.
+line says which files or which generator); 75: a generator failed on the host (timed out,
+could not start, no node_modules, no Postgres server: ``RegenError.infra``), no verdict on the
+tree; 2: usage. A generator runs in a process group of its own, ended whole on a timeout.
 """
 
 from __future__ import annotations
@@ -47,15 +55,28 @@ OPENAPI = "operator_api/openapi.json"
 TYPED_MODELS = "operating/typed_graph/models.py"
 APP_ROWS = "operating/app_tables/rows.py"
 OPENAPI_TS = "app/src/lib/openapi.d.ts"
-GENERATED = (OPENAPI, TYPED_MODELS, APP_ROWS, OPENAPI_TS)
+PRISMA_PG = "prisma/schema.prisma"
+GENERATED = (OPENAPI, TYPED_MODELS, APP_ROWS, OPENAPI_TS, PRISMA_PG)
+# what the Prisma schema is a function of (besides itself)
+PRISMA_INPUTS = ("operating/pg/migrations", "tools/gen_prisma.py")
 # what the TypeScript file is a function of (besides itself)
 TS_INPUTS = (OPENAPI, "app/scripts/gen-api.mjs", "app/package.json", "app/package-lock.json")
 REGEN_MESSAGE = "Batch: regenerate API contracts"
 CREDENTIAL = re.compile(r"KEY|SECRET|TOKEN|PASSWORD|PASSWD|DSN|CREDENTIAL")
 
 
+INFRA_EXIT = 75
+GRACE_S = 15.0   # a timed-out generator's group: SIGTERM, then SIGKILL after this
+
+
 class RegenError(RuntimeError):
-    """A generator could not run or failed: the tree's contracts are not known good."""
+    """A generator could not run or failed: the tree's contracts are not known good.
+    ``infra``: the host's failure (timeout, no node_modules, no Postgres server, could not
+    start), not the tree's verdict."""
+
+    def __init__(self, message: str, infra: bool = False) -> None:
+        super().__init__(message)
+        self.infra = infra
 
 
 @dataclasses.dataclass
@@ -72,6 +93,7 @@ class Merged:
     conflicts: list[str] = dataclasses.field(default_factory=list)
     regenerated: list[str] = dataclasses.field(default_factory=list)  # resolved by regenerating
     reason: str = ""
+    infra: bool = False   # regenerating failed on the host, not on the tree: no verdict
 
     def line(self) -> str:
         if self.ok:
@@ -98,17 +120,47 @@ def keyless_env(tools: Tools) -> dict[str, str]:
     return env
 
 
-def _run(label: str, cmd: Sequence[str], cwd: Path, tools: Tools) -> None:
+def _killpg(pgid: int, sig: int) -> None:
     try:
-        proc = subprocess.run(list(cmd), cwd=cwd, env=keyless_env(tools), capture_output=True,
-                              text=True, timeout=tools.timeout)
-    except subprocess.TimeoutExpired:
-        raise RegenError(f"{label} timed out after {tools.timeout:.0f} s") from None
-    except OSError as error:
-        raise RegenError(f"{label} could not start: {type(error).__name__}: {error}") from None
-    if proc.returncode:
-        raise RegenError(f"{label} failed (exit {proc.returncode}): "
-                         f"{(proc.stdout + proc.stderr).strip()[-300:]}")
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _run(label: str, cmd: Sequence[str], cwd: Path, tools: Tools) -> None:
+    """Run a generator in a process group of its own; on a timeout (or this process being
+    stopped) the whole group ends, SIGTERM then SIGKILL, and after the generator any process
+    it left in the group (a scratch cluster's server) is killed. Its output goes to a file,
+    never a pipe: a process it left holding the pipe would keep the read waiting."""
+    import signal
+    import tempfile
+    with tempfile.TemporaryFile("w+") as out:
+        try:
+            proc = subprocess.Popen(list(cmd), cwd=cwd, env=keyless_env(tools), stdout=out,
+                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                    start_new_session=True)
+        except OSError as error:
+            raise RegenError(f"{label} could not start: {type(error).__name__}: {error}",
+                             infra=True) from None
+        try:
+            try:
+                proc.wait(timeout=tools.timeout)
+            except subprocess.TimeoutExpired:
+                _killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=GRACE_S)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise RegenError(f"{label} timed out after {tools.timeout:.0f} s",
+                                 infra=True) from None
+        finally:
+            _killpg(proc.pid, signal.SIGKILL)
+            if proc.poll() is None:
+                proc.wait()
+        if proc.returncode:
+            out.seek(0)
+            raise RegenError(f"{label} failed (exit {proc.returncode}): {out.read().strip()[-300:]}",
+                             infra=proc.returncode == INFRA_EXIT)
 
 
 def _differs_from(tree: Path, base: str | None, paths: Sequence[str]) -> bool:
@@ -127,7 +179,8 @@ def _node_step(tree: Path, tools: Tools) -> None:
     if not target.exists():
         source = Path(tools.node_modules) if tools.node_modules else None
         if source is None or not source.is_dir():
-            raise RegenError(f"gen-api.mjs needs app/node_modules (none at {tools.node_modules or 'unset'})")
+            raise RegenError(f"gen-api.mjs needs app/node_modules (none at {tools.node_modules or 'unset'})",
+                             infra=True)
         # a hard-linked copy, like the landers' contracts check (node resolves an ES module's
         # imports from its real path, so a symlinked node_modules does not resolve)
         _run("cp -al node_modules", ["cp", "-al", str(source.resolve()), str(target.resolve())], app, tools)
@@ -150,6 +203,10 @@ def regenerate(tree: Path, tools: Tools, base: str | None = None) -> list[str]:
     if (tree / "app" / "scripts" / "gen-api.mjs").is_file() and \
             _differs_from(tree, base, (*TS_INPUTS, OPENAPI_TS)):
         _node_step(tree, tools)
+    if (tree / "tools" / "gen_prisma.py").is_file() and \
+            _differs_from(tree, base, (*PRISMA_INPUTS, PRISMA_PG)):
+        _run("python3 tools/gen_prisma.py pg --scratch-cluster",
+             [tools.python, "tools/gen_prisma.py", "pg", "--scratch-cluster"], tree, tools)
     proc = _git(tree, "diff", "--name-only", "HEAD", "--", *GENERATED)
     if proc.returncode:
         # mid-merge with unmerged entries HEAD-diff still works; anything else is unknown
@@ -187,7 +244,8 @@ def merge(tree: Path, sha: str, message: str, tools: Tools, base: str | None = N
              f"(the conflict was only in: {' '.join(files)}).", check=True)
     except RegenError as error:
         _git(tree, "merge", "--abort")
-        return Merged(False, files, reason=f"regenerating them failed: {error}")
+        return Merged(False, files, reason=f"regenerating them failed: {error}",
+                      infra=error.infra)
     return Merged(True, regenerated=files)
 
 
@@ -225,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "merge":
         result = merge(args.tree, args.sha, args.message, tools, args.base)
         print(result.line())
-        return 0 if result.ok else 1
+        return 0 if result.ok else INFRA_EXIT if result.infra else 1
     try:
         if args.commit:
             sha, changed = commit_regenerated(args.tree, tools, args.base, args.message)
@@ -234,6 +292,9 @@ def main(argv: list[str] | None = None) -> int:
             changed = regenerate(args.tree, tools, args.base)
             print(f"regenerated: {' '.join(changed)}" if changed else "unchanged")
     except RegenError as error:
+        if error.infra:
+            print(f"regenerate failed (infrastructure, no verdict): {error}")
+            return INFRA_EXIT
         print(f"regenerate failed: {error}")
         return 1
     return 0

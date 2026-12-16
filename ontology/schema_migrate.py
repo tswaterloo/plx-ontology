@@ -94,6 +94,10 @@ def _changes(old: Any, new: Any) -> dict[str, Any]:
                 entry.setdefault("properties", {})[name] = (
                     "added" if name not in pa else "removed" if name not in pb else
                     "markings" if {**pa[name], "markings": None} == {**pb[name], "markings": None}
+                    # the same sources and type, another ranking of them: the projected
+                    # value may change, nothing else of the property does
+                    else "authority" if {**pa[name], "authority": None}
+                    == {**pb[name], "authority": None}
                     else "changed")
         if sorted(a.get("markings", ())) != sorted(b.get("markings", ())):
             entry["markings"] = [sorted(a.get("markings", ())), sorted(b.get("markings", ()))]
@@ -435,6 +439,19 @@ def step_read_properties(new: Any, specs: Mapping[str, Any] | None = None,
     return out
 
 
+def whole_read_types(new: Any, specs: Mapping[str, Any] | None = None) -> set[str] | None:
+    """The object types some build step may read every value of without naming the
+    property (each step's declared ``whole_values``); None: every type."""
+    from ontology import step_migrate
+    out: set[str] = set()
+    for spec in (step_migrate.STEPS if specs is None else specs).values():
+        got = getattr(spec, "whole_values", lambda schema: set())(new)
+        if got is None:
+            return None
+        out |= set(got)
+    return out
+
+
 def cutoff_plan(record: Mapping[str, Any], new: Any,
                 specs: Mapping[str, Any] | None = None,
                 root: str | Path | None = None) -> dict[str, Any]:
@@ -442,9 +459,14 @@ def cutoff_plan(record: Mapping[str, Any], new: Any,
     ``steps_required`` is not empty: the touched object types whose served rows the apply
     may prove unchanged for every step (``operating.pg.ontology_migrate._cutoff_compare``)
     and, per type, the properties whose value cells may differ: those this migration
-    added (``changes``) that no step reads (:func:`step_read_properties`). Every other row
-    of the type (objects, versions, removals, identifiers, events, the other values, the
-    rewritten link units' links) must equal the served one, else the steps stay required.
+    added, or re-ranked (``authority``: the same sources and type, another authority:
+    the projected value and the cells' ranks may change), that no step reads
+    (:func:`step_read_properties`; every property of a type a step reads whole,
+    :func:`whole_read_types`, counts as read). A re-ranked property a step reads keeps
+    its type out (``authority_changed_read``): the value it read may differ. Every other
+    row of the type (objects, versions, removals, identifiers, events, the other values,
+    the rewritten link units' links) must equal the served one, else the steps stay
+    required.
 
     Like ``units.remarked``, it is conservative: ``refused`` (no cutoff at all) on a
     schema other than the layer's ``to``, a dropped unit, a re-parsed identifier, a
@@ -478,6 +500,7 @@ def cutoff_plan(record: Mapping[str, Any], new: Any,
     if out["refused"]:
         return out
     read = step_read_properties(new, specs, root)
+    whole = whole_read_types(new, specs)
     typed = changes.get("types") or {}
     held = {spec["type"] for spec in bindings.values()}
     for tid in sorted(set(record.get("touched_types") or ())):
@@ -489,12 +512,17 @@ def cutoff_plan(record: Mapping[str, Any], new: Any,
             out["not_candidates"][tid] = "type_changed"
             continue
         props = entry.get("properties") or {}
-        other = sorted(n for n, how in props.items() if how != "added")
+        other = sorted(n for n, how in props.items() if how not in ("added", "authority"))
         if other:
             out["not_candidates"][tid] = "properties_changed:" + ",".join(other)
             continue
-        out["types"][tid] = {"ignore": sorted(n for n in props if n not in read),
-                             "read_added": sorted(n for n in props if n in read)}
+        seen = set(props) if whole is None or tid in whole else read & set(props)
+        reranked = sorted(n for n, how in props.items() if how == "authority" and n in seen)
+        if reranked:
+            out["not_candidates"][tid] = "authority_changed_read:" + ",".join(reranked)
+            continue
+        out["types"][tid] = {"ignore": sorted(n for n in props if n not in seen),
+                             "read_added": sorted(n for n in props if n in seen)}
     return out
 
 

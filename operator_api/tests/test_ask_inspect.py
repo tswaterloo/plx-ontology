@@ -146,5 +146,32 @@ class SlowCalls(unittest.TestCase):
             events=ev[2:], usage={}, seconds=9, check=None))["host_wait_calls_ms"])
 
 
+class FailedCalls(unittest.TestCase):
+    """``ask_phases`` names every call that came back as an error by its tool, mode and
+    fixed error code, never an argument's value or the error's words (a failed read is a
+    model turn: 212 in 201 live Asks 12-12..15, their reasons nowhere in the log)."""
+
+    def test_every_failed_call_is_named_by_its_code_only(self):
+        from operator_api import simple_ask as sa
+        bad_sql = json.dumps({"error": {"code": "sql_error", "message": 'column "Croda" x',
+                                        "hint": "fix it"}})
+        ev = [{"type": "tool_call", "name": "plx.sql", "arguments": {"sql": "SELECT Croda"},
+               "result": [{"type": "text", "text": bad_sql}], "is_error": False},
+              {"type": "tool_call", "name": "plx.sql", "arguments": {"sql": "SELECT 1"},
+               "result": [{"type": "text", "text": json.dumps({"rows": []})}]},
+              {"type": "tool_call", "name": "plx.open", "arguments": {"citation": "x"},
+               "result": "boom", "is_error": True},
+              {"type": "tool_call", "name": "plx.search", "arguments": {"query": "q"},
+               "result": json.dumps({"error": {"code": "Croda price 12.40"}})},
+              {"type": "text", "text": json.dumps({"error": {"code": "sql_error"}})}]
+        got = sa.failed_calls(ev)
+        self.assertEqual(got, [{"tool": "plx.sql", "mode": "sql", "code": "sql_error"},
+                               {"tool": "plx.open", "mode": "citation", "code": "is_error"},
+                               {"tool": "plx.search", "mode": "query", "code": "other"}])
+        self.assertNotIn("Croda", json.dumps(got))
+        phases = sa.session_phases(SimpleNamespace(events=ev, usage={}, seconds=5, check=None))
+        self.assertEqual(phases["failed_calls"], got)
+
+
 if __name__ == "__main__":
     unittest.main()

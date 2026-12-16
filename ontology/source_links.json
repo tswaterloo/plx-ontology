@@ -65,6 +65,16 @@
                                      "parents": [{"link": "Receipt.receives",
                                                   "table": "generated_purchase_order",
                                                   "label": "purchase order"}]}}},
+    "mc": {"label": "Mission Control", "base_env": "PLX_MC_WEB_URL", "base": "https://mc.plxcustomer.io",
+           "_pages": "Where a cited Mission Control record opens (mc://<scope>/<collection>/<id>), as MC itself links them (PLX_MC@main src/lib/mcp/envelope.ts taskLink, projectLink, gateLink; deep-link pages src/app/tasks/[id], projects/[id], buckets/[id], each redirecting an id that does not match its pattern to home, so 'id' is that page's own pattern and anything else gets no link). An approval gate opens on the Approvals screen where it is decided (gateLink, the link MC's own inbox gives); its task page and the pull request its gate_scope names (repo, pr) are offered beside it. A task event opens its task's page (the captured task_id). A collection not listed here (knowledge) has no page: no link, said.",
+           "pages": {"tasks": {"path": "/tasks/{id}", "id": "^TASK-[0-9]+$"},
+                     "projects": {"path": "/projects/{id}", "id": "^PRJ-[A-Z0-9-]+$"},
+                     "buckets": {"path": "/buckets/{id}", "id": "^BKT-[A-Z0-9-]+$"},
+                     "approvals": {"path": "/?screen=approvals&gate={id}", "id": "^apg_[0-9a-f]+$",
+                                   "task": true, "pr": true},
+                     "task_events": {"task": true}},
+           "pull_request": {"url": "https://github.com/{repo}/pull/{pr}", "repo": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+                            "label": "Open in GitHub: pull request #{pr}"}},
     "filemaker": {"label": "FileMaker", "binding_prefixes": ["fm.", "filemaker."],
                   "base_env": "PLX_FILEMAKER_WEB_URL", "records": {}}
   }

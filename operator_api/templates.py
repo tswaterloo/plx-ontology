@@ -326,6 +326,15 @@ def propose(text: str, facts: Sequence[df.Fact], terms: df.Terms) -> dict[str, A
 
 # ---- the store -----------------------------------------------------------------------------
 
+# a template kept as the person's real file (its formatting kept; ``assistant_tools``
+# ``plx.template`` save from a file): its source_ref names the kept file
+FILE_REF = re.compile(r"^template-file:(docx|xlsx|pptx):(f_[0-9a-f]{24})$")
+
+
+def file_ref(kind: str, file_id: str) -> str:
+    return f"template-file:{kind}:{file_id}"
+
+
 _COLUMNS = ("id", "owner", "name", "doc_type", "body", "placeholders", "style_notes",
             "shared_with", "source_ref", "created_at", "updated_at", "uses", "last_used_at")
 
@@ -587,6 +596,9 @@ class TemplateStore:
     def _public(row: Mapping[str, Any], reader: Any) -> dict[str, Any]:
         out = {k: row[k] for k in _COLUMNS if k not in ("owner", "source_ref")}
         out["mine"] = row["owner"] == reader.key
+        kept = FILE_REF.match(str(row.get("source_ref") or ""))
+        # a file template: its kind and kept file (whoever may use the template may copy it)
+        out["file"] = {"kind": kept.group(1), "file_id": kept.group(2)} if kept else None
         out["placeholders"] = row["placeholders"] if isinstance(row["placeholders"], list) \
             else json.loads(row["placeholders"] or "[]")
         for k in ("created_at", "updated_at", "last_used_at"):

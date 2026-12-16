@@ -49,6 +49,10 @@ from urllib.parse import quote
 Transport = Callable[[Mapping[str, Any], str], tuple[int, Mapping[str, Any]]]
 
 GRAPH = "https://graph.microsoft.com/v1.0"
+# a file's content type as a SharePoint upload sends it: a media type, and a text file's
+# charset (``instruct_files.content_type``: a page or a CSV is ``text/...; charset=utf-8``,
+# which the plain pattern refused, so such a save never left)
+_CONTENT_TYPE = re.compile(r"[a-z]+/[A-Za-z0-9.+-]{1,100}(?:; ?charset=[A-Za-z0-9_-]{1,40})?")
 MC_BASE = "https://mc.plxcustomer.io"
 _TASK_ID = re.compile(r"^TASK-[A-Za-z0-9-]{1,64}$")
 _GATE_ID = re.compile(r"^[A-Za-z0-9_:.-]{1,120}$")
@@ -1912,7 +1916,7 @@ class SharePointAdapter(Adapter):
         if not data or len(data) > self.MAX_BYTES:
             raise AdapterRefused(["sharepoint: content missing, not base64 or over 4 MiB"])
         kind = payload.get("content_type") or "application/octet-stream"
-        if not isinstance(kind, str) or not re.fullmatch(r"[a-z]+/[A-Za-z0-9.+-]{1,100}", kind):
+        if not isinstance(kind, str) or not _CONTENT_TYPE.fullmatch(kind):
             raise AdapterRefused(["sharepoint: content_type malformed"])
         return {"method": "PUT",
                 "url": f"{GRAPH}/drives/{quote(drive, safe='!-_')}/items/"
@@ -1978,7 +1982,7 @@ class SharePointAdapter(Adapter):
             raise AdapterRefused([refused])
         data = self._bytes(payload.get("content_b64"), "content")
         kind = payload.get("content_type") or "application/octet-stream"
-        if not isinstance(kind, str) or not re.fullmatch(r"[a-z]+/[A-Za-z0-9.+-]{1,100}", kind):
+        if not isinstance(kind, str) or not _CONTENT_TYPE.fullmatch(kind):
             raise AdapterRefused(["sharepoint: content_type malformed"])
 
         conflict = str(payload.get("conflict_behavior") or "rename").strip().lower()
@@ -2153,7 +2157,7 @@ class SharePointAdapter(Adapter):
         self._bytes(_prior(action, ["content_b64"], "sharepoint")["content_b64"],
                     "the prior content")
         kind = payload.get("content_type") or "application/octet-stream"
-        if not isinstance(kind, str) or not re.fullmatch(r"[a-z]+/[A-Za-z0-9.+-]{1,100}", kind):
+        if not isinstance(kind, str) or not _CONTENT_TYPE.fullmatch(kind):
             raise AdapterRefused(["sharepoint: content_type malformed"])
         return {"method": "PUT",
                 "url": f"{GRAPH}/drives/{quote(drive, safe='!-_')}/items/"

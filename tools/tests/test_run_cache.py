@@ -27,7 +27,8 @@ FAKE_SSH = """#!/bin/bash
 while [ $# -gt 0 ]; do case "$1" in -F|-o|-p) shift 2 ;; -*) shift ;; *) break ;; esac; done
 h=$1; shift; export HOME="$FAKE_SPARKS/$h"; echo "$h $*" >> "$FAKE_SPARKS/ssh.log"
 # FAKE_PROBE stands in for the host's "cores load1 free-GB user-scope [jobs-headroom-GB]" answer
-case "$*" in *"spark_capacity.sh probe"*) if [ -n "${FAKE_PROBE+x}" ]; then echo "$FAKE_PROBE"; exit 0; fi ;; esac
+case "$*" in *"spark_capacity.sh probe"*) hp=FAKE_PROBE_$h; if [ -n "${!hp:-}" ]; then echo "${!hp}"; exit 0; fi
+  if [ -n "${FAKE_PROBE+x}" ]; then echo "$FAKE_PROBE"; exit 0; fi ;; esac
 case "$*" in *"bash ~/plx-tests/r-"*"/spark_test_remote.sh "*)
   case "$h/${FAKE_SHARD:-}" in
     s7d3d/stall) exit 95 ;;
@@ -43,6 +44,13 @@ esac
 case "$*" in *"bash ~/plx-tests/r-"*"/spark_test_remote.sh "*) if [ -n "${FAKE_END_ONCE:-}" ] && [ ! -e "$HOME/ended-once" ]; then
   u=$(echo "$*" | grep -oE -- '--unit=[^ ]+' | cut -d= -f2); mkdir -p "$HOME/plx-tests/out"
   echo "$FAKE_END_ONCE" > "$HOME/plx-tests/out/$u.scope.end"; touch "$HOME/ended-once"; exit 143; fi ;; esac
+# FAKE_CUT_ONCE="<reason>": the first test run on a host (FAKE_CUT_HOST, else any) runs for real but is cut before its
+# report, as a preempt or stop does: only its progress and cached lines get out, its end file says why, exit 143
+case "$*" in *"bash ~/plx-tests/r-"*"/spark_test_remote.sh "*) if [ -n "${FAKE_CUT_ONCE:-}" ] && [ ! -e "$HOME/cut-once" ] \
+    && [ "${FAKE_CUT_HOST:-$h}" = "$h" ]; then
+  u=$(echo "$*" | grep -oE -- '--unit=[^ ]+' | cut -d= -f2); mkdir -p "$HOME/plx-tests/out"; touch "$HOME/cut-once"
+  (cd "$HOME" && bash -c "$*") | grep -aE '^(progress: |cached pass|cached: |sharded: |skipped )'
+  echo "$FAKE_CUT_ONCE" > "$HOME/plx-tests/out/$u.scope.end"; exit 143; fi ;; esac
 cd "$HOME" && exec bash -c "$*"
 """
 # systemd-run --user --scope [-q] [-p X]... [--] <command>: runs the command as is
@@ -188,7 +196,7 @@ class SparkRunCacheTests(unittest.TestCase):
         sha = git(self.repo, "rev-parse", "HEAD")
         cmd = self.remote_run(sha, lander=True, FAKE_PROBE="20 0.0 50 1 9")      # (50 - (6 + 9)) / 2
         self.assertIn(f"spark_test_remote.sh {sha} 17 ", cmd)
-        self.assertIn("-p MemoryHigh=29G -p MemoryMax=35G", cmd)
+        self.assertIn("-p MemoryHigh=30464M -p MemoryMax=35G", cmd)
         self.assertRegex(cmd, r"--unit=plx-test-lander-[0-9a-f]{10}-[0-9]+-0-0 ")
         cmd = self.remote_run(sha, lander=True, FAKE_PROBE="20 0.0 50 1 9", SPARK_MEM_FLOOR_GB="2")
         self.assertIn(f"spark_test_remote.sh {sha} 19 ", cmd)                    # (50 - 11) / 2
@@ -221,6 +229,71 @@ class SparkRunCacheTests(unittest.TestCase):
         self.assertIn("re-running after the lander (try 1)", log)
         self.assertEqual(sum(f"spark_test_remote.sh {sha} " in l for l in ssh_log.read_text().splitlines()), 2)
 
+    def cut_run(self, sha: str, *modules: str, **env: str) -> tuple[subprocess.CompletedProcess, str, list[str]]:
+        """spark_test.sh on ``modules`` with ``env``: (the run, its log, the commands each host was given)."""
+        ssh_log = self.tmp / "sparks" / "ssh.log"
+        ssh_log.unlink(missing_ok=True)
+        run = subprocess.run(["bash", str(SPARK_TEST), sha, *(a for m in modules for a in ("-t", m))], text=True,
+                             capture_output=True, timeout=300, env={**self.env, "FAKE_PROBE": "20 0.0 50 1 0", **env})
+        log = Path(run.stdout.rsplit("log ", 1)[-1].strip()).read_text()
+        sent = [line for line in ssh_log.read_text().splitlines() if f"spark_test_remote.sh {sha} " in line]
+        return run, log, sent
+
+    def test_a_preempted_share_runs_only_what_it_has_not_passed(self) -> None:
+        """12-15 nightly: sb4ec was preempted 4 times, each try re-ran its whole share from the start
+        and the suite gave up with no verdict. A try's passes are kept; the next try runs the rest."""
+        sha = git(self.repo, "rev-parse", "HEAD")
+        run, log, sent = self.cut_run(sha, "pkg.tests.test_a", "pkg.tests.test_b", SPARK_HOST="s7d3d",
+                                      FAKE_CUT_ONCE="preempted by the lander")
+        self.assertEqual(run.returncode, 1, run.stdout + log)            # test_b's FAIL is the verdict
+        self.assertIn("2 modules: 1 pass, 0 known red, 1 FAIL", run.stdout)
+        self.assertIn("1 run, 1 cached", run.stdout)                       # test_a ran once, in the cut try
+        self.assertIn("kept 1 passes of a run cut short", log)
+        self.assertRegex(log, r"(?m)^cached pass +0\.0s pkg\.tests\.test_a$")
+        self.assertRegex(log, r"(?m)^FAIL +[0-9.]+s pkg\.tests\.test_b$")
+        self.assertEqual(len(sent), 2, sent)
+        self.assertIn("SHARE_OUT=", sent[0])
+        self.assertIn("IDS=$HOME/plx-tests/share-", sent[1])                # its own share, never a new split
+        self.assertIn("SKIP=$HOME/plx-tests/skip2-", sent[1])
+        self.assertNotIn("SHARD=", sent[1])
+        # FAIL ids are never kept from a cut run: only the pass is in the cache
+        self.assertEqual(run_cache.passed(self.cache, git(self.repo, "rev-parse", "HEAD^{tree}"), "spark"),
+                         {"pkg.tests.test_a"})
+
+    def test_a_preempted_host_keeps_its_own_share_beside_the_other_host(self) -> None:
+        """Both hosts, one preempted after its modules ran: every id has exactly one result, none
+        moved to the other host's share and none lost."""
+        sha = git(self.repo, "rev-parse", "HEAD")
+        for cut in ("s7d3d", "sb4ec"):
+            with self.subTest(cut=cut):
+                for host in ("s7d3d", "sb4ec"):
+                    (self.tmp / "sparks" / host / "cut-once").unlink(missing_ok=True)
+                run, log, sent = self.cut_run(sha, "pkg.tests.test_a", "pkg.tests.test_b", "pkg.tests.test_smoke",
+                                              SPARK_HOST="both", SPARK_CACHE="0", FAKE_CUT_HOST=cut,
+                                              FAKE_CUT_ONCE="preempted by the lander")
+                self.assertEqual(run.returncode, 1, run.stdout + log)
+                self.assertIn("3 modules: 2 pass, 0 known red, 1 FAIL", run.stdout, log)
+                self.assertEqual(len(sent), 3, sent)                        # two shares, one re-run
+                self.assertIn("re-running after the lander (try 1)", log)
+
+    def test_a_run_past_its_bound_says_how_far_it_got_and_keeps_it(self) -> None:
+        Path(self.repo, "pkg", "tests", "test_slow.py").write_text(
+            "import time\nimport unittest\n\n\nclass S(unittest.TestCase):\n"
+            "    def test_slow(self):\n        time.sleep(120)\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "slow")
+        sha = git(self.repo, "rev-parse", "HEAD")
+        started = time.monotonic()
+        run, log, _sent = self.cut_run(sha, "pkg.tests.test_a", "pkg.tests.test_slow", SPARK_HOST="s7d3d",
+                                       SPARK_RUN_BOUND_S="15")
+        self.assertLess(time.monotonic() - started, 100)                   # ended at the bound, not the sleep
+        self.assertEqual(run.returncode, 95, run.stdout + log)
+        self.assertIn("incomplete: 1 of 2 modules ran, 0 failed", run.stdout, log)
+        self.assertIn("run ended early: bound: the run's 15 s ran out mid-run", log)
+        self.assertNotIn("infrastructure", run.stdout)
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        self.assertEqual(run_cache.passed(self.cache, tree, "spark"), {"pkg.tests.test_a"})
+
     def test_incomplete_shard_cannot_be_overruled_by_another_shard(self) -> None:
         sha = git(self.repo, "rev-parse", "HEAD")
         for failure in ("stall", "missing", "broken", "partial"):
@@ -229,8 +302,23 @@ class SparkRunCacheTests(unittest.TestCase):
                 code, out, log = self.spark(sha, "pkg.tests.test_a")
                 self.assertEqual(code, 95, log)
                 self.assertIn("HOST s7d3d GAVE NO RESULT", log)
-                self.assertIn("no summary", out)
+                # no verdict: how far it got, never a total that reads as one
+                self.assertRegex(out, r"exit 95 \([0-9]+ s\): incomplete: [0-9]+ of ")
                 self.assertNotIn(" modules:", out)
+
+    def test_both_hosts_share_the_list_by_their_workers(self) -> None:
+        """12-14 nightly suite: s7d3d sized to 1 worker got half the list beside sb4ec's 5."""
+        del self.env["SPARK_JOBS"]
+        sha = git(self.repo, "rev-parse", "HEAD")
+        self.env.update(SPARK_HOST="both", SPARK_CACHE="0", FAKE_PROBE_s7d3d="20 0.0 10 1 2",
+                        FAKE_PROBE_sb4ec="20 0.0 30 1 2")
+        self.spark(sha, "pkg.tests.test_a")
+        sent = [line for line in (self.tmp / "sparks" / "ssh.log").read_text().splitlines()
+                if f"spark_test_remote.sh {sha} " in line]
+        self.assertEqual(sorted(line.split()[0] + " " + next(w for w in line.split()
+                                                             if w.startswith("SHARD="))
+                                for line in sent),
+                         ["s7d3d SHARD=0/2:1,11", "sb4ec SHARD=1/2:1,11"])   # (10-8)/2, (30-8)/2
 
     def test_a_stalled_run_is_no_verdict_and_says_why(self) -> None:
         sha = git(self.repo, "rev-parse", "HEAD")
@@ -252,12 +340,12 @@ class SparkRunCacheTests(unittest.TestCase):
         lander = self.remote_run(sha, lander=True, FAKE_PROBE=busy_host)
         for cmd in (lane, lander):
             self.assertNotRegex(cmd, r"\bnice\b|taskset", cmd)
-        self.assertRegex(lane, r"systemd-run --user --scope -q --unit=plx-test-lane-\S+ -p CPUWeight=100 -p MemoryHigh=34G -p MemoryMax=40G -p MemorySwapMax=512M -- choom -n 800 -- bash")
+        self.assertRegex(lane, r"systemd-run --user --scope -q --unit=plx-test-lane-\S+ -p CPUWeight=100 -p MemoryHigh=34816M -p MemoryMax=40G -p MemorySwapMax=512M -- choom -n 800 -- bash")
         self.assertIn(f"spark_test_remote.sh {sha} 17 ", lane)        # the idle cores
-        self.assertIn("-p CPUWeight=1000 -p MemoryHigh=34G -p MemoryMax=40G -p MemorySwapMax=512M -- choom -n 800 -- bash", lander)
+        self.assertIn("-p CPUWeight=1000 -p MemoryHigh=34816M -p MemoryMax=40G -p MemorySwapMax=512M -- choom -n 800 -- bash", lander)
         self.assertIn(f"spark_test_remote.sh {sha} 20 ", lander)      # every core
         # little free memory bounds both (the OOM guard): (24 - 20 reserve) / 2 GB a worker
-        self.assertIn("MemoryHigh=3G -p MemoryMax=4G -p MemorySwapMax=512M -- choom -n 800 -- bash ~/plx-tests/", self.remote_run(sha, lander=True, FAKE_PROBE="20 0.0 24 1"))
+        self.assertIn("MemoryHigh=3481M -p MemoryMax=4G -p MemorySwapMax=512M -- choom -n 800 -- bash ~/plx-tests/", self.remote_run(sha, lander=True, FAKE_PROBE="20 0.0 24 1"))
         self.assertIn(f"{sha} 2 ", self.remote_run(sha, lander=True, FAKE_PROBE="20 0.0 24 1"))
 
     def test_lanes_running_together_share_the_free_memory(self) -> None:
@@ -280,9 +368,9 @@ class SparkRunCacheTests(unittest.TestCase):
         finally:
             for f in held:
                 f.close()
-        self.assertIn("-p CPUWeight=100 -p MemoryHigh=15G -p MemoryMax=18G -p MemorySwapMax=512M -- choom -n 800 -- bash", lane)
+        self.assertIn("-p CPUWeight=100 -p MemoryHigh=15667M -p MemoryMax=18G -p MemorySwapMax=512M -- choom -n 800 -- bash", lane)
         self.assertIn(f"spark_test_remote.sh {sha} 9 ", lane)         # 18 GB / 2 GB a worker
-        self.assertIn("-p CPUWeight=1000 -p MemoryHigh=47G -p MemoryMax=56G -p MemorySwapMax=512M -- choom -n 800 -- bash", lander)
+        self.assertIn("-p CPUWeight=1000 -p MemoryHigh=48742M -p MemoryMax=56G -p MemorySwapMax=512M -- choom -n 800 -- bash", lander)
         self.assertIn(f"spark_test_remote.sh {sha} 20 ", lander)
 
     def test_an_unreadable_host_or_bad_setting_fails_closed_to_a_small_unscoped_run(self) -> None:
@@ -300,7 +388,7 @@ class SparkRunCacheTests(unittest.TestCase):
         # nonsense settings fall back to their defaults instead of breaking the arithmetic
         cmd = self.remote_run(sha, lander=True, FAKE_PROBE="20 0.0 60 1", SPARK_WORKER_GB="0",
                               SPARK_MEM_RESERVE_GB="x", SPARK_JOBS="many", SPARK_LANDER_WEIGHT="-5")
-        self.assertIn("-p CPUWeight=1000 -p MemoryHigh=34G -p MemoryMax=40G -p MemorySwapMax=512M -- choom -n 800 -- bash", cmd)
+        self.assertIn("-p CPUWeight=1000 -p MemoryHigh=34816M -p MemoryMax=40G -p MemorySwapMax=512M -- choom -n 800 -- bash", cmd)
         self.assertIn(f"spark_test_remote.sh {sha} 20 ", cmd)
 
 
@@ -321,6 +409,27 @@ class ResultRulesTests(unittest.TestCase):
         self.log.write_text(forged)                   # a test printing a result line in its tail
         self.assertEqual(run_cache.record(self.cache, TREE, "spark", [self.log]), 1)
         self.assertEqual(run_cache.passed(self.cache, TREE, "spark"), set())
+
+    def test_a_cut_run_keeps_only_whole_pass_lines_before_any_tail(self) -> None:
+        text = ("sharded: 3 modules -> 6 jobs\ncached pass    0.0s pkg.tests.test_c\n"
+                "progress: pass    1.0s pkg.tests.test_a\nprogress: FAIL    2.0s pkg.tests.test_b\n"
+                "progress: known red    1.0s pkg.tests.test_k\n"
+                "progress: pass    1.0s pkg.tests.test_d")             # torn: no newline
+        self.log.write_text(text)
+        self.assertEqual(run_cache.partial_passes(text), [("pkg.tests.test_a", 1.0)])
+        self.assertEqual(run_cache.record_partial(self.cache, TREE, "spark", [self.log]), ["pkg.tests.test_a"])
+        self.assertEqual(run_cache.passed(self.cache, TREE, "spark"), {"pkg.tests.test_a"})
+        # a torn class line never passes its whole module
+        torn = "progress: pass    1.0s pkg.tests.test_d.SomeTests\nprogress: pass    1.0s pkg.tests.test_e"
+        self.assertEqual(run_cache.partial_passes(torn), [("pkg.tests.test_d.SomeTests", 1.0)])
+        # a failing test's output cannot forge a pass
+        self.assertEqual(run_cache.partial_passes("::error::x failed\nprogress: pass 1.0s pkg.tests.test_f\n"), [])
+        # the tally: every id once, a later line wins, the planned count from land_shard
+        later = text + "\npass    3.0s pkg.tests.test_b\n::error::y failed\nFAIL    1.0s pkg.tests.test_z\n"
+        self.assertEqual(run_cache.tally([later]), (5, 6, 0))   # c, a, b (passed later), k, d (now whole)
+        self.assertEqual(run_cache.tally([text + "\n"], planned=9), (5, 6, 1))   # land_shard's count wins
+        self.assertEqual(run_cache.tally(["progress: FAIL 1.0s pkg.tests.test_b\n"], planned=7), (1, 7, 1))
+        self.assertEqual(run_cache.tally_line(["x\n"]), "incomplete: 0 of an unknown number of modules ran, 0 failed")
 
     def test_a_pass_is_reused_only_on_its_runner_kind_unmixed_and_fresh(self) -> None:
         self.log.write_text(report("pass    1.0s pkg.tests.test_a", "pass    1.0s pkg.tests.test_f.Slow",
@@ -358,6 +467,20 @@ class ResultRulesTests(unittest.TestCase):
         timings = {"m.e": 900, "m.a": 100, "m.b": 100}
         shares = [run_cache.split(["m.e.Quick", "m.a", "m.b"], set(), (i, 2), timings)[0] for i in range(2)]
         self.assertIn(["m.a", "m.e.Quick"], [sorted(s) for s in shares])
+        # 12-14 suite: hosts of 1 and 5 workers share by speed, the heaviest id on the fast
+        # host, never an equal half on the slow one
+        ids = [f"m.x{n}" for n in range(12)]
+        timings = {"m.x0": 50, **{f"m.x{n}": 10 for n in range(1, 12)}}
+        spec = "{}/2:1,5"
+        shares = [run_cache.split(ids, set(), run_cache.parse_shard(spec.format(i)), timings)[0]
+                  for i in range(2)]
+        self.assertEqual(sorted(shares[0] + shares[1]), sorted(ids))
+        self.assertIn("m.x0", shares[1])
+        self.assertLessEqual(sum(timings[m] for m in shares[0]), 30)
+        self.assertEqual(run_cache.parse_shard("1/2"), (1, 2, [1.0, 1.0]))
+        for bad in ("2/2", "0/2:1", "0/2:1,0", "x/2"):
+            with self.assertRaises(ValueError):
+                run_cache.parse_shard(bad)
 
 class AffectedCacheTests(unittest.TestCase):
     """A stand-in selector counts its runs and prints what the tree holds."""
@@ -422,6 +545,49 @@ class SlotStatusTests(unittest.TestCase):
             self.assertEqual(lines[3], "waiting 1: cccccccccc (lane-x) for 10 min")
             self.assertEqual(lines[-1], "2 of 3 slots free, 1 waiting")
             self.assertFalse((d / "spark-runs" / f"{dead}.json").exists())
+
+
+class CapacityProbeTests(unittest.TestCase):
+    """spark_capacity.sh probe on a stand-in cgroup tree: the test Postgres's own high-water mark is
+    the test runs' memory, never another job's headroom (12-16: a ``cmdlines | grep -q`` under
+    pipefail failed on SIGPIPE whenever the scope had more than one process, so the test Postgres's
+    33 GB peak was reserved on both Sparks and their runs got 1-5 workers)."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def process(self, argv0: str) -> int:
+        proc = subprocess.Popen(["bash", "-c", f'exec -a "{argv0}" sleep 60'])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        for _ in range(100):     # until exec has renamed it
+            if Path(f"/proc/{proc.pid}/cmdline").read_bytes().startswith(argv0.encode()):
+                return proc.pid
+            time.sleep(0.02)
+        self.fail("the stand-in process never started")
+
+    def scope(self, name: str, pids: list[int], *, max_gb: int, cur_gb: int, peak_gb: int) -> None:
+        d = self.tmp / "cg" / "app.slice" / name
+        d.mkdir(parents=True)
+        (d / "cgroup.procs").write_text("".join(f"{p}\n" for p in pids))
+        for key, gb in (("memory.max", max_gb), ("memory.current", cur_gb), ("memory.peak", peak_gb)):
+            (d / key).write_text(f"{gb << 30}\n")
+
+    def headroom(self) -> int:
+        env = {**os.environ, "HOME": str(self.tmp), "SPARK_CGROUP_USER": str(self.tmp / "cg")}
+        out = subprocess.run(["bash", str(ROOT / "deploy" / "spark" / "spark_capacity.sh"), "probe"],
+                             env=env, text=True, capture_output=True, timeout=60, check=True).stdout.split()
+        self.assertEqual(len(out), 5, out)
+        return int(out[4])
+
+    def test_the_test_postgres_peak_is_not_another_jobs_headroom(self) -> None:
+        pg = self.process(f"{self.tmp}/plx-tests/pg/bin/postgres -D {self.tmp}/plx-tests/data")
+        # a scope of many processes: enough text that a reader leaving at its first match cuts the writer off
+        self.scope("run-u1.scope", [pg] * 4000, max_gb=39, cur_gb=1, peak_gb=33)
+        other = self.process("python3 -m some.bounded.job")
+        self.scope("plx-run-job-1.scope", [other], max_gb=8, cur_gb=1, peak_gb=5)
+        self.assertEqual(self.headroom(), 4)      # the other job's 5 - 1 GB, never the Postgres's 32
 
 
 if __name__ == "__main__":

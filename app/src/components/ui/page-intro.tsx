@@ -16,7 +16,7 @@ export const PAGE_INTROS = {
   "/team": "What people are working on and what waits on whom.",
   "/insights": "",
   "/artifacts": "",
-  "/quotes": "",
+  "/shared": "Documents, sheets and pages made in Ask that you shared or that were shared with you.",
   "/orders": "Purchase orders, late first, and sales orders.",
   "/customers": "Every customer. The ones you opened lately and saved come first.",
   "/suppliers": "Every supplier. The ones you opened lately and saved come first.",

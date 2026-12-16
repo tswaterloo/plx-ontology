@@ -83,10 +83,10 @@ _MEASURE_ARGS = frozenset({"measure", "by", "days", "compare", "period", "agains
 _NO_ROWS_ARGS = frozenset({"page", "offset", "describe"})
 # the Ask session's own tools that read no record a tile's data version covers: the answer
 # shown while it checks (``ask_checking``), the reader's earlier answers (``ask_history``),
-# the notebook (``notebook``), the reader's memory and a question to the person. A tile run
+# the notebook (``notebook``), who does what (``who_tool``), the reader's memory and a question to the person. A tile run
 # measured on the dev API (12-09) called the first three beside nine statements. Any other
 # tool (a search, a document, a web page, the shell) is a read no statement makes again.
-BESIDE = frozenset({"plx.checking", "plx.history", "plx.notes", "plx.memory",
+BESIDE = frozenset({"plx.checking", "plx.history", "plx.notes", "plx.who", "plx.memory",
                     "plx.ask_person"})
 # of those, the only one that returns nothing of the reader's own (their earlier answers,
 # notes, memory or a reply may hold what their door alone gives): an answer whose session

@@ -6,7 +6,7 @@
 // kept, and a different release reloads the page. There is no timed polling here; the only
 // timers are reconnect backoff and the catch-up spread.
 
-import { ownerStreamHeaders, readPath } from "./api";
+import { readPath, sendWithIdentity } from "./api";
 import { desktopStore } from "./desktop";
 import { noteAnswerHeaders } from "./read-store";
 import { onSessionReset } from "./session-cache";
@@ -154,11 +154,8 @@ export function handlePageEvent(name: string, data: unknown): void {
 async function oneStream(onHealthy: () => void): Promise<void> {
   const ctl = new AbortController();
   current = ctl;
-  const response = await fetch("/api/events", {
-    credentials: "same-origin",
-    headers: await ownerStreamHeaders({ Accept: "text/event-stream" }),
-    signal: ctl.signal,
-  });
+  // the owner's own stream (never view-as), its Microsoft token renewed once on a 401
+  const response = await sendWithIdentity("/api/events", (h) => ({ credentials: "same-origin", headers: h, signal: ctl.signal }), { Accept: "text/event-stream" });
   noteAnswerHeaders(response.headers);
   if (response.status === 401 || response.headers.get("X-PLX-Session") === "refused") {
     stopEvents();

@@ -205,6 +205,51 @@ class TheJudgementAsIs(unittest.TestCase):
         store.set_state("me", "event:ev1", "open")      # restored: back in the list
         self.assertIn("event:ev1", [i.id for i in self.build().items])
 
+    def test_work_the_settle_pass_closed_goes_older_with_its_reason(self):
+        """12-15 trust watch: an MC approval decided at source (its prepared item closed
+        ``approval_decided`` by the settle pass) stayed on Needs you, 183 of 326 live items so.
+        The queue's own record of closed work moves a need to the older group with the
+        pass's reason and day; work still open, moved to another list, or never prepared
+        keeps it in the list. Nothing is dropped."""
+        def item(n, event, state, reason=None, at=None, owner=ME):
+            self.host.queue.add_item({
+                "item_id": f"it{n}", "event_id": event, "autopilot": "job_approval",
+                "owner": owner, "title": "t", "body": {}, "audiences": [], "markings": [],
+                "citations": [], "due_at": NOW.isoformat(), "created_at": NOW.isoformat()})
+            if state != "open":
+                self.host.queue.settle_item(f"it{n}", state, reason, at)
+        for n in range(1, 6):
+            self.host.judge(ME, n)
+        with self.host.queue.conn:
+            item(1, "ev1", "done", "approval_decided", "2026-12-13T19:13:03Z")
+            item(2, "ev2", "done", "question_answered", "2026-12-10T09:00:00Z")
+            item(3, "ev2", "open")                       # one of its two still open
+            item(4, "ev3", "superseded", "rerouted_to_role_pool", "2026-12-11T09:00:00Z")
+            item(5, "ev5", "done", "owner_replied", "2026-12-12T09:00:00Z", owner=OTHER)
+            item(6, "ev4", "done", "owner_replied", "2026-12-12T09:00:00Z")
+        got = self.build()
+        self.assertEqual(sorted(i.id for i in got.items), ["event:ev2", "event:ev3", "event:ev5"])
+        older = {i.id: i.rank_reasons[0] for i in got.older_items}
+        self.assertEqual(older, {"event:ev1": "Its work was closed on 2026-12-13: approval decided.",
+                                 "event:ev4": "Its work was closed on 2026-12-12: owner replied."})
+        self.assertEqual(got.total + len(got.older_items), 5)
+
+        def approval(eid, status, seen, oid="m1"):
+            with self.host.queue.conn:
+                self.host.queue.add_event({"event_id": eid, "event_type": "approval.requested",
+                                           "object_id": oid, "object_type": "MCApproval",
+                                           "status": status}, seen)
+        # a later "pending" event on the object of a need the owner's reply closed: no reopen
+        approval("ev4-pending", "pending", "2026-12-14T07:00:00+00:00", oid="m4")
+        # decided again later at the source: still closed
+        approval("ev1-approved", "approved", "2026-12-14T08:00:00+00:00")
+        self.assertIn("event:ev1", [i.id for i in self.build().older_items])
+        # reopened in Mission Control after the close: back in the list, nothing else moves
+        approval("ev1-reopened", "pending", "2026-12-14T09:00:00+00:00")
+        got = self.build()
+        self.assertIn("event:ev1", [i.id for i in got.items])
+        self.assertEqual([i.id for i in got.older_items], ["event:ev4"])
+
     def test_every_need_once_at_1_10_60(self):
         for size in (1, 10, 60):
             with self.subTest(size=size):
@@ -335,6 +380,27 @@ class Route(unittest.TestCase):
         self.assertEqual(mock_client().get("/api/home/needs").status_code, 401)
 
 
+
+
+
+
+class UncheckedActivity(unittest.TestCase):
+    """12-16 (Home live): Needs you showed "Records: the last judging run says deferred", the
+    alert job's own status. A person sees a line only when their list may be missing items, in
+    plain words with how far back; a complete check shows nothing."""
+
+    def test_the_line_says_what_may_be_missing_and_since_when(self):
+        now = datetime(2026, 12, 16, 1, 10, tzinfo=timezone.utc)
+        for ago, span in ((timedelta(minutes=29), "29 minutes"), (timedelta(minutes=1), "1 minute"),
+                          (timedelta(hours=5), "5 hours"), (timedelta(days=3), "3 days")):
+            said = needs_you.unchecked_words(now - ago, now)
+            self.assertEqual(said, "some new activity isn't checked yet, so this list may be "
+                                   f"missing items from the last {span}")
+            for jargon in ("judg", "deferred", "run", "ceiling"):
+                self.assertNotIn(jargon, said)
+        # never checked completely: no time made up
+        self.assertEqual(needs_you.unchecked_words(None, now),
+                         "some new activity isn't checked yet, so this list may be missing items")
 
 
 if __name__ == "__main__":

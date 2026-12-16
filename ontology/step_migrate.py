@@ -161,6 +161,12 @@ def _mention_froms(profile: bool) -> Callable[[Any], set[str]]:
     return froms
 
 
+def _mention_documents(schema: Any) -> set[str]:
+    """The types a mention starts at (documents, messages): ``mentions._agreeing`` reads a
+    mention's source version's values whole."""
+    return _mention_froms(True)(schema) | _mention_froms(False)(schema)
+
+
 def _union(*parts: Callable[[Any], set[str]]) -> Callable[[Any], set[str]]:
     def inputs(schema: Any) -> set[str]:
         return set().union(*(part(schema) for part in parts))
@@ -274,7 +280,13 @@ class Spec:
 
     ``properties``: the properties the step reads by name store-wide (every holder, of
     any type), named by the step's own module. Every type holding one under a schema is
-    an input too (:meth:`declared`): the holders come from the schema, never a list."""
+    an input too (:meth:`declared`): the holders come from the schema, never a list.
+
+    ``whole_values``: the object types whose every value the step may read without naming
+    the property (a version's values read whole, ``mentions._agreeing``); None: every
+    type. The early cutoff counts every property of these types as read
+    (``schema_migrate.cutoff_plan``); a step whose code reads values naming no property
+    declares them (tests/test_step_migrate_guardrails holds it)."""
     prefixes: tuple[str, ...]
     code: tuple[str, ...]
     writes: Callable[[Any], set[str]] | None = None
@@ -287,6 +299,7 @@ class Spec:
     inputs: Callable[[Any], set[str] | None] = _every_type
     from_inputs: Callable[[Any], set[str]] = lambda schema: set()
     properties: Callable[[], Iterable[str]] = lambda: ()
+    whole_values: Callable[[Any], set[str] | None] = lambda schema: set()
 
     def declared(self, schema: Any) -> set[str] | None:
         """The object types the step reads under ``schema`` (None: every type): its
@@ -321,7 +334,8 @@ STEPS: dict[str, Spec] = {
     # left 58,086 stale links, the step's own code unchanged)
     "mentions": Spec(("mention:",), CODE["mentions"],
                      writes=_writes_mentions, documents=True, inputs=_mention_inputs(False),
-                     from_inputs=_mention_froms(False), properties=_mention_properties),
+                     from_inputs=_mention_froms(False), properties=_mention_properties,
+                     whole_values=_mention_documents),
     "key_joins": Spec(("keyjoin:",), CODE["key_joins"],
                       writes=_key_join_links, inputs=_key_join_inputs),
     "reviews": Spec(("rvw-",), CODE["reviews"], writes=_reviewed_links,
@@ -367,7 +381,9 @@ STEPS: dict[str, Spec] = {
                         reads=("task_ids", "task_names"),
                         inputs=_fixed("Person", "AssemblyOrder", "PurchaseOrder",
                                       "SalesOrder", "Customer", "PlannerTask", "MCTask",
-                                      "MCApproval", "RelSageArSalesperson")),
+                                      "MCApproval", "RelSageArSalesperson"),
+                        # it holds mentions.py, whose _agreeing reads a version whole
+                        whole_values=_mention_documents),
     "with_people": Spec(("person:",), CODE["with_people"],
                         writes=_named_links("Email.sent_by_person", "Email.addressed_to_person",
                                             "CalendarEvent.with_person", "Meeting.with_person",
@@ -381,14 +397,16 @@ STEPS: dict[str, Spec] = {
                         inputs=_fixed("Person", "Email", "CalendarEvent", "Meeting",
                                       "TeamsChatMessage", "TeamsChannelMessage", "TeamsChat",
                                       "TeamsChannel", "PlannerTask", "MCTask", "MCApproval",
-                                      "Contact")),
+                                      "Contact"),
+                        whole_values=_mention_documents),   # it holds mentions.py
     # demand pegging reads open order and PO lines, their orders, items and assembly orders
     "supply_pegging": Spec(("peg:",), CODE["supply_pegging"],
                            writes=_named_links("SalesOrderLine.supplied_by",
                                                "SalesOrder.awaits_purchase_order"),
                            inputs=_fixed("SalesOrder", "SalesOrderLine", "PurchaseOrder",
                                          "PurchaseOrderLine", "Product", "AssemblyOrder",
-                                         "AssemblyOrderAllocation", "AssemblyOrderComponent")),
+                                         "AssemblyOrderAllocation", "AssemblyOrderComponent"),
+                           whole_values=_mention_documents),   # it holds mentions.py
     "task_ids": Spec(("crb-mcid:",), CODE["task_ids"],
                      writes=_from_type_links("MCTask"), reads=("mentions",),
                      inputs=_union(_fixed("MCTask"), _identifier_types)),

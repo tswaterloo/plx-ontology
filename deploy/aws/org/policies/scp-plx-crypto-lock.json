@@ -1,0 +1,160 @@
+{
+ "Version": "2012-10-17",
+ "Statement": [
+  {
+   "Sid": "KeyChangesOnlyByCryptoChange",
+   "Effect": "Deny",
+   "Action": [
+    "kms:CreateKey",
+    "kms:PutKeyPolicy",
+    "kms:CreateGrant",
+    "kms:RevokeGrant",
+    "kms:RetireGrant",
+    "kms:ScheduleKeyDeletion",
+    "kms:CancelKeyDeletion",
+    "kms:EnableKey",
+    "kms:CreateAlias",
+    "kms:UpdateAlias",
+    "kms:DeleteAlias",
+    "kms:DisableKeyRotation",
+    "kms:ImportKeyMaterial",
+    "kms:DeleteImportedKeyMaterial",
+    "kms:ReplicateKey",
+    "kms:UpdatePrimaryRegion",
+    "kms:TagResource",
+    "kms:UntagResource"
+   ],
+   "Resource": "*",
+   "Condition": {
+    "ArnNotLike": {
+     "aws:PrincipalArn": [
+      "arn:aws:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_PLX-CryptoChange_*"
+     ]
+    }
+   }
+  },
+  {
+   "Sid": "KeyDisableOnlyByCryptoChangeOrCutoff",
+   "Effect": "Deny",
+   "Action": "kms:DisableKey",
+   "Resource": "*",
+   "Condition": {
+    "ArnNotLike": {
+     "aws:PrincipalArn": [
+      "arn:aws:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_PLX-CryptoChange_*",
+      "arn:aws:iam::*:role/plx-key-cutoff"
+     ]
+    }
+   }
+  },
+  {
+   "Sid": "DoorCodeOnlyByCryptoChange",
+   "Effect": "Deny",
+   "Action": [
+    "lambda:CreateFunction",
+    "lambda:DeleteFunction",
+    "lambda:UpdateFunctionCode",
+    "lambda:UpdateFunctionConfiguration",
+    "lambda:PublishVersion",
+    "lambda:CreateAlias",
+    "lambda:UpdateAlias",
+    "lambda:DeleteAlias",
+    "lambda:AddPermission",
+    "lambda:RemovePermission",
+    "lambda:CreateFunctionUrlConfig",
+    "lambda:UpdateFunctionUrlConfig",
+    "lambda:DeleteFunctionUrlConfig",
+    "lambda:PutFunctionCodeSigningConfig",
+    "lambda:DeleteFunctionCodeSigningConfig",
+    "lambda:CreateCodeSigningConfig",
+    "lambda:UpdateCodeSigningConfig",
+    "lambda:DeleteCodeSigningConfig",
+    "lambda:PutFunctionConcurrency",
+    "lambda:PutRuntimeManagementConfig",
+    "lambda:CreateEventSourceMapping",
+    "lambda:UpdateEventSourceMapping"
+   ],
+   "Resource": "*",
+   "Condition": {
+    "ArnNotLike": {
+     "aws:PrincipalArn": [
+      "arn:aws:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_PLX-CryptoChange_*"
+     ]
+    }
+   }
+  },
+  {
+   "Sid": "RolesOnlyByCryptoChange",
+   "Effect": "Deny",
+   "Action": [
+    "iam:CreateRole",
+    "iam:DeleteRole",
+    "iam:UpdateRole",
+    "iam:UpdateAssumeRolePolicy",
+    "iam:PutRolePolicy",
+    "iam:DeleteRolePolicy",
+    "iam:AttachRolePolicy",
+    "iam:DetachRolePolicy",
+    "iam:PutRolePermissionsBoundary",
+    "iam:DeleteRolePermissionsBoundary",
+    "iam:CreatePolicy",
+    "iam:CreatePolicyVersion",
+    "iam:DeletePolicy",
+    "iam:DeletePolicyVersion",
+    "iam:SetDefaultPolicyVersion",
+    "iam:PassRole",
+    "iam:TagRole",
+    "iam:UntagRole"
+   ],
+   "Resource": "*",
+   "Condition": {
+    "ArnNotLike": {
+     "aws:PrincipalArn": [
+      "arn:aws:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_PLX-CryptoChange_*",
+      "arn:aws:iam::*:role/aws-service-role/*"
+     ]
+    }
+   }
+  },
+  {
+   "Sid": "LogsStay",
+   "Effect": "Deny",
+   "Action": [
+    "logs:DeleteLogGroup",
+    "logs:DeleteLogStream",
+    "logs:PutRetentionPolicy",
+    "logs:DeleteRetentionPolicy",
+    "logs:DeleteSubscriptionFilter",
+    "logs:DisassociateKmsKey"
+   ],
+   "Resource": "*",
+   "Condition": {
+    "ArnNotLike": {
+     "aws:PrincipalArn": [
+      "arn:aws:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_PLX-CryptoChange_*"
+     ]
+    }
+   }
+  },
+  {
+   "Sid": "StateTableStays",
+   "Effect": "Deny",
+   "Action": [
+    "dynamodb:DeleteTable",
+    "dynamodb:UpdateTable",
+    "dynamodb:UpdateTimeToLive",
+    "dynamodb:DeleteResourcePolicy",
+    "dynamodb:PutResourcePolicy",
+    "dynamodb:RestoreTableToPointInTime"
+   ],
+   "Resource": "*",
+   "Condition": {
+    "ArnNotLike": {
+     "aws:PrincipalArn": [
+      "arn:aws:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_PLX-CryptoChange_*"
+     ]
+    }
+   }
+  }
+ ]
+}

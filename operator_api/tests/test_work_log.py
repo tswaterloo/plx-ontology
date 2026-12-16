@@ -386,6 +386,45 @@ class WorkLogApi(unittest.TestCase):
         self.assertEqual((total, [e["title"] for e in events]), (1, ["Where is PO 2"]))
         self.assertEqual(store.events(reader=None, record="PurchaseOrder:1")[1], 0)
 
+    def test_a_reduced_scan_is_kept_per_person_within_its_byte_bound(self):
+        """``asks_reduced`` keeps only what its reducer returns, one entry per person and use,
+        all of them within ``ASKS_KEPT_BYTES`` (least recently used out); a new answer is
+        read at once; the exclusion is decided on every call."""
+        from unittest import mock
+        store = wl.WorkLog(None, guard=lambda: Guard())
+        people = {}
+        for who in ("ana", "colleague", "vince"):
+            people[who] = SimpleNamespace(key=f"plx:staff:{who}", display_name=who,
+                                          email=f"{who}@plx.example",
+                                          session=SimpleNamespace(canary=False))
+            store.record(people[who], kind="ask", verb="asked", title="q", thread=f"ask:{who}",
+                         source="ask", source_id=f"a-{who}",
+                         detail={"question": "q", "big": "x" * 50_000, "documents": [
+                             {"download_url": f"/api/instruct/files/f_{who}"}]})
+        scans = []
+        real = store.asks_matching_unchecked
+        store.asks_matching_unchecked = lambda *a, **k: scans.append(a[0]) or real(*a, **k)
+        reduce = lambda row: {"files": [d["download_url"] for d in
+                                        json.loads(row["detail"])["documents"]]}
+        with mock.patch.object(wl, "ASKS_KEPT_BYTES", 10_000):
+            for who in ("ana", "colleague", "ana", "colleague"):
+                got = store.asks_reduced(people[who].key, "made", ["/api/instruct/files/"], reduce)
+                self.assertEqual(got, [{"files": [f"/api/instruct/files/f_{who}"]}])
+            self.assertEqual(scans, ["plx:staff:ana", "plx:staff:colleague"])   # read once each
+            two = store._asks_kept_bytes
+            self.assertLess(two, 400)                                  # the reduced form only
+            wl.ASKS_KEPT_BYTES = two + 10                              # room for two, not three
+            self.assertNotIn("big", json.dumps([v for _k, v in store._asks_kept.items()],
+                                               default=str))           # never the records
+            store.asks_reduced(people["vince"].key, "made", [], reduce)  # ana's (oldest) goes
+            self.assertEqual([k[0] for k in store._asks_kept], ["plx:staff:colleague", "plx:staff:vince"])
+            self.assertLessEqual(store._asks_kept_bytes, wl.ASKS_KEPT_BYTES)
+            store.record(people["colleague"], kind="ask", verb="asked", title="q2", thread="ask:b2",
+                         source="ask", source_id="a-b2", detail={"documents": [
+                             {"download_url": "/api/instruct/files/f_b2"}]})
+            got = store.asks_reduced(people["colleague"].key, "made", [], reduce)
+            self.assertEqual(len(got), 2)                              # the new answer, at once
+
     def test_a_walk_sessions_ask_is_kept_and_marked_as_the_services(self):
         # 12-02: the quality walk (a service session that is not the canary) is logged as
         # before, its detail carrying its service, so people's own ask times leave it out
@@ -406,6 +445,24 @@ class WorkLogApi(unittest.TestCase):
         self.assertEqual(marks, {"w1": SERVICE_WALK, "o1": None})
         # Walk service sessions never leak into the person's chats sidebar list.
         self.assertEqual([c["conversation_id"] for c in store.chats("plx:staff:ana")], ["xo1"])
+
+    def test_service_asks_are_left_out_of_chats_by_seq_never_by_reading_every_answer(self):
+        # 12-15: /api/ask/chats read every answer's detail to find a service's mark (0.4-2.5 s);
+        # a service's ask is now listed by seq (ask_service), written with it and filled once
+        # from the marks kept before (declared schema step 5)
+        from operating.declared_schema import work_log as schema
+        store = wl.WorkLog(None, guard=lambda: Guard())
+        own = SimpleNamespace(key="plx:staff:ana", display_name="Ana", email="ana@plx.example",
+                              session=SimpleNamespace(canary=False))
+        for sid, detail in (("s1", {"service": "walk", "latency_ms": 1}), ("o1", {"latency_ms": 1})):
+            store.record(own, kind="ask", verb="asked", title="q", thread="ask:t" + sid,
+                         source="ask", source_id=sid, detail=detail)
+        self.assertEqual([c["conversation_id"] for c in store.chats("plx:staff:ana")], ["to1"])
+        # a mark kept before the list existed: filled once by the step, the same list
+        store._conn.execute("DELETE FROM ask_service")
+        self.assertEqual(sorted(c["conversation_id"] for c in store.chats("plx:staff:ana")), ["to1", "ts1"])
+        store._conn.executescript(schema._SERVICE_ASKS)
+        self.assertEqual([c["conversation_id"] for c in store.chats("plx:staff:ana")], ["to1"])
 
     def test_the_exclusion_fails_closed_when_writing_and_reading(self):
         ask(self.ana, "where is PO 90412, is it late")

@@ -1,6 +1,7 @@
 """Emailed brief or answer with its chart (Genie item 11, email only): drafts an email
-card for the signed-in reader, optionally attaching an Excel/Word/PowerPoint/PDF copy of
-the chart or brief, and routes it through the one confirm-before-send card-actions desk
+card for the signed-in reader, attaching with a chart (or when asked) a plain Excel workbook
+of what was shown (``plain_files.export``; a designed document is the model's, made in
+Ask), and routes it through the one confirm-before-send card-actions desk
 (``operating.card_actions.ActionDesk`` -> ``integrations.graph_send.ActionSender``).
 Live send stays gated by ``PLX_ACTIONS_LIVE=1`` and ``PLX_ACTIONS_SENDERS`` (Vince-only on
 the host). Teams delivery is never offered or accepted on these cards."""
@@ -17,9 +18,8 @@ from typing import Any, Iterator, Mapping, Optional, Sequence
 
 from operating import card_actions as ca
 from operating import instruct_files as files
-from operating.card_text import mask_served
+from operating.card_text import mask_served, without_doubt_marks
 from operating.crypto import app_seal
-from operating.doc_render import without_doubt_marks
 from operating.file_modes import keep_private
 
 from . import charts as ch
@@ -252,31 +252,43 @@ class BriefEmailMixin:
 
         upload_id: Optional[str] = None
         attachment_name: Optional[str] = None
-        if charts or body.attach_file:
-            fmt = body.format or ("xlsx" if charts else "docx")
+        data: Optional[bytes] = None
+        fmt = "xlsx"
+        named: list[str] = []   # the people a model-made file names (as its keeper recorded)
+        if body.attachment_file_id:
+            # a file the model made for this brief (``model_files``), the reader's own
+            got = self._uploads().file(reader.key, body.attachment_file_id)  # type: ignore[attr-defined]
+            if got is None:
+                raise UserFacing("not_found", "That file is not one of yours.", 404)
+            kept = next((r for r in reversed(self._uploads()._rows())  # type: ignore[attr-defined]
+                         if r.get("file_id") == body.attachment_file_id
+                         and r.get("event") == "prepared"), {})
+            data, fmt = got, str(kept.get("kind") or body.format)
+            named = [str(p) for p in kept.get("people") or ()]
+        elif charts or body.attach_file:
+            # a plain workbook of what was shown (``plain_files.export``: the answer's words,
+            # each chart's rows, the Sources sheet); a Word, PowerPoint or PDF attachment is
+            # the model's own (``POST /api/model-files``, then ``attachment_file_id``)
+            if body.attach_file and body.format != "xlsx":
+                raise UserFacing("make_file_first", f"A {body.format} attachment is made by the "
+                                 "model first (POST /api/model-files), then attached with "
+                                 "attachment_file_id.", 422)
             try:
+                from operating import plain_files
                 for chart in charts:
                     ch._check_shape(chart)
-                if fmt == "xlsx" and len(charts) == 1 and not summary and not citations:
-                    data = ch.as_file(charts[0], "xlsx")
-                else:
-                    doc_body = f"# {title}\n\n{summary}" if summary else f"# {title}"
-                    if citations:
-                        cite_lines = [
-                            f"- {c.get('label') or 'Source'}: {c.get('sql') or ''}".strip()
-                            for c in citations
-                        ]
-                        doc_body += "\n\n## Sources and statements\n" + "\n".join(cite_lines)
-                    data = files.make(fmt, doc_body, charts=charts)
-            except (ch.NotDrawn, files.FileRefused, ValueError) as exc:
+                data = plain_files.export(title=title, summary=summary, charts=charts,
+                                          citations=citations)
+            except (ch.NotDrawn, ValueError) as exc:
                 raise UserFacing("invalid_request", f"The attachment could not be built: {exc}", 422) from None
             except (KeyError, TypeError):
                 raise UserFacing("invalid_request", "The attachment could not be built because part of the brief data is invalid.", 422) from None
+        if data is not None:
             if len(data) > ca.MAX_ATTACHMENT_BYTES:
                 raise UserFacing("attachment_too_large",
                                  "The attached chart or brief is larger than 3 MB and cannot be emailed.", 422)
             att_name = files.file_name(title, fmt)
-            att_people = _addresses_in(title, summary, citations, charts)
+            att_people = sorted(set(_addresses_in(title, summary, citations, charts)) | set(named))
             row = self._uploads().prepare(  # type: ignore[attr-defined]
                 reader.key, name=att_name, kind=fmt, data=data, target=None, people=att_people)
             upload_id = row["upload_id"]
@@ -291,10 +303,10 @@ class BriefEmailMixin:
             if plain_summary:
                 parts.append(plain_summary)
         if charts:
-            from operating import chart_ooxml as ox
+            from operating import plain_files
             for chart in charts:
                 try:
-                    note_lines = [ln for ln in ox.provenance(chart) if not ln.startswith("Statement: ")]
+                    note_lines = plain_files.chart_notes(chart)
                 except ValueError as exc:
                     raise UserFacing("invalid_request", f"The chart could not be built: {exc}", 422) from None
                 except (KeyError, TypeError):

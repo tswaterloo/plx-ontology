@@ -423,12 +423,16 @@ def _known(domains: Iterable[str], happened: Mapping[str, Any]) -> set[str]:
 def routine(rules: Mapping[str, Any], item: Mapping[str, Any], action: Mapping[str, Any],
             workflow: str, known_domains: Iterable[str] = ()) -> list[str]:
     """Why the action is not routine ([]: routine). Conservative: anything the rules do not
-    list, any term class or deny field that matches, an incomplete or judgment-call item."""
+    list, any term class or deny field that matches, an incomplete or judgment-call item.
+    An item prepared in a session that read outside text waits for the person's acknowledged
+    confirm (``taint.outbound_holds``: what it would carry out is theirs to check)."""
+    from operating import taint
+    held = taint.outbound_holds(item)
     kind = action.get("kind")
     spec = (rules.get("actions") or {}).get(kind)
     if not spec:
-        return [f"kind_not_routine:{kind}"]
-    why: list[str] = []
+        return [f"kind_not_routine:{kind}", *held]
+    why: list[str] = list(held)
     work = (item.get("body") or {}).get("prepared") or {}
     happened = (item.get("body") or {}).get("happened") or {}
     if workflow in set(rules.get("contested_workflows") or ()):

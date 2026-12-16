@@ -10,6 +10,7 @@ import sys
 import textwrap
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import shutil
@@ -152,9 +153,15 @@ class Recall(MemoryCase):
         self.store.from_answer(ana, answer(2, "When does PO 90412 arrive now?", "On Nov 27.",
                                            conversation="c2",
                                            facts=[("Count: 361", handle)]))
-        self.store.from_answer(ana, answer(3, "From now on always give dates as weekday and "
-                                              "day, like Thu Nov 27.", "Noted.",
-                                           conversation="c3"))
+        # what the person asks to keep is read by the model (``distill``), never by words
+        said = "From now on always give dates as weekday and day, like Thu Nov 27."
+        self.store.distiller = lambda prompt: json.dumps({"summary": "Date style set.",
+            "remember": [{"kind": "instruction", "about": "date style", "text": said}]}) \
+            if said in prompt else None
+        try:
+            self.store.from_answer(ana, answer(3, said, "Noted.", conversation="c3"))
+        finally:
+            self.store.distiller = None
         self.assertEqual(self.store.items(ana, kinds=("fact",)), [])
         # one kept before the change is read nowhere, and the tidy-up deletes it; the
         # person's own fact stays
@@ -198,6 +205,151 @@ class Recall(MemoryCase):
         self.assertLessEqual(sum(len(mem.say(i)) + 3 for i in core), mem.CORE_CHARS)
         self.assertEqual(core[0]["kind"], "instruction")
         self.assertTrue(self.store.search(ana, "bin B0"))
+
+
+class ChatMemory(MemoryCase):
+    """What a person tells the Ask is learned by the model and used in their next chat;
+    past chats are found and summarised; the engine's answers keep their sources."""
+
+    def engine(self, n, question, said, *, conversation, evidence=(), about=()):
+        return {"answer_id": f"e{n}", "question": question, "direct_answer": said,
+                "outcome": "answered", "conversation_id": conversation,
+                "evidence": [{"handle": h, "title": t} for h, t in evidence],
+                "_about": list(about)}
+
+    def test_told_in_one_chat_used_in_the_next_and_the_chat_carried_over(self):
+        ana, ben = reader("ana"), reader("ben")
+        seen = []
+
+        def model(prompt):
+            seen.append(json.loads(prompt))
+            turn = " ".join(t["text"] for t in seen[-1]["this_turn"])
+            if "I run purchasing for the Mississauga plant" in turn:
+                return json.dumps({"summary": "Ana runs purchasing at Mississauga and asked "
+                                              "which Kestrel orders are open.",
+                                   "remember": [{"kind": "fact", "about": "ana role",
+                                                 "text": "Ana runs purchasing for the "
+                                                         "Mississauga plant."},
+                                                {"kind": "preference", "about": "tables",
+                                                 "text": "Ana wants answers as short "
+                                                         "tables."},
+                                                # money is never kept, whoever proposes it
+                                                {"kind": "fact", "about": "budget",
+                                                 "text": "Ana's budget is $40,000."}]})
+            return "not json"
+        self.store.distiller = model
+        try:
+            self.at(NOW - timedelta(days=3))
+            self.store.from_answer(ana, self.engine(
+                1, "I run purchasing for the Mississauga plant and like short tables. "
+                   "Which Kestrel orders are open?", "Two Kestrel orders are open.",
+                conversation="chat1",
+                evidence=[("api://public.app_purchase_order/k1@1", "Portal purchase order"),
+                          ("sql://abc123", "Calculation")], about=["PurchaseOrder:K1"]))
+            self.at(NOW)
+            # an unreadable reply keeps nothing and fails nothing
+            self.store.from_answer(ana, self.engine(2, "thanks", "You're welcome.",
+                                                    conversation="chat1"))
+        finally:
+            self.store.distiller = None
+        kept = {i["kind"]: i["text"] for i in self.store.items(ana)}
+        self.assertEqual(kept, {"fact": "Ana runs purchasing for the Mississauga plant.",
+                                "preference": "Ana wants answers as short tables."})
+        # the answer's value ("Two Kestrel orders are open") never became memory
+        self.assertNotIn("Two Kestrel", " ".join(kept.values()))
+        # chat 2, a new conversation: what she said and what chat 1 was about are there
+        said = self.store.context(ana, "what should I chase today?", conversation="chat2",
+                                  budget_ms=2000)
+        self.assertIn("runs purchasing for the Mississauga plant", said)
+        self.assertIn("short tables", said)
+        self.assertIn("Recent conversations", said)
+        self.assertIn("which Kestrel orders are open", said)
+        # past chats are searchable by words and by the record asked on
+        found = self.store.search(ana, "Kestrel orders open", records=["PurchaseOrder:K1"])
+        self.assertTrue([f for f in found if f["kind"] == "answer"
+                         and "PurchaseOrder:K1" in f["records"]])
+        # the answer cites its host source, and its query result through the kept answer
+        handles = {c["handle"] for f in found for c in f["citations"]}
+        self.assertIn("api://public.app_purchase_order/k1@1", handles)
+        self.assertIn(mem.ASK_SOURCE + "e1", handles)
+        self.assertNotIn("sql://abc123", handles)
+        # access lost to the kept answer: the answer and the summary citing it are withheld
+        closed = lambda hs: {h: ({"reason": "lost"} if h.startswith(mem.ASK_SOURCE)  # noqa: E731
+                                 else None) for h in hs}
+        later = self.store.context(ana, "Kestrel orders", conversation="chat3", decide=closed)
+        self.assertNotIn("Two Kestrel orders are open", later)
+        self.assertNotIn("Ana runs purchasing at Mississauga and asked", later)
+        self.assertIn("runs purchasing for the Mississauga plant", later)   # her own words
+        # nothing of Ana's reaches Ben
+        self.assertNotIn("Mississauga", self.store.context(ben, "what do I do",
+                                                           conversation="b1"))
+
+    def test_service_and_script_asks_teach_nothing_and_the_read_is_bounded(self):
+        ana = reader("ana")
+        prompts = []
+        self.store.distiller = lambda prompt: prompts.append(prompt) or json.dumps(
+            {"summary": "", "remember": []})
+        self.addCleanup(setattr, self.store, "distiller", None)
+        for n, extra in enumerate(({"service": "ops_canary"}, {"_machine": True})):
+            self.store.from_answer(ana, {**self.engine(n, "I run purchasing", "ok",
+                                                       conversation=f"s{n}"), **extra})
+        self.assertEqual(prompts, [])
+        # 400 notes of ordinary words, ~300 characters each (a long run of one letter reads
+        # as a secret and is stored as "[removed]": it would not test the bound)
+        line = ("for the Kestrel lots of line {n} at dock {n}, checked every Monday with "
+                "the quality team before the trucks leave, and the counts go to purchasing "
+                "by noon so the open orders on that line can be chased the same day; ") * 2
+        for n in range(400):
+            self.store.write(ana, kind="fact", text=f"Ana keeps bin {n} " + line.format(n=n))
+        kept = self.store.items(ana, kinds=("fact",), limit=None)
+        self.assertEqual(len(kept), 400)
+        self.assertGreater(sum(len(i["text"]) for i in kept), 2 * mem.DISTILL_CHARS)
+        self.store.from_answer(ana, self.engine(9, "hello", "hi", conversation="c9"))
+        given = json.loads(prompts[-1])
+        self.assertLessEqual(len(prompts[-1]), mem.DISTILL_CHARS)
+        self.assertEqual(len(given["remembered"]) + given["remembered_not_shown"], 400)
+        self.assertGreater(given["remembered_not_shown"], 0)
+        self.assertGreater(len(given["remembered"]), 0)
+
+    def test_an_instruction_the_model_replaces_stops_steering_drafts(self):
+        ana = reader("ana")
+        told = []
+        self.store.stated = lambda who, item, text: told.append((item, text))
+        self.addCleanup(setattr, self.store, "stated", None)
+        self.store.distiller = lambda prompt: json.dumps({"summary": "", "remember": [
+            {"kind": "instruction", "text": "Always cc Bob on supplier mail."}]})
+        self.store.from_answer(ana, self.engine(1, "always cc bob", "ok", conversation="a"))
+        first = told[-1][0]
+        self.store.distiller = lambda prompt: json.dumps({"summary": "", "remember": [
+            {"kind": "instruction", "text": "Never cc anyone on supplier mail.",
+             "replaces": first}]})
+        self.addCleanup(setattr, self.store, "distiller", None)
+        self.store.from_answer(ana, self.engine(2, "stop the cc", "ok", conversation="a"))
+        self.assertIn((first, None), told)   # the old rule is withdrawn from Autopilot
+        self.assertEqual([i["text"] for i in self.store.items(ana, kinds=("instruction",))],
+                         ["Never cc anyone on supplier mail."])
+
+    def test_the_model_never_overrides_the_persons_own_words(self):
+        ana = reader("ana")
+        mine, _ = self.store.write(ana, kind="preference", text="Ana wants long answers.")
+        self.store.distiller = lambda prompt: json.dumps({"summary": "", "remember": [
+            {"kind": "preference", "about": "length", "text": "Ana wants one-line answers.",
+             "replaces": mine}]})
+        try:
+            self.store.from_answer(ana, self.engine(1, "keep it short today",
+                                                    "Sure.", conversation="c"))
+        finally:
+            self.store.distiller = None
+        texts = {i["id"]: i["text"] for i in self.store.items(ana)}
+        self.assertEqual(texts[mine], "Ana wants long answers.")   # theirs stays current
+
+    def test_a_legacy_answer_without_sources_is_decided_by_its_kept_answer(self):
+        ana = reader("ana")
+        self.store.log_event(ana, kind="answer", text="Lot K-9 is on hold.",
+                             conversation="old", source_ref="a:legacy1")
+        closed = lambda hs: {h: {"reason": "lost"} for h in hs}  # noqa: E731
+        self.assertTrue(self.store.search(ana, "lot K-9 hold"))
+        self.assertEqual(self.store.search(ana, "lot K-9 hold", decide=closed), [])
 
 
 class Privacy(MemoryCase):
@@ -401,6 +553,11 @@ class OwnWords(MemoryCase):
         ana = reader("ana")
         told = []
         self.store.stated = lambda who, item, text: told.append((who.key, item, text))
+        # the model reads the instruction the person gave in the Ask (``distill``)
+        self.store.distiller = lambda prompt: json.dumps({"summary": "", "remember": [
+            {"kind": "instruction", "about": "sign off",
+             "text": json.loads(prompt)["this_turn"][0]["text"]}]})
+        self.addCleanup(setattr, self.store, "distiller", None)
         try:
             rule, _ = self.store.write(ana, kind="instruction", text="Sign off with Thanks, Ana")
             fact, _ = self.store.write(ana, kind="fact", text="Kestrel ships Tuesdays.")

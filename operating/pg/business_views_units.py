@@ -57,11 +57,26 @@ _NO_UNIT_SOURCE = UnknownUnit("the source states this quantity as a bare number:
 
 # {view: {quantity column: sibling unit column | FixedUnit | UnknownUnit}}; a column whose
 # sibling is ``<column>_unit`` needs no entry (the convention pairs it)
+_FM_AO_BARE = UnknownUnit(
+    "FileMaker's assembly order states the expected production quantity as a bare "
+    "number: no unit field on the order (census 12-06)")
+# the Portal's manufacturing order states a uom on every order (Pieces 15,511, Boxes 3,092,
+# EA 2,920, CSE 12 of 21,535 raw rows, 12-15), the unit of its own ``quantity`` (0 or blank on
+# every order, AUD-08); nothing shows it is the unit of yield_expected / yield_actual (Boxes
+# orders: 247 of 1,505 state yield_expected equal to quantity), so it is not paired
+_PORTAL_MO_YIELD = UnknownUnit(
+    "the Portal manufacturing order's yield (yield_expected / yield_actual) is a bare number: "
+    "its uom field is the unit of the order's quantity, not shown to be the yield's")
 UNITS: dict[str, dict[str, Any]] = {
     "assembly_orders": {
-        "expected_quantity": UnknownUnit(
-            "FileMaker's assembly order states the expected production quantity as a bare "
+        "expected_quantity": _FM_AO_BARE,
+        # each system's own statement (``AO_STATED``): that system's unit truth
+        "filemaker_expected_quantity": _FM_AO_BARE,
+        "portal_expected_quantity": _PORTAL_MO_YIELD,
+        "filemaker_final_quantity": UnknownUnit(
+            "FileMaker's assembly order states the final quantity (finalqty) as a bare "
             "number: no unit field on the order (census 12-06)"),
+        "portal_final_quantity": _PORTAL_MO_YIELD,
         "sample_quantity": _NO_UNIT_SOURCE,
         "ordered_pieces": FixedUnit("piece", "stated", "the column counts pieces by its own "
                                     "definition (ordered pieces)"),

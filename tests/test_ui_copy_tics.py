@@ -130,7 +130,11 @@ _PY_AND_MORE = re.compile(r"^\W*(?:and|\+)\s*more\b")
 # Text only a model reads (tool results the agent loop hands the model, never shown to a
 # person as written): a model needs the count of what it was not shown, in any form.
 MODEL_FACING = {Path("operating/agent_loop.py"), Path("operating/ontology_tools.py")} | {
-    p.relative_to(ROOT) for p in (ROOT / "operating").glob("ontology_tools_*.py")}
+    p.relative_to(ROOT) for p in (ROOT / "operating").glob("ontology_tools_*.py")} | {
+    # Anthropic's public file skills, vendored unchanged (operating/file_skills/SOURCE.md):
+    # their scripts run in the build sandbox and print to the model, never to a person, and
+    # are not ours to reword (the vendoring keeps them byte for byte)
+    p.relative_to(ROOT) for p in (ROOT / "operating" / "file_skills").rglob("*.py")}
 
 
 def _template(node: ast.JoinedStr) -> str:

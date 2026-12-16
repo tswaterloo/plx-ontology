@@ -2497,35 +2497,6 @@
 /* a card's total in CAD, and what it is made of per currency (revenue, gross margin) */
 [data-dir="w"] .kpi-parts { margin: 0; font-size: 12.5px; line-height: 17px; color: var(--w-ink-3); overflow-wrap: break-word; }
 
-/* Printing a report page (components/report-view.tsx: "Print or save as PDF"): only the
-   report, on white, at full width and every page long. Every element on the way down to the
-   report is laid flat (no panel, scroll box or fixed height); everything beside it is hidden. */
-@media print {
-  .w-app:has([data-report]),
-  .w-app *:has([data-report]) {
-    overflow: visible !important; height: auto !important; min-height: 0 !important;
-    max-height: none !important; width: auto !important; max-width: none !important;
-    position: static !important; margin: 0 !important; padding: 0 !important;
-    border: 0 !important; border-radius: 0 !important; box-shadow: none !important;
-    background: #fff !important; transform: none !important; backdrop-filter: none !important;
-    filter: none !important;
-  }
-  .w-app:has([data-report]) > :not(:has([data-report])):not([data-report]),
-  .w-app *:has([data-report]) > :not(:has([data-report])):not([data-report]) { display: none !important; }
-  html:has([data-report]), html:has([data-report]) body {
-    height: auto !important; min-height: 0 !important; overflow: visible !important;
-    background: #fff !important;
-  }
-  html:has([data-report]) body::before, html:has([data-report]) body::after,
-  .w-app:has([data-report])::before, .w-app:has([data-report])::after,
-  .w-app *:has([data-report])::before, .w-app *:has([data-report])::after { display: none !important; }
-  [data-report] { color: #111 !important; background: #fff !important; }
-  [data-report] table { page-break-inside: auto; }
-  [data-report] tr { page-break-inside: avoid; }
-  [data-report] thead { display: table-header-group; }
-  @page { size: landscape; margin: 12mm; }
-}
-
 /* ---------------------------------------------------------------------------------------------
    One surface system (12-05 owner walk: "crude", the AI-dashboard look). Last in the file so it
    is the one that holds: flat surfaces separated by a hairline and the page tone, never by
@@ -2941,8 +2912,11 @@
     background: color-mix(in srgb, #988878 29%, var(--bg));
     color: var(--fg);
   }
+  /* a figure or record in the answer reads as plain text; its drill-in shows on hover or
+     focus only (12-15 walk A1: every number and code carried a dotted underline) */
   [data-dir="w"] :where(.ask-workspace) .ask-answer :is(.ans-fig, .rec-link) {
-    text-decoration-color: color-mix(in srgb, currentColor 22%, transparent);
+    font-weight: inherit;
+    text-decoration: none;
     text-underline-offset: 3px;
   }
   [data-dir="w"] :where(.ask-workspace) .ask-answer :is(.ans-fig, .rec-link):is(:hover, :focus-visible) {
@@ -3017,26 +2991,25 @@
     letter-spacing: normal;
     text-wrap: pretty;
   }
+  /* one calm hierarchy (12-15 walk A4: a large serif section heading over bold sans
+     sub-points): the answer's headings in its own face, a step above the text */
   [data-dir="w"] .ask-workspace .ask-answer .ask-prose :is(h2,h3,h4,[data-standalone-bold]) {
-    font-family: var(--ask-display);
-    font-weight: 600;
-    color: #132942;
-    font-size: 25px;
-    line-height: 1.35;
-    letter-spacing: -.025em;
-    margin-block: 30px 14px;
+    font-family: inherit;
+    font-weight: 620;
+    color: var(--w-ink);
+    font-size: 20px;
+    line-height: 1.4;
+    letter-spacing: -.01em;
+    margin-block: 28px 10px;
   }
   [data-dir="w"] .ask-workspace .ask-answer :is(th,td) { font-size: 17px !important; line-height: 1.5; }
   [data-dir="w"] .ask-workspace .ask-answer .ask-prose ul[data-sentence-leads] {
     list-style: none;
     padding-left: 0;
   }
+  /* a point's lead sentence: bold in the line it opens, the text's own size (A4) */
   [data-dir="w"] .ask-workspace .ask-answer .ask-prose ul[data-sentence-leads] > li > strong:first-child {
-    display: block;
-    margin-bottom: 4px;
-    font-size: 19px;
-    line-height: 1.5;
-    letter-spacing: -.015em;
+    font-weight: 620;
   }
   [data-dir="w"] .ask-workspace .ask-answer .ask-prose li + li { margin-top: 18px; }
   [data-dir="w"] .ask-workspace .ask-answer .ask-prose li::marker { color: var(--w-ink-2); }

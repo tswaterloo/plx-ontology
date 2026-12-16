@@ -1,16 +1,13 @@
-"""Company Brand & Logo Kit, structured repo template catalog, and uploaded-file
-template extraction routes for the Templates & Skills Studio.
+"""The company's name and uploaded logo, and uploaded-file template extraction, for the
+Artifacts page's Templates and Brand & Logo tabs.
 
-* ``GET /api/brand-kit`` / ``PUT /api/brand-kit`` / ``DELETE /api/brand-kit/logo``:
-  Workspace brand identity (company name, document header/footer, primary accent color,
-  and strictly validated PNG/JPEG/WEBP/SVG company logo <= 512 KB). Stored privately
+* ``GET /api/brand-kit`` / ``PUT /api/brand-kit`` / ``DELETE /api/brand-kit/logo``: the
+  company's name and its uploaded logo (strictly validated PNG/JPEG/WEBP/SVG <= 512 KB),
+  which a file Ask builds may carry when it fits (``company_logo.load``). No colours,
+  headers or footers of ours: a file's look is the model's (owner 12-14). Stored privately
   (0600 inside 0700) under ``<state_dir>/brand-kit/brand_kit.json`` (in-memory fallback
   when no state directory is configured). Writes require owner or workspace admin access
   and are refused in View-As sessions (HTTP 403).
-* ``GET /api/templates/repo``:
-  Returns versioned repo-pinned structured blueprints (``templates/petra/*`` and
-  ``templates/plx/customer_quote.json``) with tabs, required fields, currency policy,
-  standard terms, and placeholders for visual browsing and 1-click Ask launch.
 * ``POST /api/templates/extract-file``:
   Extracts clean text, section structure, and optional record-matched ``{{placeholders}}``
   from an uploaded ``.docx``, ``.xlsx``, ``.pptx``, ``.md``, ``.txt``, or ``.csv`` file
@@ -34,10 +31,9 @@ from xml.etree import ElementTree as ET
 
 from fastapi import Depends, FastAPI, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from operating import doc_read as dr
-from operating import repo_templates as rt
 from operating.file_modes import keep_private
 
 from . import feedback as fb
@@ -73,7 +69,6 @@ _EXPECTED_EXTRACT_KIND: dict[str, str] = {
     ".csv": "text",
 }
 
-_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _DATA_URL_RE = re.compile(
     r"^data:(image/(?:png|jpeg|webp|svg\+xml));base64,([A-Za-z0-9+/=\s]+)$"
 )
@@ -145,23 +140,15 @@ _ERR = {
     503: {"model": m.ErrorResponse},
 }
 
-DEFAULT_ACCENT_COLOR = "#0f172a"
-
-
 class BrandKitPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")   # a field the kit no longer holds is refused
     company_name: str = Field(default="", max_length=120)
-    header_text: str = Field(default="", max_length=240)
-    footer_text: str = Field(default="", max_length=240)
-    accent_color: str = Field(default=DEFAULT_ACCENT_COLOR, max_length=16)
     logo_data_url: Optional[str] = Field(default=None, max_length=MAX_LOGO_DATA_URL_CHARS)
     logo_filename: Optional[str] = Field(default=None, max_length=120)
 
 
 class BrandKitResponse(BaseModel):
     company_name: str = ""
-    header_text: str = ""
-    footer_text: str = ""
-    accent_color: str = DEFAULT_ACCENT_COLOR
     logo_data_url: Optional[str] = None
     logo_filename: Optional[str] = None
     logo_mime: Optional[str] = None
@@ -169,34 +156,6 @@ class BrandKitResponse(BaseModel):
     updated_at: Optional[str] = None
     updated_by: Optional[str] = None
     can_edit: bool = False
-
-
-class RepoTemplateTab(BaseModel):
-    name: str
-    purpose: str = ""
-
-
-class RepoTemplateEntry(BaseModel):
-    repo_id: str
-    template_id: str
-    title: str
-    description: str = ""
-    doc_type: str = "other"
-    output_format: str = "xlsx"
-    version: str = "1.0.0"
-    tags: list[str] = Field(default_factory=list)
-    required_fields: list[str] = Field(default_factory=list)
-    placeholders: list[str] = Field(default_factory=list)
-    tabs: list[RepoTemplateTab] = Field(default_factory=list)
-    standard_terms: list[str] = Field(default_factory=list)
-    currency_policy: Optional[dict[str, Any]] = None
-    body_preview: str = ""
-    ask_prompt: str = ""
-    source: str = "repo"
-
-
-class RepoTemplateListResponse(BaseModel):
-    templates: list[RepoTemplateEntry] = Field(default_factory=list)
 
 
 class ExtractTemplateFileRequest(BaseModel):
@@ -455,9 +414,6 @@ class BrandKitStore:
     def _empty() -> dict[str, Any]:
         return {
             "company_name": "",
-            "header_text": "",
-            "footer_text": "",
-            "accent_color": DEFAULT_ACCENT_COLOR,
             "logo_data_url": None,
             "logo_filename": None,
             "logo_mime": None,
@@ -518,116 +474,6 @@ class BrandKitStore:
             current = self._read_unlocked()
             updated = mutator(current)
             return self._write_unlocked(updated)
-
-
-def _format_repo_entries(templates_dir: Optional[Path] = None) -> list[RepoTemplateEntry]:
-    entries: list[RepoTemplateEntry] = []
-    seen: set[str] = set()
-
-    all_petra = rt._load_all_templates(templates_dir)
-    for tid in sorted(all_petra):
-        tpl = all_petra[tid]
-        spec = tpl.get("spec") if isinstance(tpl.get("spec"), Mapping) else None
-        raw_tabs = (spec.get("tabs") if spec else None) or []
-        tabs = [
-            RepoTemplateTab(name=str(t.get("name") or ""), purpose=str(t.get("purpose") or ""))
-            for t in raw_tabs
-            if isinstance(t, Mapping) and t.get("name")
-        ]
-        req_fields = [str(f) for f in ((spec.get("required_fields") if spec else None) or [])]
-        std_terms = [str(t) for t in ((spec.get("standard_terms") if spec else None) or [])]
-        placeholders = [str(p) for p in (tpl.get("placeholders") or [])]
-        currency_policy = (
-            dict(spec["currency_policy"])
-            if spec and isinstance(spec.get("currency_policy"), Mapping)
-            else None
-        )
-        body_preview = str(tpl.get("body") or "").strip()[:4000]
-        fmt = str(tpl.get("output_format") or "xlsx").lower()
-        title = str(tpl.get("title") or tid)
-        ask_prompt = f"Use the {title} template (repo:{tid}) for "
-        entries.append(
-            RepoTemplateEntry(
-                repo_id=f"repo:{tid}",
-                template_id=tid,
-                title=title,
-                description=str(tpl.get("description") or ""),
-                doc_type=str(tpl.get("doc_type") or "other"),
-                output_format=fmt,
-                version=str(tpl.get("version") or "1.0.0"),
-                tags=[str(t) for t in (tpl.get("tags") or [])],
-                required_fields=req_fields,
-                placeholders=placeholders,
-                tabs=tabs,
-                standard_terms=std_terms,
-                currency_policy=currency_policy,
-                body_preview=body_preview,
-                ask_prompt=ask_prompt,
-            )
-        )
-        seen.add(tid)
-
-    base_dir = Path(templates_dir).parent if templates_dir is not None else rt.REPO_TEMPLATES_DIR.parent
-    plx_quote = base_dir / "plx" / "customer_quote.json"
-    if plx_quote.is_file():
-        try:
-            spec = json.loads(plx_quote.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            spec = None
-        if isinstance(spec, Mapping):
-            tid = str(spec.get("template_id") or "plx_customer_quote")
-            if tid not in seen:
-                header_fields = [
-                    str(pair[1])
-                    for pair in (spec.get("header") or [])
-                    if isinstance(pair, list) and len(pair) >= 2
-                ]
-                table_cols = list(((spec.get("table") or {}).get("item_columns") or []))
-                tabs = [
-                    RepoTemplateTab(
-                        name="Quote Header",
-                        purpose=", ".join(
-                            str(p[0]).rstrip(":")
-                            for p in (spec.get("header") or [])
-                            if isinstance(p, list) and p
-                        ),
-                    ),
-                    RepoTemplateTab(
-                        name="Tier Price Table",
-                        purpose=", ".join(str(c) for c in table_cols)
-                        if table_cols
-                        else "Item tiers and unit pricing",
-                    ),
-                    RepoTemplateTab(
-                        name="Terms & Closing Email",
-                        purpose="Standard payment/delivery terms and customer email draft",
-                    ),
-                ]
-                entries.append(
-                    RepoTemplateEntry(
-                        repo_id=f"repo:{tid}",
-                        template_id=tid,
-                        title="Customer Tiered Quote (PDF & Email)",
-                        description=str(
-                            spec.get("chosen_because")
-                            or "Standard branded customer quote layout with quantity tier pricing table, payment terms, and paired customer email."
-                        ),
-                        doc_type=str(spec.get("doc_type") or "quote"),
-                        output_format=str(spec.get("output_format") or "pdf").lower(),
-                        version=str(spec.get("version") or "1.0.0"),
-                        tags=["quote", "pdf", "tiers", "email", "customer"],
-                        required_fields=header_fields,
-                        placeholders=header_fields,
-                        tabs=tabs,
-                        standard_terms=[str(t) for t in (spec.get("terms") or [])],
-                        currency_policy=None,
-                        body_preview="\n".join(
-                            str(line) for line in ((spec.get("email") or {}).get("body") or [])
-                        ),
-                        ask_prompt="Build a customer quote in the standard PLX quote template for ",
-                    )
-                )
-    return entries
 
 
 def _infer_doc_type(filename: str, text: str) -> str:
@@ -702,24 +548,7 @@ def _brand_store_for(backend: Any) -> BrandKitStore:
 
 
 def install(app: FastAPI, backend: Any, reader: Callable[..., Any]) -> None:
-    """Register Brand Kit, structured repo templates, and file-extract endpoints."""
-
-    @app.get(
-        "/api/templates/repo",
-        response_model=RepoTemplateListResponse,
-        tags=["templates"],
-        responses={401: {"model": m.ErrorResponse}},
-    )
-    def templates_repo(who: Reader = Depends(reader)) -> Response:
-        """Versioned structured blueprints pinned in the repository."""
-        _ = who
-        custom_dir = None
-        fn = getattr(backend, "repo_templates_dir", None)
-        if callable(fn):
-            custom_dir = fn()
-        entries = _format_repo_entries(custom_dir)
-        payload = RepoTemplateListResponse(templates=entries).model_dump(mode="json")
-        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+    """Register the brand kit (name and logo) and file-extract endpoints."""
 
     @app.post(
         "/api/templates/extract-file",
@@ -854,16 +683,7 @@ def install(app: FastAPI, backend: Any, reader: Callable[..., Any]) -> None:
                 403,
             )
         company_name = body.company_name.strip()
-        header_text = body.header_text.strip()
-        footer_text = body.footer_text.strip()
-        accent_color = (body.accent_color or DEFAULT_ACCENT_COLOR).strip()
-        if not _HEX_COLOR_RE.match(accent_color):
-            raise UserFacing(
-                "invalid_accent",
-                "Accent color must be a 6-digit hex color such as #1d4ed8.",
-                422,
-            )
-        _check_no_secrets(company_name, header_text, footer_text)
+        _check_no_secrets(company_name)
 
         validated_logo: Optional[tuple[Optional[str], Optional[str], Optional[str], int]] = None
         if body.logo_data_url is not None:
@@ -891,9 +711,6 @@ def install(app: FastAPI, backend: Any, reader: Callable[..., Any]) -> None:
                 logo_size = int(existing.get("logo_size_bytes") or 0)
             return {
                 "company_name": company_name,
-                "header_text": header_text,
-                "footer_text": footer_text,
-                "accent_color": accent_color.lower(),
                 "logo_data_url": logo_url,
                 "logo_filename": logo_name,
                 "logo_mime": logo_mime,
@@ -913,7 +730,7 @@ def install(app: FastAPI, backend: Any, reader: Callable[..., Any]) -> None:
         responses=_ERR,
     )
     def brand_kit_delete_logo(who: Reader = Depends(reader)) -> BrandKitResponse:
-        """Remove the uploaded company logo while keeping company text and accent color."""
+        """Remove the uploaded company logo, keeping the company's name."""
         if getattr(getattr(who, "session", None), "view_as", False):
             raise UserFacing(
                 "view_as_refused",

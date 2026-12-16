@@ -32,8 +32,8 @@ export function useLoad<T>(read: (signal: AbortSignal) => Promise<T>, deps: unkn
 }
 
 const tz = "America/Toronto";
-const atFmt = new Intl.DateTimeFormat("en-CA", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZone: tz });
-const clockFmt = new Intl.DateTimeFormat("en-CA", { hour: "numeric", minute: "2-digit", timeZone: tz });
+const atFmt = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZone: tz });
+const clockFmt = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", timeZone: tz });
 const plainIntFmt = new Intl.NumberFormat("en-CA", { maximumFractionDigits: 0 });
 const moneyFmts = new Map<string, Intl.NumberFormat>();
 const moneyFmt = (cur: string) => {

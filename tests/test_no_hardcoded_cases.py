@@ -701,8 +701,6 @@ REMOVED_FIXED_LISTS = (
      "a small cap on the model's own words shown to people: only the 20000 abuse guard stays, refused visibly, never cut"),
     ("operator_api/ask_person.py", r"^MAX_\w+(\s*=\s*MAX_\w+)*\s*=\s*(?!20000\b)\d+|\[:MAX_\w+\]",
      "a small cap on the model's own words shown to people: only the 20000 abuse guard stays, refused visibly, never cut"),
-    ("operator_api/ask_progress.py", r"^MAX_\w+(\s*=\s*MAX_\w+)*\s*=\s*(?!20000\b)\d+|\[:MAX_\w+\]",
-     "a small cap on the model's own words shown to people: only the 20000 abuse guard stays, refused visibly, never cut"),
 )
 
 

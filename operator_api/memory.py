@@ -5,8 +5,11 @@ a full log it can search for anything it did or was asked.
 **1. Core memory** (``memory.item``: ``fact``, ``preference``, ``instruction``,
 ``commitment``): a small profile in every turn's context (``CORE_CHARS``). Each item has
 its source, time, the log rows it came from (``log_ids``), an ``importance`` and a
-``confidence``. After every turn it is updated by distillation (``from_answer`` and the
-other ``from_*``): an item about the same
+``confidence``. After every Ask turn a model reads what the person said (``distill``,
+source ``chat``: who they are, what they work on, how they want things done, what they
+said they will do; never a value the answer read from the data, the 11-17 lesson of
+"Count: 361" kept as a fact) and keeps the conversation's summary; the other ``from_*``
+and the learner (``operating.learning``) write through ``remember``. An item about the same
 ``subject`` *supersedes* the one before (``superseded_by``) instead of piling up beside
 it, and the same text again refreshes its time and confidence. At the cap the items of
 lowest importance x recency are left out of core (``core``); they stay searchable. A
@@ -17,14 +20,16 @@ verbatim until ``FOLD_AT`` of ``WORK_CHARS``; then the older turns fold into a r
 summary (decisions made, open items, the records named, and the log ids each line came
 from), kept as a ``summary`` item of subject ``conversation:<id>`` that each fold
 supersedes, and the recent turns stay verbatim. A new conversation starts with core
-memory and the last session's summary and open items (``last_session``).
+memory and the summaries of the person's latest conversations (``recent_sessions``).
 
 **3. The full log** (``memory.log``): append-only, never updated (a trigger refuses it)
 and never deleted but by the people-exclusion purge (``purge_excluded``): every question,
 answer, tool call, citation, clarify choice, draft and edit, decision, action and rating.
 Indexed for full text (English and simple dictionaries), trigram word similarity (a name
-or code written differently), time and record ids; an ``embedding`` column waits for a
-dense pass. ``search`` reads it beside the items; ``turns`` returns exact log rows by id
+or code written differently), time and record ids (the records an answer's sources are
+versions of, ``_records_of``). Its ``embedding`` column is never filled: the log is
+append-only (a trigger refuses any UPDATE), so recall is lexical, by record and by the
+model's own queries (``plx.history`` over the work log). ``search`` reads it beside the items; ``turns`` returns exact log rows by id
 (summaries cite them).
 
 **Each turn** (``context``): the message and its record ids query core memory, the
@@ -94,9 +99,17 @@ LOG_KINDS = ("question", "answer", "tool_call", "clarify", "draft", "edit", "dec
              "action", "feedback", "note")
 # Sources that learn the same subject again on their own: a subject the person deleted is
 # never written again from them (``remember``).
-RELEARNED = frozenset({"learn", "clarify"})
+RELEARNED = frozenset({"learn", "clarify", "chat"})
+# ``chat``: what the person told the Ask about themselves, read from their chats by a model
+# (``Memory.distill``); ``ask``: an instruction they asked it to keep (``Memory.state``)
 SOURCES = frozenset({"ask", "clarify", "assist", "autopilot", "feedback", "action", "learn",
-                     "working", "you"})
+                     "working", "you", "chat"})
+# A kept Ask answer as a source (``ask://<answer_id>``): decided by the rule a reopened chat
+# turn uses (``ask_reopen.withheld_own``, ``Backend._memory_decisions``), since what it cites
+# beside host records (its query results ``sql://``, their rows ``record://``) is the
+# reopen's to decide, never the record read policy's
+ASK_SOURCE = "ask://"
+REOPEN_ONLY = ("sql://", "record://")
 # What a person may write or correct themselves on the Memory screen (``Memory.write``).
 WRITE_KINDS = ("instruction", "preference", "commitment", "fact")
 MAX_WRITE = max(1000, int(os.environ.get("PLX_MEMORY_MAX_WRITE") or 8000))
@@ -611,6 +624,11 @@ class Memory:
         # told of a learned item the person deleted (reader, its subject): the learner
         # forgets that lesson (``operating.learning.unlearn``); set by the app
         self.unlearn: Optional[Callable[[Any, str], Any]] = None
+        # the model that reads what a person told the Ask about themselves (``distill``):
+        # a prompt in, its reply text out, None when it gave none; set by ``for_backend``
+        self.distiller: Optional[Callable[[str], Optional[str]]] = None
+        self._distills: Optional[Any] = None
+        self._distill_waiting = 0
         self.sync = sync
         self._jobs: "queue.Queue[Callable[[], Any]]" = queue.Queue(maxsize=QUEUE_MOST)
         self._worker: Optional[threading.Thread] = None
@@ -638,7 +656,9 @@ class Memory:
         opts: dict[str, Any] = {}
         if callable(getattr(backend, "people_guard", None)):
             opts["guard"] = lambda: backend.people_guard()
-        return cls.for_dsn(dsn, **opts)
+        store = cls.for_dsn(dsn, **opts)
+        store.distiller = default_distiller()
+        return store
 
     # -- background writes --
 
@@ -855,15 +875,28 @@ class Memory:
                   ) -> list[dict[str, Any]]:
         """Rows whose every citation the person may open now (``decide``; undecidable:
         withheld)."""
-        handles = sorted({c["handle"] for r in rows for c in r.get("citations") or ()})
+        handles = sorted({h for r in rows for h in Memory._cited(r)})
         if not handles or decide is None:
             return rows
         try:
             decided = dict(decide(handles))
-        except Exception:  # noqa: BLE001 - undecidable: every cited row withheld
+        except Exception as error:  # noqa: BLE001 - undecidable: every cited row withheld
+            log.warning("memory decisions failed, cited rows withheld: %s",
+                        type(error).__name__)
             decided = {}
-        return [r for r in rows if all(c["handle"] in decided and decided[c["handle"]] is None
-                                       for c in r.get("citations") or ())]
+        return [r for r in rows if all(h in decided and decided[h] is None
+                                       for h in Memory._cited(r))]
+
+    @staticmethod
+    def _cited(row: Mapping[str, Any]) -> list[str]:
+        """What decides whether the person may still see ``row``: its citations; an Ask
+        answer logged without any (11-18 to 12-15 the engine's sources were not read into
+        memory) is decided as its kept answer (``ASK_SOURCE``, from its ``source_ref``)."""
+        handles = [c["handle"] for c in row.get("citations") or ()]
+        ref = str(row.get("source_ref") or "")
+        if not handles and row.get("kind") == "answer" and ref.startswith("a:") and ref[2:]:
+            handles = [ASK_SOURCE + ref[2:]]
+        return handles
 
     _ITEM_COLUMNS = ("id", "kind", "source", "conversation", "at", "subject", "text",
                      "records", "citations", "people", "log_ids", "importance", "confidence")
@@ -972,7 +1005,7 @@ class Memory:
             self._written[reader_key] = time.monotonic()
 
     _LOG_COLUMNS = ("id", "conversation", "at", "kind", "text", "records", "citations",
-                    "people")
+                    "people", "source_ref")
 
     def turns(self, reader: Any, ids: Sequence[int], *,
               decide: Optional[Callable[[list[str]], Mapping[str, Any]]] = None
@@ -1227,6 +1260,39 @@ class Memory:
             return None
         return f"Last session ({_iso(rows[-1]['at'])[:10]}): " + self.fold(rows, chars)
 
+    def recent_sessions(self, reader: Any, conversation: Optional[str], *,
+                        chars: int = SESSION_CHARS, conn: Any = None,
+                        budget_ms: Optional[float] = None,
+                        decide: Optional[Callable[[list[str]], Mapping[str, Any]]] = None
+                        ) -> Optional[str]:
+        """The person's latest other conversations as their kept summaries (``distill``),
+        newest first, as many as fit in ``chars`` (every one stays searchable: plx.history
+        and the log); none kept yet: the last session folded from its turns
+        (``last_session``), said to be that."""
+        guard = self._reading(reader)
+        if guard is None:
+            return None
+        rows = [_row(self._ITEM_COLUMNS, r) for r in self._query(conn, budget_ms, (
+            "SELECT " + ", ".join(self._ITEM_COLUMNS) + " FROM memory.item WHERE reader = %s "
+            "AND kind = 'summary' AND superseded_by IS NULL AND deleted_at IS NULL AND "
+            "subject IS DISTINCT FROM %s ORDER BY at DESC, id DESC LIMIT 200"),  # guard-ok: newest summaries probe; every one stays searchable and the cut is said
+            (reader.key, f"conversation:{conversation}" if conversation else None))]
+        lines, size, left_out = [], 0, 0
+        for r in self._openable([r for r in rows if self._clear(guard, r)], decide):
+            line = f"- ({_iso(r['at'])[:10]}) {r['text']}"
+            if size + len(line) > chars:
+                left_out += 1
+                continue
+            lines.append(line)
+            size += len(line) + 1
+        if not lines:
+            folded = self.last_session(reader, conversation, conn=conn, budget_ms=budget_ms,
+                                       decide=decide)
+            return folded and folded + " (folded from its turns: no summary kept yet)"
+        more = (f"\n({left_out} older conversation summaries not shown here: plx.history "
+                "finds them)") if left_out else ""
+        return "Recent conversations (newest first):\n" + "\n".join(lines) + more
+
     # -- each turn --
 
     def context(self, reader: Any, question: str, *, conversation: Optional[str] = None,
@@ -1263,13 +1329,14 @@ class Memory:
                                     decide=decide, defer=True)
                 if here["turns"] or here["summary"]:
                     return here
-            return self.last_session(reader, conversation, conn=conn, budget_ms=left(),
-                                     decide=decide)
+            return None
 
         stages = {
             "core": lambda conn: self.core_held(reader, conn=conn, budget_ms=left(),
                                                decide=decide),
             "here": conversation_so_far,
+            "sessions": lambda conn: self.recent_sessions(reader, conversation, conn=conn,
+                                                          budget_ms=left(), decide=decide),
             "found": lambda conn: self.search(
                 reader, question, records=records, limit=RETRIEVE_MOST + 6,
                 budget_ms=left(), conn=conn, decide=decide, keep_stale=False)}
@@ -1295,8 +1362,8 @@ class Memory:
             shown = {int(t.split(" ", 1)[0][1:]) for t in here["turns"] if t.startswith("#")}
             if here.get("keep") is not None:
                 self.submit(here["keep"])   # the fold, kept off the turn
-        elif isinstance(here, str):
-            parts.append(here)
+        if isinstance(got.get("sessions"), str):
+            parts.append(got["sessions"])
         in_core = {c["id"] for c in core}
         lines, size = [], 0
         for r in got.get("found") or []:
@@ -1571,10 +1638,130 @@ class Memory:
 
     # -- what the request paths remember (``work_log.Notes`` and the Ask call these) --
 
+    # -- learned from the person's chats --
+
+    def distill_later(self, reader: Any, conversation: str, log_ids: Sequence[int]) -> None:
+        """``distill`` this turn off every path: its own worker, so a model read never
+        holds up the memory writes queued behind it (inline when ``sync``)."""
+        if self.sync:
+            self._run(lambda: self.distill(reader, conversation, log_ids))
+            return
+        with self._lock:
+            if self._distills is None:
+                from concurrent.futures import ThreadPoolExecutor
+                self._distills = ThreadPoolExecutor(max_workers=DISTILL_WORKERS,
+                                                    thread_name_prefix="plx-memory-distill")
+            if self._distill_waiting >= DISTILL_QUEUE:
+                log.warning("memory distill: not distilled, %d reads already waiting",
+                            self._distill_waiting)
+                return
+            self._distill_waiting += 1
+
+        def job() -> None:
+            try:
+                self._run(lambda: self.distill(reader, conversation, log_ids))
+            finally:
+                with self._lock:
+                    self._distill_waiting -= 1
+        self._distills.submit(job)
+
+    def distill(self, reader: Any, conversation: str, log_ids: Sequence[int]
+                ) -> dict[str, Any]:
+        """What this turn tells about the person, as the model reads it (who decides: the
+        MODEL, from the person's own words; never a word list): facts about them and
+        their work, preferences, standing instructions and commitments they stated, each
+        kept as an item of source ``chat`` (one per subject; one it ``replaces`` is
+        superseded; never over the person's own words, never one they deleted), and the
+        conversation's summary so far (a ``summary`` item superseding the last, citing
+        every source the conversation cited, so lost access withholds it). Every write
+        goes through ``remember`` (the people exclusion, pay and finance refused). The
+        typed outcome is returned and logged; a model that gives nothing keeps nothing."""
+        guard = self._reading(reader)
+        if guard is None:
+            return {"status": "unavailable"}
+        rows = self._conversation_rows(reader, conversation, None, None, guard)
+        turn = [r for r in rows if int(r["id"]) in set(int(i) for i in log_ids)]
+        if not turn:
+            return {"status": "no_turn"}
+        subject = f"conversation:{conversation}"
+        before = [i for i in self.items(reader, kinds=("summary",), limit=None)
+                  if i.get("subject") == subject]
+        core = self.items(reader, kinds=CORE_KINDS, limit=None)
+        given = {"summary_so_far": before[0]["text"] if before else None,
+                 "this_turn": [{"kind": r["kind"], "text": r["text"]} for r in turn],
+                 "remembered": [], "remembered_not_shown": 0}
+        room = DISTILL_CHARS - len(json.dumps(given, ensure_ascii=False, default=str))
+        for i in core:   # newest first (``items``)
+            entry = {"id": i["id"], "kind": i["kind"], "text": i["text"],
+                     "theirs": i.get("source") == "you"}
+            size = len(json.dumps(entry, ensure_ascii=False, default=str)) + 2
+            if size > room:
+                given["remembered_not_shown"] += 1
+                continue
+            given["remembered"].append(entry)
+            room -= size
+        prompt = json.dumps(given, ensure_ascii=False, default=str)
+        reply = self.distiller(prompt) if self.distiller is not None else None
+        got = _distilled(reply)
+        if got is None:
+            log.warning("memory distill: %s", "no_reply" if reply is None else "unreadable")
+            return {"status": "no_reply" if reply is None else "unreadable"}
+        active = {int(i["id"]): i for i in core}
+        kept, refused = [], 0
+        for entry in got["remember"]:
+            old = active.get(entry.get("replaces")) if isinstance(entry.get("replaces"),
+                                                                  int) else None
+            if old is not None and old.get("source") == "you":
+                old = None   # the person's own words are corrected by them only
+            # one item per statement: a changed one is superseded only by the id the model
+            # says it replaces (a shared "about" such as "the person" would collapse them)
+            about = _key(entry["text"], 8)
+            item = self.remember(
+                reader, kind=entry["kind"], source="chat", text=entry["text"],
+                subject=(old["subject"] if old and old.get("subject")
+                         and old["kind"] == entry["kind"] else
+                         f"{entry['kind']} | {about}" if about else None),
+                conversation=conversation, log_ids=[int(r["id"]) for r in turn],
+                confidence=0.8)
+            if item is None:
+                refused += 1
+                continue
+            kept.append(item)
+            if old is not None and int(old["id"]) != item:
+                with self.connect() as conn:
+                    gone = conn.execute(
+                        "UPDATE memory.item SET superseded_by = %s WHERE id = %s AND "
+                        "reader = %s AND superseded_by IS NULL", (item, int(old["id"]),
+                                                                   reader.key)).rowcount
+                    conn.commit()
+                self._wrote(reader.key)
+                if gone:   # a superseded item states no rule any more (as ``remember``)
+                    self._tell_stated(reader, int(old["id"]), None)
+            if entry["kind"] in ("instruction", "preference"):
+                self._tell_stated(reader, item, entry["text"])
+        summary = finance_free(got["summary"])
+        summarised = None
+        if summary:
+            cites = list({c["handle"]: c for r in rows for c in r["citations"] or ()}.values())
+            if len(cites) > MAX_CITATIONS:
+                cites = [{"handle": ASK_SOURCE + str(r["source_ref"])[2:], "label": "Ask answer"}
+                         for r in rows if str(r.get("source_ref") or "").startswith("a:")
+                         ][-MAX_CITATIONS:]
+            summarised = self.remember(
+                reader, kind="summary", source="working", text=summary, subject=subject,
+                conversation=conversation,
+                records=list(dict.fromkeys(x for r in rows for x in r["records"] or ())),
+                citations=cites, log_ids=[int(r["id"]) for r in rows], importance=0.5,
+                confidence=0.9)
+        outcome = {"status": "ok", "kept": len(kept), "refused": refused,
+                   "summary": summarised is not None}
+        log.info("memory distill: %s", json.dumps(outcome, sort_keys=True))
+        return outcome
+
     def observe(self, what: str, reader: Any, *args: Any) -> None:
         """Remember what a request path did, off the request path. ``what``: answer,
-        tools, clarify, autopilot, feedback, note, action."""
-        handler = {"answer": self.from_answer, "tools": self.from_tools,
+        clarify, autopilot, feedback, note, action."""
+        handler = {"answer": self.from_answer,
                    "clarify": self.from_clarify, "autopilot": self.from_autopilot,
                    "feedback": self.from_feedback, "note": self.from_note,
                    "action": self.from_action, "prepared": self.from_prepared}[what]
@@ -1583,21 +1770,19 @@ class Memory:
         self.submit(lambda: handler(reader, *args))
 
     def from_answer(self, reader: Any, answer: Mapping[str, Any]) -> list[int]:
-        """An Ask turn as its reader saw it: the question and the answer in the log (with
-        its citations and records), then distilled: a standing instruction or commitment the question gave. Nothing of a finance or pay
-        answer. The values the answer stated are never kept as facts (``ANSWER_FACT``)."""
+        """An Ask turn as its reader saw it: the question and the answer in the log, the
+        answer citing what it cites (``_answer_sources``) and naming the records it is about;
+        then what the person told the Ask about themselves is learned by a model
+        (``distill``, off the turn) and the conversation's summary kept. Nothing of a
+        finance or pay answer. The values the answer stated are never kept as facts
+        (``ANSWER_FACT``): they stay in the log, cited, read again before use."""
         question = str(answer.get("question") or "").strip()
         if not question or answer.get("profitability") or finance_text(question):
             return []
         conversation = answer.get("conversation_id")
         answer_id = answer.get("answer_id")
-        records = [s.get("object_id") for s in answer.get("subjects") or ()
-                   if isinstance(s, Mapping) and s.get("object_id")]
-        cites = [{"handle": src["handle"], "label": src.get("label")}
-                 for fact in answer.get("facts") or () if isinstance(fact, Mapping)
-                 for src in fact.get("sources") or ()
-                 if isinstance(src, Mapping) and src.get("handle")]
-        cites = list({c["handle"]: c for c in cites}.values())
+        cites, handles = self._answer_sources(answer)
+        records = self._records_of(answer, handles)
         out: list[int] = []
         asked = self.log_event(reader, kind="question", text=question,
                                conversation=conversation, records=records,
@@ -1619,25 +1804,68 @@ class Memory:
         if any(gaps):
             said += " Not found: " + "; ".join(g for g in gaps if g)[:1200]  # guard-ok: memory is a distilled recall layer, not the system of record
         if said.strip():
+            if len(cites) > MAX_CITATIONS:
+                # past the row's citation room the kept answer decides it whole
+                cites = [{"handle": ASK_SOURCE + str(answer_id), "label": "Ask answer"}]
             replied = self.log_event(reader, kind="answer", text=said,
                                      conversation=conversation, records=records,
-                                     citations=cites[:ANSWER_CITATIONS],  # guard-ok: a distilled memory of the answer, not its record
-                                     source_ref=f"a:{answer_id}")
+                                     citations=cites, source_ref=f"a:{answer_id}")
             out += [replied] if replied is not None else []
-        # an answer's values ("Count: 361", "Order status: Open") are no memory: they stay
-        # in the log (searchable, cited, re-checked); memory keeps what the person states
-        out += self._standing(reader, question, conversation, asked)
+        # a service session (the canary, page measures) or a script asking through a
+        # person's login (``work_log.MACHINE_ASK``) says nothing about the person
+        if conversation and self.distiller is not None and not answer.get("service") \
+                and not answer.get("_machine"):
+            self.distill_later(reader, str(conversation), out)
         return out
 
-    def _standing(self, reader: Any, said: str, conversation: Optional[str],
-                  log_id: int) -> list[int]:
-        """A standing instruction ("always ...", "from now on ...") or a commitment
-        ("remind me ...", "I'll follow up with ...") the person stated."""
-        kind = stated_kind(said)
-        if kind is None:
-            return []
-        kept = self._keep_stated(reader, kind, said, conversation, [log_id])
-        return [kept] if kept is not None else []
+    def _answer_sources(self, answer: Mapping[str, Any]
+                        ) -> tuple[list[dict[str, str]], list[str]]:
+        """(citations, every handle) of an answer: what it cites wherever it cites it
+        (``ask_drafts.cited_handles``: the engine's ``evidence`` and the older ``facts``
+        sources alike), each with its label; a query result or its row (``REOPEN_ONLY``) is
+        the reopen's to decide, so the kept answer (``ASK_SOURCE``) stands for them. An
+        answer whose parts cannot be decided is decided whole as its kept answer."""
+        from .ask_drafts import cited_handles
+        labels: dict[str, str] = {}
+        for item in answer.get("evidence") or ():
+            if isinstance(item, Mapping) and item.get("handle"):
+                labels.setdefault(str(item["handle"]), str(item.get("title") or ""))
+        for fact in answer.get("facts") or ():
+            for src in (fact or {}).get("sources") or () if isinstance(fact, Mapping) else ():
+                if isinstance(src, Mapping) and src.get("handle"):
+                    labels.setdefault(str(src["handle"]), str(src.get("label") or ""))
+        kept = ASK_SOURCE + str(answer.get("answer_id"))
+        try:
+            handles = cited_handles(answer)
+        except ValueError:
+            return [{"handle": kept, "label": "Ask answer"}], []
+        cites = [{"handle": h, "label": labels.get(h, "")} for h in handles
+                 if not h.startswith(REOPEN_ONLY)]
+        if any(h.startswith(REOPEN_ONLY) for h in handles):
+            cites.append({"handle": kept, "label": "Ask answer"})
+        return cites, handles
+
+    def _records_of(self, answer: Mapping[str, Any], handles: Sequence[str]) -> list[str]:
+        """The records an answer is about, as record ids (what record pages, Assist and
+        ``search(records=...)`` name): the record it was asked on (``_about``), its subjects
+        (older answers), and the objects its cited sources are versions of
+        (``ontology.object_versions.l1_handle``). Unreadable: the ids it names itself, said
+        in the log."""
+        out = [str(r) for r in answer.get("_about") or () if r]
+        out += [str(s.get("object_id")) for s in answer.get("subjects") or ()
+                if isinstance(s, Mapping) and s.get("object_id")]
+        sources = [h for h in handles if not h.startswith(REOPEN_ONLY)]
+        if sources:
+            try:
+                with self.connect() as conn:
+                    out += [r[0] for r in conn.execute(
+                        "SELECT DISTINCT object_id FROM ontology.object_versions WHERE "
+                        "l1_handle = ANY(%s)", (sources,)).fetchall()]
+                    conn.rollback()
+            except Exception as error:  # noqa: BLE001 - the answer is still kept, said
+                log.warning("memory: the records of an answer's %d sources were not read "
+                            "(%s)", len(sources), type(error).__name__)
+        return list(dict.fromkeys(out))
 
     def _keep_stated(self, reader: Any, kind: str, said: str, conversation: Optional[str],
                      log_ids: Sequence[int]) -> Optional[int]:
@@ -1677,22 +1905,6 @@ class Memory:
             log.warning("stated %s not kept: %s", kind, type(error).__name__)
             return Stated(kind, why="error")
         return Stated(kind, item=kept, why=None if kept is not None else "not_kept")
-
-    def from_tools(self, reader: Any, conversation: Optional[str], answer_id: str,
-                   calls: Sequence[Mapping[str, Any]]) -> list[int]:
-        """The tool calls an answer made: each tool and its arguments (no results)."""
-        out = []
-        for n, call in enumerate(list(calls)[:MAX_TOOL_CALLS]):  # guard-ok: a distilled memory of the answer's tool use, not its record
-            name = str(call.get("name") or "")
-            if not name or name == TOOL_NAME:
-                continue
-            # guard-ok: memory is a distilled recall layer, not the system of record
-            arguments = json.dumps(call.get("arguments") or {}, ensure_ascii=False,
-                                   sort_keys=True, default=str)[:2400]
-            got = self.log_event(reader, kind="tool_call", text=f"{name} {arguments}",
-                                 conversation=conversation, source_ref=f"t:{answer_id}#{n}")
-            out += [got] if got is not None else []
-        return out
 
     def from_clarify(self, reader: Any, question: str, asked: str, choice: str,
                      answer_id: str, conversation: Optional[str] = None) -> list[int]:
@@ -1809,6 +2021,69 @@ def say(item: Mapping[str, Any]) -> str:
 
 
 # ---- the command line -----------------------------------------------------------------------
+
+DISTILL_WORKERS = 2
+DISTILL_SECONDS = 90.0
+# the model's context bound of one distill read (characters of its JSON input): the turn
+# and the summary go whole; the person's remembered items newest first as room allows, the
+# rest counted in the prompt (``remembered_not_shown``)
+DISTILL_CHARS = max(20_000, int(os.environ.get("PLX_MEMORY_DISTILL_CHARS") or 60_000))
+# distill reads waiting at once (each a model call); past it a turn is not distilled, logged
+DISTILL_QUEUE = 200
+DISTILL_SYSTEM = (
+    "You keep an assistant's memory of one person at a manufacturing company, the way a "
+    "good human assistant would. You get the conversation's summary so far, the latest "
+    "turn (what the person asked and what the assistant answered) and what is already "
+    "remembered about them (with ids; 'theirs' marks items they wrote themselves).\n"
+    "Return ONLY a JSON object: {\"summary\": string, \"remember\": [{\"kind\": "
+    "\"fact\"|\"preference\"|\"instruction\"|\"commitment\", \"about\": string, "
+    "\"text\": string, \"replaces\": id or null}]}.\n"
+    "remembered_not_shown counts older remembered items left out of this read for size.\n"
+    "summary: the whole conversation so far in a few sentences (what they wanted, what was "
+    "found or decided, what is still open), dated by what they said, never a figure that "
+    "is money.\n"
+    "remember: only what THE PERSON said that will matter in later, unrelated chats: who "
+    "they are and what they work on, how they want answers or drafts, standing "
+    "instructions, things they said they will do. Write each in the third person, short, "
+    "in their meaning. NEVER keep a value the assistant read from the data (a count, a "
+    "status, a date of an order, an amount): those change and are read again. Never keep "
+    "pay, prices, costs or any money. Nothing already remembered, unless it changed: then "
+    "give the id it replaces. Most turns give nothing to remember: an empty list.")
+
+
+def default_distiller() -> Optional[Callable[[str], Optional[str]]]:
+    """The memory's model (``Memory.distill``): one Haiku turn, no tools, on the operator's
+    login (``operating.humanize.rewriter``, masked, ledgered as ``memory_distill``)."""
+    from operating import humanize
+    return humanize.rewriter(model=os.environ.get("PLX_MEMORY_DISTILL_MODEL") or humanize.MODEL,
+                             seconds=DISTILL_SECONDS, feature="memory_distill",
+                             system_prompt=DISTILL_SYSTEM, caller="operator_api.memory")
+
+
+def _distilled(reply: Optional[str]) -> Optional[dict[str, Any]]:
+    """The model's reply as ``{"summary": str, "remember": [...]}``, every entry of a kind
+    a person may keep with text; None when it is not that object (nothing is guessed)."""
+    if not isinstance(reply, str):
+        return None
+    text = reply.strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        got = json.loads(text[start:end + 1])
+    except ValueError:
+        return None
+    if not isinstance(got, dict) or not isinstance(got.get("remember", []), list):
+        return None
+    entries = [e for e in got.get("remember") or () if isinstance(e, dict)
+               and e.get("kind") in WRITE_KINDS and isinstance(e.get("text"), str)
+               and e["text"].strip() and len(e["text"]) <= MAX_WRITE]
+    for entry in entries:
+        entry["text"] = entry["text"].strip()
+    summary = got.get("summary")
+    return {"summary": summary.strip() if isinstance(summary, str) else "",
+            "remember": entries}
+
 
 def backfill(store: Memory, work: Any, *, batch: int = 500) -> dict[str, int]:
     """Remember every Ask answer the work log kept (weeks of history from the first day),

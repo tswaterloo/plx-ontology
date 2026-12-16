@@ -848,6 +848,19 @@ def render_app() -> dict[str, str]:
 
 # --------------------------------------------------------------------------- throwaway cluster
 
+# exit status of ``pg --scratch-cluster`` when no throwaway cluster could be had (no server
+# with pgvector, initdb or the server failing to start): the host's, not the tree's verdict
+# (EX_TEMPFAIL); the lander requeues on it (tools/api_contracts.py)
+INFRA_EXIT = 75
+SCRATCH_PREFIX = "plxprisma-"
+OWNER_FILE = "owner.pid"
+READY_S = 60.0
+
+
+class ClusterUnavailable(GenerationError):
+    """No throwaway cluster to build in: an infrastructure failure, not the tree's."""
+
+
 def _pg_bindir() -> Path:
     """``PLX_PG_BINDIR`` (a server built with pgvector, e.g. a Spark's ~/plx-tests/pg/bin),
     else the newest installed server whose share directory holds pgvector."""
@@ -859,32 +872,137 @@ def _pg_bindir() -> Path:
         share = Path("/usr/share/postgresql") / directory.parent.name / "extension"
         if (directory / "initdb").exists() and (share / "vector.control").exists():
             return directory
-    raise GenerationError("no_postgres_with_pgvector_installed")
+    raise ClusterUnavailable("no_postgres_with_pgvector_installed")
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _cmdline(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(
+            "utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _end(pid: int, root: Path) -> None:
+    """End a leftover server of ``root`` (only a process whose command line names it):
+    immediate shutdown (SIGQUIT ends its backends too), then SIGKILL."""
+    import signal
+    import time
+    if not _alive(pid) or str(root) not in _cmdline(pid):
+        return
+    for sig, wait in ((signal.SIGQUIT, 10.0), (signal.SIGKILL, 5.0)):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            return
+        until = time.monotonic() + wait
+        while time.monotonic() < until:
+            if not _alive(pid):
+                return
+            time.sleep(0.1)
+
+
+def sweep_leftovers(tmp: str | None = None) -> list[str]:
+    """Remove the throwaway clusters of runs that ended without cleaning up (a SIGKILL, a
+    lander's timeout): this user's ``plxprisma-*`` folders whose owning process is gone, their
+    server ended first. A folder whose owner lives is another run's and is left alone."""
+    swept = []
+    for root in sorted(Path(tmp or tempfile.gettempdir()).glob(SCRATCH_PREFIX + "*")):
+        try:
+            if not root.is_dir() or root.stat().st_uid != os.getuid():
+                continue
+            owner = int((root / OWNER_FILE).read_text().strip())
+        except (OSError, ValueError):
+            continue   # being made this instant, or not one of ours
+        if _alive(owner):
+            continue
+        try:
+            pid = int((root / "data" / "postmaster.pid").read_text().split()[0])
+        except (OSError, ValueError, IndexError):
+            pid = None
+        if pid:
+            _end(pid, root)
+        shutil.rmtree(root, ignore_errors=True)
+        swept.append(str(root))
+    return swept
 
 
 class ScratchCluster:
     """A Postgres cluster in a temporary directory, reachable only through its own unix
-    socket (``listen_addresses=''``, trust for this OS user), removed on exit."""
+    socket (``listen_addresses=''``, trust for this OS user), removed on exit.
+
+    The server is this process's own child in its process group (never ``pg_ctl``, whose
+    server detaches into a session of its own): a caller that kills the group on a timeout
+    ends it too. A folder left by a run killed outright (owner.pid names a dead process) is
+    swept by the next run (``sweep_leftovers``); a failed initdb or start removes its own."""
 
     def __init__(self) -> None:
         self.bindir = _pg_bindir()
-        self.root = Path(tempfile.mkdtemp(prefix="plxprisma-"))  # short: socket path limit  # tmp-lint: socket path
+        swept = sweep_leftovers()
+        if swept:
+            print(f"swept {len(swept)} leftover scratch cluster(s)", file=sys.stderr)
+        self.root = Path(tempfile.mkdtemp(prefix=SCRATCH_PREFIX))  # short: socket path limit  # tmp-lint: socket path
+        (self.root / OWNER_FILE).write_text(str(os.getpid()))
         self.data = self.root / "data"
         self.user = "plxgen"
         self.port = "55432"   # names the socket file only; no TCP listener
+        self.proc: subprocess.Popen | None = None
 
     def __enter__(self) -> "ScratchCluster":
-        os.chmod(self.root, 0o700)
-        env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
-        subprocess.run([str(self.bindir / "initdb"), "-D", str(self.data), "-U", self.user,
-                        "-A", "trust", "--no-instructions", "-E", "UTF8",
-                        "--locale=C.UTF-8"], check=True, env=env, stdout=subprocess.DEVNULL)
-        options = (f"-c listen_addresses='' -c unix_socket_directories={self.root} "
-                   f"-c port={self.port} -c shared_buffers=32MB -c fsync=off")
-        subprocess.run([str(self.bindir / "pg_ctl"), "-D", str(self.data), "-w", "-l",
-                        str(self.root / "log"), "-o", options, "start"], check=True, env=env,
-                       stdout=subprocess.DEVNULL)
-        return self
+        import time
+        try:
+            os.chmod(self.root, 0o700)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+            made = subprocess.run([str(self.bindir / "initdb"), "-D", str(self.data), "-U",
+                                   self.user, "-A", "trust", "--no-instructions", "-E", "UTF8",
+                                   "--locale=C.UTF-8"], env=env, capture_output=True, text=True)
+            if made.returncode:
+                raise ClusterUnavailable(f"initdb failed (exit {made.returncode}): "
+                                         f"{(made.stdout + made.stderr).strip()[-300:]}")
+            log = open(self.root / "log", "ab")
+            try:
+                self.proc = subprocess.Popen(
+                    [str(self.bindir / "postgres"), "-D", str(self.data),
+                     "-c", "listen_addresses=", "-c", f"unix_socket_directories={self.root}",
+                     "-c", f"port={self.port}", "-c", "shared_buffers=32MB", "-c", "fsync=off"],
+                    env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            finally:
+                log.close()
+            until = time.monotonic() + READY_S
+            while True:
+                if self.proc.poll() is not None:
+                    raise ClusterUnavailable(f"the server exited ({self.proc.returncode}): "
+                                             f"{self._log_tail()}")
+                ready = subprocess.run([str(self.bindir / "pg_isready"), "-q", "-h",
+                                        str(self.root), "-p", self.port], env=env)
+                if ready.returncode == 0:
+                    return self
+                if time.monotonic() > until:
+                    raise ClusterUnavailable(f"the server was not ready in {READY_S:.0f} s: "
+                                             f"{self._log_tail()}")
+                time.sleep(0.2)
+        except OSError as error:
+            self.__exit__()
+            raise ClusterUnavailable(f"{type(error).__name__}: {error}") from None
+        except BaseException:
+            self.__exit__()
+            raise
+
+    def _log_tail(self) -> str:
+        try:
+            return (self.root / "log").read_text("utf-8", "replace").strip()[-300:]
+        except OSError:
+            return "(no log)"
 
     def createdb(self, database: str) -> None:
         subprocess.run([str(self.bindir / "createdb"), "-h", str(self.root), "-p", self.port,
@@ -894,9 +1012,17 @@ class ScratchCluster:
         return f"host={self.root} port={self.port} user={self.user} dbname={database}"
 
     def __exit__(self, *_exc: Any) -> None:
-        subprocess.run([str(self.bindir / "pg_ctl"), "-D", str(self.data), "-m", "fast",
-                        "-w", "stop"], check=False, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL)
+        import signal
+        proc, self.proc = self.proc, None
+        if proc is not None and proc.poll() is None:
+            for sig, wait in ((signal.SIGINT, 30.0), (signal.SIGQUIT, 10.0),
+                              (signal.SIGKILL, 10.0)):   # fast, immediate, then kill
+                proc.send_signal(sig)
+                try:
+                    proc.wait(timeout=wait)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
         shutil.rmtree(self.root, ignore_errors=True)
 
 
@@ -973,6 +1099,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     pg.add_argument("--from-dump", type=Path,
                     help="restore this structure-only dump (default: run the migrations)")
     args = parser.parse_args(argv)
+    import signal   # a stop (the lander's timeout) ends the cluster and removes its folder
+    before = signal.signal(signal.SIGTERM, lambda *_a: sys.exit(INFRA_EXIT)) \
+        if args.target == "pg" else None
+    try:
+        return _main(args)
+    finally:
+        if before is not None:
+            signal.signal(signal.SIGTERM, before)
+
+
+def _main(args: argparse.Namespace) -> int:
     try:
         if args.target == "app":
             files = {APP_DIR / name: text for name, text in render_app().items()}
@@ -1002,6 +1139,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         return 1
                     catalog = dumped
         return _compare_or_write({PG_OUT: render_pg(catalog)}, args.check)
+    except ClusterUnavailable as exc:
+        print(f"generation failed (infrastructure): {exc}", file=sys.stderr)
+        return INFRA_EXIT
     except GenerationError as exc:
         print(f"generation failed: {exc}", file=sys.stderr)
         return 2

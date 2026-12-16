@@ -1,0 +1,92 @@
+{
+ "note": "The record door's policy (operating/record_door/policy.py). Copied to operating/record_door/policy.json when the door's package is built (signed with the code). The oids are Entra object ids filled in from Vince's checklist (deploy/aws/org/VINCE-CHECKLIST.md, step 7); the roles are the door app's app roles, assigned to Entra groups. class 0 is the company's notes (record_door.policy.COMPANY_NOTES_CLASS): every signed-in staff role opens them; their markings and cited-record rules stay the notebook's. Door.Staff and Door.FullReader are what operating.record_door.context.door_identity names (staff; the full-read grant). made.* (operating/made_store.py, the one store of made things): sealed under company:made (class 0); the store's access rows decide the person.",
+ "columns": [
+  {
+   "table": "saved_tiles.answers",
+   "column": "answer",
+   "class": "confidential"
+  },
+  {
+   "table": "saved_tiles.answers",
+   "column": "before",
+   "class": "confidential"
+  },
+  {
+   "table": "work_log.event",
+   "column": "title",
+   "class": "confidential"
+  },
+  {
+   "table": "work_log.event",
+   "column": "detail",
+   "class": "confidential"
+  },
+  {
+   "table": "notebook.note",
+   "column": "text",
+   "class": "confidential"
+  },
+  {
+   "table": "notebook.note",
+   "column": "version",
+   "class": "confidential"
+  },
+  {
+   "table": "sealed_search.index_keys",
+   "column": "dek",
+   "class": "confidential"
+  },
+  {
+   "table": "made.versions",
+   "column": "body",
+   "class": "confidential"
+  },
+  {
+   "table": "made.updates",
+   "column": "data",
+   "class": "confidential"
+  },
+  {
+   "table": "made.segments",
+   "column": "data",
+   "class": "confidential"
+  },
+  {
+   "table": "made.heads",
+   "column": "data",
+   "class": "confidential"
+  },
+  {
+   "table": "made.items",
+   "column": "state",
+   "class": "confidential"
+  }
+ ],
+ "full_roles": [
+  "Door.FullReader"
+ ],
+ "class_roles": {
+  "0": [
+   "Door.Staff"
+  ]
+ },
+ "lifters": {
+  "<owner oid>": "owner",
+  "<Vince oid>": "Vince"
+ },
+ "grant_issuers": {
+  "<Vince oid>": "Vince"
+ },
+ "grant_max_hours": 8,
+ "api_callers": [
+  "<prod_app_account>:<workbench_role> from deploy/aws/org/names.json"
+ ],
+ "jobs": {
+  "local:index": {
+   "name": "search-index",
+   "classes": [
+    "confidential"
+   ]
+  }
+ }
+}

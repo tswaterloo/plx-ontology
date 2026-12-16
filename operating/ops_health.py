@@ -118,6 +118,9 @@ DEFAULT_TARGETS: dict[str, float] = {
     "pg_follow_behind_layers": 6,
     "pg_follow_stall_minutes": 30,
     "link_marks_unkept_hours": 2,   # ontology.link_marks_state.phase != 'kept' past this
+    # minutes Postgres's data version may stay without its traverse facts kept: the follower
+    # keeps them every 2 min (a fold: seconds; a full read after a load: about 5-10 min)
+    "pg_follow_facts_absent_minutes": 30,
     "proactive_last_pass_minutes": 180,
     "truth_contradicted_share": 0.25,
     # operating.ops_alarms outcome checks (alarms-1115: truth, not run recency)
@@ -128,17 +131,13 @@ DEFAULT_TARGETS: dict[str, float] = {
     "ask_canary_seconds": 90,           # the live Ask canary's answer time
     "ask_canary_age_minutes": 75,       # its last run (every 20 minutes)
     "exclusion_leak_age_hours": 3,      # the exclusion leak scan's last run (hourly)
-    # newest record of a source (mail: received time; else its newest stored version):
-    # mail in wall-clock hours, the rest in weekday business hours (7 AM - 7 PM ET,
-    # ``ops_alarms.business_hours``): nobody changes BC or chats on a Sunday
-    "capture_newest_mail_hours": 4,
-    "capture_newest_teams_hours": 4,
-    "capture_newest_portal_hours": 4,
-    "capture_newest_bc_hours": 6,
-    "capture_newest_mc_hours": 6,
-    "capture_newest_meetings_hours": 24,
-    "capture_newest_sharepoint_hours": 12,
-    "capture_newest_sharepoint_lists_hours": 24,
+    # every SharePoint library, wall clock (``ops_alarms_sharepoint``): its feed position
+    # (a run is at most ~2 h and follows every feed first; three runs missed) ...
+    "capture_current_sharepoint_hours": 6,
+    # ... and a library that never completed a full walk, from its first captured version
+    "capture_first_walk_sharepoint_hours": 72,
+    # ... and a refresh open this long (it follows its feed only where it listed again)
+    "capture_refresh_open_sharepoint_hours": 48,
     "ai_watcher_last_run_minutes": 120,
     "api_page_p95_ms": 5000,
     "search_follow_minutes": 60,
@@ -156,10 +155,11 @@ DEFAULT_TARGETS: dict[str, float] = {
     "load_high_minutes": 10,       # ... on every full pass for this long
     "unit_activating_hours": 6,
     "delta_activating_hours": 2,   # a delta cycle normally takes minutes
-    # the delta apply's Postgres seconds per owned record, from cycles.jsonl: over this
+    # the delta apply's row seconds per 1,000 rows compared, from cycles.jsonl: over this
     # factor of its best of the window on the last two cycles of at least min_owned
     # records (a smaller cycle is fixed costs: 5,956 records took 4,023 s on 11-13);
-    # the 11-15 regression ran 24-32 ms against 11-12's 2-7 ms unnoticed
+    # the 11-15 regression ran 24-32 ms a record against 11-12's 2-7 ms unnoticed; 12-15
+    # per record compared mixes (53 rows a record against 428) and alarmed on a like cost
     "delta_apply_cost_factor": 2,
     "delta_apply_cost_min_owned": 10_000,
     "delta_apply_cost_window_days": 14,
@@ -167,6 +167,10 @@ DEFAULT_TARGETS: dict[str, float] = {
     # reading is no longer the apply's cost (11-17: two 11-16 catch-up cycles kept it in
     # breach a day later, no cycle of 10,000+ records having run since)
     "delta_apply_cost_fresh_hours": 24,
+    # ... and a warning once it has stayed unknown this many days while large cycles that
+    # measure their apply kept applying (too few measured, or measured nothing): nothing
+    # goes stale silently
+    "delta_apply_cost_unknown_days": 3,
     # minutes the delta has carried a deferred backlog (records past its cycle cap) without
     # one finished cycle that left none
     "delta_backlog_minutes": 60,
@@ -181,17 +185,19 @@ DEFAULT_TARGETS: dict[str, float] = {
     "restore_test_age_hours": 30,   # the last restore test (nightly)
     "backup_store_hours": 26,       # every capture piece and the off-box copy (ops_alarms_backup)
     # the physical backup (deploy/backup/physical_backup.py, ops_alarms_backup.physical_checks):
-    # a new base of the standby every 7 days; every host disk (box, both Sparks) pages and
-    # the backup Spark is pruned by policy above 85% used; a Spark's reading older than 3 h
-    # (the guard runs hourly) is itself a page
+    # a new base of the standby every 7 days; a Spark disk pages and the backup Spark is
+    # pruned by policy above 85% used (the box's disks page at their floor and by days left,
+    # disk_forecast_days); a Spark's reading older than 3 h (the guard runs hourly) is itself
+    # a page
     "physical_base_days": 7,
-    "host_disk_warn_pct": 75,
     "host_disk_used_pct": 85,
     "host_disk_reading_hours": 3,
     # a credential that expires sooner, and nothing renews itself: warning at 14 days,
     # high at 7, critical at 2 (ops_alarms.EXPIRY_TIERS)
     "credential_expiry_days": 14,
-    "disk_forecast_days": 14,       # a disk that fills sooner at its last week's rate
+    # the box's disk alarm (owner 12-15, replaced the percentage-used one): days left to a
+    # disk's floor at its last 3 days' rate (ops_alarms_slow.forecast_checks)
+    "disk_forecast_days": 10,
     "disk_capacity_days": 365,      # a disk whose daily lows reach its floor sooner (owner 12-13)
     "pg_xid_age": 1_000_000_000,    # oldest unfrozen transaction (wraparound at 2^31)
     "pg_dead_share": 0.2,           # dead rows over this share of live ones, unvacuumed 24 h
@@ -973,6 +979,42 @@ def pg_check(state: Path, now: datetime, t: Mapping[str, float],
     return _check("pg_follow", len(behind), bound, stalled or far, "layers", detail)
 
 
+def pg_facts_check(now: datetime, t: Mapping[str, float], dsn: Optional[str]) -> Check:
+    """``pg_follow_facts``: minutes the data version Postgres holds has gone without its
+    traverse facts kept (every host's plx.around starts from them; absent, each host reads
+    them itself on a request, minutes). A breach past ``pg_follow_facts_absent_minutes``,
+    naming the last keep's outcome (``facts_status``: who, when, its error or why a fold
+    was refused), so a failing follower reaches a person instead of one report line."""
+    bound = t["pg_follow_facts_absent_minutes"]
+    if not dsn:
+        return _check("pg_follow_facts", None, bound, None, "min", "no DSN configured")
+    try:
+        from operating import ontology_tools_traverse as tt
+        from operating.pg import facts_status
+        found = tt._store_identity_of(dsn)
+        kept = tt._kept_identity(found[0]) if found is not None else None
+        last = facts_status.read() or {}
+    except Exception as exc:  # noqa: BLE001 - unknown, said
+        return _check("pg_follow_facts", None, bound, None, "min",
+                      f"unreadable ({type(exc).__name__})")
+    if found is None:
+        return _check("pg_follow_facts", None, bound, None, "min",
+                      "data version or fact code unreadable")
+    identity = found[1]
+    if kept == identity:
+        return _check("pg_follow_facts", 0, bound, False, "min", "kept for this version")
+    try:   # the data version is the epoch milliseconds of Postgres's last load_state write
+        age = max(0, round((now.timestamp() * 1000 - int(identity["data_version"])) / 60000))
+    except (TypeError, ValueError):
+        return _check("pg_follow_facts", None, bound, None, "min", "data version unreadable")
+    held = (kept or {}).get("data_version")
+    detail = (f"absent {age} min (kept: {'none' if held is None else 'version ' + str(held)})"
+              + (f"; last keep by {last.get('by')} at {last.get('at')}: "
+                 f"{last.get('error') or last.get('catch_up') or 'not kept'}"
+                 if last and not last.get("kept") else ""))
+    return _check("pg_follow_facts", age, bound, age > bound, "min", detail)
+
+
 def link_marks_check(now: datetime, t: Mapping[str, float], dsn: Optional[str]) -> Check:
     """``link_marks``: hours ``ontology.link_marks_state.phase`` has remained unkept
     (``!= 'kept'``), a breach past ``link_marks_unkept_hours`` (default 2 h) so a stuck
@@ -1313,35 +1355,27 @@ def box_disk_check(name: str, mount: str, pct: float, free_bytes: int,
     """The box's one disk rule (``disk_usage_checks`` and the host alarm's
     ``disk_used:box:*``). Critical only when ``mount`` is at or below its floor
     (``operating.disk_floor``: the line below which job admission refuses writes and, on
-    /data, the standby's WAL is at risk); a disk ``host_disk_used_pct`` (85) or
-    ``host_disk_warn_pct`` (75) used but above its floor is a warning that says how far
-    above. 12-13: /data at 90.7% still held 80 GiB, 20 GiB above its 60 GiB floor, and paged
-    critical as if full; the percentage of a 934 GB disk is no line any job stops at."""
-    warn_pct = float(t.get("host_disk_warn_pct", 75))
+    /data, the standby's WAL is at risk). Above its floor the percentage used is said, never
+    alarmed: the box's disk alarm is the days left at the last 3 days' rate
+    (``disk_forecast:<mount>``, ``ops_alarms_slow.forecast_checks``; owner 12-15). 12-13:
+    /data at 90.7% still held 80 GiB and paged critical as if full; 12-15: /data at 82%
+    warned while it lost ~20 GB a day, which no percentage says."""
     crit_pct = float(t.get("host_disk_used_pct", 85))
     floor = mount_floor_bytes(mount, environ)
     gb = 1024 ** 3
     free_gb, floor_gb = round(free_bytes / gb, 1), round(floor / gb, 1)
-    above = f"{free_gb:g} GiB free, {round((free_bytes - floor) / gb, 1):g} GiB above its " \
-            f"{floor_gb:g} GiB floor"
     if free_bytes <= floor:
         chk = _check(name, pct, crit_pct, True, "%",
                      f"{mount} {pct:g}% used, {free_gb:g} GiB free: at or below its "
                      f"{floor_gb:g} GiB floor (jobs that write there are refused)")
         chk.update(level="critical", tier="critical")
-    elif pct >= crit_pct:
-        chk = _check(name, pct, crit_pct, True, "%",
-                     f"{mount} {pct:g}% used (>= {crit_pct:g}%), {above}")
-        chk.update(level="warning", tier="warn")
-    elif pct >= warn_pct:
-        chk = _check(name, pct, warn_pct, True, "%",
-                     f"{mount} {pct:g}% used (>= {warn_pct:g}% warn), {above}")
-        chk.update(level="warning", tier="warn")
     else:
-        chk = _check(name, pct, warn_pct, False, "%", f"{mount} {pct:g}% used, {above}")
+        chk = _check(name, pct, crit_pct, False, "%",
+                     f"{mount} {pct:g}% used, {free_gb:g} GiB free, "
+                     f"{round((free_bytes - floor) / gb, 1):g} GiB above its {floor_gb:g} GiB "
+                     "floor (days left: disk_forecast)")
         chk.update(tier="ok")
-    chk.update(warn_target=warn_pct, critical_target=crit_pct, free_gb=free_gb,
-               floor_gb=floor_gb)
+    chk.update(free_gb=free_gb, floor_gb=floor_gb)
     return chk
 
 
@@ -1406,6 +1440,7 @@ def collect(state_dir: Any, *, now: Optional[datetime] = None,
             checks.append(extra)
     checks.append(pg_check(state, now, t, pg_dsn))
     checks.append(link_marks_check(now, t, pg_dsn))
+    checks.append(pg_facts_check(now, t, pg_dsn))
     checks.append(change_feed_check(now, t, pg_dsn))
     checks.append(alerts_pass_check(state, now, t, environ, pg_dsn))
     checks.append(search_follow_check(state, now, t))

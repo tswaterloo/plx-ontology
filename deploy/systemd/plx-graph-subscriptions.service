@@ -29,4 +29,6 @@ UnsetEnvironment=BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY
 ExecStart=/data/venv/bin/python3 -m integrations.graph_subscriptions once --state ${PLX_INGEST_STATE}
 Nice=5
 MemoryMax=256M
-TimeoutStartSec=120
+# 120 s of requests plus one RECEIVER_WAIT_SECONDS (60 s) wait for plx-api to finish a
+# release switch before a 400-refused renewal is tried again
+TimeoutStartSec=240

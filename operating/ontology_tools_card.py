@@ -232,7 +232,7 @@ def _reading_sensitive(row: Mapping[str, Any], scope: Any, msg_title: str) -> bo
 
 def _mask_text(value: Any) -> str:
     text = str(value or "").strip()
-    return card_text.mask_served(text) if text else ""
+    return card_text.mask_model(text) if text else ""   # a tool's result: the model reads it
 
 
 def _who_owes_whom(row: Mapping[str, Any]) -> str | None:

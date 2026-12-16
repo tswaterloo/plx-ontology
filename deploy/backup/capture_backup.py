@@ -119,6 +119,9 @@ DBS = (
     ("meetings-capture", "meetings-capture/capture.db"),
     ("mc-capture", "mc-capture/capture.sqlite"),
     ("bc-capture", "bc-capture/capture.sqlite"),
+    # pictures pasted into Teams messages (integrations/teams_hosted.py): message content,
+    # not rebuilt once Graph drops them
+    ("teams-hosted", "teams-capture/hosted.sqlite"),
     ("teams-capture", "teams-capture/capture.db"),
     ("sharepoint-capture", "sharepoint-capture/capture.db"),
     ("mail-capture", "mail-capture/capture.db"),

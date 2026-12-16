@@ -718,9 +718,14 @@ class HoldUntilWarm(unittest.TestCase):
             hold.write_text("")
             self.assertTrue(server.held("plx-api-standby"))
             self.assertFalse(server.held("8780"))
-            old = time.time() - server.HOLD_MAX_AGE_SECONDS - 1
-            os.utime(hold, (old, old))                 # an interrupted deploy's leftover
-            self.assertFalse(server.held("plx-api-standby"))
+            with mock.patch.dict(os.environ, {server.DRAIN_ENV: "1800"}):
+                # written before the stop it waited on: the old API drained its answers first
+                waited = time.time() - server.HOLD_MAX_AGE_SECONDS - 1700
+                os.utime(hold, (waited, waited))
+                self.assertTrue(server.held("plx-api-standby"))
+                old = time.time() - server.HOLD_MAX_AGE_SECONDS - 1800 - 1
+                os.utime(hold, (old, old))             # an interrupted deploy's leftover
+                self.assertFalse(server.held("plx-api-standby"))
         self.assertEqual(server.HOLD_DIR, "/run/plx-api")
 
     def test_the_port_waits_for_ready_and_opens_at_the_limit_or_a_stop(self):

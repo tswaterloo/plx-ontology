@@ -325,7 +325,10 @@ if hasattr(os, "register_at_fork"):
 
 
 def hidden_ids() -> frozenset[str]:
-    """The object ids every reader is kept from (empty unless Postgres serves)."""
+    """The object ids every reader is kept from as supplier documents: ``TABLE``, which the
+    document readings keep since 12-15 (``document_readings._sync_own_list``: each object a
+    high-confidence reading says PLX issued, and the rule's rows no reading contradicted).
+    Empty unless Postgres serves."""
     return _HIDDEN.get() if serving() else frozenset()
 
 

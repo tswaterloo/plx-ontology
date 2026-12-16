@@ -63,6 +63,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -71,6 +72,8 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Sequence
+
+log = logging.getLogger(__name__)
 
 TABLE = "ontology.people_excluded_objects"
 STATE = "ontology.people_excluded_state"
@@ -327,6 +330,22 @@ def reader_key(material: Any) -> str | None:
     return None
 
 
+def gate_keys(base: Any, actor: Any) -> tuple[str, ...] | None:
+    """The item-gate keys ``ontology.sq_item_gate`` decides by (``(full:<tag>,)`` or
+    ``(owner:<tag>,)``: ``reader_key`` of ``base``'s gate key material for ``actor``), else
+    None: every handle goes to the gate. Unreadable material: None (the gate decides; logged)."""
+    material_of = getattr(getattr(base, "item_gate", None), "key_material", None)
+    if getattr(base, "item_gate_scope", None) is None or not callable(material_of):
+        return None
+    try:
+        material = material_of(actor)
+    except Exception:  # noqa: BLE001 - no material: the gate decides every handle
+        log.warning("item gate key material unread; the gate decides", exc_info=True)
+        return None
+    key = reader_key(material)
+    return None if key is None else (key,)
+
+
 def owner_reader(base: Any, actor: Any) -> bool:
     """Whether ``actor`` is THE owner under ``base``'s item gate (its ``owner_reader``
     hook: ``EmployeeEntitlement.owner``), the one reader the set withholds nothing from.
@@ -576,11 +595,34 @@ DELTA_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('ontology_delta'))"
 # One build or update at a time (a session lock; a second one finds it held and stops).
 BUILD_LOCK_SQL = "SELECT pg_try_advisory_lock(hashtext('people_excluded_build'))"
 BUILD_UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtext('people_excluded_build'))"
-WATERMARK_LOCK_TIMEOUT = "30s"   # one try's wait for the locks
-# a delta writing longer than one try: tried again after a pause, then raises (the
-# next timer tick tries again); 5 tries stay well inside the 10-minute tick
-WATERMARK_TRIES = 5
-WATERMARK_PAUSE_SECONDS = 15.0
+# A wait that still fails is "skipped: delta busy"
+# (exit 0, :func:`note_skip`), alarmed as a failure once it lasts SKIP_ALARM_HOURS.
+WATERMARK_LOCK_TIMEOUT = "300s"   # one try's wait for the locks
+WATERMARK_TRIES = 6
+WATERMARK_PAUSE_SECONDS = 5.0
+SKIP_ALARM_HOURS = 3.0
+SKIP_FILE = "people_excluded_delta_busy.json"
+
+
+def note_skip(state_dir: Any, now: float | None = None) -> float:
+    """Record a skipped run (delta busy); returns the hours the skips have run in a row."""
+    from pathlib import Path
+    path = Path(state_dir) / SKIP_FILE
+    now = time.time() if now is None else now
+    try:
+        since = float(json.loads(path.read_text())["since"])
+    except (OSError, ValueError, KeyError, TypeError):
+        since = now
+        path.write_text(json.dumps({"since": since}))
+    return (now - since) / 3600.0
+
+
+def clear_skip(state_dir: Any) -> None:
+    from pathlib import Path
+    try:
+        (Path(state_dir) / SKIP_FILE).unlink()
+    except OSError:
+        pass
 
 
 def watermark(conn: Any) -> int:
@@ -1147,6 +1189,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="build: compute and count, write nothing")
     args = parser.parse_args(argv)
     import psycopg
+    from psycopg.errors import LockNotAvailable
     from operating.pg import config
     with psycopg.connect(config.dsn(), connect_timeout=10) as conn:
         if args.command == "verify":
@@ -1165,10 +1208,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         except RuntimeError as exc:
             print(json.dumps({"refused": str(exc)}))
             return 1
+        except LockNotAvailable:
+            hours = note_skip(args.state_dir)
+            print(json.dumps({"skipped": "delta busy", "skipped_hours": round(hours, 2)}))
+            if hours >= SKIP_ALARM_HOURS:   # never hidden: the unit fails after N hours
+                print(json.dumps({"refused": "delta_busy_for_hours"}))
+                return 1
+            return 0
         finally:
             conn.rollback()
             conn.execute(BUILD_UNLOCK_SQL)
             conn.commit()
+        clear_skip(args.state_dir)
         forget()
         print(json.dumps(result, sort_keys=True))
         return 0

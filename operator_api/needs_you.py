@@ -15,7 +15,10 @@ first within it (``needs_judgement.order``). Items citing the same record are on
 
 The person's own choices (dismiss, back tomorrow) are remembered per reader
 (``home_needs.HomeItemStateStore``) and move an item to ``older_items`` with the reason,
-as does an event they have written in the conversation since; nothing is dropped. The owner's
+as does an event they have written in the conversation since, or whose prepared work the
+Autopilot settle pass closed from evidence (an approval decided in Mission Control, a
+question answered, their reply: ``Queue.work_closed``, the queue's one record of it); nothing
+is dropped. The owner's
 app notices (new feedback, unanswered gaps) are typed records of the app, listed in
 ``recurring_items`` (the app's "Recurring and notices" fold). Mission Control approvals are decided in Mission Control and never
 reach this list (the propose pass offers no capability for them here).
@@ -27,7 +30,7 @@ from datetime import datetime, timezone
 import logging
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from operating import needs_judgement as nj
 
@@ -67,6 +70,15 @@ def _identities(reader: Any) -> list[str]:
 
 
 # --------------------------------------------------------------------------- the reads
+def closed_words(reason: str, at: str) -> str:
+    """Why an item is in the older group because its work was closed: the settle pass's own
+    reason (a typed code, shown as words) and its day."""
+    day = str(at or "")[:10]
+    what = " ".join(str(reason or "").replace(":", " ").replace("_", " ").split())
+    return (f"Its work was closed{' on ' + day if day else ''}"
+            f"{': ' + what if what else ''}.")
+
+
 def _events(backend: Any, reader: Any) -> tuple[list[nj.Need], m.HomeNeedPart, dict[str, str]]:
     """The reader's event needs and, per item, what the data says happened since (they wrote
     in the conversation after the message: the queue's own ``sent`` digests)."""
@@ -86,8 +98,17 @@ def _events(backend: Any, reader: Any) -> tuple[list[nj.Need], m.HomeNeedPart, d
         pools = getattr(backend, "_apa_pools", None)
         shared = set(pools(reader)) if callable(pools) else set()
         got, bad = nj.read_events(queue.conn, owners | shared)
-        answered = {n.key: "You have written in this conversation since." for n in got
-                    if queue.answered_since({"event_id": n.event_id, "owner": n.owner})}
+        # what happened since, from the data: the work prepared for the event was closed by
+        # what the settle pass found (``autopilot_engine.settle``: the approval decided, the
+        # question answered, the owner's reply ...), or the person wrote in the conversation
+        closed = queue.work_closed(owners | shared)
+        answered = {}
+        for n in got:
+            done = closed.get((n.event_id, n.owner))
+            if done is not None:
+                answered[n.key] = closed_words(*done)
+            elif queue.answered_since({"event_id": n.event_id, "owner": n.owner}):
+                answered[n.key] = "You have written in this conversation since."
         stamp = queue.meta("propose_note") or {}
     finally:
         queue.close()
@@ -137,15 +158,32 @@ def record_alerts(backend: Any, reader: Any) -> tuple[list[dict[str, Any]], m.Ho
             return [], _part("alerts", "failed", note="your access to business records could "
                                                       "not be decided now")
         rows = alert_judge.mine(conn, door, ids)
-        run = conn.execute("SELECT run_at, status FROM biz.alert_runs WHERE rule = %s",
-                           (alert_judge.RULE,)).fetchone()
+        run = conn.execute("SELECT run_at, status, ok_at, now() FROM biz.alert_runs "
+                           "WHERE rule = %s", (alert_judge.RULE,)).fetchone()
     if run is None:
         return rows, _part("alerts", "not_run", total=len(rows),
-                           note="the record changes have not been judged yet")
-    return rows, _part("alerts", "ok" if run[1] == "ok" else "partial", total=len(rows),
-                       note="" if run[1] == "ok" else f"the last judging run says {run[1]}",
-                       as_of=run[0].isoformat() if hasattr(run[0], "isoformat")
-                       else str(run[0]))
+                           note="new activity has not been checked yet, so this list may be "
+                                "missing items")
+    run_at, status, ok_at, now = run
+    # what a person needs to know (12-16: "the last judging run says deferred" was the job's
+    # own status): nothing when every change was checked, else that the list may be missing
+    # what came in since the last complete check, in plain words
+    return rows, _part("alerts", "ok" if status == "ok" else "partial", total=len(rows),
+                       note="" if status == "ok" else unchecked_words(ok_at, now),
+                       as_of=run_at.isoformat() if hasattr(run_at, "isoformat")
+                       else str(run_at))
+
+
+def unchecked_words(ok_at: Any, now: Any) -> str:
+    """The plain line for a Needs-you list some new activity was not checked for yet: since
+    the last complete check (``alert_runs.ok_at``), else since checking began."""
+    if not hasattr(ok_at, "timestamp") or not hasattr(now, "timestamp"):
+        return "some new activity isn't checked yet, so this list may be missing items"
+    minutes = max(1, int((now.timestamp() - ok_at.timestamp()) // 60))
+    span = (f"{minutes} minute{'s' if minutes != 1 else ''}" if minutes < 90
+            else f"{round(minutes / 60)} hours" if minutes < 48 * 60
+            else f"{round(minutes / 1440)} days")
+    return f"some new activity isn't checked yet, so this list may be missing items from the last {span}"
 
 
 def _records(backend: Any, reader: Any) -> tuple[list[nj.Need], m.HomeNeedPart]:
@@ -155,7 +193,8 @@ def _records(backend: Any, reader: Any) -> tuple[list[nj.Need], m.HomeNeedPart]:
 
 
 # --------------------------------------------------------------------------- the items
-def _item(n: nj.Need, rank: int, reasons: Sequence[str] = ()) -> m.HomeNeedItem:
+def _item(n: nj.Need, rank: int, reasons: Sequence[str] = (),
+          raci: Any = None) -> m.HomeNeedItem:
     record = n.source == "record"
     from operating.autopilot_queue import pool_role
     role = pool_role(n.owner)
@@ -180,7 +219,55 @@ def _item(n: nj.Need, rank: int, reasons: Sequence[str] = ()) -> m.HomeNeedItem:
         href=href,
         quote="\n".join(n.evidence) or None, object_id=n.object_id or None,
         object_type=n.object_type or None, event_type=n.capability or None,
-        facts=list(n.evidence), links=links, rank=rank, rank_reasons=list(reasons))
+        facts=list(n.evidence), links=links, rank=rank, rank_reasons=list(reasons),
+        who=m.who_activity(raci.who(n.activity)) if raci is not None and n.activity else None)
+
+
+def _object_handles(backend: Any, object_ids: Sequence[str]) -> dict[str, str]:
+    """``{object id: its current row's handle}`` (``ontology.object_versions``); {} without a
+    database. A failed read is logged and gives {} (the items then open in the app only)."""
+    from . import assist_routes
+    pool = assist_routes._pool(backend) if backend is not None else None
+    ids = sorted({o for o in object_ids if o})
+    if pool is None or not ids:
+        return {}
+    try:
+        with pool.connection() as pg:
+            rows = pg.execute(
+                "SELECT DISTINCT ON (object_id) object_id, l1_handle FROM ontology.object_versions "
+                "WHERE object_id = ANY(%s) AND superseded_at IS NULL "
+                "ORDER BY object_id, recorded_at DESC", (ids,)).fetchall()
+            pg.rollback()
+    except Exception as exc:  # noqa: BLE001 - logged; the items open in the app
+        LOG.warning("needs you: record handles not read: %s", type(exc).__name__)
+        return {}
+    return {str(o): str(h) for o, h in rows if o and h}
+
+
+def with_record_links(backend: Any, reader: Any, items: list[m.HomeNeedItem]
+                      ) -> list[m.HomeNeedItem]:
+    """Each item with where its own record opens in its system for this reader, beside its
+    in-app links (12-14 owner: every item with a real home gets "Open in <system>"): the
+    item's record (its object's current row) and the records it cites, through the one link
+    resolver (``ask_evidence.reader_links``: the reader's own mailbox copy, Teams membership,
+    SharePoint grants; an MC approval's gate, task page and pull request). An item whose
+    record has no page in its system keeps its in-app links only."""
+    own = _object_handles(backend, [i.object_id for i in items if i.object_id])
+    cited = {i.id: [unquote(lk.href.split("handle=", 1)[1]) for lk in i.links
+                    if lk.href.startswith("/source?handle=")] for i in items}
+    wanted = [*own.values(), *(h for hs in cited.values() for h in hs)]
+    if not wanted:
+        return items
+    from .ask_evidence import reader_links
+    opens = reader_links(backend, reader, wanted)
+    out = []
+    for i in items:
+        handles = [own.get(i.object_id or ""), *cited[i.id]]
+        ext = list(dict.fromkeys(x for h in handles if h for x in opens.get(h, ())))
+        out.append(i.model_copy(update={"links": [
+            *(m.HomeNeedLink(label=label, href=url) for url, label in ext), *i.links]})
+            if ext else i)
+    return out
 
 
 def _set_aside(backend: Any, reader: Any, now: datetime) -> dict[str, str]:
@@ -234,13 +321,24 @@ def build(backend: Any, reader: Any, feedback_store: Any = None) -> m.HomeNeeds:
     now = datetime.now(timezone.utc)
     aside = _set_aside(backend, reader, now) if backend is not None else {}
     split = nj.split(nj.merge(events + records), set_aside=aside, answered=answered)
-    items = [_item(n, i) for i, n in enumerate(split.current, 1)]
-    older = [_item(n, i, [why]) for i, (n, why) in enumerate(split.older, 1)]
+    # the RACI activity the model matched an item to, shown with who does, decides and is
+    # told (``org_raci``); read once, only when an item names one (unreadable: said)
+    raci = None
+    if any(n.activity for n in [*split.current, *(n for n, _ in split.older)]):
+        from . import who_tool
+        raci, said = who_tool.matrix(backend)
+        if raci is None:
+            parts.append(_part("who", "failed", note=f"Who does what: {said}"))
+    items = [_item(n, i, raci=raci) for i, n in enumerate(split.current, 1)]
+    older = [_item(n, i, [why], raci=raci) for i, (n, why) in enumerate(split.older, 1)]
     every_notice = [x for k in ("feedback", "gaps") if got.get(k) for x in got[k][0]]
     # the owner's app notices (feedback, gaps) are ``recurring_items``, the app's "Recurring
     # and notices" fold for asks sent by an app, as the server placed app notices before
     # 12-09; never the main list, whose catch-all section the app labels "Late orders and
     # other alerts" (12-09 owner walk). One set aside goes to the older fold with the reason
+    if backend is not None:
+        linked = with_record_links(backend, reader, items + older)   # one read for both
+        items, older = linked[:len(items)], linked[len(items):]
     notices = [r.model_copy(update={"rank": i}) for i, r in
                enumerate((r for r in every_notice if r.id not in aside), 1)]
     older += [r.model_copy(update={"rank": len(older) + i, "rank_reasons": [aside[r.id]]})

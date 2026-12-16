@@ -164,6 +164,38 @@ def _deferred(cycle: Mapping[str, Any]) -> Optional[dict[str, float]]:
     return {k: float(v) for k, v in deferred.items()}
 
 
+def apply_cost(cycle: Mapping[str, Any]) -> Optional[tuple[float, Mapping[str, Any]]]:
+    """(ms per 1,000 rows, the apply's measure) of a cycle whose Postgres apply measured
+    itself (``operating.pg.ontology_delta.apply_measure``): the seconds of the parts that
+    compare and write the owned objects' rows per row compared. Like with like: a Portal
+    catch-up brings ~430 rows a record and a Teams cycle ~50 (12-14/15), so a cost per record
+    compared the mix, not the apply; the whole-store steps after the layers, the bare
+    mentions refresh and the wait for another applier's lock are no per-row work and are
+    said beside it. None: no measured apply (an older cycle, a failed or empty one)."""
+    pg = cycle.get("postgres")
+    if not isinstance(pg, dict) or pg.get("applied") is not True:
+        return None
+    measure = pg.get("apply")
+    if not isinstance(measure, dict) or measure.get("measured") is not True:
+        return None
+    rows, seconds = _number(measure.get("rows")), _number(measure.get("row_seconds"))
+    if not rows or rows <= 0 or seconds is None or seconds <= 0:
+        return None
+    return seconds * 1e6 / rows, measure
+
+
+def _cost_said(measure: Mapping[str, Any]) -> str:
+    """Where the newest measured apply's time went, for the alarm line."""
+    parts = measure.get("seconds") if isinstance(measure.get("seconds"), dict) else {}
+    top = sorted(((k, v) for k, v in parts.items() if isinstance(v, (int, float))
+                  and k != "lock_wait"), key=lambda kv: -kv[1])[:4]
+    beside = [b for b in measure.get("beside") or () if b]
+    return (f"{int(measure.get('rows') or 0):,} rows; "
+            + ", ".join(f"{k} {v:.0f} s" for k, v in top)
+            + f"; lock wait {float(measure.get('lock_wait') or 0):.0f} s"
+            + (f"; beside {', '.join(beside[:4])}" if beside else ""))
+
+
 def delta_cycle_checks(state: Path, now: datetime, t: Mapping[str, float]) -> list[Check]:
     """``delta_apply_cost`` and ``delta_backlog`` from the delta's cycle records (module
     docstring). Unknown, never a pass, while too few cycles say; nothing without a delta."""
@@ -171,39 +203,54 @@ def delta_cycle_checks(state: Path, now: datetime, t: Mapping[str, float]) -> li
     if cycles is None:
         return []
     window = now - timedelta(days=t["delta_apply_cost_window_days"])
-    costs = []   # (started, ms per owned record) of the window's applied large cycles
+    costs = []   # (started, ms per 1,000 rows, measure) of the window's measured large cycles
+    measuring = []   # when each large applied cycle of the measuring code started
     for c in cycles:
         started = ops_health._parse(c.get("started_at"))
         owned = _number(c.get("owned"))
-        seconds = _number((c.get("seconds") or {}).get("postgres")) \
-            if isinstance(c.get("seconds"), dict) else None
-        if seconds is not None:   # the cycle's bare mentions refresh counts in the apply
-            seconds += _number(c["seconds"].get("bare_mentions")) or 0.0
-        applied = isinstance(c.get("postgres"), dict) and c["postgres"].get("applied") is True
-        if (started is None or started < window or not applied or owned is None
-                or owned < t["delta_apply_cost_min_owned"] or seconds is None or seconds <= 0):
+        if (started is None or started < window or owned is None
+                or owned < t["delta_apply_cost_min_owned"]):
             continue
-        costs.append((started, seconds * 1000 / owned))
+        pg = c.get("postgres")
+        if isinstance(pg, dict) and pg.get("applied") is True and "apply" in pg:
+            measuring.append(started)   # its apply measures itself (or says it measured none)
+        got = apply_cost(c)
+        if got is not None:
+            costs.append((started, got[0], got[1]))
     factor = t["delta_apply_cost_factor"]
+    unit = "ms per 1,000 rows"
     if len(costs) < 3:
-        cost = _check("delta_apply_cost", costs[-1][1] if costs else None, factor, None,
-                      "ms", f"{len(costs)} applied cycles of "
-                      f"{int(t['delta_apply_cost_min_owned']):,}+ records in the window")
+        detail = (f"{len(costs)} applied cycles of {int(t['delta_apply_cost_min_owned']):,}+ "
+                  "records in the window measured per row (3 needed)")
+        days = t["delta_apply_cost_unknown_days"]
+        since = min(measuring) if measuring else None
+        stale = since is not None and since < now - timedelta(days=days)
+        if stale:
+            # unknown for days while large cycles kept applying: said, never silent
+            detail = (f"unknown for over {days:g} days: {len(measuring)} large cycles applied "
+                      f"since {ops_health._et(since, now)}, {len(costs)} measured their apply "
+                      "per row (3 needed)")
+        cost = _check("delta_apply_cost", round(costs[-1][1], 2) if costs else None, factor,
+                      True if stale else None, unit, detail)
+        if stale:
+            cost["level"] = "warning"
     elif costs[-1][0] < now - timedelta(hours=t["delta_apply_cost_fresh_hours"]):
-        last = [ms for _, ms in costs[-2:]]
+        last = [ms for _, ms, _ in costs[-2:]]
         cost = _check("delta_apply_cost", round(last[-1], 2),
-                      round(factor * min(ms for _, ms in costs), 2), None, "ms",
+                      round(factor * min(ms for _, ms, _ in costs), 2), None, unit,
                       f"no applied cycle of {int(t['delta_apply_cost_min_owned']):,}+ records "
                       f"since {ops_health._et(costs[-1][0], now)} (then {last[0]:.1f} and "
-                      f"{last[1]:.1f} ms per record); a smaller cycle's cost is its fixed costs")
+                      f"{last[1]:.1f} ms per 1,000 rows); a smaller cycle's cost is its fixed "
+                      "costs")
     else:
-        best = min(ms for _, ms in costs)
-        last = [ms for _, ms in costs[-2:]]
+        best = min(ms for _, ms, _ in costs)
+        last = [ms for _, ms, _ in costs[-2:]]
         slow = all(ms > factor * best for ms in last)
         cost = _check("delta_apply_cost", round(last[-1], 2), round(factor * best, 2), slow,
-                      "ms", (f"apply {last[0]:.1f} then {last[1]:.1f} ms per record, over "
-                             f"{factor:g}x the best {best:.1f} ms of "
-                             f"{t['delta_apply_cost_window_days']:g} days") if slow else "")
+                      unit, (f"apply {last[0]:.1f} then {last[1]:.1f} ms per 1,000 rows, over "
+                             f"{factor:g}x the best {best:.1f} of "
+                             f"{t['delta_apply_cost_window_days']:g} days ("
+                             + _cost_said(costs[-1][2]) + ")") if slow else "")
     # the backlog: finished cycles that left records deferred, back to the newest one
     # that left none; a cycle that failed or was skipped, or whose counts are not
     # numbers, says nothing

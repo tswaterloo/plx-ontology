@@ -232,7 +232,8 @@ class WholeStoreStepsOverALayer(unittest.TestCase):
         self.assertEqual(out["whole_steps"]["mode"], "incremental", out)
         self.assertTrue(out["whole_steps"]["facts_kept"], out)
         # a host over the kept version folds nothing more and reads nothing whole
-        self.assertFalse(tt.catch_up_pg_facts(self.dsn))   # already the version's facts
+        with mock.patch.object(tt, "_owned_facts", side_effect=AssertionError("folded")):
+            self.assertTrue(tt.catch_up_pg_facts(self.dsn))   # already this version's
         import psycopg
         with psycopg.connect(self.dsn) as pg:
             layers = pg.execute("SELECT value FROM ontology.load_state WHERE name = "

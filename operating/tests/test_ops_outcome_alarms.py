@@ -16,7 +16,8 @@ import sqlite3
 import tempfile
 import unittest
 
-from operating import (ask_canary, exclusion_leak, ops_alarms, ops_health, ops_notify,
+from operating import (ask_canary, exclusion_leak, ops_alarms, ops_alarms_sharepoint,
+                       ops_health, ops_notify,
                        truth_check)
 from operating.tests.test_ops_alarms import Fake, healthy_units, no_send, unit
 from operating.tests.test_ops_health import NOW, _db, make_state
@@ -514,57 +515,267 @@ class LeakScanBoundsTest(Base):
                          f"-c statement_timeout={exclusion_leak.STATEMENT_TIMEOUT_MS}")
 
 
-class NewestRecordTest(Base):
-    def mail(self, rows):
-        _db(self.root / "mail-capture" / "capture.db",
-            "CREATE TABLE messages (record TEXT, recorded_at TEXT)", rows,
-            "INSERT INTO messages VALUES (?, ?)")
+class FreshnessTest(Base):
+    """``capture_newest:<source>`` judged against the source's own weeks
+    (``operating.ops_alarms_freshness``)."""
 
-    def test_business_hours_count_weekdays_seven_to_seven_eastern(self):
-        fri_6pm = datetime(2030, 1, 4, 23, 0, tzinfo=timezone.utc)    # Fri 6 PM ET
-        mon_9am = datetime(2030, 1, 7, 14, 0, tzinfo=timezone.utc)    # Mon 9 AM ET
-        self.assertAlmostEqual(ops_alarms.business_hours(fri_6pm, mon_9am), 3.0)
-        sat = datetime(2030, 1, 5, 15, 0, tzinfo=timezone.utc)
-        self.assertEqual(ops_alarms.business_hours(fri_6pm, sat), 1.0)
-        self.assertEqual(ops_alarms.business_hours(mon_9am, fri_6pm), 0.0)
+    def stamp(self, when: datetime) -> str:
+        return when.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
-    def test_mail_is_judged_by_the_newest_received_time_not_a_backlog_write(self):
-        # the newest stored row is a backlog message from last year: received time wins
-        self.mail([(json.dumps({"received_at": "2030-01-02T06:00:00Z"}), "x"),
-                   (json.dumps({"received_at": "2029-03-01T07:00:00Z"}), "2030-01-02T11:59Z")])
-        c = ops_alarms.newest_checks(self.root, NOW, T, ["mail"])[0]
-        self.assertEqual((c["name"], c["state"], c["value"]), ("capture_newest:mail",
-                                                               "breach", 6.0))
-        self.assertIn("newest mail received", ops_alarms.line(c))
-        conn = sqlite3.connect(self.root / "mail-capture" / "capture.db")
-        conn.execute("INSERT INTO messages VALUES (?, ?)",
-                     (json.dumps({"received_at": "2030-01-02T11:30:00Z"}), "y"))
+    def teams(self, rows) -> None:
+        """rows: (stored, own) times; one versions row each, in stored order."""
+        from operating.host import state_capture_paths
+        path = state_capture_paths(self.root)["teams"]
+        exists = path.is_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path)
+        if not exists:
+            conn.execute("CREATE TABLE versions (capture_id INTEGER PRIMARY KEY, kind TEXT, "
+                         "recorded_at TEXT, payload TEXT)")
+        conn.executemany("INSERT INTO versions (kind, recorded_at, payload) VALUES (?, ?, ?)",
+                         [("teams_chat", self.stamp(a),
+                           json.dumps({"row": {"last_modified": self.stamp(b)}}))
+                          for a, b in sorted(rows)])
         conn.commit()
         conn.close()
-        self.assertEqual(ops_alarms.newest_checks(self.root, NOW, T, ["mail"])[0]["state"],
-                         "ok")
 
-    def test_a_business_source_quiet_over_a_weekend_is_fine_and_quiet_on_a_weekday_is_not(self):
-        _db(self.root / "case-runtime" / "source-mirror.sqlite",
-            "CREATE TABLE capture (capture_id INTEGER PRIMARY KEY, started_at TEXT, "
-            "finished_at TEXT, keys_new INTEGER, keys_changed INTEGER)",
-            [(1, "x", "2030-01-04T21:00:00Z", 3, 0),     # Fri 4 PM ET: rows changed
-             (2, "x", "2030-01-07T15:00:00Z", 0, 0)],    # Mon: a run that brought nothing
+    def hourly(self, start: datetime, end: datetime, per_hour: int = 1, own_shift=None):
+        out, at = [], start
+        while at < end:
+            for n in range(per_hour):
+                when = at + timedelta(minutes=n * 60 // per_hour)
+                out.append((when, when if own_shift is None else when - own_shift))
+            at += timedelta(hours=1)
+        return out
+
+    def judge(self, source, now, sources=None):
+        return ops_alarms.newest_checks(self.root, now, T, sources or [source])[0]
+
+    def test_a_source_silent_past_its_own_weeks_pages_and_a_usual_gap_does_not(self):
+        # three weeks of a message every hour, the newest two hours before now: fine
+        weeks = NOW - timedelta(days=21)
+        self.teams(self.hourly(weeks, NOW - timedelta(hours=2)))
+        c = self.judge("teams", NOW)
+        self.assertEqual((c["name"], c["state"]), ("capture_newest:teams", "ok"))
+        self.assertGreater(c["target"], 2)            # the bound is the source's own weeks'
+        # then the capture stores only old items again (the 12-11 SharePoint shape: a
+        # re-walk keeps the newest *stored* row fresh while nothing new arrives)
+        later = NOW + timedelta(hours=10)
+        self.teams(self.hourly(NOW - timedelta(hours=2), later,
+                               own_shift=timedelta(days=200)))
+        c = self.judge("teams", later)
+        self.assertEqual(c["state"], "breach")
+        self.assertIn("silent past its own weeks", c["detail"])
+        self.assertAlmostEqual(c["value"], 12.0, delta=1)   # hours since the newest message
+
+    def test_a_collapse_pages_and_stays_until_the_source_is_back_at_its_quiet_level(self):
+        weeks = NOW - timedelta(days=21)
+        self.teams(self.hourly(weeks, NOW - timedelta(days=1), per_hour=4))
+        self.teams(self.hourly(NOW - timedelta(days=1), NOW)[::12])      # 2 in the last day
+        c = self.judge("teams", NOW)
+        self.assertEqual(c["state"], "breach")
+        self.assertIn("2 new in 24 h, a collapse since", c["detail"])
+        # four more days at that trickle: the stall is in the history now, still paged
+        later = NOW + timedelta(days=4)
+        self.teams(self.hourly(NOW, later)[::12])
+        c = self.judge("teams", later)
+        self.assertEqual(c["state"], "breach")
+        self.assertIn("a collapse since Jan 1", c["detail"])   # its onset, kept
+        # back at its usual volume: recovered
+        back = later + timedelta(days=1)
+        self.teams(self.hourly(later, back, per_hour=4))
+        self.assertEqual(self.judge("teams", back)["state"], "ok")
+
+    def test_a_day_under_every_same_weekday_pages_once_it_lasts(self):
+        # 12-11 SharePoint: a day at about half its usual, above the collapse line but
+        # under every same weekday of its weeks
+        self.teams(self.hourly(NOW - timedelta(days=28), NOW, per_hour=4))
+        day = NOW + timedelta(hours=18)
+        self.teams(self.hourly(NOW, day, per_hour=2))
+        c = self.judge("teams", day)
+        self.assertEqual(c["state"], "ok")           # under the weeks for 3 h only
+        later = NOW + timedelta(hours=24)
+        self.teams(self.hourly(day, later, per_hour=2))
+        c = self.judge("teams", later)
+        self.assertEqual(c["state"], "breach")
+        self.assertIn("48 new in 24 h, under every same weekday of its last 4 weeks "
+                      "(lowest 96, typical 96) since", c["detail"])
+
+    def test_an_accepted_baseline_is_logged_and_judges_from_then_on(self):
+        from operating import ops_alarms_freshness as fresh
+        self.teams(self.hourly(NOW - timedelta(days=21), NOW - timedelta(days=1), per_hour=4))
+        self.teams(self.hourly(NOW - timedelta(days=1), NOW))       # a quarter, for good
+        self.assertEqual(self.judge("teams", NOW)["state"], "breach")
+        home = self.root / "ops-alarms"
+        for by, why in (("", "x"), ("ops", " ")):
+            with self.assertRaises(ValueError):
+                fresh.accept(home, "teams", by, why, NOW)
+        row = fresh.accept(home, "teams", "ops", "chat capture narrowed to staff", NOW)
+        self.assertEqual(row["level"], 24)
+        self.assertEqual(json.loads((home / fresh.ACCEPT_FILE).read_text())["by"], "ops")
+        later = NOW + timedelta(hours=6)
+        self.teams(self.hourly(NOW, later))
+        c = self.judge("teams", later)
+        self.assertEqual(c["state"], "ok")
+        self.assertIn("baseline accepted 7:00 AM ET by ops (chat capture narrowed to "
+                      "staff)", c["detail"])
+        # under half the accepted day still pages before the new weeks are long enough
+        quiet = NOW + timedelta(hours=30)
+        self.teams([(quiet - timedelta(hours=2), quiet - timedelta(hours=2))])
+        c = self.judge("teams", quiet)
+        self.assertEqual(c["state"], "breach")
+        self.assertIn("under half the accepted day (24)", c["detail"])
+
+    def test_a_first_read_judges_provisionally_and_never_says_ok(self):
+        from unittest import mock
+        from operating import ops_alarms_freshness as fresh
+        cache = self.root / "ops-alarms" / fresh.STATE_FILE
+        self.teams(self.hourly(NOW - timedelta(days=9), NOW - timedelta(days=1), per_hour=4))
+        self.teams(self.hourly(NOW - timedelta(days=1), NOW))
+        with mock.patch.object(fresh, "CHUNK", 50):
+            c = fresh.checks(self.root, cache, NOW, ["teams"], seconds=1e-9)[0]
+        self.assertEqual(c["state"], "breach")
+        self.assertIn("provisional, from the whole teams store: 24 stored in 24 h, 96 in the "
+                      "same 24 h a week ago", c["detail"])
+        cache.unlink()
+        self.teams(self.hourly(NOW, NOW + timedelta(hours=1), per_hour=80))
+        with mock.patch.object(fresh, "CHUNK", 50):
+            c = fresh.checks(self.root, cache, NOW + timedelta(hours=1), ["teams"],
+                             seconds=1e-9)[0]
+        self.assertEqual(c["state"], "unknown")
+        self.assertIn("records left", c["detail"])
+
+    def test_every_row_is_counted_once_however_the_reads_are_cut(self):
+        from unittest import mock
+        from operating import ops_alarms_freshness as fresh
+        for n in (1, 10, 60):
+            with self.subTest(rows=n):
+                cache = self.root / "ops-alarms" / fresh.STATE_FILE
+                cache.unlink(missing_ok=True)
+                from operating.host import state_capture_paths
+                state_capture_paths(self.root)["teams"].unlink(missing_ok=True)
+                self.teams(self.hourly(NOW - timedelta(hours=n), NOW))
+                with mock.patch.object(fresh, "CHUNK", 7):
+                    passes = 0
+                    while True:   # a pass reads one chunk at least, then stops on time
+                        c = fresh.checks(self.root, cache, NOW, ["teams"], seconds=1e-9)[0]
+                        passes += 1
+                        if "records left" not in c["detail"]:
+                            break
+                held = json.loads(cache.read_text())
+                self.assertEqual(sum(held["sources"]["teams"]["stored"].values()), n)
+                self.assertEqual(sum(held["sources"]["teams"]["own"].values()), n)
+                self.assertEqual(passes, -(-n // 7))
+        # the store rebuilt under its name: ids from 1 again (fewer rows), or renumbered
+        # past the cursor (more rows, newer ones under it): read again, never stuck; a
+        # pruned old row changes nothing
+        from operating.host import state_capture_paths
+        path = state_capture_paths(self.root)["teams"]
+        later = NOW + timedelta(hours=40)
+        for rows, now, expect in ((self.hourly(NOW - timedelta(hours=3), NOW), NOW, 3),
+                                  (self.hourly(NOW - timedelta(hours=60), NOW), NOW, 60),
+                                  # compacted: the oldest 30 gone, 40 newer, ids 1..70
+                                  (self.hourly(NOW - timedelta(hours=30), later), later, 70)):
+            path.unlink()
+            self.teams(rows)
+            fresh.checks(self.root, cache, now, ["teams"], seconds=0)
+            held = json.loads(cache.read_text())
+            self.assertEqual(sum(held["sources"]["teams"]["stored"].values()), expect)
+        conn = sqlite3.connect(path)
+        conn.execute("DELETE FROM versions WHERE capture_id < 5")
+        conn.commit()
+        conn.close()
+        # and a row stored before the last one read (a mirror capture's id is its start,
+        # its time its finish): counted once, nothing read again (12-15: a 35-41 s pass)
+        self.teams([(later, later), (later - timedelta(hours=3), later)])
+        fresh.checks(self.root, cache, later + timedelta(minutes=5), ["teams"], seconds=0)
+        self.teams([(later, later)])
+        fresh.checks(self.root, cache, later + timedelta(minutes=10), ["teams"], seconds=0)
+        held = json.loads(cache.read_text())
+        self.assertEqual(sum(held["sources"]["teams"]["stored"].values()), 73)
+
+    def test_a_mirror_capture_still_being_written_is_counted_once_when_it_ends(self):
+        # 12-15: a capture row is written at its start (keys 0) and finished later; read
+        # early it was dropped, and its changed finish time re-read the whole window
+        from operating import ops_alarms_freshness as fresh
+        cache = self.root / "ops-alarms" / fresh.STATE_FILE
+        path = self.root / "case-runtime" / "source-mirror.sqlite"
+        rows = [(n, "portal.app_order", self.stamp(NOW - timedelta(hours=10 - n)), 5, 0)
+                for n in range(1, 4)]
+        _db(path, "CREATE TABLE capture (capture_id INTEGER PRIMARY KEY, relation TEXT, "
+            "finished_at TEXT, keys_new INTEGER, keys_changed INTEGER)", rows,
             "INSERT INTO capture VALUES (?, ?, ?, ?, ?)")
-        sun = datetime(2030, 1, 6, 20, 0, tzinfo=timezone.utc)
-        c = ops_alarms.newest_checks(self.root, sun, T, ["portal"])[0]
-        self.assertEqual((c["state"], c["value"]), ("ok", 3.0))
-        mon_noon = datetime(2030, 1, 7, 17, 0, tzinfo=timezone.utc)
-        c = ops_alarms.newest_checks(self.root, mon_noon, T, ["portal"])[0]
-        self.assertEqual((c["state"], c["value"]), ("breach", 8.0))
-        self.assertIn("newest new or changed row", c["detail"])
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE capture_state (capture_id INTEGER PRIMARY KEY, state TEXT)")
+        conn.executemany("INSERT INTO capture_state VALUES (?, ?)",
+                         [(1, "complete"), (2, "in_progress"), (3, "complete")])
+        conn.commit()
+        fresh.checks(self.root, cache, NOW, ["portal"], seconds=0)
+        held = json.loads(cache.read_text())
+        self.assertEqual(sum(held["sources"]["portal"]["stored"].values()), 10)
+        conn.execute("UPDATE capture SET finished_at = ?, keys_new = 7 WHERE capture_id = 2",
+                     (self.stamp(NOW),))
+        conn.execute("UPDATE capture_state SET state = 'complete' WHERE capture_id = 2")
+        conn.commit()
+        conn.close()
+        for minutes in (5, 10):
+            fresh.checks(self.root, cache, NOW + timedelta(minutes=minutes), ["portal"],
+                         seconds=0)
+            held = json.loads(cache.read_text())
+            self.assertEqual(sum(held["sources"]["portal"]["stored"].values()), 17)
+            self.assertEqual(held["scans"]["mirror"]["pending"], [])
+
+    def test_short_history_unreadable_store_and_no_store_are_unknown_with_the_reason(self):
+        self.teams(self.hourly(NOW - timedelta(days=5), NOW))
+        c = self.judge("teams", NOW)
+        self.assertEqual(c["state"], "unknown")
+        self.assertIn("weeks of history, 2 needed to judge", c["detail"])
+        from operating.host import state_capture_paths
+        state_capture_paths(self.root)["teams"].write_text("not a database")
+        c = self.judge("teams", NOW)
+        self.assertEqual(c["state"], "unknown")
+        self.assertIn("store unreadable", c["detail"])
+        c = self.judge("mail", NOW)
+        self.assertEqual((c["name"], c["state"], c["detail"]),
+                         ("capture_newest:mail", "unknown", "mail: no capture store"))
+        # a store that holds none of a source (no transcript captured): said, every pass
+        _db(state_capture_paths(self.root)["meetings"], "CREATE TABLE versions (capture_id "
+            "INTEGER PRIMARY KEY, kind TEXT, recorded_at TEXT, payload TEXT)",
+            [("calendar_event", "2030-01-01T00:00:00Z", "{}")],
+            "INSERT INTO versions (kind, recorded_at, payload) VALUES (?, ?, ?)")
+        for minutes in (0, 5):
+            c = next(x for x in ops_alarms.newest_checks(
+                self.root, NOW + timedelta(minutes=minutes), T, ["meetings"])
+                if x["name"] == "capture_newest:transcripts")
+            self.assertEqual((c["state"], c["detail"]),
+                             ("unknown", "transcripts: no record captured in 42 days"))
+
+    def test_mail_is_judged_by_received_time_not_a_backlog_write(self):
+        from operating.host import state_capture_paths
+        path = state_capture_paths(self.root)["graph_mail"]
+        rows = [(json.dumps({"received_at": self.stamp(a)}), self.stamp(a))
+                for a, _ in self.hourly(NOW - timedelta(days=21), NOW - timedelta(hours=12))]
+        # the backlog keeps storing last year's mail up to now
+        rows += [(json.dumps({"received_at": "2029-03-01T07:00:00Z"}), self.stamp(a))
+                 for a, _ in self.hourly(NOW - timedelta(hours=12), NOW)]
+        _db(path, "CREATE TABLE messages (version_id INTEGER PRIMARY KEY, record TEXT, "
+            "recorded_at TEXT)", rows, "INSERT INTO messages (record, recorded_at) VALUES (?, ?)")
+        c = self.judge("mail", NOW)
+        self.assertEqual(c["state"], "breach")
+        self.assertIn("newest mail received", c["detail"])
+        self.assertAlmostEqual(c["value"], 13.0, delta=1)
 
     def bc_store(self, runs, marks=()):
         from operating.host import state_capture_paths
         path = state_capture_paths(self.root)["bc"]
+        # weekday hours of BC writes for three weeks, the newest Mon 7:12 PM ET
+        stamps = [(self.stamp(a),) for a, _ in self.hourly(datetime(2029, 12, 10, 0, 12,
+                                                                    tzinfo=timezone.utc),
+                                                           datetime(2030, 1, 1, 0, 13,
+                                                                    tzinfo=timezone.utc))
+                  if a.weekday() < 5]
         _db(path, "CREATE TABLE versions (capture_id INTEGER PRIMARY KEY, recorded_at TEXT)",
-            [(1, "2030-01-01T00:12:00Z")],   # Mon 7:12 PM ET: the nightly re-aged balances
-            "INSERT INTO versions VALUES (?, ?)")
+            stamps, "INSERT INTO versions (recorded_at) VALUES (?)")
         conn = sqlite3.connect(path)
         conn.execute("CREATE TABLE runs (run_id INTEGER PRIMARY KEY, kind TEXT, state TEXT, "
                      "finished_at TEXT, records INTEGER, error TEXT, detail TEXT)")
@@ -599,14 +810,16 @@ class NewestRecordTest(Base):
             "no run at all": ([], True),
         }
         now = datetime(2030, 1, 2, 19, 0, tzinfo=timezone.utc)   # Wed 2 PM ET
+        from operating import ops_alarms_freshness as fresh
         for label, (runs, paged) in cases.items():
             with self.subTest(label):
                 from operating.host import state_capture_paths
                 state_capture_paths(self.root)["bc"].unlink(missing_ok=True)
+                (self.root / "ops-alarms" / fresh.STATE_FILE).unlink(missing_ok=True)
                 self.bc_store(runs, [(1, "seen_max:2029-12-31T19:52:15.617Z")])
-                c = ops_alarms.newest_checks(self.root, now, T, ["bc"])[0]
+                c = self.judge("bc", now)
                 self.assertEqual(c["state"], "breach" if paged else "ok")
-                self.assertGreater(c["value"], 6)   # the age itself is still told
+                self.assertGreater(c["value"], 40)   # the age itself is still told
                 if not paged and "incremental" in label:
                     self.assertIn("no change in Business Central since Dec 31 2:52 PM ET",
                                   c["detail"])
@@ -619,6 +832,79 @@ class NewestRecordTest(Base):
         self.assertEqual(c["state"], "unknown")
         completeness = self.check(status, "capture_completeness")
         self.assertIn("compared with the source's own count: mail", completeness["line"])
+
+
+class SharePointLibrariesCurrentTest(Base):
+    """Live 12-01..12-15: 224 of 225 libraries followed no feed for two weeks while the
+    source's newest record stayed fresh (a few libraries stored versions every day), so no
+    alarm opened. Each library's own position is judged."""
+
+    def store(self, rows):
+        from integrations import capture_sharepoint as cs
+        store = cs.SharePointCaptureStore(self.root)
+        db = store.db
+        for drive, status, reason, walked, read_at, first in rows:
+            db.execute("INSERT INTO roots (drive_id, root_path, status, reason) "
+                       "VALUES (?, '/', ?, ?)", (drive, status, reason))
+            db.execute("INSERT INTO planned_libraries VALUES (?, 's', ?, 'h', 0, 'Documents', "
+                       "'2030-01-02T11:00:00Z')", (drive, f"Site{drive}"))
+            if walked:
+                db.execute("INSERT INTO root_walks VALUES (?, '/', ?)", (drive, walked))
+            if read_at:
+                db.execute("INSERT INTO root_cursors VALUES (?, '/', 'u', ?)", (drive, read_at))
+            if first:
+                db.execute("INSERT INTO items (l1_handle, drive_id, item_id, etag, root_path, "
+                           "path, record, resources, source_acl, digest, content_status, "
+                           "text_status, recorded_at, last_seen_at) VALUES (?, ?, 'i', 'e', "
+                           "'/', '/f', '{}', '[]', '{}', 'd', 'captured', 'none', ?, ?)",
+                           (f"h{drive}", drive, first, first))
+        db.commit()
+        store.db.close()
+
+    def test_one_library_stalled_breaches_though_the_source_newest_is_fresh(self):
+        fresh = "2030-01-02T10:30:00.000000Z"
+        self.store([("A", "complete", None, "2030-01-01T00:00:00.000000Z", fresh, None),
+                    ("B", "complete", None, "2029-12-01T00:00:00.000000Z",
+                     "2029-12-18T00:00:00.000000Z", None),   # its feed unread 2 weeks
+                    ("C", "complete", "not_visible", None, None, None)])
+        found = ops_alarms_sharepoint.check(self.root, NOW, T)
+        self.assertEqual((found["state"], found["value"], found["level"]), ("breach", 1, "high"))
+        self.assertIn("SiteB/Documents: 15.5 d", found["detail"])
+        self.assertIn("1 not readable", found["detail"])
+
+    def test_a_first_walk_that_never_completes_breaches_after_its_bound(self):
+        self.store([("A", "complete", None, "2030-01-02T00:00:00.000000Z",
+                     "2030-01-02T11:00:00.000000Z", None),
+                    ("V", "in_progress", None, None, None, "2029-11-20T00:00:00.000000Z"),
+                    ("N", "in_progress", None, None, None, "2030-01-02T06:00:00.000000Z")])
+        found = ops_alarms_sharepoint.check(self.root, NOW, T)
+        self.assertEqual((found["state"], found["value"]), ("breach", 1))
+        self.assertIn("1 never complete after 72 h (oldest SiteV/Documents", found["detail"])
+
+    def test_an_open_refresh_is_judged_by_how_long_it_is_open(self):
+        from integrations import capture_sharepoint as cs
+        self.store([("R", "complete", None, "2029-12-25T00:00:00.000000Z",
+                     "2029-12-28T00:00:00.000000Z", None),
+                    ("S", "complete", None, "2029-12-25T00:00:00.000000Z",
+                     "2029-12-28T00:00:00.000000Z", None)])
+        store = cs.SharePointCaptureStore(self.root)
+        store.save_walk_position("R", "/", "2030-01-01T20:00:00.000000Z", None,
+                                 {"queue": [], "reasons": [], "folders_listed": 1,
+                                  "refresh": True})
+        store.save_walk_position("S", "/", "2029-12-30T00:00:00.000000Z", None,
+                                 {"queue": [], "reasons": [], "folders_listed": 1,
+                                  "refresh": True})
+        store.db.close()
+        found = ops_alarms_sharepoint.check(self.root, NOW, T)
+        self.assertEqual((found["state"], found["value"]), ("breach", 1))   # S, not R
+        self.assertIn("1 with a refresh open over 48 h (oldest SiteS/Documents: 3.5 d)",
+                      found["detail"])
+
+    def test_all_current_is_ok_and_a_missing_store_is_unknown(self):
+        self.assertEqual(ops_alarms_sharepoint.check(self.root, NOW, T)["state"], "unknown")
+        self.store([("A", "complete", None, "2030-01-02T00:00:00.000000Z",
+                     "2030-01-02T09:00:00.000000Z", None)])
+        self.assertEqual(ops_alarms_sharepoint.check(self.root, NOW, T)["state"], "ok")
 
 
 class MailCoverageAlarmTest(Base):

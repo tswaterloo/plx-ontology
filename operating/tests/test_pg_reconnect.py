@@ -241,5 +241,60 @@ class ReconnectTests(unittest.TestCase):
             self.assertFalse(read_only(sql), sql)
 
 
+@unittest.skipIf(pg_pool is None, "psycopg not installed")
+class ReapedReaderMailPartiesTests(unittest.TestCase):
+    """12-15: ``biz.certificates_of_analysis`` lost every mail-party customer (6.4% -> 0%)
+    and supplier (47.3% -> 36.0%) on builds whose reader had sat idle past the reaper's
+    15 s: ``coa_mail_parties`` read the reader's private held handle, which the reaper had
+    closed, and dropped the failure as ``{}``. Reproduced live, read-only: a second build on
+    one warm reader got 0 of 7,501 parent emails."""
+
+    @classmethod
+    def setUpClass(cls):
+        from operating.pg import business_views as bv
+        cls.name, cls.dsn = pg_testdb.create_db()
+        cls.schema = bv.SCHEMA
+        with pg_testdb.psycopg.connect(cls.dsn, autocommit=True) as conn:
+            conn.execute(f"CREATE SCHEMA {cls.schema}")
+            conn.execute(f"CREATE TABLE {cls.schema}.emails (handle text, object_ids text[], "
+                         "suppliers text[], customers text[], rec_marks text[], "
+                         "excluded boolean)")
+            conn.execute(f"INSERT INTO {cls.schema}.emails VALUES "
+                         "('graph-mail://m/1', '{o1}', '{sup-a}', '{cust-a}', '{mk}', false), "
+                         "('graph-mail://m/2', '{o2}', '{sup-b}', '{}', '{}', true)")
+
+    @classmethod
+    def tearDownClass(cls):
+        pg_testdb.drop_db(cls.name)
+
+    def reader(self):
+        from types import SimpleNamespace
+        conn = PgCompatConnection(self.dsn)
+        self.addCleanup(conn.close)
+        return conn, SimpleNamespace(conn=conn)
+
+    def test_a_reader_reaped_while_idle_still_reads_the_parent_emails_parties(self):
+        from operating.pg.business_views_links import coa_mail_parties
+        conn, rd = self.reader()
+        handles = {"graph-mail://m/1", "graph-mail://m/2", "graph-mail://m/none"}
+        want = {"graph-mail://m/1": ("o1", ["sup-a"], ["cust-a"], ["mk"])}
+        self.assertEqual(coa_mail_parties(rd, handles), want)
+        conn._reap(time.monotonic() + 3600)   # the pool's reaper: idle past its keep
+        self.assertTrue(conn._released)
+        self.assertEqual(coa_mail_parties(rd, handles), want)   # was {} (silently)
+
+    def test_a_failed_read_raises_and_an_unbuilt_table_is_said(self):
+        from operating.pg import business_views_links as links
+        conn, rd = self.reader()
+        conn.close()   # a reader no read can run on: never an empty answer
+        with self.assertRaises(sqlite3.ProgrammingError):
+            links.coa_mail_parties(rd, {"graph-mail://m/1"})
+        _conn2, rd2 = self.reader()
+        with mock.patch("operating.pg.business_views.SCHEMA", "biz_absent"):
+            with self.assertLogs(links._LOG, "WARNING") as said:
+                self.assertEqual(links.coa_mail_parties(rd2, {"graph-mail://m/1"}), {})
+        self.assertIn("not built yet", said.output[0])
+
+
 if __name__ == "__main__":
     unittest.main()

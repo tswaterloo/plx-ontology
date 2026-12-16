@@ -586,13 +586,13 @@ def claude_call(model: str, *, seconds: float = SECONDS,
     def read(prompt: str) -> Optional[str]:
         from operating import humanize, model_ledger
         from operating.agent_environment import agent_environment
-        from operating.card_text import mask_served
+        from operating.card_text import mask_model
         exe = os.environ.get(cam.BINARY_ENV) or cam.BINARY
         home = os.environ.get(cam.HOME_ENV) or cam.CLAUDE_HOME
         if not cam.credential_path_safe(exe, home):
             log.error("po events: the model's config is not safe; nothing called")
             return None
-        masked = mask_served(prompt)
+        masked = mask_model(prompt)
         argv = [exe, "-p", "--setting-sources", "", "--tools", "", "--no-session-persistence",
                 "--max-turns", "1", "--output-format", "json", "--system-prompt", SYSTEM,
                 "--exclude-dynamic-system-prompt-sections", "--model", model]
@@ -601,7 +601,8 @@ def claude_call(model: str, *, seconds: float = SECONDS,
             env = dict(agent_environment(os.environ))
             env["HOME"] = home
             env["CLAUDE_CONFIG_DIR"] = os.path.join(home, ".claude")
-            done = run(argv, input=masked, capture_output=True, text=True, timeout=seconds,
+            from operating.card_text import run_model   # the one masked model entry
+            done = run_model(argv, runner=run, input=masked, capture_output=True, text=True, timeout=seconds,
                        env=env, cwd=humanize.neutral_dir(), start_new_session=True)
             reply = json.loads(done.stdout or "{}")
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:

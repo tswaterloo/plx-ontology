@@ -36,7 +36,7 @@ TARGETS = frozenset({
     # pages opened
     "home", "insights", "insight_tile", "insight_page", "records", "biz_page",
     "work_log", "chats", "time_saved", "approvals", "replies", "my_work",
-    "autopilot", "digests", "briefing", "prepared", "po_closure",
+    "autopilot", "briefing", "prepared", "po_closure",
     # questions asked
     "ask",
     # answers saved
@@ -63,7 +63,6 @@ _ROUTE_MAP: dict[tuple[str, str], tuple[str, str]] = {
     ("GET", "/api/replies"): ("page_open", "replies"),
     ("GET", "/api/my-work"): ("page_open", "my_work"),
     ("GET", "/api/autopilot"): ("page_open", "autopilot"),
-    ("GET", "/api/digests"): ("page_open", "digests"),
     ("GET", "/api/briefing/pages"): ("page_open", "briefing"),
     ("GET", "/api/prepared"): ("page_open", "prepared"),
     ("GET", "/api/purchase-orders/closure"): ("page_open", "po_closure"),

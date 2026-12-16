@@ -3,17 +3,14 @@ speculative check timing, cold /api/source door path, and urgent Insights execut
 All test data is strictly synthetic (zero customer/vendor/PO/item hardcoding)."""
 from __future__ import annotations
 
-import contextlib
 import json
 import threading
 import time
 import unittest
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from unittest import mock
 
 from operating import ontology_tools_evidence as ote
-from operating import ontology_tools_packages as otp
 from operating import ontology_tools_sql as ots
 from operating import ontology_tools_sql_narrow as sn
 from operating.pg import comms_search as cs
@@ -232,104 +229,6 @@ class LinkTruthAndLatencyTests(unittest.TestCase):
         self.assertTrue(kept.servable((key, "builtin:fast_tile")))
         self.assertFalse(any(kept.servable((key, f"slow:{i}")) for i in range(ic.WORKERS)))
 
-    def test_shipment_cost_package_multi_party_and_email_billing_classification(self) -> None:
-        class _FakeCur:
-            def __init__(self, cols, rows):
-                self.description = [(c,) for c in cols]
-                self._rows = rows
-
-            def fetchall(self):
-                return self._rows
-
-            def fetchone(self):
-                return self._rows[0] if self._rows else None
-
-        class _FakeTx:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-        class _FakePg:
-            def transaction(self):
-                return _FakeTx()
-
-            def execute(self, sql, params=None):
-                s = " ".join(sql.split())
-                if "SELECT mentions(" in s:
-                    return _FakeCur(["mentions"], [([
-                        "graph-mail://box/msg1@v1",
-                        "graph-mail://box/msg2@v1",
-                    ],)])
-                if "SELECT narrow(" in s:
-                    return _FakeCur(["narrow"], [(["graph-mail://box/msg1@v1"],)])
-                if "FROM purchase_order_lines" in s:
-                    return _FakeCur(
-                        ["po_number", "supplier", "item_code", "description", "ordered_quantity",
-                         "received_quantity", "uom", "po_status", "expected_date", "source_systems",
-                         "po_handle", "handle", "withheld"],
-                        [("SYN-PO-101", "Origin Vendor", "ITM-9", "Sample Oil", 10, 10, "KG",
-                          "closed", "2026-11-01", "portal", "api://po/1", "api://pol/1", [])],
-                    )
-                if "FROM email_copies WHERE handle = ANY" in s:   # by a copy's handle
-                    return _FakeCur(
-                        ["handle", "subject", "sender", "to_addresses", "cc_addresses",
-                         "received_at", "attachments", "preview", "withheld"],
-                        [
-                            ("graph-mail://box/msg1@v1",
-                             "Freight Invoice $650.00 - Origin Vendor pickup to North Plant",
-                             "billing@fastcarrier.example",
-                             ["alex@company.example"],
-                             [],
-                             "2026-12-01T10:00:00Z", 1,
-                             "Invoice total $650.00 USD for pickup at Origin Vendor.", []),
-                            ("graph-mail://box/msg2@v1",
-                             "BOL & Pickup for Origin Vendor to North Plant",
-                             "dispatch@fastcarrier.example",
-                             ["ops@company.example"],
-                             ["alex@company.example"],
-                             "2026-11-28T09:00:00Z", 1,
-                             "Bill of lading attached for pickup.", []),
-                        ],
-                    )
-                if "FROM attachments" in s:
-                    return _FakeCur(["name", "extension", "size", "handle", "withheld"], [])
-                return _FakeCur(["handle", "withheld"], [])
-
-        fake_sql = SimpleNamespace(
-            _reader=lambda actor: (None, None),
-            _full=lambda actor: True,
-            _comms_settings=lambda scope, actor: {},
-            _scoped=lambda conn, door, work, extra=None, **kw: work(_FakePg()),
-        )
-        pkg = otp.PackageTools(SimpleNamespace(), sql_tool=fake_sql)
-        with mock.patch.object(ots, "reader_grant", lambda scope, full=True: "g"), \
-                mock.patch.object(ots, "Door", lambda g: SimpleNamespace(grant=g)):
-            out = pkg.call(
-                otp.SHIPMENT_COST,
-                {
-                    "shipper": "Origin Vendor",
-                    "carrier": "FastCarrier",
-                    "customer": "EndClient",
-                    "person": "Alex",
-                    "destination": "North Plant",
-                },
-                actor="u",
-            )
-        self.assertTrue(out["ok"])
-        self.assertEqual(out["summary"]["ap_invoice_count"], 0)
-        self.assertEqual(out["summary"]["related_po_count"], 1)
-        self.assertEqual(out["summary"]["carrier_email_count"], 2)
-        self.assertEqual(out["summary"]["invoice_or_quote_email_count"], 1)
-        self.assertIn("billing_note", out["summary"])
-        def _txt(val):
-            return val["untrusted_text"] if isinstance(val, dict) else val
-
-        roles = {_txt(e["subject"]): _txt(e["person_role"]) for e in out["carrier_emails"]}
-        self.assertEqual(roles["Freight Invoice $650.00 - Origin Vendor pickup to North Plant"], "to")
-        self.assertEqual(roles["BOL & Pickup for Origin Vendor to North Plant"], "cc")
-
     def test_doors_record_door_now_timeout_stale_stamp_and_no_inline_double_count(self) -> None:
         class _Worker:
             def run(self, reader, fn):
@@ -398,62 +297,6 @@ class LinkTruthAndLatencyTests(unittest.TestCase):
             t.join()
         self.assertEqual(len(set(pools)), 1)
         self.assertEqual(len(set(urgents)), 1)
-
-    def test_shipment_cost_package_person_only_and_inclusive_until_date(self) -> None:
-        seen_sql: list[tuple[str, dict]] = []
-
-        class _FakeCur:
-            def __init__(self, cols, rows):
-                self.description = [(c,) for c in cols]
-                self._rows = rows
-
-            def fetchall(self):
-                return list(self._rows)
-
-            def fetchone(self):
-                return self._rows[0] if self._rows else None
-
-        class _FakePg:
-            @contextlib.contextmanager
-            def transaction(self):
-                yield
-
-            def execute(self, sql, params=None):
-                s = " ".join(str(sql).split())
-                seen_sql.append((s, dict(params or {})))
-                if "SELECT mentions(" in s:
-                    return _FakeCur(["mentions"], [(["graph-mail://box/m-person@v1"],)])
-                if "SELECT narrow(" in s:
-                    return _FakeCur(["narrow"], [([],)])
-                if "FROM email_copies WHERE handle = ANY" in s:   # by a copy's handle
-                    return _FakeCur(
-                        ["handle", "subject", "sender", "to_addresses", "cc_addresses",
-                         "received_at", "attachments", "preview", "withheld"],
-                        [("graph-mail://box/m-person@v1", "Pickup coordinated", "alex@company.example",
-                          ["ops@company.example"], [], "2026-11-30T14:00:00Z", 0, "Pickup ready", [])],
-                    )
-                return _FakeCur(["handle", "withheld"], [])
-
-        fake_sql = SimpleNamespace(
-            _reader=lambda actor: (None, None),
-            _full=lambda actor: True,
-            _comms_settings=lambda scope, actor: {},
-            _scoped=lambda conn, door, work, extra=None, **kw: work(_FakePg()),
-        )
-        pkg = otp.PackageTools(SimpleNamespace(), sql_tool=fake_sql)
-        with mock.patch.object(ots, "reader_grant", lambda scope, full=True: "g"), \
-                mock.patch.object(ots, "Door", lambda g: SimpleNamespace(grant=g)):
-            out_person = pkg.call(otp.SHIPMENT_COST, {"person": "Alex"}, actor="u")
-            out_until = pkg.call(
-                otp.SHIPMENT_COST, {"carrier": "FastCarrier", "until": "2026-11-30"}, actor="u",
-            )
-        self.assertTrue(out_person["ok"])
-        self.assertEqual(out_person["summary"]["carrier_email_count"], 1)
-        self.assertTrue(out_until["ok"])
-        narrow_calls = [s for s, _ in seen_sql if "SELECT narrow(" in s]
-        self.assertTrue(narrow_calls)
-        self.assertIn("(%(until)s::date + 1)::timestamptz", narrow_calls[0])
-
 
 if __name__ == "__main__":
     unittest.main()

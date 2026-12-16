@@ -99,6 +99,9 @@ def reproject_requests(state: "State", base: "Base", environ: Mapping[str, str],
     for source, keys in by_source.items():   # asked again each cycle: keeps its place
         state.add(source, sorted(keys, key=_order), keep_place=True)
     opened = sum(len(keys) for keys in by_source.values())
+    # the records opened here, for this cycle only (popped by ``build_delta``): a record a
+    # migration queued has its links projected again, never kept (``ontology.delta_kept``)
+    report["_reprojected"] = {s: set(keys) for s, keys in by_source.items()}
     report["reproject"] = {"queued": len(ids), "owned": len(records),
                            "resolved": resolved, "no_record": no_record,
                            "unknown": no_record, "records": opened,

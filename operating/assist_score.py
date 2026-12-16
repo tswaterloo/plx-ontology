@@ -497,28 +497,53 @@ def fetch_from_postgres(dsn: str, *, days: int = 7) -> tuple[list[dict[str, Any]
     return matters, actions
 
 
-def fetch_decisions_from_postgres(dsn: str, *, days: int = 7) -> tuple[list[dict[str, Any]], Optional[str]]:
-    """Strictly ``READ ONLY`` fetch of accept/edit/reject decisions from ``assist.write_journal``."""
-    import psycopg
-    from psycopg.rows import dict_row
+def journal_path(state_dir: Path | str) -> Path:
+    """The prepared-writes desk's journal (``operating.prepared_writes.JOURNAL`` under the
+    desk's state, ``<state>/autopilot-write``: ``AutopilotArea._apa_state``)."""
+    from operating.prepared_writes import JOURNAL
+    return Path(state_dir) / "autopilot-write" / JOURNAL
 
-    since = datetime.now(timezone.utc) - timedelta(days=days)
+
+def fetch_decisions_from_journal(path: Path, *, days: int = 7,
+                                 now: Optional[datetime] = None
+                                 ) -> tuple[list[dict[str, Any]], Optional[str]]:
+    """The accept / reject decisions of the last ``days`` from the desk's own journal (the
+    one journal of prepared and confirmed writes): each ``confirmed`` / ``dismissed`` /
+    ``undone`` / ``refused`` row with the person, system and operation of the item it decides
+    (its ``prepared`` row). Read only. No journal: none, said (``write_journal_absent``); a
+    journal whose chain does not hold: none, said (``write_journal_unreadable``)."""
+    from operating.card_actions import Journal, JournalBroken
+    if not path.exists():
+        return [], "write_journal_absent"
     try:
-        with psycopg.connect(dsn, row_factory=dict_row, options="-c default_transaction_read_only=on") as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT person, system, operation, event, at
-                    FROM assist.write_journal
-                    WHERE at >= %s
-                      AND event IN ('confirmed', 'performed', 'dismissed', 'undone', 'refused')
-                    ORDER BY at ASC
-                    """,
-                    (since,),
-                )
-                return list(cur.fetchall()), None
-    except Exception:  # noqa: BLE001 - optional table/grant should not break core scoring
+        rows = Journal(path).rows()
+    except (JournalBroken, OSError):
         return [], "write_journal_unreadable"
+    since = (now or datetime.now(timezone.utc)) - timedelta(days=days)
+    prepared: dict[str, Mapping[str, Any]] = {}
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        event = str(row.get("event") or "")
+        if event == "prepared":
+            prepared[str(row.get("id"))] = row
+            continue
+        if event not in ("confirmed", "performed", "dismissed", "undone", "refused"):
+            continue
+        try:
+            at = datetime.fromisoformat(str(row.get("at")).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        if at < since:
+            continue
+        item = prepared.get(str(row.get("id")))
+        request = (item or {}).get("request") or {}
+        out.append({"person": (item or {}).get("owner") or row.get("by") or "",
+                    "system": request.get("system") or "",
+                    "operation": request.get("operation") or "",
+                    "event": event, "at": at})
+    return out, None
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -540,7 +565,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if excl_guard is not None and not getattr(excl_guard, "bound", False) and not getattr(excl_guard, "directory_loaded", False):
             not_measured.append("people_exclusion_directory_unavailable")
         matters, actions = fetch_from_postgres(a.dsn, days=a.days)
-        decisions, dec_reason = fetch_decisions_from_postgres(a.dsn, days=a.days)
+        decisions, dec_reason = fetch_decisions_from_journal(journal_path(a.state_dir),
+                                                             days=a.days)
         if dec_reason:
             not_measured.append(dec_reason)
     else:

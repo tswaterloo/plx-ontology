@@ -245,8 +245,6 @@ def check_needs_you(
     total = 0
     issues: list[str] = []
     per_person: dict[str, dict[str, Any]] = {}
-    has_places = _table_exists(pg, "assist.matter_places")
-
     for email in pilots:
         row = pg.execute(
             f"SELECT person_id, name FROM {schema}.staff WHERE lower(email) = %s LIMIT 1",
@@ -256,25 +254,15 @@ def check_needs_you(
             per_person[email] = {"status": "unknown_person"}
             continue
         pid, name = str(row[0]), str(row[1])
-        if has_places:
-            items = pg.execute(
-                "SELECT m.matter_id, m.kind, m.title, m.detail, m.next_act, m.due_at, m.sources, "
-                "coalesce(mp.grp, 'now') AS grp "
-                "FROM assist.matter_items m "
-                "LEFT JOIN assist.matter_places mp ON mp.matter_id = m.matter_id "
-                "WHERE m.owner_person = %s AND m.state IN ('open', 'unverified') AND m.kind <> 'approval' "
-                "AND coalesce(mp.grp, 'now') IN ('now', 'waiting') "
-                "ORDER BY m.basis_at DESC LIMIT %s",
-                (pid, sample_per_person),
-            ).fetchall()
-        else:
-            items = pg.execute(
-                "SELECT m.matter_id, m.kind, m.title, m.detail, m.next_act, m.due_at, m.sources, 'now' AS grp "
-                "FROM assist.matter_items m "
-                "WHERE m.owner_person = %s AND m.state IN ('open', 'unverified') AND m.kind <> 'approval' "
-                "ORDER BY m.basis_at DESC LIMIT %s",
-                (pid, sample_per_person),
-            ).fetchall()
+        # every open matter: the stored needs-rank placements (assist.matter_places) stopped
+        # being written on 12-09, so a stale group never decides what is audited
+        items = pg.execute(
+            "SELECT m.matter_id, m.kind, m.title, m.detail, m.next_act, m.due_at, m.sources, 'now' AS grp "
+            "FROM assist.matter_items m "
+            "WHERE m.owner_person = %s AND m.state IN ('open', 'unverified') AND m.kind <> 'approval' "
+            "ORDER BY m.basis_at DESC LIMIT %s",
+            (pid, sample_per_person),
+        ).fetchall()
         p_pass = 0
         p_tot = 0
         p_bad: list[str] = []
@@ -438,28 +426,15 @@ def check_assist(
     passed = 0
     total = 0
     issues: list[str] = []
-    has_places = _table_exists(pg, "assist.matter_places")
-    if has_places:
-        rows = pg.execute(
-            f"SELECT s.name, m.matter_id, m.kind, m.title, m.detail, m.next_act, m.due_at, m.sources "
-            f"FROM {schema}.staff s "
-            f"JOIN assist.matter_items m ON m.owner_person = s.person_id "
-            f"LEFT JOIN assist.matter_places mp ON mp.matter_id = m.matter_id "
-            f"WHERE lower(s.email) = ANY(%s) AND m.state IN ('open', 'unverified') "
-            f"AND m.kind <> 'approval' AND coalesce(mp.grp, 'now') IN ('now', 'waiting') "
-            f"ORDER BY m.basis_at DESC LIMIT 80",
-            ([e.lower() for e in pilots],),
-        ).fetchall()
-    else:
-        rows = pg.execute(
-            f"SELECT s.name, m.matter_id, m.kind, m.title, m.detail, m.next_act, m.due_at, m.sources "
-            f"FROM {schema}.staff s "
-            f"JOIN assist.matter_items m ON m.owner_person = s.person_id "
-            f"WHERE lower(s.email) = ANY(%s) AND m.state IN ('open', 'unverified') "
-            f"AND m.kind <> 'approval' "
-            f"ORDER BY m.basis_at DESC LIMIT 80",
-            ([e.lower() for e in pilots],),
-        ).fetchall()
+    rows = pg.execute(
+        f"SELECT s.name, m.matter_id, m.kind, m.title, m.detail, m.next_act, m.due_at, m.sources "
+        f"FROM {schema}.staff s "
+        f"JOIN assist.matter_items m ON m.owner_person = s.person_id "
+        f"WHERE lower(s.email) = ANY(%s) AND m.state IN ('open', 'unverified') "
+        f"AND m.kind <> 'approval' "
+        f"ORDER BY m.basis_at DESC LIMIT 80",
+        ([e.lower() for e in pilots],),
+    ).fetchall()
     for name, mid, kind, title, detail, next_act, due_at, sources in rows:
         src = sources if isinstance(sources, Mapping) else {}
         act_str = str(next_act or "").strip().lower()

@@ -646,7 +646,7 @@ def letter_of(p: Mapping[str, Any], as_of: date, writer: Any, people: Any = None
     import json as _json
     from . import autopilot_drafter as ad
     from .autopilot_work import draft, say
-    from .card_text import mask_served
+    from .card_text import mask_model
     from .copy_gate import count
     listed = p["listed"]
     facts: dict[str, Any] = {}
@@ -675,7 +675,7 @@ def letter_of(p: Mapping[str, Any], as_of: date, writer: Any, people: Any = None
               if p.get("lapsed") else [])]
     if writer is None:
         return None, "draft_model_off"
-    prompt = mask_served(LETTER_PROMPT.format(
+    prompt = mask_model(LETTER_PROMPT.format(
         reader=reader or "the person", case="\n".join(case),
         prefs=("Their standing preferences:\n" + "\n".join(f"- {x}" for x in prefs) + "\n\n")
         if prefs else ""))

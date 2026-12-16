@@ -135,6 +135,8 @@ class Sandbox(unittest.TestCase):
             f"{checks}; id -u; id -g; grep CapEff /proc/self/status; "
             "touch /usr/x 2>/dev/null && echo USR_WRITABLE; "
             "touch /opt/plx/x 2>/dev/null && echo CLIENT_WRITABLE; "
+            "touch /opt/plx-skills/x 2>/dev/null && echo SKILLS_WRITABLE; "
+            "sed -n 2p /opt/plx-skills/xlsx/SKILL.md | sed 's/^/SKILL:/'; "
             "touch /plx/x 2>/dev/null && echo PLX_WRITABLE; "
             "echo ok > /work/f && cat /work/f; ls /proc | grep -c '^[0-9]'; "
             "find /home /data -mindepth 1 -maxdepth 4 2>/dev/null | sed 's/^/PATH:/'")
@@ -142,6 +144,9 @@ class Sandbox(unittest.TestCase):
         self.assertFalse([s for s in said if s.startswith("SEEN:")], out)
         self.assertNotIn("USR_WRITABLE", said)
         self.assertNotIn("CLIENT_WRITABLE", said)
+        # the file skills are read where the model works, never changed there
+        self.assertNotIn("SKILLS_WRITABLE", said)
+        self.assertIn("SKILL:name:", said)
         self.assertNotIn("PLX_WRITABLE", said)
         self.assertEqual(said[:2], ["65534", "65534"], out)
         self.assertIn("CapEff:\t0000000000000000", out["stdout"])
@@ -406,7 +411,10 @@ class Host(unittest.TestCase):
             self.assertNotIn(b["data"][:200], body)   # never in the text
         self.assertIn('"rows_by_columns"', body)
         self.assertIn("only a picture in /work is shown", body)
-        self.assertIn("plx.build_file", body)            # the HTML page: where to see it
+        # the HTML page: the app runs it, and this workspace has no app session: said
+        self.assertIn('"not_looked"', body)
+        self.assertIn("pages can't be run from this workspace", body)
+        self.assertNotIn('"kept"', body)                  # a look gives nothing
 
     @NEEDS
     def test_the_notebook_from_the_shell_is_the_sessions_own_tool(self):
@@ -559,11 +567,12 @@ class GiveFiles(unittest.TestCase):
         from operating import local_channel
         from operating.agent_session import LocalTool
         from operator_api import file_build
-        from operator_api.tests.test_file_build import Reader
+        from operator_api.tests.test_file_build import READ_DESIGN, Reader
         channel = local_channel.LocalChannel.for_session(
             {local_channel.GIVE_TOOL: LocalTool(
-                spec=file_build.GIVE_SPEC, call=lambda a: file_build.give(host, Reader(), a),
-                shell_only=True)}, list)
+                spec=file_build.GIVE_SPEC,
+                call=lambda a, seen=(): file_build.give(host, Reader(), a, seen),
+                shell_only=True, sees_results=True)}, lambda: [READ_DESIGN])
         self.addCleanup(channel.close)
         return channel
 
@@ -613,8 +622,98 @@ class GiveFiles(unittest.TestCase):
             rows = list(openpyxl.load_workbook(io.BytesIO(data)).active.values)
             self.assertEqual(rows, [("batch", "kg")]
                              + [(f"B-{i:03d}", i * 2.5) for i in range(n)])
+        # a page is run and used as the person will see it: looked at (shown, never kept),
+        # then given; what it reports going wrong reaches the model both times
+        from operator_api import file_build
+        if file_build._chromium() is not None:
+            before = len(app.up.kept)
+            result = self._shell(server, 89, (
+                "printf '<html><head></head><body><p>x</p><script>missingThing()</script>"
+                "</body></html>' > p.html && plx-look p.html"))
+            body = json.loads(result["content"][0]["text"])
+            self.assertEqual(len(app.up.kept), before)        # looked at, never kept
+            self.assertNotIn("kept", body)
+            self.assertIn("missingThing", json.dumps(body["looked"][0]["page_errors"]))
+            self.assertEqual(body["looked"][0]["images"], len(result["content"]) - 1)
+            self.assertGreaterEqual(body["looked"][0]["images"], 1)
+            result = self._shell(server, 90, "plx-give p.html")
+            event = {"type": "tool_call", "name": "plx.shell",
+                     "result": result["content"][0]["text"]}
+            self.assertEqual([d["name"] for d in assistant_tools.documents([event])],
+                             ["p.html"], result)
+            body = json.loads(event["result"])
+            self.assertIn("missingThing", json.dumps(body["page_errors"]["p.html"]))
         # nothing read out of the sandbox stays on the host
         self.assertEqual([p.name for p in root.iterdir() if p.name.startswith("give-")], [])
+
+    @NEEDS
+    def test_a_file_given_again_or_edited_from_a_copy_is_its_next_version(self):
+        # 12-15: a page fixed after a script error was kept as a second file ("ignore the
+        # other file"); the same path given again, the edited copy of a file plx-file
+        # fetched, or a file named --version-of is that file's next version
+        from unittest import mock
+        from operating import local_channel
+        from operating.agent_session import LocalTool
+        from operator_api import assistant_tools, doc_layout, file_build
+        from operator_api.tests.test_file_build import Host as AppHost, Reader
+        old = "file:f_" + "a" * 24
+
+        def door(backend, reader, handle, text=True):
+            if reader.key != "ana" or handle not in (old, "file:f_" + "1".zfill(24)):
+                raise doc_layout.Unopened({"error": {"code": "not_found", "message": "not one of yours"}})
+            return "earlier rows.csv", b"total: 12\n"
+        app = AppHost()
+        channel = local_channel.LocalChannel.for_session({
+            local_channel.GIVE_TOOL: LocalTool(spec=file_build.GIVE_SPEC, shell_only=True,
+                                               call=lambda a: file_build.give(app, Reader(), a)),
+            local_channel.FILE_TOOL: LocalTool(spec=file_build.FETCH_SPEC, shell_only=True,
+                                               call=lambda a: file_build.fetch(app, Reader(), a))},
+            list)
+        self.addCleanup(channel.close)
+        server = self._server(self)
+        server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        self.assertIsNone(server.handle(channel.notice()))
+        results = []
+        with mock.patch.object(doc_layout, "_opened", door):
+            for n, command in enumerate((
+                    "printf 'a\n1\n' > rows.csv && plx-give rows.csv",
+                    "printf 'a\n2\n' > rows.csv && plx-give rows.csv",
+                    f"plx-file {old} && sed -i 's/12/13/' 'files/earlier rows.csv' "
+                    "&& cat 'files/earlier rows.csv' && plx-give 'files/earlier rows.csv'",
+                    f"printf 'b\n' > other.csv && plx-give --version-of {old} other.csv",
+                    "plx-file file:f_" + "b" * 24)):
+                results.append(self._shell(server, 20 + n, command))
+        bodies = [json.loads(r["content"][0]["text"]) for r in results]
+        # the app's own words reach the run as the firewall's envelopes: read back bare
+        bodies = [{**b, "kept": [{k: assistant_tools._bare(v) for k, v in item.items()}
+                                 for item in b.get("kept") or ()]} for b in bodies]
+        self.assertNotIn("version_of", bodies[0]["kept"][0])
+        self.assertEqual(bodies[1]["kept"][0]["version_of"], "file:f_" + "1".zfill(24))
+        self.assertIn("total: 13", json.dumps(bodies[2]["stdout"]), bodies[2])
+        self.assertEqual([k["version_of"] for k in bodies[2]["kept"]], [old], bodies[2])
+        self.assertEqual([k["version_of"] for k in bodies[3]["kept"]], [old], bodies[3])
+        # a file the person may not read is never copied in: said
+        self.assertNotEqual(bodies[4]["exit_code"], 0)
+        self.assertIn("not one of yours", json.dumps(bodies[4]))
+        made = assistant_tools.documents([
+            {"type": "tool_call", "name": "plx.shell", "result": r["content"][0]["text"]}
+            for r in results[:2]])
+        self.assertEqual([(d["name"], len(d.get("versions", []))) for d in made],
+                         [("rows.csv", 1)])
+        # a page is run in headless Chromium and its screenshot is a workspace file, given
+        # like any picture
+        if file_build._chromium() is not None:
+            with mock.patch.object(doc_layout, "_opened", door):
+                result = self._shell(server, 40, (
+                    "printf '<html><body><h1>Revenue</h1></body></html>' > p.html "
+                    "&& plx-look p.html"))
+                body = json.loads(result["content"][0]["text"])
+                shot = assistant_tools._bare(body["looked"][0]["screenshot"])
+                result = self._shell(server, 41, f"head -c 8 {shot} | od -c | head -1 "
+                                                 f"&& plx-give {shot}")
+            body = json.loads(result["content"][0]["text"])
+            self.assertIn("P   N   G", json.dumps(body["stdout"]))
+            self.assertEqual(assistant_tools._bare(body["kept"][0]["kind"]), "png", body)
 
     @NEEDS
     def test_a_file_not_kept_is_said_and_never_in_the_answer(self):
@@ -708,6 +807,201 @@ class GiveFiles(unittest.TestCase):
                   if json.loads(x).get("method") == "plx/local_tools"]
         self.assertEqual([n["params"]["tools"] for n in notice], [[local_channel.GIVE_TOOL]])
 
+
+
+class WorkspaceLineage(unittest.TestCase):
+    """What a workspace's reads read (``Broker.lineage``, ``taint.LINEAGE_KEY``): the company's
+    own only while every brokered read was a plx.sql read whose lineage says so; any other
+    read (another tool, a failure, a read that states none) is outside for the rest of the
+    session, since a later command can print an earlier read's file."""
+
+    OWN = {"relations": ["biz.sales_orders"], "outside": [], "company_own": True}
+
+    def _broker(self, dispatch):
+        tmp = tempfile.TemporaryDirectory(prefix="plx-ask-shell-test-")
+        self.addCleanup(tmp.cleanup)
+        held = {"rows": [["SO-1"]], "columns": ["handle"], "profile": {}}
+        broker = ask_shell.Broker(Path(tmp.name) / "b.sock", dispatch,
+                                  results=lambda rid: held)
+        self.addCleanup(broker.close)
+        return broker
+
+    def _sql(self, lineage):
+        out = {"result": "sql://" + "a" * 20, "columns": ["handle"], "row_count": 1}
+        if lineage is not None:
+            out["read_lineage"] = lineage
+        return out
+
+    def test_own_reads_keep_it_own_and_one_other_read_ends_that_for_the_session(self):
+        answers = iter([self._sql(self.OWN), self._sql(self.OWN), {"hits": []},
+                        self._sql(self.OWN)])
+        broker = self._broker(lambda name, args: next(answers))
+        self.assertEqual(broker.lineage()["company_own"], True)   # nothing read yet
+        for _ in range(2):
+            broker.answer({"op": "call", "tool": "plx.sql", "args": {"sql": "SELECT 1"}})
+        self.assertEqual(broker.lineage(), {"relations": ["biz.sales_orders"], "outside": [],
+                                            "company_own": True})
+        broker.answer({"op": "call", "tool": "plx.search", "args": {"query": "w"}})
+        broker.answer({"op": "call", "tool": "plx.sql", "args": {"sql": "SELECT 1"}})
+        got = broker.lineage()
+        self.assertFalse(got["company_own"])
+        self.assertEqual(got["outside"], ["plx.search: what it read is not stated"])
+
+    def test_a_read_stating_no_lineage_an_outside_one_or_a_failure_is_outside(self):
+        outside = {"relations": ["biz.emails"], "outside": ["biz.emails"], "company_own": False}
+
+        def boom(name, args):
+            raise RuntimeError("the host went away")
+        for dispatch, why in ((lambda n, a: self._sql(None), "plx.sql: what it read is not "
+                               "stated"),
+                              (lambda n, a: self._sql(outside), "plx.sql: biz.emails"),
+                              (lambda n, a: {"error": {"code": "sql_error"}},
+                               "plx.sql: what it read is not stated"),
+                              (lambda n, a: self._sql({**self.OWN, "company_own": "true"}),
+                               "plx.sql: what it read is not stated"),
+                              (boom, "plx.sql: what it read is not stated")):
+            broker = self._broker(dispatch)
+            broker.answer({"op": "call", "tool": "plx.sql", "args": {"sql": "SELECT 1"}})
+            self.assertEqual((broker.lineage()["company_own"], broker.lineage()["outside"]),
+                             (False, [why]))
+
+    def test_a_refusal_before_any_row_was_read_keeps_it_own(self):
+        from operating.pg import read_lineage
+        broker = self._broker(lambda n, a: {"error": {"code": "invalid_sql"},
+                                            "read_lineage": dict(read_lineage.NOTHING_READ)})
+        broker.answer({"op": "call", "tool": "plx.sql", "args": {"sql": "DROP TABLE x"}})
+        broker.answer({"op": "call", "tool": "plx.write", "args": {}})   # refused unread
+        self.assertTrue(broker.lineage()["company_own"])
+
+    @NEEDS
+    def test_each_command_says_the_workspaces_lineage_so_far(self):
+        answers = iter([self._sql(self.OWN), {"hits": []}])
+        held = {"rows": [["SO-1"]], "columns": ["handle"], "profile": {}}
+        ws = _workspace(self, lambda name, args: next(answers), results=lambda rid: held)
+        first = ws.run("echo none")
+        self.assertTrue(first["read_lineage"]["company_own"])
+        own = ws.run("psql -c 'SELECT handle FROM sales_orders' > orders.txt; cat orders.txt")
+        self.assertEqual(own["read_lineage"]["relations"], ["biz.sales_orders"], own)
+        self.assertTrue(own["read_lineage"]["company_own"])
+        ws.run("plx-search some words > hits.txt")
+        later = ws.run("cat orders.txt")   # reads nothing new, but the workspace has read more
+        self.assertFalse(later["read_lineage"]["company_own"])
+
+
+def _web(test: unittest.TestCase, *, writable=("store/v10/projects",), spec=None
+         ) -> tuple[str, str]:
+    """A web toolchain root as the installer lays it out (``ask_shell.web_toolchain``):
+    (root, snapshot)."""
+    tmp = tempfile.TemporaryDirectory(prefix="plx-web-test-")
+    test.addCleanup(tmp.cleanup)
+    root = os.path.realpath(tmp.name)
+    os.chmod(root, 0o755)
+    snap = os.path.join(root, "snapshots", "s1")
+    os.makedirs(os.path.join(snap, "bin"))
+    for tool in ("node", "pnpm"):
+        path = os.path.join(snap, "bin", tool)
+        Path(path).write_text("#!/bin/sh\necho " + tool + "\n", encoding="utf-8")
+        os.chmod(path, 0o755)
+    for rel in writable:
+        if isinstance(rel, str) and not rel.startswith("/") and ".." not in rel:
+            os.makedirs(os.path.join(snap, rel), exist_ok=True)
+    Path(snap, "sandbox.json").write_text(json.dumps(
+        spec if spec is not None else {"version": 1, "writable": list(writable)}),
+        encoding="utf-8")
+    for d in (os.path.join(root, "snapshots"), snap):
+        os.chmod(d, 0o755)
+    os.symlink("snapshots/s1", os.path.join(root, "current"))
+    return root, snap
+
+
+class WebToolchain(unittest.TestCase):
+    """The offline web toolchain (``web_toolchain``): bound read-only at WEB_AT with pnpm's
+    own folders the session's tmpfs, and said to the model, only for a snapshot laid out as
+    the installer lays it out; anything else is not bound (fail closed), and the shell works
+    without it."""
+
+    def _argv(self, root):
+        return ask_shell.argv(["/usr/bin/true"], Path("/x/plx"), Path("/x/etc"), 9, root)
+
+    def test_a_valid_snapshot_is_bound_read_only_with_its_scratch_and_said(self):
+        root, snap = _web(self)
+        got = self._argv(root)
+        bind = got.index(ask_shell.WEB_AT) - 2
+        self.assertEqual(got[bind:bind + 3], ["--ro-bind", snap, ask_shell.WEB_AT])
+        tmpfs = got.index(f"{ask_shell.WEB_AT}/store/v10/projects")
+        self.assertEqual(got[tmpfs - 1], "--tmpfs")
+        self.assertGreater(tmpfs, bind)       # mounted over the read-only bind, not under it
+        path = got[got.index("PATH") + 1].split(":")
+        self.assertLess(path.index(f"{ask_shell.WEB_AT}/bin"), path.index("/usr/bin"))
+        with mock.patch.dict(os.environ, {ask_shell.WEB_ENV: root}):
+            self.assertIn(ask_shell.WEB_LINE, ask_shell.tool()["description"])
+
+    def test_anything_else_is_not_bound_and_not_said(self):
+        def outside(root, snap):
+            os.remove(os.path.join(root, "current"))
+            os.symlink("/usr", os.path.join(root, "current"))
+
+        def shared(root, snap):
+            os.chmod(snap, 0o775)
+
+        def no_pnpm(root, snap):
+            os.remove(os.path.join(snap, "bin", "pnpm"))
+
+        def linked(root, snap):
+            os.rmdir(os.path.join(snap, "store", "v10", "projects"))
+            os.symlink("/tmp", os.path.join(snap, "store", "v10", "projects"))
+        cases = {
+            "absent": lambda: (self._empty(), None),
+            "current outside its snapshots": lambda: self._broken(outside),
+            "group-writable snapshot": lambda: self._broken(shared),
+            "no pnpm": lambda: self._broken(no_pnpm),
+            "a writable folder that is a link": lambda: self._broken(linked),
+            "an unknown key": lambda: _web(self, spec={"version": 1, "writable": [],
+                                                       "bind": "/"}),
+            "a newer version": lambda: _web(self, spec={"version": 2, "writable": []}),
+            "a writable outside": lambda: _web(self, spec={"version": 1,
+                                                           "writable": ["../../etc"]}),
+            "an absolute writable": lambda: _web(self, spec={"version": 1,
+                                                             "writable": ["/tmp"]}),
+        }
+        for name, make in cases.items():
+            with self.subTest(name):
+                root, _ = make()
+                web, why = ask_shell.web_toolchain(root)
+                self.assertIsNone(web)
+                self.assertTrue(why)
+                got = self._argv(root)
+                self.assertNotIn(ask_shell.WEB_AT, got)
+                self.assertNotIn(f"{ask_shell.WEB_AT}/bin",
+                                 got[got.index("PATH") + 1].split(":"))
+                with mock.patch.dict(os.environ, {ask_shell.WEB_ENV: root}):
+                    self.assertNotIn(ask_shell.WEB_LINE, ask_shell.tool()["description"])
+
+    def _empty(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return tmp.name
+
+    def _broken(self, breaker):
+        root, snap = _web(self)
+        breaker(root, snap)
+        return root, snap
+
+    @NEEDS
+    def test_in_the_sandbox_it_is_read_only_and_its_scratch_is_the_sessions_own(self):
+        root, snap = _web(self)
+        one = _workspace(self)
+        one.web_root = root
+        out = one.run("pnpm; touch /opt/plx-web/x 2>/dev/null && echo WEB_WRITABLE; "
+                      "touch /opt/plx-web/store/v10/projects/mine && echo SCRATCH_OK")
+        said = out["stdout"].split()
+        self.assertIn("pnpm", said)              # its bin is on the PATH
+        self.assertNotIn("WEB_WRITABLE", said)
+        self.assertIn("SCRATCH_OK", said)
+        self.assertEqual(os.listdir(os.path.join(snap, "store", "v10", "projects")), [])
+        two = _workspace(self)
+        two.web_root = root
+        self.assertNotIn("mine", two.run("ls /opt/plx-web/store/v10/projects")["stdout"])
 
 if __name__ == "__main__":
     unittest.main()

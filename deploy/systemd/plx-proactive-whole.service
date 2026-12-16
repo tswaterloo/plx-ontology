@@ -2,7 +2,7 @@
 # rules the incremental pass leaves to a full pass (operating.declared_inputs
 # NOT_INCREMENTAL; vendor_watch.WHOLE_PASS: stock-out, receivables, order-to-cash,
 # chief-executive, chase, hold and payables alerts), then the vendor checks with the time
-# left. Read only; writes only the gap inbox. Otherwise as plx-proactive.service.
+# left. Read only; writes only the gap inbox.
 [Unit]
 Description=PLX Workbench 4-hourly pass of the whole-store proactive rules
 After=plx-ingest.service

@@ -22,11 +22,10 @@ import { plainError } from "@/lib/errors";
 import { formatDate } from "@/lib/format";
 import type { LearnedTemplate, Template, TemplateList } from "@/lib/types";
 import { BrandKitPanel } from "./brand-kit-panel";
-import { getBrandKit, getRepoTemplates } from "./studio-api";
+import { getBrandKit } from "./studio-api";
 import {
   buildUnifiedStudioItems,
   type BrandKit,
-  type RepoTemplateEntry,
   type StudioTemplateItem,
   type TemplateCategoryFilter,
   type TemplateFormatFilter,
@@ -39,7 +38,6 @@ const CATEGORY_TABS: readonly { id: TemplateCategoryFilter; label: string }[] = 
   { id: "all", label: "All" },
   { id: "mine", label: "My templates" },
   { id: "skills", label: "Custom skills" },
-  { id: "repo", label: "Structured" },
   { id: "learned", label: "Learned" },
 ];
 
@@ -75,8 +73,6 @@ function matchesCategory(item: StudioTemplateItem, category: TemplateCategoryFil
       return (item.source === "mine" || item.source === "shared") && !item.isSkill;
     case "skills":
       return item.isSkill;
-    case "repo":
-      return item.source === "repo";
     case "learned":
       return item.source === "learned";
     case "all":
@@ -100,7 +96,6 @@ export function TemplatesSkillsStudio({
   const [reloadRound, setReloadRound] = useState(0);
 
   const [templateList, setTemplateList] = useState<TemplateList | null>(null);
-  const [repoTemplates, setRepoTemplates] = useState<RepoTemplateEntry[]>([]);
   const [learnedTemplates, setLearnedTemplates] = useState<LearnedTemplate[]>([]);
 
   const [category, setCategory] = useState<TemplateCategoryFilter>(initialCategory);
@@ -139,14 +134,12 @@ export function TemplatesSkillsStudio({
 
     Promise.allSettled([
       getTemplates(ctl.signal),
-      getRepoTemplates(ctl.signal),
       getLearnedTemplates(ctl.signal),
     ])
-      .then(([savedRes, repoRes, learnedRes]) => {
+      .then(([savedRes, learnedRes]) => {
         if (ctl.signal.aborted) return;
         const allFailed =
           savedRes.status === "rejected" &&
-          repoRes.status === "rejected" &&
           learnedRes.status === "rejected";
         if (allFailed) {
           setLoadError(plainError(savedRes.reason));
@@ -154,9 +147,6 @@ export function TemplatesSkillsStudio({
         }
         if (savedRes.status === "fulfilled") {
           setTemplateList(savedRes.value);
-        }
-        if (repoRes.status === "fulfilled" && Array.isArray(repoRes.value?.templates)) {
-          setRepoTemplates(repoRes.value.templates);
         }
         if (
           learnedRes.status === "fulfilled" &&
@@ -181,10 +171,9 @@ export function TemplatesSkillsStudio({
     () =>
       buildUnifiedStudioItems({
         saved: templateList?.templates ?? [],
-        repo: repoTemplates,
         learned: learnedTemplates,
       }),
-    [learnedTemplates, repoTemplates, templateList],
+    [learnedTemplates, templateList],
   );
 
   const counts = useMemo(() => {
@@ -192,7 +181,6 @@ export function TemplatesSkillsStudio({
       all: allItems.length,
       mine: allItems.filter((i) => matchesCategory(i, "mine")).length,
       skills: allItems.filter((i) => matchesCategory(i, "skills")).length,
-      repo: allItems.filter((i) => matchesCategory(i, "repo")).length,
       learned: allItems.filter((i) => matchesCategory(i, "learned")).length,
     };
   }, [allItems]);
@@ -263,8 +251,8 @@ export function TemplatesSkillsStudio({
             )}
           </div>
           <p className="max-w-[68ch] text-[13px] leading-5 text-muted">
-            Structured company blueprints, learned layouts, personal templates, and reusable Ask
-            playbooks ready to preview, fill, or launch.
+            Your own templates, the layouts learned from documents you sent, and your Ask
+            playbooks. Ask uses a template when you ask for it.
           </p>
         </div>
 
@@ -468,9 +456,6 @@ export function TemplatesSkillsStudio({
               const isDeleting = isOwned && saved && deletingId === saved.id;
 
               const detailParts: string[] = [];
-              if (item.tabs && item.tabs.length > 0) {
-                detailParts.push(`${item.tabs.length} sections`);
-              }
               if (item.fields.length > 0) {
                 detailParts.push(
                   `${item.fields.length} ${item.fields.length === 1 ? "field" : "fields"}`,

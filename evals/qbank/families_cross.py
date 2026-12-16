@@ -48,10 +48,13 @@ def _revenue_month(rows: Sequence[Mapping[str, Any]], params: Mapping[str, Any])
     cur = [r for r in rows if r["cur"] and r["net"] is not None]
     if not cur or len(cur) != len(rows):
         return None
-    # net line revenue per currency (the finance definition); the invoices' subtotal is accepted too
+    # net line revenue per currency (the finance definition); the invoices' subtotal is accepted
+    # too, and the invoices before the month's credit notes ("how much did we invoice" read as
+    # what was billed: the view's document_kind, 12-15 watch)
     return spec("revenue in the month, per currency", numbers=[
-        num(r["net"], f"revenue {r['cur']}", alts=[a for a in (r["subtotal"],) if a is not None], currency=r["cur"])
-        for r in cur])
+        num(r["net"], f"revenue {r['cur']}", alts=[a for a in (r["subtotal"], r.get("invoiced")) if a is not None],
+            currency=r["cur"])
+        for r in cur], split_ok=True)
 
 
 def _open_orders(rows: Sequence[Mapping[str, Any]], params: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -92,9 +95,10 @@ FAMILIES = [
            "SELECT * FROM (SELECT date_trunc('month', invoice_date)::date AS m, to_char(date_trunc('month', invoice_date), 'FMMonth YYYY') AS month, "
            f"count(*) AS w FROM biz.sales_invoices WHERE ai_ok AND NOT pilot AND invoice_date >= {REC} "
            "AND invoice_date < date_trunc('month', %(today)s::date) GROUP BY 1, 2) t ORDER BY md5(%(seed)s || m::text) LIMIT 4000",
-           "SELECT l.cur, l.net, i.subtotal FROM (SELECT revenue_currency AS cur, sum(revenue) AS net FROM biz.sales_invoice_lines "
+           "SELECT l.cur, l.net, i.subtotal, i.invoiced FROM (SELECT revenue_currency AS cur, sum(revenue) AS net FROM biz.sales_invoice_lines "
            f"WHERE ai_ok AND NOT pilot AND invoice_date {MONTH} GROUP BY 1) l LEFT JOIN (SELECT subtotal_currency AS cur, "
-           f"sum(subtotal) AS subtotal FROM biz.sales_invoices WHERE ai_ok AND NOT pilot AND invoice_date {MONTH} GROUP BY 1) i "
+           "sum(subtotal) AS subtotal, sum(subtotal) FILTER (WHERE document_kind = 'invoice') AS invoiced "
+           f"FROM biz.sales_invoices WHERE ai_ok AND NOT pilot AND invoice_date {MONTH} GROUP BY 1) i "
            "USING (cur)",
            ("What was our revenue in {month}?", "How much did we invoice in {month}, by currency?",
             "revenue {month}?"), _revenue_month, n=12, role="ceo"),

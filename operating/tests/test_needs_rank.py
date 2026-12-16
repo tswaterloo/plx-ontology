@@ -61,7 +61,7 @@ class PlaceTest(unittest.TestCase):
                 "later_task": "later", "older_wait": "older"}
         self.assertEqual({k: v.group for k, v in got.items()}, want)
         # each fold says why, in words the person reads, and never carries sealed text (the plan's
-        # why, a message summary): the reasons are stored for the API (assist.matter_places)
+        # why, a message summary)
         self.assertTrue(got["older_handled"].reasons[0].startswith("looks handled"))
         self.assertTrue(got["older_thread"].reasons[0].startswith("the thread went on without asking you"))
         for p in got.values():
@@ -99,15 +99,6 @@ class PlaceTest(unittest.TestCase):
 
     def test_no_horizon_on_record_folds_nothing_by_age(self):
         self.assertEqual(nr.place(fact(age=400), prof(horizon=None, horizon_basis="none"), {}, NOW).group, "now")
-
-
-class StoredTest(unittest.TestCase):
-    def test_the_migration_is_the_ddl_and_the_api_may_read_only_the_results(self):
-        from operating.pg.migrate import MIGRATIONS_DIR
-        text = (MIGRATIONS_DIR / "0101_assist_matter_places.sql").read_text(encoding="utf-8")
-        self.assertTrue(all(stmt in text for stmt in nr.places_ddl()))
-        self.assertIn("GRANT SELECT ON assist.matter_places, assist.person_profiles TO plx_api", text)
-        self.assertNotRegex(text, r"GRANT[^;]*assist\.(?:readings|actions|matters)\b")
 
 
 class StepTest(unittest.TestCase):

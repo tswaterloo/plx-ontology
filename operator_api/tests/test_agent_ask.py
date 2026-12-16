@@ -168,14 +168,17 @@ class AgentPath(unittest.TestCase):
 
     def test_progress_names_plain_steps_never_an_identifier_or_a_tool(self):
         """The one Ask path streams plain-words steps as the session reads (no tool name,
-        id, handle or argument). (The gate-checked verdict and the refused-source reader of
-        the old agent path are gone with it: the permission door now sits in the tools.)"""
+        id, handle or argument): each step is the model's own line for its call (12-15: no
+        host label per tool or plan built from the question); a call it said nothing about
+        adds no step. (The gate-checked verdict and the refused-source reader of the old agent
+        path are gone with it: the permission door now sits in the tools.)"""
         status = "Overdue"
         po = "PurchaseOrder:bc.purchase_orders:x-1"
         lines = [tool_use(1, "plx.object", {"object_id": "Receipt:bc.purchase_receipts:r-9"}),
                  tool_result(1, {"object_id": "Receipt:bc.purchase_receipts:r-9"}),
                  tool_use(2, "plx.documents", {"object_id": po,
-                                               "query": "order confirmation"}),
+                                               "query": "order confirmation",
+                                               "intent": "Reading the supplier's mail about PO 90412"}),
                  tool_result(2, {"documents": [{"kind": "email", "citation": "x"}]}),
                  tool_use(3, "plx.sql", {"sql": "select 1"}),
                  tool_result(3, {"row_count": 1, "views": []})]
@@ -185,7 +188,10 @@ class AgentPath(unittest.TestCase):
         for (name, data), _ in got:
             m.ASK_EVENTS[name].model_validate(data)
         steps = [data["message"] for (name, data), _ in got if name == "status"]
-        self.assertIn("Reading PO 90412", steps)
+        # no plan made up from the question's words (the step lines themselves are the
+        # model's: operator_api.tests.test_ask_focus_plan / test_simple_ask read them)
+        self.assertNotIn("Reading PO 90412", steps)
+        self.assertTrue(steps)
         for step in steps:   # never a tool name, an id, a handle or an argument
             for internal in ("plx.", "plx_", "://", ":bc.", "x-1", "r-9", "order confirmation"):
                 self.assertNotIn(internal, step)
@@ -517,44 +523,6 @@ class SourcePage(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class ProgressWords(unittest.TestCase):
-    """``ask_progress``: an unknown, failed or empty read names no source; a verdict the
-    reply screen would change is not sent."""
-
-    def test_a_read_that_names_nothing_known_gives_no_source_step(self):
-        from operator_api import ask_progress as p
-        receipt = {"object_id": "Receipt:bc.purchase_receipts:r-1"}
-        self.assertEqual(p.result_step("plx.object", receipt, json.dumps({"ok": 1})),
-                         "Reading Business Central receipts")
-        self.assertIsNone(p.result_step("plx.object", receipt, "{}", is_error=True))
-        self.assertIsNone(p.result_step("plx.object", receipt, json.dumps({"error": "x"})))
-        self.assertIsNone(p.result_step("plx.object", receipt, "not json"))
-        self.assertIsNone(p.result_step("plx.object", {"object_id": "Secret:hr.pay:1"}, "{}"))
-        self.assertIsNone(p.result_step("plx.documents", {}, json.dumps({"documents": []})))
-        self.assertIsNone(p.result_step("plx.unknown", receipt, "{}"))
-        self.assertEqual(p.call_step("plx.unknown"), "Reading records")
-        self.assertEqual(p.result_step("plx.around", {"from": "PurchaseOrder:bc.po:1"},
-                                       json.dumps({"objects": [
-                                           {"object_id": "Receipt:portal.app_receipt:2"},
-                                           {"object_id": "PurchaseOrder:bc.po:1"}]})),
-                         "Reading Portal receipts")
-        self.assertEqual(p.finding_steps("why is PO 90412 late"), ["Finding PO 90412"])
-        self.assertEqual(p.finding_steps("is the soap order late"), [])
-
-    def test_a_verdict_only_from_an_answered_decision_the_screen_keeps(self):
-        from operator_api import ask_progress as p
-        handle = "api://public.app_purchase_order/x@1-1"
-        kept = decision(handle, "Overdue")
-        self.assertEqual(p.verdict(kept, "status?"), "The order status is Overdue.")
-        self.assertIsNone(p.verdict(decision(handle, "Overdue", outcome="repair"), "q"))
-        self.assertIsNone(p.verdict(decision(handle, "Overdue", text="It shipped 999 "
-                                             "totes."), "q"))
-        self.assertIsNone(p.verdict({**kept, "reply": {"text": ""}}, "q"))
-        self.assertEqual(p.citations(kept), [handle])
-        uncited = {**kept, "claims": [{**kept["claims"][0], "citations": []}]}
-        self.assertIsNone(p.citations(uncited))
 
 
 class ReplyProseTests(unittest.TestCase):

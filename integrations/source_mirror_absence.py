@@ -354,7 +354,23 @@ class AbsenceScans:
         each scan to its end or the deadline. Every relation, small or large, takes its
         turn; one read whole by a refresh was confirmed then and so comes last. A failed
         scan is reported and the next relation follows; only the deadline stops it."""
-        self._drop_scan_keys(deadline)   # what an earlier close left
+        # what an earlier close left, under the same lock-wait rules as a scan: 12-15/16 a
+        # write lock held past the plain 10 s busy timeout here raised an uncaught
+        # "database is locked" after the refreshes, so the whole Portal sync ended
+        # uncaught:OperationalError and no absence scan had run since 12-09
+        # (output_late:source_checked_relations). A busy store is said in the report; the
+        # leftover keys go at the next call and the scans still take their turns.
+        leftover: dict[str, Any]
+        self._lock_wait = self._lock_credit = 0.0
+        self._lock_scope = (_LockCredit(LOCK_WAIT_RUN_CAP_SECONDS), deadline)
+        try:
+            leftover = {"dropped": self._drop_scan_keys(deadline)}
+        except MirrorError as exc:
+            if exc.code == "binding_mismatch":
+                raise
+            leftover = {"dropped": 0, "error_code": exc.code}
+        finally:
+            self._lock_scope = None
         confirmed = self.presence_confirmed()
         wanted = set(names)
 
@@ -365,6 +381,7 @@ class AbsenceScans:
         order = sorted((name for name in confirmed if name in wanted), key=place)
         report: dict[str, Any] = {
             "seconds_reserved": seconds, "relations": len(order), "scans": [],
+            "earlier_keys": leftover,
             "oldest_confirmed_at": confirmed[order[0]]["at"] if order else None}
         for name in order:
             if self._past(deadline):

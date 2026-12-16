@@ -1,7 +1,7 @@
 """The model's own words in Ask are never cut at a small cap or replaced by a fixed phrase."""
 import unittest
 
-from operator_api import ask_blocks, ask_checking, ask_progress
+from operator_api import ask_blocks, ask_checking
 
 
 class ModelTextWhole(unittest.TestCase):
@@ -16,10 +16,6 @@ class ModelTextWhole(unittest.TestCase):
         self.assertIsNone(ask_checking.refused({"against": "a" * 1000, "holds": True, "why": "w" * 5000}))
         msg = ask_checking.refused({"against": "a", "holds": True, "why": "w" * 20001})
         self.assertIn("20000", msg)
-
-    def test_long_verdict_not_cut(self):
-        self.assertGreaterEqual(ask_progress.MAX_VERDICT_CHARS, 20000)
-        self.assertGreaterEqual(ask_progress.MAX_STEP_CHARS, 20000)
 
     def test_over_guard_block_is_a_visible_note_and_logged(self):
         import json

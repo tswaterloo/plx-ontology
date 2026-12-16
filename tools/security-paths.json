@@ -1,5 +1,5 @@
 {
-  "why": "A path ending in / covers everything under it.",
+  "why": "FINAL-PLAN L5: a change to any of these paths lands only with a human-recorded review PASS for its exact sha (review_add.sh <sha> PASS <reviewer> --human), on top of the independent review every change needs. The lander reads this list from origin/main before the batch merges anything, so a change cannot take itself off it. A path ending in / covers everything under it.",
   "paths": [
     "tools/security-paths.json",
     "tools/reviews_ledger.py",

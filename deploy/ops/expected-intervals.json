@@ -187,7 +187,7 @@
     "plx-proactive-inc.timer": {
      "late_h": 3,
      "skip_h": 1,
-     "why": "every 5 min; skipped while load > 15.5, at most 30 min (deploy/ops/guards/load_gate.py)"
+     "why": "every 5 min; skipped only while /data is under its disk floor (operating.disk_budget)"
     },
     "plx-delta.timer": {
      "late_h": 6,
@@ -214,6 +214,11 @@
      "skip_h": 1,
      "why": "hourly at :08 (no-op prepares_on_open unless PLX_ASSIST_PREPARE_AHEAD=1)"
     },
+    "plx-link-judge.timer": {
+     "late_h": 8,
+     "skip_h": 7,
+     "why": "four times a day (1, 7, 13, 19 h ET): judges the new mail and Teams links on the standby, applies on the primary"
+    },
     "plx-alert-judge.timer": {
      "late_h": 7,
      "skip_h": 4,
@@ -222,6 +227,10 @@
     "plx-write-readiness.timer": {
      "late_h": 2,
      "why": "every 15 min"
+    },
+    "plx-portal-removals.timer": {
+     "late_h": 3,
+     "why": "an hour after the last run (operating.pg.mass_removal auto); a held scan is the portal_removals_unapplied alarm's, not this one's"
     },
     "plx-search-follow.timer": {
      "late_h": 2,
@@ -264,7 +273,7 @@
     "plx-business-views.timer": {
      "late_h": 3,
      "skip_h": 1,
-     "why": "every 30 min; skipped while load > 12 only when the next start keeps it within 45 min of its last run (deploy/ops/guards/load_gate.py), or /data < 50 GB"
+     "why": "every 30 min; skipped only while /data is under its disk floor (operating.disk_budget)"
     },
     "plx-exclusion-leak.timer": {
      "late_h": 3,
@@ -277,7 +286,7 @@
     "plx-learning.timer": {
      "late_h": 4,
      "skip_h": 2,
-     "why": "hourly; skipped while load > 11.5, at most 90 min (deploy/ops/guards/load_gate.py)"
+     "why": "hourly; skipped only while /data is under its disk floor (operating.disk_budget)"
     },
     "plx-team-activity.timer": {
      "late_h": 4,
@@ -328,9 +337,9 @@
      "findings_report": "source-coverage",
      "why": "every 6 h"
     },
-    "plx-quality-watch.timer": {
+    "plx-landed-actuals.timer": {
      "late_h": 30,
-     "why": "nightly: the Ask's question bank, Needs-you precision/recall and the feature census"
+     "why": "nightly: landed-cost duty and freight actuals from the Sage AP lines in the mirror"
     },
     "plx-numbers-check.timer": {
      "late_h": 30,
@@ -447,7 +456,11 @@
     },
     "plx-people-map.timer": {
      "late_h": 26,
-     "why": "nightly (03:47 ET); a person whose model call failed is read again the next night"
+     "why": "nightly (03:47 ET); a person whose model call failed is read again the next night",
+     "held": {
+      "why": "fixed in fix/jobs-wiring-1215; the timer is installed with that fix",
+      "until": "2026-12-17"
+     }
     },
     "plx-notebook-recheck.timer": {
      "late_h": 26,
@@ -479,10 +492,6 @@
      "late_h": 3,
      "why": "every 30 min: the app's model login; expires 12-20 without it"
     },
-    "plx-rishi-queue-check.timer": {
-     "late_h": 3,
-     "why": "hourly: fails when landings wait over 8 h for the product push"
-    },
     "plx-self-check.timer": {
      "late_h": 3,
      "why": "hourly (agent tooling; disable at handover)"
@@ -511,10 +520,6 @@
      "late_h": 3,
      "why": "hourly at :41"
     },
-    "plx-supervisor-1211-hourly.timer": {
-     "late_h": 3,
-     "why": ""
-    },
     "plx-worktree-prune.timer": {
      "late_h": 28,
      "why": "daily 5:15 AM ET"
@@ -536,8 +541,8 @@
      "why": "every 20 min"
     },
     "uat-ops-digest-page.timer": {
-     "late_h": 2,
-     "why": "every 15 min"
+     "watch": false,
+     "why": "retired: the old UAT dispatcher's ops-digest pager, hand-installed on sb4ec 11-04 for TASK-4118 (not in deploy/); it posts to a staging endpoint the UAT rebuild retired and fails every run. Not part of the Workbench; disabling it needs the Spark's admin (Vince)."
     }
    },
    "user": {
@@ -554,6 +559,11 @@
     "xdg-desktop-portal.service": "desktop session service of the Spark's GNOME login, not part of the Workbench",
     "xdg-desktop-portal-gtk.service": "desktop session service of the Spark's GNOME login, not part of the Workbench",
     "snap.firmware-updater.firmware-notifier.service": "desktop firmware notifier (snap), not part of the Workbench"
+   }
+  },
+  "sb4ec": {
+   "system": {
+    "uat-ops-digest-page.service": "retired: the old UAT dispatcher's ops-digest pager, hand-installed on sb4ec 11-04 for TASK-4118 (not in deploy/); it posts to a staging endpoint the UAT rebuild retired and fails every run. Not part of the Workbench; disabling it needs the Spark's admin (Vince)."
    }
   }
  }

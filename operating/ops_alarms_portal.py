@@ -105,8 +105,30 @@ def _served(conn: sqlite3.Connection) -> tuple[Optional[frozenset[str]], Optiona
     return None, None
 
 
+def _auto_words(auto: Optional[dict], open_ids: set[int]) -> str:
+    """What the automatic apply (``mass_removal.auto``, hourly) last did with the open
+    scans: when it ran and why it held each one."""
+    if not auto:
+        return ("; the automatic apply (plx-portal-removals.timer) has not run: by hand, "
+                "python3 -m operating.pg.mass_removal (docs/runbooks/portal-mass-removal.md)")
+    held = []
+    for e in auto.get("scans") or ():
+        if isinstance(e, dict) and e.get("scan_id") in open_ids and e.get("held"):
+            share = (e.get("plan") or {}).get("share")
+            held.append(f"scan {e['scan_id']} held: {e['held']}"
+                        + (f" (removes {share:.2%} of served, over {auto.get('max_share', 0):.0%})"
+                           if e["held"] == "share_above_automatic_bound"
+                           and isinstance(share, (int, float)) else "")
+                        + (f": {str(e.get('detail'))[:120]}" if e.get("detail") else ""))
+    return (f"; the automatic apply last ran {auto.get('ran_at')}"
+            + (": " + "; ".join(held[:NAMED]) + ": a person reads the plan "
+               "(docs/runbooks/portal-mass-removal.md)" if held else
+               ", applies them on its next run"))
+
+
 def removals_check(mirror: Path, dsn: Optional[str],
-                   now: Optional[datetime] = None) -> Optional[Check]:
+                   now: Optional[datetime] = None,
+                   auto: Optional[dict] = None) -> Optional[Check]:
     from operating.pg import mass_removal
     if not mirror.is_file():
         return None
@@ -135,8 +157,8 @@ def removals_check(mirror: Path, dsn: Optional[str],
                       + ("; applied then undone: revert its marks in the mirror"
                          if s.get("undone") else "") + ")" for s in open_[:NAMED])
     detail = (f"{len(open_)} key scans found records the Portal deleted that the served data "
-              f"still holds: {named}; apply with python3 -m operating.pg.mass_removal "
-              "(docs/runbooks/portal-mass-removal.md)" if open_ else
+              f"still holds: {named}"
+              + _auto_words(auto, {int(s["scan_id"]) for s in open_}) if open_ else
               "every key scan's deletions are applied")
     check = _check(REMOVALS, len(open_), 0, bool(open_), "scans", detail)
     check["level"] = "high"
@@ -144,7 +166,8 @@ def removals_check(mirror: Path, dsn: Optional[str],
 
 
 def checks(state: Path, now: datetime, dsn: Optional[str]) -> list[Check]:
-    from operating.pg.mass_removal import mirror_path
+    from operating.pg.mass_removal import mirror_path, read_auto
     mirror = mirror_path(state)
-    return [c for c in (age_check(mirror, now), removals_check(mirror, dsn, now))
+    return [c for c in (age_check(mirror, now),
+                        removals_check(mirror, dsn, now, auto=read_auto(state)))
             if c is not None]

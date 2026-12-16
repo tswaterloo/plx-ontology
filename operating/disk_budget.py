@@ -133,12 +133,45 @@ def release(job: str, environ: Mapping[str, str] = os.environ) -> bool:
         return state["reservations"].pop(job, None) is not None
 
 
+def _read(environ: Mapping[str, str] = os.environ) -> dict[str, Any]:
+    """The live reservations, read under a shared flock and never written back (12-16): the
+    floor check is a unit's start condition, and a unit whose state dir is read-only
+    (``plx-learning``: ``ReadOnlyPaths=/data/plx-state``) must still be able to ask. No ledger
+    yet is no reservation; an unreadable or invalid one raises (the check then fails: said in
+    the journal, never a silent pass)."""
+    f = _state_file(environ)
+    try:
+        fh = open(f, "r", encoding="utf-8")
+    except FileNotFoundError:
+        return {"reservations": {}}
+    with fh:
+        fcntl.flock(fh, fcntl.LOCK_SH)
+        try:
+            raw = fh.read()
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+    state = json.loads(raw) if raw.strip() else {"reservations": {}}
+    if not isinstance(state, dict) or not isinstance(state.get("reservations"), dict):
+        raise ValueError("invalid disk reservation ledger")
+    now = time.time()
+    live = {}
+    for job, held in state["reservations"].items():
+        if not isinstance(held, dict) or not math.isfinite(float(held.get("until", "nan"))):
+            raise ValueError("invalid disk reservation expiry")
+        if float(held["until"]) <= now:
+            continue
+        if not math.isfinite(float(held.get("gb", "nan"))) or float(held["gb"]) < 0:
+            raise ValueError("invalid disk reservation size")
+        live[job] = held
+    return {"reservations": live}
+
+
 def status(path: str = PATH, environ: Mapping[str, str] = os.environ) -> dict[str, Any]:
     floor = floor_gb(environ)
     free = free_gb(path)
-    with _locked(environ) as state:
-        res = {j: dict(r) for j, r in state["reservations"].items()}
-        available = _available(state, free, floor)
+    state = _read(environ)
+    res = {j: dict(r) for j, r in state["reservations"].items()}
+    available = _available(state, free, floor)
     return {"path": path, "free_gb": round(free, 2), "floor_gb": floor,
             "reservations": res, "available_gb": round(available, 2)}
 
@@ -148,8 +181,7 @@ def check(gb: float, path: str = PATH, environ: Mapping[str, str] = os.environ) 
     if not math.isfinite(gb) or gb < 0:
         raise ValueError("invalid disk request")
     floor = floor_gb(environ)
-    with _locked(environ) as state:
-        return _available(state, free_gb(path), floor) >= gb
+    return _available(_read(environ), free_gb(path), floor) >= gb
 
 
 def main(argv: list[str] | None = None) -> int:

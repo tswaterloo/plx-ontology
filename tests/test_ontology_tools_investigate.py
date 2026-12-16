@@ -1746,10 +1746,6 @@ class CaseHostToolsTests(Base):
                                            "plx.query", "plx.table", "plx.business", "plx.sql",
                                            "plx.page", "plx.sql_comms_search",
                                            "plx.sql_comms_open", "plx.sql_records_search",
-                                           "plx.purchase_order_package",
-                                           "plx.party_relationship_brief",
-                                           "plx.shipment_cost_package",
-                                           "plx.pricing_catalog_brief",
                                            # da9691551e / 4f8b2f924d (12-08): the captured source
                                            # rows and the GET-only live read, same doors
                                            "plx.source", "plx.live"})

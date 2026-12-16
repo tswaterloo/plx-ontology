@@ -157,6 +157,27 @@ class Answers(unittest.TestCase):
                                                [{"index": 0, "text": None}]), "unavailable")
         self.assertEqual(len(b.reads.sql), 1)
 
+    def test_a_chart_opened_to_show_its_work_reads_its_statement_as_it_is(self):
+        # 12-15: the app opens "How this was worked out" with no edits ({sql, edits: []},
+        # app/src/components/answer-chart.tsx); the body was refused 422 (edits min 1)
+        from operator_api import models as m
+        from pydantic import ValidationError
+        sql = "SELECT currency, sum(total) AS total FROM sales_orders WHERE status = 'open' GROUP BY 1"
+        body = m.StatementEdit.model_validate({"sql": sql, "edits": []})
+        b = self._backend()
+        got = b.statement_read(reader("ana"), body.sql, body.edits)
+        self.assertEqual(b.reads.sql, [got.sql])
+        self.assertIn("status = 'open'", got.sql)
+        self.assertEqual((got.columns, got.rows), (["currency", "total"], [["CAD", "5"]]))
+        # read as it is is still checked as plx.sql checks any statement (fails closed)
+        refused(self, lambda: b.statement_read(reader("ana"), "DELETE FROM sales_orders WHERE a", []),
+                "statement_unreadable")
+        # an empty statement and a saved insight's change with no edit stay refused
+        with self.assertRaises(ValidationError):
+            m.StatementEdit.model_validate({"sql": "", "edits": []})
+        with self.assertRaises(ValidationError):
+            m.FilterEdits.model_validate({"edits": []})
+
 
 if __name__ == "__main__":
     unittest.main()

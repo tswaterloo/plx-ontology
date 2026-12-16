@@ -59,27 +59,17 @@ class BrandApiTests(unittest.TestCase):
         self.assertEqual(res.status_code, 200, res.text)
         return client, backend
 
-    def test_repo_templates_requires_auth_and_lists_structured_blueprints(self) -> None:
-        backend = _BrandTestBackend()
-        auth = DevAuth(fixture_identity("plx", ["staff:demo"]), mode="mock")
-        app = create_app(backend, auth, secure_cookie=False)
-        anon = TestClient(app, base_url="http://testserver")
-        self.assertEqual(anon.get("/api/templates/repo").status_code, 401)
-
-        client, _ = self._client(is_owner=False)
-        res = client.get("/api/templates/repo")
-        self.assertEqual(res.status_code, 200, res.text)
-        body = res.json()
-        ids = {t["template_id"] for t in body["templates"]}
-        self.assertIn("formula_cost_sheet", ids)
-        self.assertIn("gallon_quote_tiers", ids)
-        self.assertIn("po_eta_followup", ids)
-        self.assertIn("plx_customer_quote", ids)
-        quote = next(t for t in body["templates"] if t["template_id"] == "gallon_quote_tiers")
-        self.assertEqual(quote["repo_id"], "repo:gallon_quote_tiers")
-        self.assertEqual(quote["output_format"], "xlsx")
-        self.assertTrue(len(quote["tabs"]) >= 4)
-        self.assertIn("fx_rate", quote["required_fields"])
+    def test_no_house_blueprints_or_house_colours(self) -> None:
+        """Owner 12-14: the repo blueprints are gone and the kit holds no colour, header or
+        footer of ours: the company's name and its logo only."""
+        client, _ = self._client(is_owner=True)
+        self.assertIn(client.get("/api/templates/repo").status_code, (404, 405))
+        kit = client.get("/api/brand-kit").json()
+        for gone in ("accent_color", "header_text", "footer_text"):
+            self.assertNotIn(gone, kit)
+        saved = client.put("/api/brand-kit", json={"company_name": "Acme Soap",
+                                                   "accent_color": "#ff0000"})
+        self.assertEqual(saved.status_code, 422, saved.text)   # an unknown field is refused
 
     def test_extract_file_reads_markdown_docx_and_xlsx_and_blocks_magic_mismatch(self) -> None:
         client, backend = self._client(is_owner=False)
@@ -184,7 +174,7 @@ class BrandApiTests(unittest.TestCase):
 
             put_res = emp_client.put(
                 "/api/brand-kit",
-                json={"company_name": "Unauthorized Corp", "accent_color": "#0f172a"},
+                json={"company_name": "Unauthorized Corp"},
             )
             self.assertEqual(put_res.status_code, 403)
             self.assertEqual(put_res.json()["error"]["code"], "forbidden")
@@ -199,7 +189,7 @@ class BrandApiTests(unittest.TestCase):
                 self.assertTrue(got_admin.json()["can_edit"])
                 put_admin = emp_client.put(
                     "/api/brand-kit",
-                    json={"company_name": "Admin Configured Co", "accent_color": "#0f172a"},
+                    json={"company_name": "Admin Configured Co"},
                 )
                 self.assertEqual(put_admin.status_code, 200, put_admin.text)
 
@@ -219,9 +209,6 @@ class BrandApiTests(unittest.TestCase):
                 "/api/brand-kit",
                 json={
                     "company_name": "Northstar Manufacturing",
-                    "header_text": "Commercial Operations & Quality",
-                    "footer_text": "Confidential, prepared for recipient review",
-                    "accent_color": "#1D4ED8",
                     "logo_data_url": png_url,
                     "logo_filename": "northstar-mark.png",
                 },
@@ -229,7 +216,6 @@ class BrandApiTests(unittest.TestCase):
             self.assertEqual(saved.status_code, 200, saved.text)
             got = saved.json()
             self.assertEqual(got["company_name"], "Northstar Manufacturing")
-            self.assertEqual(got["accent_color"], "#1d4ed8")
             self.assertEqual(got["logo_mime"], "image/png")
             self.assertEqual(got["logo_size_bytes"], len(_TINY_PNG))
             self.assertEqual(got["logo_filename"], "northstar-mark.png")
@@ -247,9 +233,6 @@ class BrandApiTests(unittest.TestCase):
                 "/api/brand-kit",
                 json={
                     "company_name": "Northstar Manufacturing",
-                    "header_text": "Commercial Operations",
-                    "footer_text": "Confidential",
-                    "accent_color": "#0f766e",
                     "logo_data_url": _data_url("image/svg+xml", clean_svg),
                     "logo_filename": "mark.svg",
                 },
@@ -347,7 +330,7 @@ class BrandApiTests(unittest.TestCase):
             validate_logo_data_url(_data_url("image/png", b"not really a png"))
         self.assertEqual(ctx.exception.status, 422)
 
-        # Invalid accent color via HTTP
+        # a colour of ours is no field of the kit: refused, never kept
         client, _ = self._client(is_owner=True)
         bad_color = client.put(
             "/api/brand-kit",
@@ -411,10 +394,8 @@ class BrandApiTests(unittest.TestCase):
             self.assertEqual(owner_brand.status_code, 200, owner_brand.text)
             self.assertTrue(owner_brand.json()["can_edit"])
 
-            # GET /api/templates/repo and GET /api/brand-kit are allowed in View-As,
-            # but can_edit must be False even when _is_brand_editor returns True
-            repo_res = client.get("/api/templates/repo", headers=headers)
-            self.assertEqual(repo_res.status_code, 200, repo_res.text)
+            # GET /api/brand-kit is allowed in View-As, but can_edit must be False even
+            # when _is_brand_editor returns True
             brand_res = client.get("/api/brand-kit", headers=headers)
             self.assertEqual(brand_res.status_code, 200, brand_res.text)
             self.assertFalse(brand_res.json()["can_edit"])
@@ -429,7 +410,7 @@ class BrandApiTests(unittest.TestCase):
             put_res = client.put(
                 "/api/brand-kit",
                 headers=headers,
-                json={"company_name": "Blocked", "accent_color": "#0f172a"},
+                json={"company_name": "Blocked"},
             )
             self.assertEqual(put_res.status_code, 403)
             self.assertEqual(put_res.json()["error"]["code"], "view_as_refused")

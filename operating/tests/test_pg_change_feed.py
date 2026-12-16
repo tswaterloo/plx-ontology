@@ -388,6 +388,55 @@ class InPlaceWritersWriteTheFeed(unittest.TestCase):
                 change_feed.record_link_ends(cur, "n", "feed_test_stage", ("K",),
                                              step_column="1=1 OR link_type")
 
+    def test_the_link_ends_read_once_equal_the_four_passes(self):
+        """``link_end_types_sql`` reads each undo table once; its rows are the four-pass
+        UNION's (the reference below), whatever the step, part, end and link type."""
+        import psycopg
+        from operating.pg import change_feed
+        mention = "Email.mentions_purchase_order"
+        from_only = sorted(change_feed.FROM_ONLY_LINK_TYPES)[0]
+        served = [_link("i:1", "K", "A:1", "B:1"), _link("i:2", mention, "E:1", "P:1"),
+                  _link("i:3", from_only, "A:3", "B:3"), _link("i:4", "K", "A:1", "B:4")]
+        self.serve(served)
+        deleted = [_link("d:1", "K", "A:5", "B:5"), _link("d:2", mention, "E:2", "P:2"),
+                   _link("d:3", from_only, "A:6", "B:6"), _link("d:4", "K", "A:5", "B:7"),
+                   _link("d:5", "Q", "A:8", "B:8")]
+        with psycopg.connect(self.dsn) as pg, pg.cursor() as cur:
+            cur.execute("CREATE SCHEMA feed_once")
+            cur.execute("CREATE TABLE feed_once.undo_deleted (LIKE ontology.link_rows "
+                        "INCLUDING DEFAULTS, step text, part int)")
+            cur.execute("CREATE TABLE feed_once.undo_inserted (link_id text, step text, "
+                        "part int)")
+            for n, row in enumerate(deleted):
+                cur.execute(f"INSERT INTO feed_once.undo_deleted ({', '.join(LINK_COLS)}, step, "
+                            f"part) VALUES ({', '.join(['%s'] * (len(LINK_COLS) + 2))})",
+                            (*row, "s1" if n < 4 else "s2", n % 2))
+            for n, link_id in enumerate(("i:1", "i:2", "i:3", "i:4")):
+                cur.execute("INSERT INTO feed_once.undo_inserted VALUES (%s, %s, %s)",
+                            (link_id, "s1" if n < 3 else "s2", n % 2))
+            td, tl = change_feed._target_end_sql("d"), change_feed._target_end_sql("l")
+            for part in (False, True):
+                where = "{a}.step = %s" + (" AND {a}.part = %s" if part else "")
+                d, u = where.format(a="d"), where.format(a="u")
+                reference = (
+                    f"SELECT d.from_object, d.link_type FROM feed_once.undo_deleted d WHERE {d} "
+                    f"UNION SELECT d.to_object, d.link_type FROM feed_once.undo_deleted d WHERE "
+                    f"{d} AND {td} UNION SELECT l.from_object, l.link_type FROM "
+                    f"feed_once.undo_inserted u JOIN ontology.link_rows l ON l.link_id = "
+                    f"u.link_id WHERE {u} UNION SELECT l.to_object, l.link_type FROM "
+                    f"feed_once.undo_inserted u JOIN ontology.link_rows l ON l.link_id = "
+                    f"u.link_id WHERE {u} AND {tl}")
+                for key in ((("s1",), ("s2",)) if not part else
+                            (("s1", 0), ("s1", 1), ("s2", 0), ("s2", 1))):
+                    cur.execute(reference, list(key) * 4)
+                    want = sorted(cur.fetchall())
+                    cur.execute(change_feed.link_end_types_sql("feed_once", part=part),
+                                list(key) * 2)
+                    self.assertEqual(sorted(cur.fetchall()), want, key)
+                    if key == ("s1",):
+                        self.assertTrue(want)   # the fixture holds ends to compare
+            pg.rollback()
+
     def test_a_chunked_migrations_switch_writes_its_scopes(self):
         import psycopg
         from operating.pg import migrate_chunks

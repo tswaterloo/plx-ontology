@@ -217,6 +217,48 @@ class RootStagedSecrets(unittest.TestCase):
             got = plx_backup._config_tar(["x"], tmp / "c.tar.gz", tmp / "s.gpg", "/pass")
         self.assertEqual(got["restore_files_missing"], [f"{src / 'bak'}/"])
 
+    def test_the_private_made_stores_are_staged_for_the_run_and_read_from_there(self):
+        """12-15: instruct and ask_docs are 0700 to the API user, so the backup could not
+        read them; the second root step copies just those two for the run, never following a
+        link, and the backup reads the copy (without it each is state_unreadable)."""
+        import os
+        import subprocess
+        root = Path(__file__).resolve().parents[2] / "deploy" / "backup"
+        self.assertIn("ExecStartPre=+@PLX_CURRENT@/deploy/backup/stage_private_state.sh\n",
+                      (root / "plx-backup.service").read_text())
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        conf_dir, out, run, state = tmp / "plx", tmp / "out", tmp / "run", tmp / "state"
+        for d in (conf_dir, out, run, state / "instruct" / "files", state / "ask_docs",
+                  state / "assist-docs" / "doc_1"):
+            d.mkdir(parents=True, mode=0o700)
+        conf = conf_dir / "backup-root.conf"
+        conf.write_text(f"ROOT_SECRETS_DIR={out}\nROOT_SECRETS_OWNER={os.getuid()}\n"
+                        f"ROOT_STATE_DIR={state}\n")
+        conf.chmod(0o600)
+        (state / "instruct" / "files" / "f_1").write_bytes(b"made")
+        (state / "instruct" / "uploads.jsonl").write_text("{}\n")
+        (state / "ask_docs" / "d1.json").write_text("{}")
+        (state / "ask_docs" / ".d1.lock").write_text("")
+        (state / "ask_docs" / ".d1.9.9.tmp").write_text("{")
+        (state / "assist-docs" / "doc_1" / "a.docx").write_bytes(b"PK")
+        (state / "instruct" / "files" / "f_link").symlink_to(conf)   # never followed
+        done = subprocess.run(["bash", str(root / "stage_private_state.sh"), str(conf_dir),
+                               str(run)], env={"PATH": os.environ["PATH"]},
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(list(run.iterdir()), [])   # the fresh directory was renamed in
+        staged = plx_backup._private_stage(out)
+        self.assertIsNotNone(staged)
+        self.assertTrue((staged / "instruct" / "files" / "f_link").is_symlink())
+        found, counts, problems = plx_backup._store_files(state, plx_backup.MADE_STORES, staged)
+        self.assertEqual(sorted(rel for rel, _ in found),
+                         ["ask_docs/d1.json", "assist-docs/doc_1/a.docx",
+                          "instruct/files/f_1", "instruct/uploads.jsonl"])
+        self.assertEqual({k: v["read_from"] for k, v in counts.items()},
+                         {"instruct": "stage", "ask_docs": "stage", "assist-docs": "live"})
+        self.assertEqual(problems, [])
+
     def test_passphrase_and_readable_secrets_but_no_staging_is_still_missing(self):
         import os
         from unittest import mock

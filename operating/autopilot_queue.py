@@ -18,6 +18,13 @@ from .autopilot_records import OWN_POSTS_DAYS, _digest, _instant, _iso
 
 
 SCHEMA = "plx-autopilot/v1"
+# a Mission Control approval's status that means it is not decided (MC's own typed values;
+# one definition: the settle pass and the Needs-you list read it)
+UNDECIDED_APPROVAL = ("", "pending")
+
+
+def approval_undecided(status: Any) -> bool:
+    return str(status or "").strip().lower() in UNDECIDED_APPROVAL
 KILL_ENV = "PLX_AUTOPILOT_OFF"
 KILL_FILE = "autopilot.off"
 ROLES_ENV = "PLX_AUTOPILOT_ROLES_FILE"
@@ -493,12 +500,62 @@ class Queue:
             "SELECT 1 FROM sent WHERE owner = ? AND thread = ? AND at > ? LIMIT 1",
             (item["owner"], _digest("thread", conv), _iso(at))).fetchone() is not None
 
-    def chat_ask(self, message_id: str, reader: str) -> bool | None:
-        """The model's cached verdict on whether a chat message asks ``reader`` something
-        (``operating.chat_ask_model``); None: not read yet."""
-        row = self.conn.execute("SELECT asks FROM chat_asks WHERE message_id = ? AND "
-                                "reader = ?", (message_id, reader)).fetchone()
-        return None if row is None else bool(row[0])
+    def work_closed(self, owners: Iterable[str]) -> dict[tuple[str, str], tuple[str, str]]:
+        """``{(event_id, owner): (done_reason, done_at)}`` for each event whose prepared work
+        for that owner is all done (every item of the pair in state ``done``, at least one):
+        what the settle pass found closed it (an approval decided, the owner's reply, a question
+        answered ...), the newest close. An item still open, or moved to another list
+        (``superseded``), keeps the pair out. Read only, one indexed read."""
+        owners = sorted({str(o) for o in owners if o})
+        if not owners:
+            return {}
+        by: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+        for event_id, owner, state, reason, at in self.conn.execute(
+                "SELECT event_id, owner, state, done_reason, done_at FROM items WHERE owner IN "
+                "(SELECT value FROM json_each(?))", (json.dumps(owners),)):
+            by.setdefault((str(event_id), str(owner)), []).append(
+                (str(state), str(reason or ""), str(at or "")))
+        out: dict[tuple[str, str], tuple[str, str]] = {}
+        for key, rows in by.items():
+            if rows and all(state == "done" for state, _r, _a in rows):
+                _s, reason, at = max(rows, key=lambda r: r[2])
+                out[key] = (reason, at)
+        return self._not_reopened(out)
+
+    def _not_reopened(self, closed: dict[tuple[str, str], tuple[str, str]]
+                      ) -> dict[tuple[str, str], tuple[str, str]]:
+        """``closed`` less the pairs closed ``approval_decided`` whose approval was reopened
+        since: the newest event the queue holds on the event's object (Mission Control's own
+        record of the approval) came after the close and states it undecided
+        (``approval_undecided``). A close for any other reason (the owner's reply, a question
+        answered) is never undone here. One indexed read (``events_object``)."""
+        if not any(reason == "approval_decided" for reason, _a in closed.values()):
+            return closed
+        eids = sorted({e for (e, _o), (reason, _a) in closed.items() if reason == "approval_decided"})
+        objects = {str(e): str(o) for e, o in self.conn.execute(
+            "SELECT event_id, object_id FROM events WHERE event_id IN (SELECT value FROM "
+            "json_each(?))", (json.dumps(eids),))}
+        newest: dict[str, tuple[str, Any]] = {}
+        for oid, seen, body in self.conn.execute(
+                "SELECT object_id, seen_at, body FROM events WHERE object_id IN (SELECT value "
+                "FROM json_each(?))", (json.dumps(sorted(set(objects.values()))),)):
+            if oid not in newest or str(seen) > newest[oid][0]:
+                try:
+                    newest[oid] = (str(seen), json.loads(body).get("status"))
+                except (ValueError, AttributeError):
+                    continue
+        out = {}
+        for (eid, owner), (reason, at) in closed.items():
+            if reason != "approval_decided":     # only an approval's close can be undone so
+                out[(eid, owner)] = (reason, at)
+                continue
+            last = newest.get(objects.get(eid, ""))
+            seen, done = (_instant(last[0]), _instant(at)) if last is not None else (None, None)
+            if last is not None and last[1] is not None and approval_undecided(last[1]) \
+                    and seen is not None and (done is None or seen > done):
+                continue        # reopened at the source after its work was closed
+            out[(eid, owner)] = (reason, at)
+        return out
 
     def chat_triage(self, message_id: str, reader: str) -> tuple[bool, str, str] | None:
         """The cached verdict with its triage reading: ``(asks, kind, work)``; kind and work

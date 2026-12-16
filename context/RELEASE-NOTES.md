@@ -421,6 +421,23 @@ Changed:
 - Rishi plan A: mail and Teams text can be read live from Microsoft 365 at question time (switch PLX_COMMS_TEXT, default stored: no change)
 - reversible gated deletion tool, not run
 
+## Update 2026-12-16
+Changed:
+- Data feed: Portal restamps no longer re-follow unmarked POs
+- the cycle never waits on a full facts read (follower does it, paged alarm if absent 30 min)
+- raw reads join without nested loops (Sage GL 578 s -> 1.6 s)
+- plx-bg.slice 22G/24G
+- Ask accuracy harness in the repo (tools/ask_eval), data under /data/plx-state/eval
+- refuses bench/live drift
+- no-answer runs give no score
+- Open-in links open the real record (MC approvals, Portal records, SharePoint list items)
+- Needs-you items carry links
+- click-to-pick SharePoint destination with live sub-folders
+- plain field lines for judging
+- one-time re-judge tool
+- Ask documents inline as living docs (TipTap editor, select-and-Ask, comments, versions, Word open and save-back) and sharing (view/comment/edit, live co-editing, mentions, versions) with every viewer's access re-checked
+- Artifacts Library with previews
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

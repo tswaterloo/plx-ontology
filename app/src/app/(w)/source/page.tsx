@@ -9,6 +9,7 @@ import { AddToProject } from "@/components/projects/add-to-project";
 import { citedLine, SourceRecordsPanel, useSourceRecords } from "@/components/source-records";
 import { SourceLoader, sourceKind } from "@/components/source-view";
 import { FileViewer, isFileHandle } from "@/components/files";
+import { WordOriginal } from "@/components/living-doc/word-original";
 import { Toolbar } from "@/components/ui/toolbar";
 import { documentPortPayload, portToAsk } from "@/lib/ask-port";
 import type { SourceView } from "@/lib/types";
@@ -109,13 +110,15 @@ function SourceSession({ handle, params }: { handle: string; params: ReturnType<
             {isFileHandle(handle) ? (
               // the file's preview starts at the document column's left edge (never centred on the page)
               <div className="w-full px-5 pt-6 sm:px-10" data-testid="source-file-frame">
-                <FileViewer
-                  handle={handle}
-                  name={view?.title ?? view?.label}
-                  original={originalParam ?? view?.fields?.original ?? null}
-                  canOpen={view?.fields?.can_open === "false" ? false : undefined}
-                  textBelow={!!view}
-                />
+                <WordOriginal handle={handle} name={view?.fields?.can_open === "false" ? null : (view?.title ?? view?.label)}>
+                  <FileViewer
+                    handle={handle}
+                    name={view?.title ?? view?.label}
+                    original={originalParam ?? view?.fields?.original ?? null}
+                    canOpen={view?.fields?.can_open === "false" ? false : undefined}
+                    textBelow={!!view}
+                  />
+                </WordOriginal>
               </div>
             ) : null}
             <SourceLoader

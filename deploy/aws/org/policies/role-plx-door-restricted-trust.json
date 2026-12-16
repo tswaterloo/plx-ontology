@@ -1,0 +1,25 @@
+{
+ "Version": "2012-10-17",
+ "Statement": [
+  {
+   "Effect": "Allow",
+   "Principal": {
+    "AWS": "arn:aws:iam::<CRYPTO_ACCOUNT_ID>:role/plx-record-door"
+   },
+   "Action": [
+    "sts:AssumeRole",
+    "sts:TagSession"
+   ],
+   "Condition": {
+    "Null": {
+     "aws:RequestTag/grant_id": "false"
+    },
+    "ForAllValues:StringEquals": {
+     "aws:TagKeys": [
+      "grant_id"
+     ]
+    }
+   }
+  }
+ ]
+}

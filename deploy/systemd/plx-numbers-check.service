@@ -20,7 +20,7 @@ EnvironmentFile=/etc/plx/ingest.env
 UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
-ExecStart=/data/venv/bin/python3 -m operating.numbers_check run --state-dir ${PLX_INGEST_STATE}
+ExecStart=/data/venv/bin/python3 -m tools.numbers_check_run run --state-dir ${PLX_INGEST_STATE}
 SuccessExitStatus=1
 Nice=10
 CPUWeight=20

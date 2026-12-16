@@ -79,7 +79,7 @@ Settings go in `~/.config/plx/backup.env` (mode 600), e.g. `PLX_BACKUP_OFFSITE_H
 ## Restore
 
 Stop writers first: `sudo systemctl stop plx-api-cycle.target plx-ingest plx-delta.timer
-plx-delta-compact.timer plx-search-follow.timer plx-search-follow.path plx-truth-check.path`.
+plx-delta-compact.timer plx-search-follow.timer plx-truth-check.timer`.
 Pick a set: `S=/data/backups/daily; T=<stamp>`.
 
 1. Verify: `deploy/backup/restore_test.sh` (newest set) or compare
@@ -223,7 +223,7 @@ secrets passphrase (`install -m 600` it to `~/.config/plx/backup-secrets.pass`),
 decrypts. Then `rsync` the record (`copies/<stamp>.json.gpg`) and every object it names from
 `sb4ec:~/plx-offbox/` back, `gpg -d --batch --pinentry-mode loopback --passphrase-file <key>`
 each, check each plaintext sha256 against the record, and put each file at its `rel` path
-(`daily/...` under /data/backups, `capture/...` under /var/backups/plx-capture); then the
+(`daily/...` under /data/backups, `capture/...` under /data2/backups/plx-capture); then the
 restores above (Postgres first). The secrets archive opens with the escrowed passphrase:
 `gpg -d --batch --pinentry-mode loopback --passphrase-file ~/.config/plx/backup-secrets.pass
 daily/secrets-<stamp>.tar.gpg | tar -x -C <restore dir>`. Without this box's ssh_config, reach sb4ec through s7d3d
@@ -379,3 +379,17 @@ WAL_DIR=plx-backup/wal-1122 KEEP=1 RESTORE_DIR=plx-restore deploy/backup/physica
 from the box. It unpacks the base into `~/plx-restore/pg` on sb4ec, replays the WAL to the
 newest segment, promotes the copy, and leaves it running on a socket in `~/plx-restore/run`
 (port 55700). From there, `pg_dump` it or copy the directory to the new server.
+
+## Made-file stores (12-15)
+
+Everything people and Ask make is in the set: `plx_backup.py MADE_STORES` (`instruct`: files Ask
+wrote and the uploads; `ask_docs`: living docs; `assist-docs`; `shared-items`: shared items,
+co-editing updates, comments, versions), every file of each, SQLite stores by the online backup
+API. The API keeps `instruct` and `ask_docs` 0700/0600 to its own user, so the unit's second
+root step `stage_private_state.sh` copies those two (fixed names, never following a link) into
+`/run/plx-backup/private-state` for the run, owned by the backup user (settings from
+`/etc/plx/backup-root.conf`; `ROOT_STATE_DIR` defaults to /data/plx-state). A store the run
+still cannot read is `state_unreadable:<store>` and the run exits 3. The manifest's
+`made_stores` holds each store's file count; the restore test fails a set whose restored
+store has another count (`made_store_count`). Restore: extract `state-<stamp>.tar.gz` into the
+state dir as the API user (`plx-workbench`), then `chmod -R go-rwx` `instruct` and `ask_docs`.

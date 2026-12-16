@@ -21,7 +21,7 @@ export function hourWords(hour: number): string {
 }
 
 function when(seconds: number): string {
-  return new Date(seconds * 1000).toLocaleString("en-CA", {
+  return new Date(seconds * 1000).toLocaleString("en-US", {
     timeZone: "America/New_York", weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
   });
 }

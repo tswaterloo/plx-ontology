@@ -8,6 +8,7 @@ import {
   getSessionFresh,
   getWritesSent,
   headers,
+  sendWithIdentity,
   isSsrHydratingInBrowser,
   PREFETCH_MAX_INFLIGHT,
   prefetchActive,
@@ -78,7 +79,7 @@ export function getObserved(signal?: AbortSignal): Promise<AskObserved> {
 
 
 
-const ASK_EVENTS = new Set(["understanding", "status", "sources", "verdict", "charts", "token", "ask_person", "answer", "error"]);
+const ASK_EVENTS = new Set(["understanding", "status", "sources", "verdict", "charts", "documents", "token", "ask_person", "answer", "error"]);
 
 /** How long the Ask's stream may say nothing at all before it counts as cut off: the server
  * sends a keep-alive every 15 s while an answer is still being worked on (operator_api.app
@@ -121,8 +122,25 @@ export async function removeAskFile(id: string): Promise<void> {
   if (!res.ok && res.status !== 404) throw await apiErrorFrom(res);
 }
 
+/** The server's header saying how long the run has been going (``ask_runs.RUN_ELAPSED_HEADER``). */
+export const RUN_ELAPSED_HEADER = "X-PLX-Run-Elapsed-Ms";
+
+/** The run's clock from a stream response: absent (an older server) or unreadable says so in
+ * the console and yields nothing, so the turn keeps the start it has (never a reset to 0). */
+function runClock(res: Response): AskEvent | null {
+  const raw = res.headers?.get?.(RUN_ELAPSED_HEADER);
+  const ms = raw == null ? NaN : Number(raw);
+  if (!Number.isFinite(ms) || ms < 0) {
+    console.warn(`Ask stream: ${RUN_ELAPSED_HEADER} ${raw == null ? "missing" : "unreadable"}; the timer keeps the start it has`);
+    return null;
+  }
+  return { event: "run", data: { elapsed_ms: ms, received_ms: Date.now() } };
+}
+
 async function* readAskStream(res: Response): AsyncGenerator<AskEvent> {
   if (!res.body) throw new ApiError(res.status, "stream_interrupted");
+  const clock = runClock(res);
+  if (clock) yield clock;
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   const parser = new SseParser();
   let finished = false;
@@ -168,16 +186,13 @@ async function* readAskStream(res: Response): AsyncGenerator<AskEvent> {
  * are dropped; malformed data or a stream that ends without an answer
  * becomes an `error` event so the UI never shows half-parsed content.
  */
-export async function* ask(req: AskRequest, signal?: AbortSignal): AsyncGenerator<AskEvent> {
+export async function* ask(req: AskRequest, signal?: AbortSignal, opts: { machine?: boolean } = {}): AsyncGenerator<AskEvent> {
   viewAsHeader("/api/ask", "POST");
-  invalidateChatList();
-  const res = await fetch("/api/ask", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: await headers({ "Content-Type": "application/json", Accept: "text/event-stream" }),
-    body: JSON.stringify(req),
-    signal,
-  });
+  if (!opts.machine) invalidateChatList();
+  const body = JSON.stringify(req);
+  // machine: a run for a part of the app (a document's Ask), kept off the person's chats list
+  const res = await sendWithIdentity("/api/ask", (h) => ({ method: "POST", credentials: "same-origin", headers: h, body, signal }),
+    { "Content-Type": "application/json", Accept: "text/event-stream", ...(opts.machine ? { "X-PLX-Machine-Ask": "1" } : {}) });
   if (!res.ok) throw await apiErrorFrom(res);
   yield* readAskStream(res);
 }
@@ -189,12 +204,8 @@ export async function* ask(req: AskRequest, signal?: AbortSignal): AsyncGenerato
 export async function* attachAskRun(conversationId: string, signal?: AbortSignal): AsyncGenerator<AskEvent> {
   const path = `/api/ask/runs/${encodeURIComponent(conversationId)}/stream`;
   const as = viewAsHeader(path, "GET");
-  const res = await fetch(path, {
-    method: "GET",
-    credentials: "same-origin",
-    headers: await headers({ Accept: "text/event-stream", ...as }),
-    signal,
-  });
+  const res = await sendWithIdentity(path, (h) => ({ method: "GET", credentials: "same-origin", headers: h, signal }),
+    { Accept: "text/event-stream", ...as });
   if (!res.ok) throw await apiErrorFrom(res);
   yield* readAskStream(res);
 }
@@ -202,14 +213,10 @@ export async function* attachAskRun(conversationId: string, signal?: AbortSignal
 /**
  * POST /api/ask/runs/{conversation_id}/stop: explicitly cancel an in-flight Ask run.
  */
-export async function stopAskRun(conversationId: string): Promise<AskRunStop> {
-  const path = `/api/ask/runs/${encodeURIComponent(conversationId)}/stop`;
+export async function stopAskRun(conversationId: string, clientRun?: string): Promise<AskRunStop> {
+  const path = `/api/ask/runs/${encodeURIComponent(conversationId)}/stop${clientRun ? `?client_run=${encodeURIComponent(clientRun)}` : ""}`;
   viewAsHeader(path, "POST");
-  const res = await fetch(path, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: await headers({ Accept: "application/json" }),
-  });
+  const res = await sendWithIdentity(path, (h) => ({ method: "POST", credentials: "same-origin", headers: h }), { Accept: "application/json" });
   if (!res.ok) throw await apiErrorFrom(res);
   return (await res.json()) as AskRunStop;
 }

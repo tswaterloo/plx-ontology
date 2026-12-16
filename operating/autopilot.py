@@ -86,7 +86,7 @@ from .autopilot_engine import (
 from .autopilot_reading import (
     _plain, _store, digest)
 from . import (autopilot_agent_io, autopilot_decide, autopilot_engine, autopilot_handlers,
-               autopilot_offer, autopilot_propose, prepare_when)
+               autopilot_offer, autopilot_propose, needs_judgement, prepare_when)
 from .autopilot_waits import cycle as _waits
 from .autopilot_teams_names import (  # noqa: F401  (re-exported)
     OLD_LABELS, RETITLE_BATCH, TEAMS_NAME_BATCH, name_teams_items, retitle_old_labels)
@@ -570,6 +570,260 @@ def backfill_once(st: Any, queue: Queue, *, people: Any, registry: Mapping[str, 
             queue.set_meta(BACKFILL_DONE, {"at": _iso(now),
                                            "open_items": got.get("open_items")})
     return got
+
+
+REJUDGE_REQUEST = "needs_rejudge_request"
+REJUDGE_DONE = "needs_rejudge_done"
+
+
+def rejudge_pairs(queue: Queue) -> dict[str, list[str]]:
+    """``{event id: [owner, ...]}``: the needs whose kept quotes the model took from the JSON
+    form of the event's facts (``autopilot_propose.quoted_from_json``), every one."""
+    out: dict[str, list[str]] = defaultdict(list)
+    for owner, event_id, body, event_body in queue.conn.execute(
+            "SELECT n.owner, n.event_id, n.body, e.body FROM needs n LEFT JOIN events e "
+            "ON e.event_id = n.event_id ORDER BY n.event_id, n.owner").fetchall():
+        try:
+            evidence = (json.loads(body).get("decision") or {}).get("evidence") or ()
+            event = json.loads(event_body) if event_body else None
+        except (ValueError, AttributeError):
+            print(f"autopilot: a need for {event_id} could not be read; not asked again",
+                  file=sys.stderr)
+            continue
+        if event is not None and autopilot_propose.quoted_from_json(event, evidence):
+            out[str(event_id)].append(str(owner))
+    return dict(out)
+
+
+REJUDGE_ASKED = "needs_rejudge_asked"     # {"<event id>|<owner>": when last asked again}
+SINCE_KEY = "what came after it"
+
+
+def _related_after(queue: Queue, events: Mapping[str, Mapping[str, Any]], since: str
+                   ) -> dict[str, list[Mapping[str, Any]]]:
+    """``{event id: [later event body, ...]}`` for each of ``events``: every event the queue
+    holds that happened after it and is about the same thing as the person sees it: the same
+    record (``object_id``), or, in the same mailbox or chat (``audience``), the same
+    conversation or the same sender. One read of the events seen since ``since``."""
+    out: dict[str, list[Mapping[str, Any]]] = {e: [] for e in events}
+    if not events:
+        return out
+    by_obj: dict[str, list[str]] = defaultdict(list)
+    by_conv: dict[tuple[str, str], list[str]] = defaultdict(list)
+    by_sender: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for eid, e in events.items():
+        if e.get("object_id") and e.get("event_type") != "message.received":
+            by_obj[str(e["object_id"])].append(eid)
+        aud = str(e.get("audience") or "")
+        if aud and e.get("conversation_id"):
+            by_conv[(aud, str(e["conversation_id"]))].append(eid)
+        if aud and e.get("sender"):
+            by_sender[(aud, str(e["sender"]).lower())].append(eid)
+    for later_id, raw in queue.conn.execute(
+            "SELECT event_id, body FROM events WHERE seen_at > ? OR at > ?", (since, since)):
+        try:
+            later = json.loads(raw)
+        except ValueError:
+            print(f"autopilot: event {later_id} unreadable; not read as what came after",
+                  file=sys.stderr)
+            continue
+        if not isinstance(later, Mapping):
+            continue
+        aud = str(later.get("audience") or "")
+        hits = set(by_obj.get(str(later.get("object_id") or ""), ()))
+        hits.update(by_conv.get((aud, str(later.get("conversation_id") or "")), ()))
+        hits.update(by_sender.get((aud, str(later.get("sender") or "").lower()), ()))
+        for eid in hits:
+            first = _instant(events[eid].get("at"))
+            when = _instant(later.get("at"))
+            if str(later_id) != eid and first is not None and when is not None and when > first:
+                out[eid].append({**later, "event_id": str(later_id)})
+    return out
+
+
+def moved_pairs(queue: Queue, now: datetime) -> dict[str, list[str]]:
+    """``{event id: [owner, ...]}``: the kept needs to put to the model again because their
+    source moved since it last judged them (a later event on the same record, conversation
+    or sender, seen after the judgement) or its own ``when`` has passed
+    (``needs_judgement.ASK_AGAIN_AFTER_HOURS``). Needs whose prepared work is already closed
+    (``Queue.work_closed``) are left out: Home says why they are done. Each pair is asked
+    again at most once per move (``REJUDGE_ASKED``). Read only."""
+    rows = queue.conn.execute(
+        "SELECT n.owner, n.event_id, n.decided_at, n.body, e.body FROM needs n "
+        "LEFT JOIN events e ON e.event_id = n.event_id").fetchall()
+    if not rows:
+        return {}
+    closed = queue.work_closed({str(r[0]) for r in rows})
+    asked = queue.meta(REJUDGE_ASKED) or {}
+    basis: dict[tuple[str, str], datetime] = {}
+    events: dict[str, Mapping[str, Any]] = {}
+    when: dict[tuple[str, str], str] = {}
+    for owner, eid, decided_at, body, event_body in rows:
+        pair = (str(eid), str(owner))
+        if pair in closed or not event_body:
+            continue
+        try:
+            d = (json.loads(body).get("decision") or {})
+            events[pair[0]] = json.loads(event_body)
+        except (ValueError, AttributeError):
+            print(f"autopilot: a need for {eid} could not be read; not asked again",
+                  file=sys.stderr)
+            continue
+        stamps = [t for t in (_instant(decided_at), _instant(asked.get(f"{eid}|{owner}")))
+                  if t is not None]
+        if not stamps:
+            continue
+        basis[pair] = max(stamps)
+        when[pair] = needs_judgement.when_of(d.get("when"))
+    if not basis:
+        return {}
+    later = _related_after(queue, events, _iso(min(basis.values())))
+    out: dict[str, list[str]] = defaultdict(list)
+    for (eid, owner), at in sorted(basis.items()):
+        hours = needs_judgement.ASK_AGAIN_AFTER_HOURS[when[(eid, owner)]]
+        moved = any((_instant(x.get("seen_at")) or _instant(x.get("at")) or at) > at
+                    for x in later.get(eid, ()))
+        if moved or now - at >= timedelta(hours=hours):
+            out[eid].append(owner)
+    return dict(out)
+
+
+def request_moved(queue: Queue, now: datetime) -> dict[str, Any]:
+    """Ask the model again about every need whose source moved (``moved_pairs``), through the
+    one re-judge path (``rejudge_requested``, next in the cycle). Nothing is asked while an
+    earlier request is still open; each pair asked is stamped so a move is asked once."""
+    if queue.meta(REJUDGE_REQUEST):
+        return {"status": "pending"}
+    pairs = moved_pairs(queue, now)
+    if not pairs:
+        return {"status": "none"}
+    stamp = _iso(now)
+    with queue.conn:
+        asked = dict(queue.meta(REJUDGE_ASKED) or {})
+        asked.update({f"{e}|{o}": stamp for e, os_ in pairs.items() for o in os_})
+        queue.set_meta(REJUDGE_ASKED, asked)
+        queue.set_meta(REJUDGE_REQUEST, {"requested_at": stamp, "pairs": pairs,
+                                         "reason": "the source moved or its when passed"})
+    return {"status": "requested", "needs": sum(len(v) for v in pairs.values()),
+            "events": len(pairs)}
+
+
+def since_context(queue: Queue, people: Any,
+                  base: Callable[[Mapping[str, Any], str], Mapping[str, Any]]
+                  ) -> Callable[[Mapping[str, Any], str], dict[str, Any]]:
+    """``base`` plus, under ``SINCE_KEY``, every later event about the same thing the person
+    may see (``_related_after``; the people exclusion's screen first: an event it stops is
+    never read by a model) and how often the person wrote to the sender since (the queue's
+    ``sent`` digests): what a person re-reading the item would know now."""
+    def context(event: Mapping[str, Any], owner: str) -> dict[str, Any]:
+        got = dict(base(event, owner) or {})
+        eid = str(event.get("event_id") or "")
+        first = str(event.get("at") or "")
+        if not eid or not first:
+            return got
+        lines = []
+        for x in sorted(_related_after(queue, {eid: event}, first).get(eid, ()),
+                        key=lambda x: str(x.get("at") or "")):
+            if autopilot_offer.screen(x, people):
+                continue
+            said = [str(x.get("at") or ""), str(x.get("event_type") or "")]
+            if x.get("sender"):
+                said.append(f"from {x['sender']}")
+            if x.get("status"):
+                said.append(f"status {x['status']}")
+            if x.get("subject"):
+                said.append(f"subject: {x['subject']}")
+            lines.append(" ".join(s for s in said if s))
+        sender = str(event.get("sender") or "").lower()
+        if sender:
+            n, last = queue.conn.execute(
+                "SELECT count(*), max(at) FROM sent WHERE owner = ? AND counterpart = ? "
+                "AND at > ?", (owner, _digest("party", sender), first)).fetchone()
+            if n:
+                lines.append(f"the person wrote to {sender} {n} time(s) since, last at {last}")
+        got[SINCE_KEY] = lines or ["nothing has come since"]
+        return got
+    return context
+
+
+def rejudge_requested(st: Any, queue: Queue, *, people: Any, registry: Mapping[str, Any],
+                      gate: Callable[..., bool] | None, now: datetime,
+                      environ: Mapping[str, str], proposer_of: Callable[[], Any]
+                      ) -> dict[str, Any]:
+    """A one-time judgement again, asked for by ``tools/needs_rejudge.py --apply``
+    (``REJUDGE_REQUEST``: the event and owner pairs): each pair's kept decision is forgotten
+    and its event put to the per-person pass exactly as a new event is (``backfill_needs``:
+    the screens, routing, opt-in and context); the model's new decision replaces the kept one
+    (``needs_judgement.keep``), and a need it now says needs nothing is dropped
+    (``needs_judgement.forget``). Nothing stored is rewritten by a rule. A pair not offered to
+    its owner now is said and left as it is. Done once: the request is cleared when every pair
+    was decided; a partial run keeps it for the next cycle (pairs decided are not asked again)."""
+    request = queue.meta(REJUDGE_REQUEST)
+    if not isinstance(request, Mapping) or not request.get("pairs"):
+        return {"status": "none"}
+    proposer = proposer_of()
+    if proposer is None:
+        return {"status": "blocked",
+                "reason": f"the model pass is off ({autopilot_propose.MODEL_ENV} unset)"}
+    pairs = {str(e): {str(o) for o in os_} for e, os_ in request["pairs"].items()}
+    stamp = request.get("requested_at")
+    with queue.conn:   # forget each kept decision this request has not had asked again yet
+        for eid, owners in pairs.items():
+            have = autopilot_propose.decided_raw(queue, eid)
+            for o in owners:
+                if not (isinstance(have.get(o), Mapping) and have[o].get("rejudged") == stamp):
+                    have.pop(o, None)
+            queue.set_meta(autopilot_propose.DECIDED_PREFIX + eid, have)
+    said: Counter = Counter()
+    events: dict[str, dict[str, Any]] = {}
+    for eid in pairs:
+        row = queue.conn.execute("SELECT body FROM events WHERE event_id = ?", (eid,)).fetchone()
+        if row is None:
+            said["event_gone"] += 1
+            continue
+        events[eid] = {**json.loads(row[0]), "event_id": eid}
+    directory, addresses_of, domains = _people_maps(people)
+    roles = _roles(environ, queue.path.parent)
+    owners = {o for v in pairs.values() for o in v}
+    cands = [c for c in autopilot_offer.candidates(
+        st, queue, list(events.values()), registry, people=people, directory=directory,
+        addresses_of=addresses_of, roles=roles, now=now, only_owners=owners, gate=gate)
+        if c.owner in pairs.get(str(c.event.get("event_id")), ())]
+    offered = {(str(c.event.get("event_id")), c.owner) for c in cands}
+    said["not_offered_now"] += sum(1 for e, os_ in pairs.items() for o in os_
+                                   if (e, o) not in offered)
+    persons = autopilot_offer.persons((c.owner for c in cands), addresses_of, roles, directory)
+    # asked again, the model reads what came after the event too (``since_context``: a
+    # recovery notice, the decision, the person's own replies), never only what came before
+    proposer.context = since_context(queue, people, proposer.context or
+                                     autopilot_offer.context_reader(
+                                         st, queue, people, addresses_of, now.date(), domains))
+    got = proposer.decide(queue, cands, registry, persons, now).as_json(_iso(now))
+    dropped = 0
+    left = 0
+    with queue.conn:
+        for eid, owner in sorted(offered):
+            have = autopilot_propose.decided_raw(queue, eid)
+            d = have.get(owner)
+            if not isinstance(d, Mapping):
+                left += 1                         # not decided this run: asked next cycle
+                continue
+            if d.get("rejudged") == stamp:
+                continue                          # asked again by an earlier run
+            have[owner] = {**d, "rejudged": stamp}
+            queue.set_meta(autopilot_propose.DECIDED_PREFIX + eid, have)
+            decision = autopilot_propose.Decision.of(d)
+            if decision is not None and decision.capability == autopilot_propose.NONE:
+                dropped += needs_judgement.forget(queue.conn, owner, eid)
+    summary = {"status": "complete" if not left else "partial", "pairs": sum(
+        len(v) for v in pairs.values()), "candidates": len(cands), "dropped": dropped,
+        "undecided": left, "said": {k: v for k, v in said.items() if v}, "proposals": got}
+    if not left:
+        with queue.conn:
+            queue.set_meta(REJUDGE_DONE, {**summary, "at": _iso(now),
+                                          "requested_at": request.get("requested_at")})
+            queue.conn.execute("DELETE FROM meta WHERE key = ?", (REJUDGE_REQUEST,))
+    return summary
 
 
 def run_cycle(st: Any, queue: Queue, ids: Iterable[str], *, people: Any,
@@ -2072,6 +2326,21 @@ def _run(a: argparse.Namespace, registry: Mapping[str, Any], queue: "Queue") -> 
             if summary["needs_backfill"].get("status") == "failed" \
                     and summary["status"] == "complete":
                 summary["status"] = "partial"
+            # a judgement again asked for by hand (tools/needs_rejudge.py), once, or
+            # because a need's source moved or its when passed (``request_moved``)
+            try:
+                summary["needs_moved"] = request_moved(queue, now)
+                summary["needs_rejudge"] = rejudge_requested(
+                    st, queue, people=people, registry=registry, gate=gate, now=now,
+                    environ=os.environ, proposer_of=lambda: autopilot_propose.from_environ(
+                        os.environ, state_dir=a.state_dir))
+            except Exception as exc:  # noqa: BLE001 - said in the summary; the cycle stands
+                print(f"autopilot: needs re-judge failed: {type(exc).__name__}: {exc}",
+                      file=sys.stderr)
+                summary["needs_rejudge"] = {"status": "failed",
+                                            "error": f"{type(exc).__name__}: {exc}"[:300]}
+                if summary["status"] == "complete":
+                    summary["status"] = "partial"
         else:
             until = a.until or _iso(datetime.now(timezone.utc))
             since = _iso(_instant(until) - timedelta(days=a.days))

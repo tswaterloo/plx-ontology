@@ -17,6 +17,8 @@ WorkingDirectory=@PLX_CURRENT@
 EnvironmentFile=/etc/plx/ingest.env
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/data/venv/bin/python3 -m operating.ask_canary run --state-dir ${PLX_INGEST_STATE}
+# a background job: in plx-bg.slice, whose weights keep the app and Postgres first
+Slice=plx-bg.slice
 Nice=10
 CPUWeight=20
 MemoryMax=512M

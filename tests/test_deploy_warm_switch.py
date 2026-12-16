@@ -32,7 +32,9 @@ from tools.timing_policy import budget
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
 TOOL = DEPLOY / "release" / "plx-release"
-CADDY = shutil.which("caddy")
+from tests import caddy_binary
+
+CADDY = caddy_binary.find()   # the host's, else a pinned build: never skipped for want of one
 
 # A stand-in API: /api/health at once; /api/ready true once WARM seconds passed since the
 # first probe (the warm-up starts on the probe), with the release's code version; anything
@@ -43,6 +45,8 @@ where = sys.argv[1]
 uds = not where.isdigit()
 name = os.path.basename(os.path.dirname(where)) if uds else where   # server.hold_name
 code = open("CODE").read().strip()
+if os.path.exists("CRASH"):        # the release fails at start (12-15: a PermissionError)
+    sys.exit("PermissionError: [Errno 1] Operation not permitted")
 warm = float(os.environ.get("WARM", "1")); never = os.path.exists("NOT_READY")
 if os.path.exists(os.path.join(os.environ["PLX_API_HOLD_DIR"], f"hold-{name}")):
     if never:                      # held: open only once warm
@@ -77,13 +81,23 @@ class U(socketserver.ThreadingUnixStreamServer):
     daemon_threads = False
     block_on_close = True
 server = U(where, H) if uds else T(("127.0.0.1", int(where)), H)
+# DRAIN (config, by code): an Ask answer under way that runs this long after the SIGTERM
+# (server.py's drain); the drain-cut signal (SIGUSR1) ends it at once, or before the stop
+cut = threading.Event()
 def stop(*_):                      # close the port, end what is under way, exit
     threading.Thread(target=server.shutdown).start()
+def cut_drain(*_):
+    cut.set()
+    with open(os.path.join(os.environ["STUB_STATE"], "calls"), "a") as f:
+        f.write(f"drain cut {name} {code}\n")
 signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGUSR1, cut_drain)
 server.serve_forever()
 server.server_close()
 if uds:
     os.unlink(where)
+cfg = json.load(open(os.path.join(os.environ["STUB_STATE"], "config.json")))
+cut.wait(float(cfg.get("drain", {}).get(code, 0)))
 '''
 
 # systemctl for the test: units are stand-in API processes on their port, run from current
@@ -97,20 +111,45 @@ def pidfile(unit): return S / (unit + ".pid")
 def alive(unit):
     try: os.kill(int(pidfile(unit).read_text()), 0); return True
     except (OSError, ValueError): return False
-def stop(unit):
+def stopping(unit): return S / f"{unit}.stopping"
+def stop(unit, block=True):
+    # systemd waits for the stop (up to TimeoutStopSec); --no-block queues it: "deactivating"
     if alive(unit):
-        pid = int(pidfile(unit).read_text()); os.kill(pid, signal.SIGTERM)
-        for _ in range(500):
-            try: os.kill(pid, 0); time.sleep(0.02)
+        pid = int(pidfile(unit).read_text())
+        if not stopping(unit).exists():
+            os.kill(pid, signal.SIGTERM); stopping(unit).write_text("")
+        if not block:
+            return
+        for _ in range(int(cfg.get("stop_wait", 10) / 0.02)):
+            try:
+                os.kill(pid, 0)
+                if open(f"/proc/{pid}/stat").read().split(")")[-1].split()[0] == "Z": break
+                time.sleep(0.02)
             except OSError: break
     pidfile(unit).unlink(missing_ok=True)
+    stopping(unit).unlink(missing_ok=True)
     if unit != "plx-api":          # RuntimeDirectory: removed when the unit stops
         import shutil; shutil.rmtree(os.path.dirname(cfg["standby_socket"]), True)
+def dir_mode(unit):
+    # systemd: ONE RuntimeDirectoryMode for all of a unit's runtime directories, the last
+    # assignment in the unit file (the template's 0711) and its drop-ins, in name order
+    mode = cfg.get("template_mode", "0711")
+    if cfg.get("standby_mode"):
+        return cfg["standby_mode"]
+    d = Path(os.environ.get("PLX_SYSTEMD_DIR", "/nonexistent")) / (unit.split("@")[0] + "@.service.d")
+    for conf in sorted(d.glob("*.conf")) if d.is_dir() else ():
+        for line in conf.read_text().splitlines():
+            if line.startswith("RuntimeDirectoryMode="):
+                mode = line.split("=", 1)[1].strip()
+    return mode
 def start(unit):
     stop(unit)
     cwd = os.path.realpath(cfg["current"])
     if unit != "plx-api":
-        os.makedirs(os.path.dirname(cfg["standby_socket"]), mode=0o711, exist_ok=True)
+        d = os.path.dirname(cfg["standby_socket"])
+        os.makedirs(d, exist_ok=True)
+        os.chmod(d, int(dir_mode(unit), 8))
+        with open(S / "calls", "a") as f: f.write(f"mkdir {unit} {dir_mode(unit)}\n")
     with open(S / "log", "a") as log:
         p = subprocess.Popen([sys.executable, cfg["fake"], port(unit)], cwd=cwd,
                              stdout=log, stderr=log, start_new_session=True,
@@ -125,11 +164,21 @@ def show(unit, props, value):
            "CPUWeight": "1000", "IOWeight": "1000",
            "MainPID": pidfile(unit).read_text() if alive(unit) else "0",
            "DropInPaths": " ".join(cfg["dropins"]) if not standby else "",
+           # plx-release's unit_config_changed reads these: a drop-in newer than the unit's
+           # start is a change. An empty start time made `date -d ""` mean midnight, so every
+           # drop-in written today looked newer and a no-change release was never "kept".
+           "NeedDaemonReload": "no",
+           "ActiveEnterTimestamp": time.strftime("%a %Y-%m-%d %H:%M:%S UTC", time.gmtime(
+               pidfile(unit).stat().st_mtime)) if alive(unit) else "",
            "ExecStart": "{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -m operator_api serve "
                         f"--bind 127.0.0.1 {p} $PLX_API_ARGS ; ignore_errors=no ; pid=1 }}",
            "User": cfg.get("standby_user", "plx-workbench") if standby else "plx-workbench",
            "RefuseManualStop": "yes" if cfg.get("guard") and unit == "plx-api" else "no",
-           "Environment": f"PGAPPNAME={unit} PLX_ONTOLOGY_PG=only"}
+           "Environment": f"PGAPPNAME={unit} PLX_ONTOLOGY_PG=only",
+           "ActiveState": ("deactivating" if stopping(unit).exists() else "active")
+                          if alive(unit) else "inactive"}
+    if standby:
+        out["RuntimeDirectoryMode"] = dir_mode(unit)
     for name in props:
         if name in out:
             print(out[name] if value else f"{name}={out[name]}")
@@ -152,9 +201,18 @@ if cfg.get("guard") and "plx-api-cycle.target" in args[1:]:
         with open(S / "calls", "a") as f: f.write("stop plx-api (cycle)\n")
     if len(args) == 1:
         sys.exit(0)
+if cmd == "kill":                  # kill -s SIG --kill-whom=main <unit>: its main process only
+    unit = args[-1]
+    assert "--kill-whom=main" in args, args
+    if alive(unit):
+        os.kill(int(pidfile(unit).read_text()), getattr(signal, args[args.index("-s") + 1]))
+    with open(S / "calls", "a") as f: f.write(f"kill {args[args.index('-s') + 1]} {unit}\n")
+    sys.exit(0 if alive(unit) else 1)
 if cmd == "is-active":
-    up = alive(args[-1])
-    if "-q" not in args: print("active" if up else "inactive")
+    up = alive(args[-1]) and not stopping(args[-1]).exists()   # deactivating: not active
+    # Restart=always: a started unit whose process exited (never stopped) is between runs
+    state = "active" if up else ("activating" if pidfile(args[-1]).exists() else "inactive")
+    if "-q" not in args: print(state)
     sys.exit(0 if up else 3)
 if cmd in ("restart", "start"):
     for unit in args[1:]:          # only the API units are stood in for (plx-app: nothing)
@@ -163,7 +221,8 @@ elif cmd == "try-restart":
     for unit in args[1:]:
         if unit.startswith("plx-api") and alive(unit): start(unit)
 elif cmd == "stop":
-    for unit in args[1:]: stop(unit)
+    units = [a for a in args[1:] if not a.startswith("-")]   # --no-block: the stop is queued
+    for unit in units: stop(unit, block="--no-block" not in args)
     with open(S / "calls", "a") as f: f.write(f"stop {' '.join(args[1:])}\n")
 elif cmd == "reload":
     if cfg.get("caddyfile"):
@@ -376,7 +435,6 @@ class Loop(threading.Thread):
             time.sleep(0.02)
 
 
-@unittest.skipIf(CADDY is None, "caddy not installed")
 class WarmSwitchThroughCaddy(unittest.TestCase):
     def test_a_restart_switches_through_a_warm_standby_and_no_request_fails(self):
         host = Host(self, caddy=True)
@@ -398,6 +456,10 @@ class WarmSwitchThroughCaddy(unittest.TestCase):
                                   (host.api_port, "code-new")])
         self.assertNotIn("plx-caddy", timeline)            # Caddy never reloaded
         self.assertIsNone(host.serving("standby"))         # the standby is stopped
+        for _ in range(250):   # its stop is queued (--no-block): it ends on its own
+            if not Path(host.standby_socket).exists():
+                break
+            time.sleep(0.02)
         self.assertFalse(Path(host.standby_socket).exists())
         self.assertEqual(list(host.hold.iterdir()), [])     # no start held after this
         starts = [c for c in host.calls() if c.startswith("start")]
@@ -617,6 +679,25 @@ class WarmSwitchThroughCaddy(unittest.TestCase):
         self.assertEqual(starts, ["start plx-api old", "start plx-api@standby new",
                                   "start plx-api new"])
 
+    def test_a_mirrored_drop_in_s_directory_mode_never_closes_the_standby_s_socket(self):
+        """12-08 to 12-15: zzzz-ask-shell.conf (RuntimeDirectory=plx-ask-shell,
+        RuntimeDirectoryMode=0700), mirrored onto the standby, set the one mode systemd keeps
+        for all of a unit's runtime directories: /run/plx-api-standby was 0700, so neither
+        Caddy nor plx-release (other users) could reach api.sock, the probe saw nothing for
+        660 s and every warm switch rolled back. The slot's own drop-in sorts last and sets the
+        socket directory's mode back."""
+        host = Host(self, caddy=True)
+        (Path(host.cfg["dropins"][0])).write_text(
+            "[Service]\nRuntimeDirectory=plx-ask-shell\nRuntimeDirectoryMode=0700\n")
+        host.switch_to_new()
+        got = host.restart()
+        self.assertEqual(got.returncode, 0, got.stderr + got.stdout)
+        self.assertIn("warm switch", got.stdout)
+        self.assertIn("mkdir plx-api@standby 0711", host.calls())
+        slot = (host.tmp / "units" / "plx-api@.service.d" / "zzzz-slot.conf").read_text()
+        self.assertEqual(slot.splitlines()[-1], "RuntimeDirectoryMode=0711")
+        self.assertEqual(host.serving("plx-api")["code"], "code-new")
+
     def test_a_standby_that_never_gets_warm_leaves_the_old_api_serving(self):
         host = Host(self, caddy=True)
         (Path(host.cfg["current"]).parent / "new" / "NOT_READY").write_text("")
@@ -628,6 +709,27 @@ class WarmSwitchThroughCaddy(unittest.TestCase):
         loop.join()
         self.assertNotEqual(got.returncode, 0)
         self.assertIn("not ready within", got.stderr)
+        self.assertIn("never answered /api/health", got.stderr)   # what the probe got, said
+        self.assertIn("still serves", got.stderr)
+        self.assertEqual(loop.failed, 0, loop.errors)
+        self.assertEqual(set(loop.answers), {(host.api_port, "code-old")})
+        self.assertIsNone(host.serving("standby"))
+        self.assertEqual(list(host.hold.iterdir()), [])
+
+    def test_a_standby_that_crashes_at_start_is_said_as_a_crash_and_the_old_api_serves(self):
+        """12-15: the new release's API exited at start; systemd restarted it (Restart=always,
+        "activating" between runs) and the deploy said only "plx-api@standby is activating"."""
+        host = Host(self, caddy=True)
+        (Path(host.cfg["current"]).parent / "new" / "CRASH").write_text("")
+        host.switch_to_new()
+        loop = Loop(host)
+        loop.start()
+        got = host.restart()
+        loop.stop.set()
+        loop.join()
+        self.assertNotEqual(got.returncode, 0)
+        self.assertIn("plx-api@standby exited at start", got.stderr)
+        self.assertIn("journalctl -u plx-api@standby", got.stderr)
         self.assertIn("still serves", got.stderr)
         self.assertEqual(loop.failed, 0, loop.errors)
         self.assertEqual(set(loop.answers), {(host.api_port, "code-old")})
@@ -675,6 +777,91 @@ class WarmSwitchThroughCaddy(unittest.TestCase):
         self.assertTrue(host.wait_through(
             lambda r: r == {"port": host.api_port, "code": "code-old"}))
         self.assertEqual(list(host.hold.iterdir()), [])
+
+    def test_a_rollback_never_waits_on_a_drain_and_says_the_answers_it_cuts(self):
+        """12-16 review: a stop drains its Ask answers (up to 30 min) and the switch leaves the
+        standby draining (--no-block). A rollback right after must not wait on either while
+        the bad release serves: its restart cuts the drain of the standby still stopping and
+        of the bad plx-api it stops (SIGUSR1 to the main process), says so, and switches
+        back at once. Here every answer on the new code would run 600 s."""
+        host = Host(self, caddy=True, drain={"code-new": 600}, stop_wait=900)
+        mint = host.tmp / "bin" / "plx-mint-link"   # the signed-in read fails on code-new only
+        mint.write_text('#!/bin/sh\ncurl -s "$PLX_API_URL/api/ping" | grep -q code-new && exit 1\n'
+                        'mkdir -p "$HOME/.config/plx"\n'
+                        'echo "http://x/#ticket=t" > "$HOME/.config/plx/workbench-access-link"\n')
+        mint.chmod(0o755)
+        host.env.update({"PLX_RELEASE_AUTH_PROBE": "required", "PLX_MINT_LINK": str(mint),
+                         "HOME": str(host.tmp / "home"),
+                         "PLX_ROLLBACK_MARK": str(host.tmp / "rollback-mark")})
+        host.switch_to_new()
+        t0 = time.monotonic()
+        got = host.restart()
+        took = time.monotonic() - t0
+        out = got.stdout + got.stderr
+        self.assertLess(took, budget(90), out)        # never the 600 s drain
+        self.assertNotEqual(got.returncode, 0)
+        self.assertIn("rolled back to old (", got.stderr)
+        self.assertEqual(os.readlink(host.cfg["current"]), "old")
+        self.assertEqual(host.serving("plx-api")["code"], "code-old")
+        calls = host.calls()
+        # both APIs on the bad release had their drain cut, each said
+        self.assertIn("kill SIGUSR1 plx-api@standby", calls)
+        self.assertIn("kill SIGUSR1 plx-api", calls)
+        self.assertIn("drain cut plx-api-standby code-new", calls)
+        self.assertIn(f"drain cut {host.api_port} code-new", calls)
+        # said in the release history (the nested restart's own output is kept to one line)
+        history = (Path(host.cfg["current"]).parent / "history.log").read_text()
+        self.assertIn("drain of plx-api@standby cut (rollback)", history)
+        self.assertIn("drain of plx-api cut (rollback)", history)
+        self.assertFalse((host.tmp / "rollback-mark").exists())   # the mark is used once
+        timeline = (host.state / "timeline").read_text()
+        self.assertIn("kill -s SIGUSR1 --kill-whom=main plx-api", timeline)   # never the helpers
+
+    def test_a_rollback_s_mark_never_cuts_a_later_ordinary_deploy(self):
+        """12-16 review: a rollback's mark left unread must not make an ordinary deploy within
+        the hour cut the drains of answers under way. The mark names the release rolled back
+        to and a switch clears it."""
+        mark = None
+        for how in ("switch", "relink"):
+            with self.subTest(how=how):
+                host = Host(self, caddy=True, drain={"code-old": 1, "code-new": 1})
+                mark = host.tmp / "rollback-mark"
+                host.env["PLX_ROLLBACK_MARK"] = str(mark)
+                host.switch_to_new()
+                tool = [str(TOOL)]
+                got = subprocess.run(tool + ["rollback"], env=host.env, text=True,
+                                     capture_output=True, timeout=60)
+                self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+                self.assertEqual(mark.read_text().strip(), "old")     # names its target
+                current = Path(host.cfg["current"])
+                if how == "switch":      # the fix deployed: plx-release switch clears the mark
+                    got = subprocess.run(tool + ["switch", "new", "--no-preflight"],
+                                         env=host.env, text=True, capture_output=True,
+                                         timeout=60)
+                    self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+                    self.assertFalse(mark.exists())
+                else:                    # current moved by other means: the mark is not its own
+                    os.symlink("new", current.with_name(".c"))
+                    os.replace(current.with_name(".c"), current)
+                    self.assertTrue(mark.exists())
+                got = host.restart()
+                out = got.stdout + got.stderr
+                self.assertEqual(got.returncode, 0, out)
+                timeline = (host.state / "timeline").read_text()
+                self.assertNotIn("SIGUSR1", timeline)
+                self.assertNotIn("drain cut", out)
+                self.assertNotIn("restart after a rollback", out)
+                self.assertIn("finish first", out)   # the old API drained its answers
+                self.assertFalse(mark.exists())      # read once, never again
+
+    def test_an_ordinary_switch_cuts_no_drain(self):
+        host = Host(self, caddy=True, drain={"code-old": 1})
+        host.switch_to_new()
+        got = host.restart()
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertNotIn("SIGUSR1", (host.state / "timeline").read_text())
+        self.assertNotIn("drain cut", got.stdout + got.stderr)
+        self.assertIn("finish first", got.stdout)   # the old API's drain is said, waited for
 
     def test_a_failed_warm_switch_with_nothing_to_roll_back_to_runs_one_release(self):
         host = Host(self, caddy=True)
@@ -750,6 +937,10 @@ class WarmSwitchRefused(unittest.TestCase):
         self.assertIn("differs from plx-api in: User", got.stderr)
         self.assertNotIn("PGAPPNAME", got.stderr)            # name and port normalised
 
+    def test_a_standby_socket_directory_others_cannot_search(self):
+        got, _ = self.refused(standby_mode="0700")
+        self.assertIn("socket directory would be mode 0700", got.stderr)
+
     def test_no_memory_for_a_second_api(self):
         got, _ = self.refused(avail_mb=3000, api_bytes=2 << 30)
         self.assertIn("memory: 3000 MB available, a second API needs ~2048 MB", got.stderr)
@@ -814,7 +1005,6 @@ class WarmSwitchRefused(unittest.TestCase):
 
 
 class CaddyfileRouting(unittest.TestCase):
-    @unittest.skipIf(CADDY is None, "caddy not installed")
     def test_the_api_goes_to_8780_then_the_standby_socket_and_ready_is_not_served(self):
         out = subprocess.run([CADDY, "adapt", "--config", str(DEPLOY / "Caddyfile"),
                               "--adapter", "caddyfile"], capture_output=True, text=True,
@@ -832,6 +1022,7 @@ class CaddyfileRouting(unittest.TestCase):
     def test_the_standby_unit_serves_only_on_its_own_socket_directory(self):
         """The rendered template, the Caddyfile and plx-release name one socket: the unit's
         RuntimeDirectory (its user's alone, 0711, gone when it stops)."""
+        from operator_api.server import DRAIN_STOP_MARGIN_SECONDS
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(["python3", str(DEPLOY / "render.py"), "--out", tmp], check=True,
                            capture_output=True)
@@ -841,8 +1032,11 @@ class CaddyfileRouting(unittest.TestCase):
         self.assertIn("--unix-socket /run/plx-api-%i/api.sock", unit)
         self.assertNotRegex(unit, r"(?m)^ExecStart=.*--port")
         self.assertIn("RuntimeDirectory=plx-api-%i\nRuntimeDirectoryMode=0711", unit)
-        for text in (unit, rest, stop):   # the drain (180 s) and the joins (20 s) fit
-            self.assertIn("TimeoutStopSec=210", text)
+        for text in (unit, rest, stop):   # the drain and the joins (20 s) fit, one place each
+            drain = re.findall(r"(?m)^Environment=PLX_API_DRAIN_SECONDS=(\d+)$", text)
+            limit = re.findall(r"(?m)^TimeoutStopSec=(\d+)$", text)
+            self.assertEqual(len(drain), 1, text)
+            self.assertEqual(limit, [str(int(drain[0]) + DRAIN_STOP_MARGIN_SECONDS)], text)
             self.assertIn("KillMode=mixed", text)   # the Ask helpers outlive the SIGTERM
         self.assertNotRegex(unit, r"(?m)^\[Install\]")
         # every setting plx-release compares (PARITY) is the same in both units' own files:

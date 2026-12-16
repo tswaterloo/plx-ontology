@@ -15,6 +15,11 @@ A token is accepted only when ALL hold, otherwise ``TokenRefused`` with the reas
   by default, so the service app needs a token lifetime policy of 60 min, or the setting);
 * ``azp`` (the calling app of the on-behalf-of flow) one of the allowed callers (the API);
 * ``scp`` holds the required scope; ``oid`` is present (the person's directory id).
+
+The person's app roles (``roles``: Entra puts the app roles assigned to them, directly or
+through a group, in the token) are kept on ``Person.roles`` for the record door's own
+permission decision (``operating.record_door.policy``); a ``roles`` claim that is not a list
+of strings refuses the token.
 """
 from __future__ import annotations
 
@@ -47,6 +52,7 @@ class Person:
     name: str            # preferred_username (UPN), for the audit log
     scopes: frozenset
     expires_at: float
+    roles: frozenset = frozenset()
 
 
 @dataclass(frozen=True)
@@ -202,8 +208,11 @@ class Validator:
         oid = claims.get("oid")
         if not isinstance(oid, str) or not oid:
             raise TokenRefused("subject")
+        roles = claims.get("roles", [])
+        if not isinstance(roles, list) or not all(isinstance(r, str) for r in roles):
+            raise TokenRefused("roles")
         return Person(oid, p.tenant, str(claims.get("preferred_username") or ""), scopes,
-                      float(exp)), str(header.get("kid"))
+                      float(exp), frozenset(roles)), str(header.get("kid"))
 
 
 def policy_from(cfg: Mapping[str, Any]) -> Optional[TokenPolicy]:

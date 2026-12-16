@@ -66,7 +66,9 @@ def _all(spec: Zero, *columns: str) -> dict[str, Zero]:
 # (release 16cace497e44) of every number column at or above ZERO_SHARE: the registry's mark
 ZERO_PRONE: dict[str, dict[str, tuple[int, int]]] = {
     "customers": {"credit_limit": (3038, 3038)},
-    "sales_invoices": {"tax": (996, 1967), "remaining": (81168, 81902)},
+    # 12-15 live reading: the tax stated on 2,721 documents (Sage AR credit notes and
+    # invoices, BC invoices), 1,650 of them 0
+    "sales_invoices": {"tax": (1650, 2721), "remaining": (81168, 81902)},
     "sales_invoice_lines": {"quantity": (70047, 242595), "unit_cost": (76230, 242548),
                             "unit_price": (70589, 242595), "cost": (21991, 166125),
                             "revenue": (56540, 244521), "margin": (22156, 166125)},
@@ -80,7 +82,10 @@ ZERO_PRONE: dict[str, dict[str, tuple[int, int]]] = {
     "stock": {"on_hand": (2531, 6152)},
     "supplier_invoices": {"amount_due": (73350, 73670)},
     "receivable_documents": {"amount_due": (122035, 123074)},
-    "assembly_orders": {"expected_quantity": (3903, 11533)},
+    "assembly_orders": {"expected_quantity": (3903, 11533),
+                        # 12-15 live reading of each system's own statement (c3f67fdddf)
+                        "filemaker_expected_quantity": (3491, 11117),
+                        "portal_expected_quantity": (3776, 11134)},
     "lots": {"remaining_quantity": (3927, 7055)},
     "quotes": {"total": (5, 6)},
     "batch_materials": {"variance": (81711, 106542)},
@@ -109,7 +114,13 @@ ZERO_PRONE: dict[str, dict[str, tuple[int, int]]] = {
                              "line_total": (5889, 15996),
                              # 12-14 live reading (release 6c6c32dd5f36): Sage alone states it
                              "outstanding": (10928, 11077)},
-    "purchase_orders": {"outstanding": (5255, 5333)},
+    "purchase_orders": {"outstanding": (5255, 5333),
+                        # 12-15 live reading of each system's own statement (c3f67fdddf)
+                        "bc_tax": (488, 488), "sage_tax": (5275, 5334),
+                        "filemaker_tax": (631, 5059), "portal_tax": (1638, 6066),
+                        "portal_subtotal": (1261, 6066), "portal_total": (1222, 6066),
+                        "sage_total": (5256, 5334), "total": (6476, 11763),
+                        "subtotal": (1259, 6431), "tax": (7334, 11775)},
 }
 
 _PAID = Zero(REAL, "an open balance after payments and credits: 0 is a settled document (the "
@@ -135,7 +146,12 @@ ZEROS: dict[str, dict[str, Zero]] = {
         "on_hand": Zero(REAL, "the item's stock figure (stock.on_hand): " + _FM_BALANCE.evidence),
         "supply_cost_per_kg": Zero(AMBIGUOUS, _UNPROBED)},
     "stock": {"on_hand": _FM_BALANCE},
-    "sales_invoices": {"remaining": _PAID, "tax": Zero(AMBIGUOUS, _UNPROBED)},
+    "sales_invoices": {"remaining": _PAID, "tax": Zero(
+        AMBIGUOUS, "the tax a Sage AR document or BC invoice states; no other system states "
+                   "it. 1,650 of 2,721 state 0 (12-15): Sage credit notes 760 of 880 in USD "
+                   "and 204 of 1,060 in CAD, Sage invoices 212 of 213 in USD and 436 of 527 "
+                   "in CAD, BC invoices 38 of 41. A USD export bears no Canadian tax, but no "
+                   "field says per document whether a 0 is zero-rated or not computed")},
     "receivable_documents": {"amount_due": _PAID},
     "supplier_invoices": {"amount_due": _PAID},
     "sales_invoice_lines": {
@@ -173,7 +189,18 @@ ZEROS: dict[str, dict[str, Zero]] = {
         "every order scheduled from 2025-01-01 onward states 0 (3,195 of 3,195, kept as stated, evidence only: "
         "scheduled_date >= 2025-01-01); earlier orders routinely stated positive yields "
         "(7,630 positive vs 607 zero before 2025, kept; 12-07)",
-        ("portal.fm_assembly_order", QUANTITY), ("portal.app_manufacturing_order", QUANTITY))},
+        ("portal.fm_assembly_order", QUANTITY), ("portal.app_manufacturing_order", QUANTITY)),
+        # each system's own statement: the same default, measured per system (12-15)
+        "filemaker_expected_quantity": _blank(
+            "FileMaker's own expected quantity: every order scheduled from 2025-01-01 states 0 "
+            "(2,659 of 2,659, none above 0) and 225 with no scheduled date state 0; before "
+            "2025 7,626 state a positive yield and 607 state 0, which stay (12-15)",
+            ("portal.fm_assembly_order", QUANTITY)),
+        "portal_expected_quantity": _blank(
+            "the Portal's own expected yield: every order scheduled from 2025-01-01 states 0 "
+            "(3,084 of 3,084, none above 0) and 121 with no scheduled date state 0; before "
+            "2025 7,358 state a positive yield and 571 state 0, which stay (12-15)",
+            ("portal.app_manufacturing_order", QUANTITY))},
     "quotes": {"total": _blank("all 5 Portal quotes are drafts stating a total of 0 (12-07)",
                                ("portal.app_quote", AMOUNT))},
     "projects": {
@@ -232,7 +259,51 @@ ZEROS: dict[str, dict[str, Zero]] = {
         "outstanding": Zero(REAL, "Sage's document total still outstanding with tax: 0 once the "
                                   "order is complete (Sage iscomplete 1, a flag of its own): all "
                                   "5,255 complete Sage orders state 0 and all 78 not complete "
-                                  "state an amount; no other system states it (12-14)")},
+                                  "state an amount; no other system states it (12-14)"),
+        # each system's own statement of the order's money (c3f67fdddf), measured 12-15
+        "bc_tax": Zero(REAL, "Business Central's own computed tax: all 488 BC orders state 0 "
+                             "and on every one the total including tax equals the amount "
+                             "before tax (416 Draft, 72 Open; 471 of them priced), so 0 is "
+                             "the tax BC computed on the order, not a field left empty"),
+        "sage_tax": Zero(REAL, "Sage's tax on the amount still outstanding: all 5,256 "
+                               "complete orders (iscomplete 1, a flag of its own) state 0 with "
+                               "an outstanding total of 0; of the 78 not complete 59 state "
+                               "tax and 19 state 0 beside an outstanding amount (12-15)"),
+        "filemaker_tax": Zero(AMBIGUOUS, "631 of 5,059 FileMaker orders state 0 tax: 252 "
+                                         "state a subtotal of 0 too (an empty order), 377 a "
+                                         "priced subtotal, 293 of them in USD (a foreign "
+                                         "supplier's untaxed order) and 84 in CAD; no field "
+                                         "says per order whether a 0 is untaxed (12-15)"),
+        "portal_tax": Zero(AMBIGUOUS, "1,638 of 6,066 Portal orders state 0 tax: 1,261 state "
+                                      "a subtotal of 0 too (see portal_subtotal) and 377 a "
+                                      "priced subtotal, the FileMaker orders' 377 untaxed "
+                                      "ones (12-15)"),
+        **_all(Zero(AMBIGUOUS, "the Portal's own order amount: 1,261 of 6,066 Portal orders "
+                               "state a subtotal of 0 (1,222 a total of 0 too). About half "
+                               "are empty: 594 Draft or Cancel orders with no priced line "
+                               "(34 more of other statuses). 633 carry lines stating an amount (620 of them "
+                               "FileMaker orders whose FileMaker copy states no subtotal), "
+                               "so there the 0 is the Portal's unfilled header. Which applies "
+                               "is read per order from its lines, not from this column "
+                               "(12-15)"), "portal_subtotal", "portal_total"),
+        "sage_total": Zero(REAL, "Sage's document total still outstanding with tax "
+                                 "(doctotal): all 5,256 complete orders (iscomplete 1) state "
+                                 "0 and all 78 not complete state an amount (12-15)"),
+        # the figure shown where the copies agree (else value_disputes): its zeros are the
+        # copies' own, so each mixes what those mean
+        "total": Zero(AMBIGUOUS, "the copies' agreed total: on the 5,334 Sage-only orders it is "
+                                 "Sage's amount still outstanding, 0 on the 5,256 complete "
+                                 "ones (sage_total); on the other orders 1,220 state 0, 627 of "
+                                 "them with lines stating an amount (an unfilled header) and "
+                                 "593 with no priced line (12-15)"),
+        "subtotal": Zero(AMBIGUOUS, "the copies' agreed amount before tax (Sage states none): "
+                                    "1,259 of 6,431 state 0, 628 with lines stating an amount "
+                                    "(an unfilled header) and 631 with no priced line (12-15)"),
+        "tax": Zero(AMBIGUOUS, "the copies' agreed tax: 5,275 Sage-only orders state Sage's tax "
+                               "on the outstanding amount (0 once complete, sage_tax); on the "
+                               "other orders 788 state 0 beside a priced subtotal (359 in USD, "
+                               "a foreign supplier's) and 1,271 beside a subtotal of 0 or none "
+                               "(12-15)")},
 }
 
 

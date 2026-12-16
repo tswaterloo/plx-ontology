@@ -172,9 +172,29 @@ def merge(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> list[dict[str
     return list(by.values())
 
 
+def resettle(it: dict[str, Any], day: dt.date, fams: Mapping[str, Family] | None = None) -> dict[str, Any]:
+    """Re-read one item's truth as of ``day`` with its family's current definition (a mined
+    item: only while its question still names its record, ``mine.names_record``); an item
+    that no longer grades is ``stale`` with its reason. One definition for the nightly
+    refresh and the watch's grading. A lost server raises ``db.TruthError`` (never stale)."""
+    from . import mine
+    fams = {f.id: f for f in families()} if fams is None else fams
+    fam = fams.get(it["family"]) if it["source"] == "generated" else None
+    if fam is not None:
+        it["truth_sql"] = fam.truth   # the family's current definition of the truth
+    grade = fam.grade if fam is not None else (mine.regrade(it) if it["source"] == "mined" else None)
+    if grade is None:
+        it.update(stale=True, stale_reason=f"family {it['family']} no longer exists")
+        return it
+    settle(it, grade, day)
+    if it["source"] == "mined" and not it.get("stale") and not mine.names_record(it):
+        it.update(stale=True, stale_reason="mined question no longer names its record "
+                  f"({it['params'].get('kind')} {it['params'].get('key')}): no recoverable context")
+    return it
+
+
 def refresh(workers: int, root: Path = ROOT, log=print) -> collections.Counter:
     """Re-read every item's truth as of today; returns counts of fresh / stale / revived."""
-    from .mine import regrade as mined_grade
     day = today()
     fams = {f.id: f for f in families()}
     items = all_items(root)
@@ -182,14 +202,7 @@ def refresh(workers: int, root: Path = ROOT, log=print) -> collections.Counter:
 
     def one(it: dict[str, Any]) -> dict[str, Any]:
         was = it.get("stale")
-        fam = fams.get(it["family"]) if it["source"] == "generated" else None
-        if fam is not None:
-            it["truth_sql"] = fam.truth   # the family's current definition of the truth
-        grade = fam.grade if fam is not None else (mined_grade(it) if it["source"] == "mined" else None)
-        if grade is None:
-            it.update(stale=True, stale_reason=f"family {it['family']} no longer exists")
-        else:
-            settle(it, grade, day)
+        resettle(it, day, fams)
         counts["stale" if it.get("stale") else ("revived" if was else "fresh")] += 1
         return it
 

@@ -40,9 +40,9 @@ means). What still reads this module, and why:
 - Plumbing, one definition of a record's class or state (guardrail 4), not of a business figure:
   the pilot/test/exclusion predicates (``pilot_or_test_sql``, ``bc_pilot_sql``,
   ``exclusions_sql``, ``flagged_sql``, ``left_out_sql``) read by
-  ``page_reads``, ``purchasing_loop``, ``schedule_productivity(_measures)``, ``quote_evidence``,
+  ``page_reads``, ``purchasing_loop``, ``schedule_productivity(_measures)``,
   ``record_lists``, ``pg.receivable_reads``, ``pg.stock_reads``, ``pg.view_reads``, ``po_pilot``,
-  ``governed_truth``, ``ontology_tools_packages`` (open orders), ``late_page`` (what the late
+  ``governed_truth``, ``late_page`` (what the late
   list leaves out), ``meeting_brief_door``, ``briefs``, ``gap_list``, ``source_health``,
   ``currency_audit``; the door's column marking (``pg.door``) and view naming
   (``pg.named_views``).

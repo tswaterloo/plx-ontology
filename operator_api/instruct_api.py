@@ -22,8 +22,9 @@ the reading and the desk.
 * **Exact writes** go to the write desk (``/api/writes``) prepared by the reader, who must
   hold the write grant; its preview shows each field now and after, another grant holder
   approves, and execution re-reads the record (an etag that moved is refused).
-* **Documents** become files (``operating.instruct_files``) with an upload draft to the
-  SharePoint folder of a file the reader opened; its preview re-opens that file as the
+* **Documents** become files the model makes (an Ask run for the person, ``plx.build_file``
+  and the file skills: no house layout) with an upload draft to the SharePoint folder of a
+  file the reader opened; its preview re-opens that file as the
   reader, and an approval is recorded ``would_upload`` (no upload path in this build).
 * **Recurring** lines come back as a workflow proposed in Draft mode.
 
@@ -49,7 +50,7 @@ from . import doc_fill_api as dfa
 from . import doc_style_api as dsa
 from . import entry_create_api as ec
 from . import instruct_assist as ia
-from . import models as m, report_pages
+from . import models as m
 from .ask_drafts import CARD_PREFIX, draft_card
 from .auth import Reader
 from .errors import UserFacing
@@ -869,72 +870,28 @@ class InstructMixin(SharePointSaveMixin, ia.InstructAssistMixin):
 
     def _uploads(self) -> files.UploadDesk:
         if self.instruct_uploads is None:
+            from operating import made_store
             self.instruct_uploads = files.UploadDesk.for_state_dir(
-                getattr(self, "state_dir", None))
+                getattr(self, "state_dir", None), made_store.MadeStore.for_backend(self))
         return self.instruct_uploads
 
     def _prepare_document(self, reader: Reader, doc: Mapping[str, str],
-                          folders: list[ins.Folder], guard: Any,
-                          charts: Sequence[Mapping[str, Any]] = (),
-                          tables: Sequence[Mapping[str, Any]] = (),
-                          citations: Sequence[Mapping[str, Any]] = (),
-                          sheets: Sequence[Mapping[str, Any]] = (),
-                          figures: Sequence[Mapping[str, Any]] = (),
-                          summary: Sequence[str] = (), next_steps: Sequence[str] = (),
-                          placed: Optional[files.Placement] = None) -> m.InstructDocument:
-        """The file made and kept for the reader (``placed``: what it holds, ``file_measure``)."""
+                          folders: list[ins.Folder], guard: Any) -> m.InstructDocument:
+        """The drafted document made into a file for the reader and its upload drafted. The
+        file is the model's own (owner 12-14: no house layout): an Ask run for the person
+        makes it from the drafted words with ``plx.build_file`` and the file skills
+        (``model_files.make``). The words are cleaned first, as drafts' are: no excluded
+        person's address or object id and no secret-looking string reaches the model or
+        the file (ACT-008). One file per drafted text: a retried instruction gets the same
+        file and the same upload draft, never a second run."""
+        import hashlib
         from .feedback import clean
         kind = doc["kind"]
         raw = str(doc.get("content") or "")
-        def _clean_text(value: Any, limit: int = 0) -> str:
-            text = "" if value is None else str(value)
-            return (clean(text, guard, limit or len(text)) or "") if text else ""
-
-        # the file's words as drafts' are: no excluded person's address or object id and
-        # no secret-looking string in the bytes anyone downloads or uploads (ACT-008);
-        # a chart's words (title, labels, series and panel names) too
-        content = _clean_text(raw)
-        charts = [_clean_chart(c, _clean_text) for c in charts]
-        # a table's rows and statement (read as the person, ``doc_tables``) cleaned as the words are
-        from operating.doc_house import cleaned_inputs
-        _clean_cell, clean_sheets, clean_figures = cleaned_inputs(sheets, figures, _clean_text)
-        tables = [dict(t, title=_clean_text(t.get("title"), 300),
-                       lines=_clean_text(t.get("lines")),
-                       **({"columns": [_clean_text(c, 200) for c in t["columns"]],
-                           "rows": [[_clean_cell(v) for v in r] for r in t.get("rows") or ()]}
-                          if isinstance(t.get("columns"), list) else {}),
-                       **({"sql": _clean_text(t["sql"])} if t.get("sql") else {}),
-                       **({"measure": _clean_measure(t["measure"], _clean_text)}
-                          if isinstance(t.get("measure"), Mapping) else {}))
-                  for t in tables]
-        clean_cites = [{
-            **c,
-            **({"label": _clean_text(c["label"], 300)} if c.get("label") else {}),
-            **({"title": _clean_text(c["title"], 300)} if c.get("title") else {}),
-            **({"sql": _clean_text(c["sql"])} if c.get("sql") else {}),
-            **({"measure": _clean_measure(c["measure"], _clean_text)}
-               if isinstance(c.get("measure"), Mapping) else {}),
-        } for c in citations if isinstance(c, Mapping) and (c.get("sql") or c.get("measure"))]
-        if not content and not charts and not tables and not (kind in ("xlsx", "pptx")
-                                                              and clean_sheets):
+        content = (clean(raw, guard, len(raw)) or "") if raw else ""
+        if not content.strip():
             raise _refuse("no_draft")
-        title = _clean_text(doc.get("name"), 300)
-        clean_summary = [_clean_text(x, 400) for x in summary][:3]
-        clean_steps = [_clean_text(x, 400) for x in next_steps]
-        try:
-            data = files.make(kind, content, charts, tables, citations=clean_cites,
-                              sheets=clean_sheets, title=title, figures=clean_figures,
-                              summary=clean_summary, next_steps=clean_steps, placed=placed)
-        except files.FileRefused as refused:
-            if refused.code != "pdf_unavailable":
-                raise _refuse("no_draft") from None
-            kind, data = "docx", files.make("docx", content, charts, tables,
-                                            citations=clean_cites, placed=placed)
-        # the report page's model of the same inputs (``report_model``): one reading for
-        # the workbook and the page
-        report = files.report_of(kind, content, charts, tables, citations=clean_cites,
-                                 sheets=clean_sheets, title=title, figures=clean_figures,
-                                 summary=clean_summary, next_steps=clean_steps)
+        name = files.file_name(clean(doc.get("name"), guard, 300), kind)
         folder = next((f for f in folders if f.key == doc.get("folder")), None)
         target = None
         if folder is not None:
@@ -943,41 +900,26 @@ class InstructMixin(SharePointSaveMixin, ia.InstructAssistMixin):
                 target = files.target_of(folder.anchor, opened.fields or {}, opened.label)
             except (KeyError, LookupError, ValueError, PermissionError):
                 target = None
-        name = files.file_name(clean(doc.get("name"), guard, 300), kind)
-        # the people the file names (an excluded one is already withheld from it, so
-        # nothing of them is kept here): cleared by the people exclusion again before an
-        # upload and before a download, for a person excluded since the draft
-        texts = [content]
-        for sh in clean_sheets:
-            texts.extend([sh["name"], sh["title"], sh["subtitle"], *sh["headers"]])
-            texts.extend(str(c.get("name") or "") for c in sh.get("columns") or ())
-            texts.extend(str(c.get("text") or "") if isinstance(c, Mapping) else str(c)
-                         for r in sh["rows"] for c in r if c is not None)
-        texts.extend([*(str(v) for f in clean_figures for v in f.values() if isinstance(v, str)),
-                      *summary, *next_steps])
-        for item in (*tables, *charts, *clean_cites):
-            for key in ("label", "title", "lines", "sql"):
-                if item.get(key):
-                    texts.append(str(item[key]))
-            measure = item.get("measure")
-            if isinstance(measure, Mapping):
-                texts.extend(v for v in measure.values() if isinstance(v, str))
-            texts.extend(str(v) for v in item.get("labels") or ())
-            for s in item.get("series") or ():
-                if isinstance(s, Mapping) and s.get("name"):
-                    texts.append(str(s["name"]))
-            for p in item.get("panels") or ():
-                if isinstance(p, Mapping):
-                    if p.get("title"):
-                        texts.append(str(p["title"]))
-                    texts.extend(str(v) for v in p.get("labels") or ())
-                    for s in p.get("series") or ():
-                        if isinstance(s, Mapping) and s.get("name"):
-                            texts.append(str(s["name"]))
-        people = sorted({a.lower() for a in _ADDRESS.findall("\n".join(texts))})
-        row = self._uploads().prepare(reader.key, name=name, kind=kind, data=data,
-                                      target=target, people=people)
-        self._uploads().keep_report(row["file_id"], report)
+        desk = self._uploads()
+        drafted = hashlib.sha256(json.dumps([reader.key, kind, name, content]).encode()
+                                 ).hexdigest()[:32]
+        made = next((r for r in reversed(desk._rows()) if r.get("event") == "prepared"
+                     and r.get("reader") == reader.key and r.get("drafted") == drafted), None)
+        from . import model_files
+        file_id = made["file_id"] if made else model_files.make(self, reader, kind, name,
+                                                                 content)
+        data = desk.file(reader.key, file_id)
+        if data is None:
+            raise UserFacing("document_not_made", "The document was made but can't be read "
+                             "back, so no upload was drafted; ask again.", 502)
+        kept = next((r for r in desk._rows() if r.get("event") == "prepared"
+                     and r.get("file_id") == file_id), {})
+        # the people the file names (an excluded one is already withheld from it): cleared
+        # by the people exclusion again before an upload and before a download
+        people = sorted({a.lower() for a in _ADDRESS.findall(content)}
+                        | {str(p).lower() for p in kept.get("people") or ()})
+        row = desk.prepare(reader.key, name=name, kind=kind, data=data, target=target,
+                           people=people, drafted=drafted)
         return m.InstructDocument(name=name, kind=kind, size=row["size"],
                                   digest=row["digest"], upload_id=row["upload_id"],
                                   download_url=f"/api/instruct/files/{row['file_id']}",
@@ -1091,8 +1033,8 @@ class InstructMixin(SharePointSaveMixin, ia.InstructAssistMixin):
                              "target": {"drive_id": target.get("drive", ""),
                                         "parent_id": target.get("parent", "")},
                              "payload": {"name": upload["name"],
-                                         "content_type": files.MEDIA.get(
-                                             upload["kind"], "application/octet-stream"),
+                                         "content_type": files.content_type(
+                                             upload["kind"]),
                                          "content_b64": base64.b64encode(data).decode()},
                              # the addresses the document names (its text travels only as
                              # bytes): the people exclusion clears them before an upload
@@ -1200,27 +1142,24 @@ class InstructMixin(SharePointSaveMixin, ia.InstructAssistMixin):
 
     def instruct_file(self, reader: Reader, file_id: str) -> tuple[bytes, str, str]:
         """(bytes, kind, file name) of a file made for the reader; 404 for any other."""
-        keys = self._upload_reader_keys(reader)
-        data = self._uploads().file_for(keys, file_id)
-        if data is None:
+        # kind and name from the file's own version row (the made store), never the upload
+        # journal: an Assist document has no journal row (12-15 review: 222 of 460 would have
+        # been served as Word files); never withheld from its own reader for a person it
+        # names
+        got = self._uploads().served(self._upload_reader_keys(reader), file_id)
+        if got is None:
             raise UserFacing("not_found", "That file is not one of yours.", 404)
-        allowed = set(keys)
-        rows = [r for r in self._uploads()._rows() if r.get("file_id") == file_id
-                and r.get("reader") in allowed]
-        # never withheld from its own reader for a person it names
-        kind = rows[-1]["kind"] if rows else "docx"
-        return data, kind, str(rows[-1].get("name") or "") if rows else f"{file_id}.{kind}"
+        return got
 
-    def instruct_file_report(self, reader: Reader, file_id: str) -> dict[str, Any]:
-        """A made file's report page model, through the file's own door (``instruct_file``);
-        a file with no kept report (built in the Ask's sandbox, or made before reports were
-        kept) read from its own content (``report_pages.from_file``), never a 404."""
-        data, kind, name = self.instruct_file(reader, file_id)
-        report = self._uploads().report(file_id)
-        shown = (report_pages.from_file(data, kind, name) if report is None
-                 else report_pages.shown(file_id, report))
-        return {"file_id": file_id, "name": name, "kind": kind,
-                "download_url": f"/api/instruct/files/{file_id}", **shown}
+    def instruct_files_held(self, reader: Reader, file_ids: Sequence[str]) -> set[str]:
+        """Which of ``file_ids`` ``instruct_file`` opens for the reader now (the store's one
+        rule, ``UploadDesk.held_for``), for a whole list at once without reading a file."""
+        return self._uploads().held_for(self._upload_reader_keys(reader), file_ids)
+
+    def instruct_files_stored(self, file_ids: Sequence[str]) -> set[str]:
+        """Which of ``file_ids`` the made store holds at all (any owner): one it does not
+        hold is gone, its bytes never kept where files are kept."""
+        return self._uploads().stored(file_ids)
 
 
 __all__ = ["InstructMixin", "REFUSED"]

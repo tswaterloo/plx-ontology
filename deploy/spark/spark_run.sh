@@ -3,7 +3,7 @@
 # Postgres, capture and the app; the job's Python, its tool hosts and its Claude sessions use the
 # Spark's 20 cores).
 #   spark_run.sh [--host s7d3d|sb4ec] [--sha <commit>] [--ship <path>]... [--out <dir>]...
-#                [--env NAME]... [--state copy|none] [--state-stale-ok] [--pg standby] [--name <label>] [--spark-out <dir>]...
+#                [--env NAME]... [--state copy|none] [--state-stale-ok] [--pg standby] [--pg-sessions N] [--name <label>] [--spark-out <dir>]...
 #                [--mem-high-percent 85|90] [--cleanup-ship] -- <command> [args...]
 # Postgres: the hot standby this Spark reads (its own; sb4ec: s7d3d's over the LAN), as plx_eval,
 #   a FULL reader, read-only by being a standby, once standby_guard.py passes (in recovery, a
@@ -11,6 +11,9 @@
 #   is AWS egress ($0.09/GB; the old relay cost ~$50-140/day). No usable standby: exit 94, the
 #   job does not run. A job that must write uses the Spark's scratch Postgres (~/plx-tests,
 #   PGPORT=5433), never the box. --pg standby is the only value (kept for old callers).
+# --pg-sessions N (default $SPARK_PG_SESSIONS, else spark_run_remote.PG_SESSIONS_DEFAULT = 32; 1..128): at most N of the run's Postgres sessions
+#   open at once, over all its processes (the reader role's limit is shared by every run on both Sparks);
+#   a login past it waits up to 120 s for one to close, then gets "too many connections" (53300).
 # The sandbox is read-only except the --out folders, a /tmp of the run's own, the Claude
 #   homes (Claude writes its session files there) and the Spark's state copy (never copied back).
 # Inside the job the box's paths hold (deploy/spark/spark_run_remote.py builds the sandbox):
@@ -42,13 +45,13 @@
 set -uo pipefail
 here=$(dirname "$(readlink -f "$0")")
 ssh_cfg=${PLX_SPARK_SSH_CONFIG:-/data/plx-state/ts-petra/ssh_config}
-host=${SPARK_HOST:-s7d3d} sha="" state=copy stale_ok=0 pg=${SPARK_PG:-standby} name="" sandbox=auto cleanup_ship=0 ships=() outs=() envs=() sparkouts=()
+host=${SPARK_HOST:-s7d3d} sha="" state=copy stale_ok=0 pg=${SPARK_PG:-standby} name="" sandbox=auto cleanup_ship=0 ships=() outs=() envs=() sparkouts=() pg_sessions=${SPARK_PG_SESSIONS:-}
 mem_high_percent=85
 mem_cap=${SPARK_MEM_CAP_GB:-} cpu_weight=${SPARK_CPU_WEIGHT:-100} swap_max=${SPARK_SWAP_MAX:-512M}
 while [ $# -gt 0 ]; do case "$1" in
   --host) host=$2; shift 2 ;; --sha) sha=$2; shift 2 ;; --ship) ships+=("$2"); shift 2 ;;
   --out) outs+=("$2"); shift 2 ;; --env) envs+=("$2"); shift 2 ;; --state) state=$2; shift 2 ;;
-  --pg) pg=$2; shift 2 ;; --spark-out) sparkouts+=("$2"); shift 2 ;;
+  --pg) pg=$2; shift 2 ;; --pg-sessions) pg_sessions=$2; shift 2 ;; --spark-out) sparkouts+=("$2"); shift 2 ;;
   --mem-cap) mem_cap=$2; shift 2 ;; --cpu-weight) cpu_weight=$2; shift 2 ;;
   --mem-high-percent) mem_high_percent=${2-}; [ $# -ge 2 ] || exit 2; shift 2 ;;
   --name) name=$2; shift 2 ;; --no-sandbox) sandbox=never; shift ;; --sandbox) sandbox=always; shift ;;
@@ -57,6 +60,7 @@ while [ $# -gt 0 ]; do case "$1" in
 [ $# -gt 0 ] || { echo "usage: spark_run.sh [options] -- <command> [args...]" >&2; exit 2; }
 case "$host" in s7d3d|sb4ec) ;; *) echo "spark_run: --host is s7d3d or sb4ec" >&2; exit 2 ;; esac
 case "$state" in copy|none) ;; *) echo "spark_run: --state is copy or none" >&2; exit 2 ;; esac
+[ -z "$pg_sessions" ] || { [[ "$pg_sessions" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$pg_sessions" -le 128 ]; } || { echo "spark_run: --pg-sessions must be an integer 1..128" >&2; exit 2; }
 case "$pg" in standby) ;; *) echo "spark_run: --pg is standby only: Spark runs never read the box's Postgres (AWS egress)" >&2; exit 2 ;; esac
 [ -z "$mem_cap" ] || [[ "$mem_cap" =~ ^[1-9][0-9]*$ ]] || { echo "spark_run: --mem-cap must be a positive integer GB" >&2; exit 2; }
 case "$mem_high_percent" in 85|90) ;; *) echo "spark_run: --mem-high-percent must be 85 or 90" >&2; exit 2 ;; esac
@@ -152,7 +156,18 @@ $R "test -s ~/plx-run/r-$rh/spark_run_remote.py" 2>/dev/null || {
     && $R "mv -f ~/plx-run/r-$rh/.pathmap.$$ ~/plx-run/r-$rh/pathmap.c && mv -f ~/plx-run/r-$rh/.guard.$$ ~/plx-run/r-$rh/standby_guard.py && mv -f ~/plx-run/r-$rh/.remote.$$ ~/plx-run/r-$rh/spark_run_remote.py"; } || { echo "spark_run: copy to $host failed" >&2; exit 97; }
 shipped_clean=()
 errlog=""
+# The run's scope on the Spark is named, and a caller ended before the run returns (its unit's
+# timeout, a kill) stops it there: 12-14 a plx-document-readings run timed out at 8 h on the box
+# while its export on sb4ec ran on for 14 h, reading (and paying for) the same documents as the
+# next run beside it, its readings never brought back.
+scope="plx-run-$(printf '%s' "${name:-run}" | tr -c 'A-Za-z0-9_-' '-' | cut -c1-40)-$$-$(date +%s)"
+remote_running=0
 cleanup() {
+  if [ "$remote_running" = 1 ]; then
+    timeout 30 $R "systemctl --user stop $scope.scope" >/dev/null 2>&1 \
+      && echo "spark_run: stopped $scope on $host (the caller ended first)" >&2 \
+      || echo "spark_run: could not stop $scope on $host" >&2
+  fi
   [ -n "$errlog" ] && rm -f "$errlog"
   if [ "$cleanup_ship" = 1 ] && [ "${#shipped_clean[@]}" -gt 0 ]; then
     local q="" r
@@ -163,6 +178,7 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+trap 'exit 143' TERM INT HUP
 for r in "${paths[@]+"${paths[@]}"}"; do
   [ -e "$r" ] || continue
   if [ "$cleanup_ship" = 1 ]; then
@@ -178,7 +194,7 @@ for r in "${spark_out_paths[@]+"${spark_out_paths[@]}"}"; do
   $R "mkdir -p -m 700 ~/plx-run/files$r" || { echo "spark_run: creating $r on $host failed" >&2; exit 97; }
 done
 # the run description, one JSON line on stdin (variable values never on a command line)
-spec=$(SPEC_SHA=$sha SPEC_TREE=$top SPEC_CWD=$cwd SPEC_STATE=$state SPEC_STALE_OK=$stale_ok SPEC_PG=$pg SPEC_NAME=${name:-$(basename "$top")} SPEC_SANDBOX=$sandbox \
+spec=$(SPEC_SHA=$sha SPEC_TREE=$top SPEC_CWD=$cwd SPEC_STATE=$state SPEC_STALE_OK=$stale_ok SPEC_PG=$pg SPEC_PG_SESSIONS=$pg_sessions SPEC_NAME=${name:-$(basename "$top")} SPEC_SANDBOX=$sandbox \
   python3 "$here/spark_run_spec.py" "${#ship_paths[@]}" "${ship_paths[@]+"${ship_paths[@]}"}" \
   "$(( ${#out_paths[@]} + ${#spark_out_paths[@]} ))" "${out_paths[@]+"${out_paths[@]}"}" "${spark_out_paths[@]+"${spark_out_paths[@]}"}" "${#envs[@]}" "${envs[@]+"${envs[@]}"}" "$@") || exit 2
 # memory guard (as spark_test.sh): the run's scope holds MemoryMax = min(MemAvailable - reserve,
@@ -189,14 +205,16 @@ spec=$(SPEC_SHA=$sha SPEC_TREE=$top SPEC_CWD=$cwd SPEC_STATE=$state SPEC_STALE_O
 # itself, so the runs volunteer first)
 started=$(date +%s)
 errlog=$(mktemp)
+remote_running=1
 printf '%s\n' "$spec" | $R "mem=\$(awk '/MemAvailable/ {print int(\$2/1048576)}' /proc/meminfo); cap=\$((mem-${mem_reserve}));
   [ -z '${mem_cap}' ] || [ \$cap -le ${mem_cap:-9999} ] || cap=${mem_cap:-9999};
   [ \$cap -ge 4 ] || cap=4;
   pct=85; if [ \"\$cap\" = '${mem_cap}' ]; then pct=$mem_high_percent; fi;
   high=\$((cap * pct / 100)); [ \$high -ge 3 ] || high=3;
-  exec systemd-run --user --scope -q -p CPUWeight=${cpu_weight} -p MemoryHigh=\${high}G -p MemoryMax=\${cap}G -p MemorySwapMax=${swap_max} -- choom -n 800 -- python3 ~/plx-run/r-$rh/spark_run_remote.py" \
+  exec systemd-run --user --scope -q --unit=$scope -p CPUWeight=${cpu_weight} -p MemoryHigh=\${high}G -p MemoryMax=\${cap}G -p MemorySwapMax=${swap_max} -- choom -n 800 -- python3 ~/plx-run/r-$rh/spark_run_remote.py" \
   2> >(tee "$errlog" >&2)
 rc=$?
+remote_running=0
 # a broken standby.json on the Spark (its guard says so on stderr) raises one ops alarm per change
 sleep 0.3
 python3 "$here/standby_settings_alarm.py" "$host" "$errlog" --asked || true

@@ -848,7 +848,7 @@ def write_texts(playbook: dict[str, Any], writer: Any, people: Any, *, reader: s
     no draft (the playbook says why), never a fixed sentence. ``cache``: get/put by key, so a
     card rebuilt for its preview and its confirm carries the same words. Sends nothing."""
     from . import autopilot_drafter as ad
-    from .card_text import mask_served
+    from .card_text import mask_served, mask_model
     lines = list(playbook.pop("_material", []) or ())
     wanted = [k for k in ("email", "teams") if playbook.get(k)]
     if not wanted:
@@ -859,7 +859,7 @@ def write_texts(playbook: dict[str, Any], writer: Any, people: Any, *, reader: s
             "teams": "a short Teams note to the person who owns the record (or to "
                      f"{reader or 'the reader'}) on what to do about it"}
     what = " and ".join(keys[k] for k in wanted)
-    prompt = mask_served(WRITE_PROMPT.format(
+    prompt = mask_model(WRITE_PROMPT.format(
         reader=reader or "the reader", what=what, summary=playbook.get("summary") or "",
         facts="\n".join(f"- {x}" for x in lines) or "- (none)",
         keys=", ".join(f'"{k}": "<text>"' for k in wanted)))

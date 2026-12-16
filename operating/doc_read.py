@@ -822,6 +822,9 @@ MAX_QUERY_ROWS = max(1, int(os.environ.get("PLX_DOC_MAX_QUERY_ROWS") or 500))
 # a plain amount: optional sign or parentheses, a currency symbol or code, digits with
 # thousands separators and decimals, an optional percent; a code ("IT-00012", "W1000123")
 # or a number written with a leading zero ("00123") is text, never its digits
+# a line that is one of this module's own part markers (module doc), not the document's text
+PART_MARK = re.compile(r"^\[(?:page \d+|slide \d+|notes|sheet [^\]]*)\]$")
+
 _AMOUNT = re.compile(r"^(?P<neg>[-+(])?\s*(?:[$€£¥]|[A-Z]{3}\s)?\s*(?P<sign>[-+])?\s*(?P<num>(?:0|[1-9]\d{0,2}"
                      r"(?:,\d{3})+|[1-9]\d?(?: \d{3})+|[1-9]\d*)(?:\.\d+)?|0?\.\d+)\s*(?:%|\s[A-Z]{3})?\)?$")
 DATE_FORMS = ('"YYYY-MM-DD", "YYYY/MM/DD", "15 Jan 2025", "Jan 15, 2025", or a slash date '

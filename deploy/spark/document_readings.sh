@@ -15,7 +15,9 @@
 #   "records", the document record types, ~180k documents, new ones ~1-2k a day; "records,files"
 #   adds every attachment and SharePoint file, ~1.15M documents, new ones ~10-15k a day
 #   (measured 12-09 on the sb4ec standby): read those only with a local server, never on
-#   Claude alone), DOC_READINGS_APPLY=0 (read and load, attach nothing).
+#   Claude alone), DOC_READINGS_APPLY=0 (read and load, attach nothing),
+#   DOC_READINGS_SECONDS (each host begins no new page of 1,000 documents after this many
+#   seconds and hands back what it read; the next run reads the rest; unset: no bound).
 set -uo pipefail
 here=$(dirname "$(readlink -f "$0")")
 root=$(readlink -f "$here/../..")
@@ -70,6 +72,11 @@ read_host() {   # I HOST DIR: one Spark's share, again on the next account once 
     local_args=(--local-url "${!url_var}" --local-model "${!model_var:-local}")
   fi
   type_args=(--types "${DOC_READINGS_TYPES:-records}")
+  budget_args=()
+  if [ -n "${DOC_READINGS_SECONDS:-}" ]; then
+    [[ "$DOC_READINGS_SECONDS" =~ ^[1-9][0-9]*$ ]] || { echo "document_readings: DOC_READINGS_SECONDS is no whole number of seconds" >&2; return 2; }
+    budget_args=(--seconds "$DOC_READINGS_SECONDS")
+  fi
   for try in 1 2; do
     used=$(account active)
     SPARK_SKIP_LOGIN_CHECK=0 SPARK_LOGIN_PROFILE="$profile" SPARK_MEM_CAP_GB=${SPARK_MEM_CAP_GB:-12} \
@@ -79,7 +86,8 @@ read_host() {   # I HOST DIR: one Spark's share, again on the next account once 
       --env PLX_EXCLUDED_PEOPLE_OIDS --env PLX_EXCLUDED_PEOPLE_CLEAR -- \
       /data/venv/bin/python3 -m operating.document_readings export \
       --dsn postgresql:///plx --out "$d" --unread --shard "$i/$n" \
-      --escalate "${DOC_READINGS_ESCALATE:-haiku}" "${local_args[@]}" "${type_args[@]}"
+      --escalate "${DOC_READINGS_ESCALATE:-haiku}" "${local_args[@]}" "${type_args[@]}" \
+      "${budget_args[@]}"
     rc=$?
     why=$(refused "$d")
     [ -n "$why" ] || return $rc

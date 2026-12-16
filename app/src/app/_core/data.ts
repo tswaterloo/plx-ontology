@@ -44,7 +44,7 @@ export type Point = { month: string; value: number; partial: boolean };
 export type Series = { id: string; title: string; unit: "CAD" | "count"; points: Point[]; definition: string; asOf: string | null; sql: string | null };
 
 const monthFmt = new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", timeZone: "America/Toronto" });
-const todFmt = new Intl.DateTimeFormat("en-CA", { hour: "numeric", minute: "2-digit", timeZone: "America/Toronto" });
+const todFmt = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", timeZone: "America/Toronto" });
 const thisMonth = () => monthFmt.format(new Date()).slice(0, 7);
 
 /** A governed measure as a monthly series. The first month is dropped when it is a partial

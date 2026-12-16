@@ -1,19 +1,9 @@
-"""What a made or edited file holds, for the Ask's file tools (``plx.make_document``,
-``plx.edit_document``), so the model can hold it against the person's own length or count
-and never claim a chart or table the file lacks. Two sources, neither a guess from the
-file's text:
-
-* what was placed comes from the builders that drew it (``Placement``, filled by
-  ``instruct_files.make``): each chart asked for, drawn or not and why (a heatmap, a
-  coloured table or KPI tiles are drawn as a table; small multiples are one chart), and
-  each table asked for with the rows it was placed with;
-* the file's length is measured from its bytes, exactly and cheaply (``measure``): a PDF's
-  pages (no page's text read), a deck's slides, a workbook's sheets with each one's last
-  row, a CSV's data rows, a Word file's words; its pages need a renderer, so they are
-  ``not_measured``.
-
-``mismatch`` names only what the placement record says was asked for and not placed.
-Measuring never breaks the made file (``made``: ``unreadable`` with why).
+"""What an edited file holds, for the Ask's file tools (``plx.edit_document``), so the model
+can hold it against the person's own length or count and never claim what the file lacks:
+the file's length measured from its bytes, exactly and cheaply (``measure``): a PDF's pages
+(no page's text read), a deck's slides, a workbook's sheets with each one's last row, a
+CSV's data rows, a Word file's words; its pages need a renderer, so they are
+``not_measured``. Measuring never breaks the file (``made``: ``unreadable`` with why).
 Evidence: isolated-fixture."""
 
 from __future__ import annotations
@@ -21,72 +11,8 @@ from __future__ import annotations
 import csv
 import io
 import re
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any
 import zipfile
-
-NOT_PLACED = "the file maker placed it nowhere"
-
-
-class Placement:
-    """What one file made holds (``instruct_files.make``): ``expect`` the charts and tables
-    asked for (in the order ``make`` was given them; a file made again starts over), the
-    builder marks each ``chart`` it drew or could not draw and each ``table`` it placed,
-    and ``measure`` takes the made bytes' measures; ``made`` is the tool result's."""
-
-    def __init__(self) -> None:
-        self._charts: list[dict[str, Any]] = []
-        self._tables: list[dict[str, Any]] = []
-        self._measured: Optional[dict[str, Any]] = None
-
-    def expect(self, charts: Sequence[Mapping[str, Any]],
-               tables: Sequence[Mapping[str, Any]]) -> None:
-        self._charts = [{"title": str(c.get("title") or ""), "drawn": False}
-                        for c in charts]
-        self._tables = [{"title": str(t.get("title") or ""), "placed": False}
-                        for t in tables]
-        self._measured = None
-
-    def measure(self, kind: str, data: bytes) -> None:
-        """The made bytes' measures (``made``: never raises)."""
-        self._measured = made(kind, data)
-
-    def made(self) -> dict[str, Any]:
-        """What was placed and what the file measures; ``unreadable`` when it could not be
-        measured."""
-        if self._measured is None:
-            return {"unreadable": "the file was not measured"}
-        if "unreadable" in self._measured:
-            return dict(self._measured)
-        return {**self.record(), **self._measured}
-
-    def chart(self, n: int, *, drawn: bool, as_table: bool = False, why: str = "") -> None:
-        """Chart ``n`` (0-based) drawn (as a native chart, or ``as_table``: a coloured
-        table or KPI tiles) or not drawn, with ``why``."""
-        if not 0 <= n < len(self._charts) or self._charts[n]["drawn"]:
-            return
-        entry = self._charts[n]
-        if drawn:
-            entry.pop("why", None)
-            entry.update(drawn=True, drawn_as="table" if as_table else "chart")
-        else:
-            entry["why"] = why or NOT_PLACED
-
-    def table(self, n: int, rows: int) -> None:
-        """Table ``n`` (0-based) placed with ``rows`` rows (its header not counted)."""
-        if 0 <= n < len(self._tables):
-            self._tables[n].update(placed=True, rows=int(rows))
-
-    def record(self) -> dict[str, Any]:
-        """``charts`` and ``tables`` as placed, and the ``mismatch`` of each asked for and
-        not placed."""
-        charts = [dict(c) if c["drawn"] else {**c, "why": c.get("why") or NOT_PLACED}
-                  for c in self._charts]
-        tables = [dict(t) if t["placed"] else {**t, "why": NOT_PLACED} for t in self._tables]
-        mismatch = [f"chart {n} ({c['title'] or 'untitled'}) asked for, not drawn: {c['why']}"
-                    for n, c in enumerate(charts, 1) if not c["drawn"]]
-        mismatch += [f"table {n} ({t['title'] or 'untitled'}) asked for, not placed: {t['why']}"
-                     for n, t in enumerate(tables, 1) if not t["placed"]]
-        return {"charts": charts, "tables": tables, "mismatch": mismatch}
 
 
 def _pdf(data: bytes, _name: str) -> dict[str, Any]:
@@ -146,9 +72,8 @@ def measure(kind: str, data: bytes, name: str = "") -> dict[str, Any]:
 
 
 def made(kind: str, data: bytes, *, name: str = "") -> dict[str, Any]:
-    """The bytes' measures for a tool result (an edited copy's ``made``; a made file's
-    with its placement, ``Placement.made``). Never raises: a file that cannot be
-    measured says ``unreadable`` with why, and is still the file made."""
+    """The bytes' measures for a tool result (an edited copy's ``made``). Never raises: a
+    file that cannot be measured says ``unreadable`` with why, and is still the file."""
     try:
         return measure(kind, data, name)
     except Exception as exc:  # guard-ok: measuring never fails the made file; the result says why
@@ -157,8 +82,8 @@ def made(kind: str, data: bytes, *, name: str = "") -> dict[str, Any]:
 
 def note(field: str = "made") -> str:
     """The tool result's words for ``field`` (one definition for every file tool)."""
-    return (f"{field} is what the file holds: its length measured from the file itself, "
-            "and each chart and table asked for as the file maker drew or placed it. If the "
+    return (f"{field} is what the file holds: its length measured from the file itself. "
+            "If the "
             "person set a length, or a number of pages, slides, charts, tables or items, and "
             f"{field} does not match it, or you are about to say something about the file "
             f"that {field} contradicts (a chart or table it lacks, a length it does not "

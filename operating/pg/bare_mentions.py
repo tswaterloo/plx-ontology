@@ -62,6 +62,7 @@ Stdlib and psycopg.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import html
 import json
@@ -221,6 +222,22 @@ def check_schema(link_types: Mapping[str, Mapping[str, Any]]) -> None:
                              f"served schema ({kind}); refused")
 
 
+@functools.lru_cache(maxsize=1)
+def link_types() -> tuple[list[str], list[str]]:
+    """The served schema's link types (one read per process): those with a ``same_record``
+    binding (the twins :func:`twin_groups` follows) and the ``Email.mentions*`` ones (the
+    served mention links a row must not repeat). ``link_rows`` is partitioned by link type,
+    so a read that names them reads only their partitions and uses their indexes."""
+    from ontology.schema import load_schema
+    types = load_schema().link_types
+    twins = sorted(n for n, lt in types.items()
+                   if any((b or {}).get("kind") == "same_record" for b in lt.get("bindings") or ()))
+    if not twins:   # a schema without them would make every holder pair look unjoined
+        raise SystemExit("bare_mentions: the served schema names no same_record link type; "
+                         "refused")
+    return twins, sorted(n for n in types if n.startswith("Email.mentions"))
+
+
 def twin_groups(conn: Any, objects: Iterable[str]) -> dict[str, str]:
     """object -> its root among ``objects`` joined by current ``same_record`` links at a
     :data:`TWIN_TIERS` tier (one hop through any object, transitively). An object no such
@@ -235,15 +252,23 @@ def twin_groups(conn: Any, objects: Iterable[str]) -> dict[str, str]:
         return x
 
     if len(objects) > 1:
+        twin_types = link_types()[0]
         for a, b in conn.execute(
                 # two index scans (from, to) joined by UNION: an OR across both columns of a
-                # partitioned table plans one slow scan per partition (4x slower measured)
+                # partitioned table plans one slow scan per partition (4x slower measured).
+                # The link types are named so the (to_object, link_type) index reads only
+                # the same_record rows: by binding_kind alone every incoming link of a
+                # popular customer or product was read and dropped, in every 2,000-mail
+                # range of the nightly build (12-14: 801,379 buffers a range against
+                # 28,301, the same 754 rows; the run passed its 3 h bound)
                 "SELECT from_object, to_object FROM ontology.link_rows WHERE binding_kind = "
                 "'same_record' AND tier = ANY(%s) AND superseded_at IS NULL AND "
-                "from_object = ANY(%s) UNION SELECT from_object, to_object FROM "
-                "ontology.link_rows WHERE binding_kind = 'same_record' AND tier = ANY(%s) AND "
-                "superseded_at IS NULL AND to_object = ANY(%s)",
-                (list(TWIN_TIERS), objects, list(TWIN_TIERS), objects)).fetchall():
+                "from_object = ANY(%s) AND link_type = ANY(%s) UNION SELECT from_object, "
+                "to_object FROM ontology.link_rows WHERE binding_kind = 'same_record' AND "
+                "tier = ANY(%s) AND superseded_at IS NULL AND to_object = ANY(%s) AND "
+                "link_type = ANY(%s)",
+                (list(TWIN_TIERS), objects, twin_types, list(TWIN_TIERS), objects,
+                 twin_types)).fetchall():
             ra, rb = root(a), root(b)
             if ra != rb:
                 parent[max(ra, rb)] = min(ra, rb)
@@ -351,8 +376,8 @@ def mail_rows(conn: Any, mails: Sequence[Mapping[str, Any]], own: Iterable[str],
     froms = sorted({o for h in tokens for o, _ in objects[h]})
     served = {(f, t) for f, t in conn.execute(
         "SELECT from_object, to_object FROM ontology.link_rows WHERE from_object = ANY(%s) "
-        "AND link_type LIKE 'Email.mentions%%' AND superseded_at IS NULL",
-        (froms,)).fetchall()} if froms else set()
+        "AND link_type = ANY(%s) AND superseded_at IS NULL",
+        (froms, link_types()[1])).fetchall()} if froms else set()
     rows: dict[str, dict[str, Any]] = {}
     for handle, toks in tokens.items():
         for obj, markings in objects[handle]:

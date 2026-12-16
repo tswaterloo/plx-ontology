@@ -61,6 +61,8 @@ TTL_MINUTES = 60
 DEFAULT_DSN = "host=/run/plx-standby-pg dbname=plx user=plx_eval"
 HISTORY_KEEP = 30
 MATCH, MISMATCH, UNREADABLE = "match", "mismatch", "unreadable"
+# a check kept in the output with why it no longer compares a number (never counted)
+RETIRED = "retired"
 KINDS = ("count", "money", "date", "set", "text")
 REQUEST_SECONDS = 120.0
 
@@ -312,6 +314,14 @@ class Ctx:
     db: Any
     now: datetime
     invoice_reader: Any = None   # tests: the alarm's invoice reader, replaced
+    # the app's data folder (``<state>/app-data``): the owner's pinned answers, read there
+    app_data: Optional[Path] = None
+    # reads a reader's pinned panel answer from the tile store: (store, reader key, panel id)
+    # -> face. Given by the entry point (``tools/numbers_check_run.py``), since the face is
+    # built in ``operator_api``, a layer above this one; none: those checks say unreadable
+    face_reader: Optional[Callable[[Any, str, str], dict[str, Any]]] = None
+    # what a check states beside its numbers, one line each (said every night, no breach)
+    notes: list[str] = field(default_factory=list)
     # standing disagreements a check counts (kind -> {noun, says, count, of}): information, not
     # a difference; the run gives each its change since the last earlier day
     disagreements: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -372,10 +382,11 @@ def run_checks(ctx: Ctx, only: str = "") -> list[Result]:
 
 
 def summary(results: Sequence[Result]) -> dict[str, Any]:
-    counts = {MATCH: 0, MISMATCH: 0, UNREADABLE: 0}
+    """Counts by status; a retired check is listed with its reason, never a number compared."""
+    counts = {MATCH: 0, MISMATCH: 0, UNREADABLE: 0, RETIRED: 0}
     for r in results:
         counts[r.status] += 1
-    return {"total": len(results), **counts}
+    return {"total": len(results) - counts[RETIRED], **counts}
 
 
 def measure_versions() -> dict[str, str]:
@@ -392,11 +403,17 @@ def measure_versions() -> dict[str, str]:
 
 
 def run(state: Optional[Path], *, api: Optional[Api] = None, db: Any = None,
-        now: Optional[datetime] = None, only: str = "") -> dict[str, Any]:
+        now: Optional[datetime] = None, only: str = "",
+        face_reader: Optional[Callable[[Any, str, str], dict[str, Any]]] = None
+        ) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     started = time.monotonic()
     own_db = db is None
-    ctx = Ctx(api or Api(), db or Db(), now)
+    home = state or (Path(os.environ["PLX_INGEST_STATE"])
+                     if os.environ.get("PLX_INGEST_STATE") else None)
+    ctx = Ctx(api or Api(), db or Db(), now,
+              app_data=home / "app-data" if home is not None else None,
+              face_reader=face_reader)
     try:
         results = run_checks(ctx, only)
         try:
@@ -411,7 +428,7 @@ def run(state: Optional[Path], *, api: Optional[Api] = None, db: Any = None,
     status = {"schema": SCHEMA, "checked_at": now.isoformat().replace("+00:00", "Z"),
               "ok": True, "partial": bool(only), "seconds": round(time.monotonic() - started, 1),
               "truth_on_standby": standby, **counts,
-              "measure_versions": measure_versions(),
+              "measure_versions": measure_versions(), "notes": list(ctx.notes),
               "results": [r.public() for r in results]}
     if state is not None:
         # the nightly record-quality score beside the numbers (operating.record_quality,
@@ -452,19 +469,21 @@ def run(state: Optional[Path], *, api: Optional[Api] = None, db: Any = None,
 
 
 def lines(status: Mapping[str, Any]) -> list[str]:
-    word = {MATCH: "ok   ", MISMATCH: "DIFF ", UNREADABLE: "UNREAD"}
+    word = {MATCH: "ok   ", MISMATCH: "DIFF ", UNREADABLE: "UNREAD", RETIRED: "RETIRED"}
     out = []
     for r in status["results"]:
         tail = r["detail"] or f"{r['page']}"
         out.append(excerpt(f"{word[r['status']]} {r['id']}: {r['label']}: {tail}", 300))
     out.append(f"{status['match']} of {status['total']} numbers match the database; "
                f"{status['mismatch']} differ, {status['unreadable']} could not be read")
+    out += [str(n) for n in status.get("notes") or ()]
     if status.get("record_quality"):
         out.append(f"Record pages: {status['record_quality'].get('line')}")
     return out
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Optional[Sequence[str]] = None, *,
+         face_reader: Optional[Callable[[Any, str, str], dict[str, Any]]] = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m operating.numbers_check")
     sub = parser.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="read every number and compare it with the database")
@@ -486,7 +505,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if state is not None and not state.is_dir():
         print(f"state dir {state} is not readable", file=sys.stderr)
         return 2
-    status = run(state, only=args.only)
+    status = run(state, only=args.only, face_reader=face_reader)
     print(json.dumps(status, indent=1) if args.json else "\n".join(lines(status)))
     return 1 if status["mismatch"] or status["unreadable"] or not status["total"] else 0
 

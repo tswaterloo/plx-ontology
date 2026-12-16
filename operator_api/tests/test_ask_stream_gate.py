@@ -132,6 +132,59 @@ class PhasesTest(unittest.TestCase):
         # (the clock moves 1 s a read: the narration's own would be 1 s after first words)
         self.assertGreaterEqual(phases["answer_words_ms"] - phases["first_words_ms"], 3000)
 
+    def test_a_kept_page_shows_while_the_answer_works_and_every_call_is_timed(self):
+        # 12-15: a page kept at 496 s was seen only with the answer at 558 s, its fix as a
+        # second file; and ask_phases named only the calls over 5 s
+        clock = iter(range(0, 100000, 1000))
+        original = sa.run
+        f = lambda n: "f_" + str(n).zfill(24)   # noqa: E731
+        kept = lambda n, **more: json.dumps({"exit_code": 0, "kept": [{   # noqa: E731
+            "file_id": f(n), "name": "growth.html", "kind": "html", "size": 34000 + n,
+            "download_url": f"/api/instruct/files/{f(n)}",
+            "artifact_url": f"/api/instruct/files/{f(n)}/artifact.html", **more}]})
+        seen = []
+
+        def fake_run(asker, session, question, history, emit, cancel, memory, **kw):
+            emit("result", {"tool": "plx.shell", "error": False, "result": "{}"})
+            emit("result", {"tool": "plx.shell", "error": False,
+                            "result": [{"type": "text", "text": kept(1)}]})
+            emit("result", {"tool": "plx.shell", "error": False,
+                            "result": kept(2, version_of=f"file:{f(1)}")})
+            emit("text", {"text": "It was 703,058.44 CAD."})
+            timed = [{**OCT, "start_ms": 100 * i, "elapsed_ms": 50 + i} for i in range(3)]
+            return sa.SimpleRun(text="It was 703,058.44 CAD.", agent_text="", unverified=[],
+                                events=timed, seconds=1.0, stopped=False, failure=None)
+
+        backend = SimpleNamespace(agent_ask=object(), _sessions=SessionSlots(1, available=lambda: None),
+                                  _memory_turn=lambda *a: ("", None))
+        backend._drain = lambda *a: AskMixin._drain(backend, *a)
+        sa.run = fake_run
+        try:
+            with self.assertLogs("operator_api.ask", level="INFO") as logs:
+                gen = sa.ask(backend, SimpleNamespace(session=None),
+                             m.AskRequest(question="Make the growth page"), "c1",
+                             lambda: next(clock))
+                try:
+                    while True:
+                        seen.append(next(gen))
+                except StopIteration:
+                    pass
+        finally:
+            sa.run = original
+        kinds = [k for k, _ in seen]
+        shown = [p.documents for k, p in seen if k == "documents"]
+        self.assertLess(kinds.index("documents"), kinds.index("token"), kinds)
+        # the page at once, then its fix as version 2 of the same file, never a second one
+        self.assertEqual([[d.download_url for d in docs] for docs in shown],
+                         [[f"/api/instruct/files/{f(1)}"], [f"/api/instruct/files/{f(2)}"]])
+        self.assertEqual([v.download_url for v in shown[1][0].versions],
+                         [f"/api/instruct/files/{f(1)}"])
+        phases = [json.loads(r.split(":", 2)[2])["ask_phases"] for r in logs.output
+                  if '"ask_phases"' in r][0]
+        self.assertIn("first_file_ms", phases)
+        self.assertEqual([c[2:] for c in phases["calls"]], [[0, 50], [100, 51], [200, 52]])
+        self.assertEqual({c[0] for c in phases["calls"]}, {OCT["name"]})
+
 
 if __name__ == "__main__":
     unittest.main()

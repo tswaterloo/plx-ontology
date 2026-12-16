@@ -22,11 +22,23 @@ GOOD = {"cpus": 20, "load1": 2.0, "mem_avail_kb": 64 * 1048576, "disk_free_kb": 
 class Runner:
     """Answers each command by its first words; records every call and its environment."""
 
-    def __init__(self, probes=None, codes=None):
+    def __init__(self, probes=None, codes=None, guards=None, prunes=None):
         self.probes, self.codes, self.calls = probes or {}, codes or {}, []
+        self.guards = guards or {}   # host -> (exit, stdout, stderr) of the standby guard
+        self.prunes = prunes or {}   # host -> (exit, stdout, stderr) of the WAL retention
 
     def __call__(self, args, **kw):
         self.calls.append((list(args), kw))
+        if args[0] == "ssh" and args[-1] == "python3 -I - --apply":
+            answer = self.prunes.get(args[-2])
+            if isinstance(answer, Exception):
+                raise answer
+            return subprocess.CompletedProcess(args, *(answer or (0, '{"skipped": "x"}', "")))
+        if args[0] == "ssh" and "--max-lag" in args[-1]:
+            answer = self.guards.get(args[-2])
+            if isinstance(answer, Exception):
+                raise answer
+            return subprocess.CompletedProcess(args, *(answer or (255, "", "")))
         if args[0] == "ssh":
             host = args[-2]
             probe = self.probes.get(host)
@@ -98,6 +110,95 @@ class Health(unittest.TestCase):
         with self.assertRaises(ValueError):
             sw.run_tests("HEAD~1", ["m"], hosts=[], config="c", run=Runner())
         self.assertEqual(sw.main(["test", "abc1234", "--hosts", "x y"]), 2)
+
+
+class StandbyWatch(unittest.TestCase):
+    """The health timer asks each reachable Spark's standby the way spark_run's start does
+    (the repo's guard, run there) and keeps how long it has been unusable."""
+
+    OK = (0, "PGHOST=/home/x/plx-ai/standby-run\n", "standby: standby 40 s behind (at 1/2)\n")
+    FULL = (3, "", "no usable standby: could not read the standby (StandbyUnreadable: psql exit 2: "
+                   'psql: error: FATAL:  too many connections for role "plx_eval")\n')
+
+    def test_usable_unusable_unreadable_and_unreachable_hosts(self):
+        run = Runner({"a": GOOD, "b": GOOD, "c": GOOD, "d": GOOD, "e": GOOD},
+                     guards={"a": self.OK, "b": self.FULL, "c": (0, "not a socket line", ""),
+                             "d": subprocess.TimeoutExpired("ssh", 40)})
+        found = sw.health(["a", "b", "c", "d", "e", "f"], "cfg", run=run, standby=True)
+        got = {h: found["hosts"][h].get("standby") for h in "abcdef"}
+        self.assertEqual(got["a"], {"usable": True, "since": None,
+                                    "why": "standby: standby 40 s behind (at 1/2)"})
+        self.assertFalse(got["b"]["usable"])
+        self.assertIn('too many connections for role "plx_eval"', got["b"]["why"])
+        self.assertEqual(got["b"]["since"], found["checked_at"])
+        self.assertFalse(got["c"]["usable"])          # exit 0 without PGHOST: never taken as usable
+        self.assertEqual(got["d"], {"usable": False, "since": found["checked_at"],
+                                    "why": "guard could not run (TimeoutExpired)"})
+        self.assertFalse(got["e"]["usable"])          # no guard answer (ssh 255)
+        self.assertIsNone(got["f"])                   # unreachable: not asked
+        guard_calls = [(a, kw) for a, kw in run.calls if "--max-lag" in a[-1]]
+        self.assertEqual(len(guard_calls), 5)
+        for args, kw in guard_calls:                  # the repo's guard, the run's bound, no secret
+            self.assertEqual(args[-1], "python3 -I - --max-lag 600")
+            self.assertEqual(kw["input"], sw.GUARD.read_text())
+            self.assertIn("BatchMode=yes", args)
+            self.assertFalse([k for k in kw["env"] if "SECRET" in k or "API_KEY" in k])
+        self.assertIn("def pick(", kw["input"])
+        # suites and embedding never wait on the standby
+        quiet = Runner({"a": GOOD}, guards={"a": self.OK})
+        sw.health(["a"], "cfg", run=quiet)
+        self.assertEqual([a for a, _ in quiet.calls if "--max-lag" in a[-1]], [])
+
+    def test_the_wal_retention_runs_with_the_standby_reading_and_says_why_it_did_not(self):
+        done = '{"applied": true, "deleted": 14368, "drop": 14368}'
+        run = Runner({"a": GOOD, "b": GOOD, "c": GOOD, "d": GOOD},
+                     guards={h: self.OK for h in "abcd"},
+                     prunes={"a": (0, done + "\n", ""), "b": (3, '{"refused": "manifest unreadable"}', ""),
+                             "c": (1, "", "Traceback\nKeyError: x\n"),
+                             "d": subprocess.TimeoutExpired("ssh", 60)})
+        hosts = sw.health(list("abcd"), "cfg", run=run, standby=True)["hosts"]
+        self.assertEqual(hosts["a"]["walarch"]["deleted"], 14368)
+        self.assertEqual(hosts["b"]["walarch"], {"refused": "manifest unreadable"})
+        self.assertEqual(hosts["c"]["walarch"], {"error": "exit 1: KeyError: x"})
+        self.assertIn("TimeoutExpired", hosts["d"]["walarch"]["error"])
+        sent = [kw["input"] for a, kw in run.calls if a[-1] == "python3 -I - --apply"]
+        self.assertEqual(sent, [sw.PRUNE.read_text()] * 4)
+        quiet = Runner({"a": GOOD})
+        sw.health(["a"], "cfg", run=quiet)
+        self.assertEqual([a for a, _ in quiet.calls if a[-1] == "python3 -I - --apply"], [])
+
+    def test_an_unusable_spell_keeps_its_start_and_a_usable_reading_ends_it(self):
+        start = "2030-01-01T10:00:00+00:00"
+        before = {"hosts": {"b": {"standby": {"usable": False, "since": start, "why": "x"}},
+                            "a": {"standby": {"usable": True, "since": None, "why": "ok"}},
+                            "c": {"standby": {"usable": False, "since": "garbage", "why": "x"}}}}
+        run = Runner({"a": GOOD, "b": GOOD, "c": GOOD},
+                     guards={"a": self.FULL, "b": self.FULL, "c": self.FULL})
+        found = sw.health(["a", "b", "c"], "cfg", run=run, previous=before, standby=True)
+        self.assertEqual(found["hosts"]["b"]["standby"]["since"], start)
+        self.assertEqual(found["hosts"]["a"]["standby"]["since"], found["checked_at"])
+        self.assertEqual(found["hosts"]["c"]["standby"]["since"], found["checked_at"])
+        again = sw.health(["b"], "cfg", run=Runner({"b": GOOD}, guards={"b": self.OK}),
+                          previous=found, standby=True)
+        self.assertEqual(again["hosts"]["b"]["standby"]["since"], None)
+        self.assertTrue(again["hosts"]["b"]["standby"]["usable"])
+
+    def test_the_timer_carries_the_spell_through_its_health_file(self):
+        real, seen = sw.health, []
+        runner = Runner({"s7d3d": GOOD}, guards={"s7d3d": self.FULL})
+
+        def probe(*args, **kw):
+            seen.append(kw.get("standby"))
+            return real(*args, run=runner, **kw)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sw, "health", probe), \
+                mock.patch("builtins.print"):
+            self.assertEqual(sw.main(["health", "--state", tmp, "--hosts", "s7d3d"]), 0)
+            first = sw.load_health(Path(tmp))["hosts"]["s7d3d"]["standby"]
+            self.assertEqual(sw.main(["health", "--state", tmp, "--hosts", "s7d3d"]), 0)
+            second = sw.load_health(Path(tmp))["hosts"]["s7d3d"]["standby"]
+        self.assertFalse(second["usable"])
+        self.assertEqual(second["since"], first["since"])
+        self.assertEqual(seen, [True, True])
 
 
 class Dispatch(unittest.TestCase):

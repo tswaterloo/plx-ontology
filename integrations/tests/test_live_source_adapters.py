@@ -918,6 +918,7 @@ class ClosedGrammarTests(unittest.TestCase):
              "share_id": "u!aHR0cHM6Ly9wZXRyYWxhYnguc2hhcmVwb2ludC5jb20vOmI6L3MvUUMvRWFC",
              "freightcom_id": "fc-Test_1", "amazon_shipment_id": "FBA1TEST0001",
              "bc_company_name": "My Company", "meeting_id": "AAMkAD-_=1",
+             "teams_hosted_id": "aWQ9eF8wLWVjYS1kMi01ODA1=",
              "planner_id": "AAMkAD-_=1", "plx_api_set": "plxPostedSalesInvoices",
              "vendor_numeric_id": "4242", "shopify_version": "2025-10", "list_item_id": "12",
              "granola_note_id": "not_1d3tmYTlCICgjy"}
@@ -987,6 +988,7 @@ class ClosedGrammarTests(unittest.TestCase):
                          "19:a@thread.v2'"),
         "teams_message_id": ("1.2", "1 2", "1+2", "1:2"),
         "meeting_id": ("a.b", "a+b", "inbox/../x", "a b"),
+        "teams_hosted_id": ("a.b", "a+b", "a/../x", "a b"),
         "planner_id": ("a.b", "a+b", "inbox/../x", "a b"),
         "plx_api_set": ("plxPostedSalesInvoices/x", "purchaseOrders", "plxPostedSalesInvoices(x)",
                         "PlxPostedSalesInvoices"),

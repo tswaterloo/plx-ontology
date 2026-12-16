@@ -836,6 +836,11 @@ describe("Bento grid resize, KPI cards, SQL inspector, and Benchmarks tab", () =
 
     expect(screen.getByTestId("tab-dashboard")).toHaveTextContent("My charts");
     expect(screen.getByTestId("tab-all-views")).toHaveTextContent("All charts");
+    // 12-15: All charts never claims charts it does not hold; its count is only the charts kept off My charts
+    const more = screen.queryByTestId("tab-all-views-more");
+    if (more) expect(more.textContent).toMatch(/^\+[1-9]\d*$/);
+    expect(screen.getByTestId("insights-tab-help")).toHaveTextContent("The charts you keep from answers");
+    expect(screen.getByTestId("insights-tab-help")).not.toHaveTextContent("Every chart the Workbench can draw");
     expect(screen.getAllByRole("tab", { name: /My charts|All charts|Definitions/ })).toHaveLength(3);
     expect(screen.queryByTestId("tab-genie-agent")).toBeNull();
     expect(screen.getByTestId("insights-tab-help")).toHaveTextContent(/The charts you keep|Every chart the Workbench can draw/);

@@ -1160,6 +1160,11 @@ class OnePdfReaderTest(unittest.TestCase):
             rel = path.relative_to(root).as_posix()
             if "/tests/" in f"/{rel}" or rel.startswith(("evals/", ".")):
                 continue  # tests and eval fixtures generate PDFs; they choose no reader
+            if rel.startswith("operating/file_skills/"):
+                # Anthropic's public file skills, vendored byte for byte (its SOURCE.md): the
+                # scripts the model runs in its sandboxed shell on the files it builds (form
+                # fields, filling), never the Workbench's reading of a captured document
+                continue
             readers |= {(rel, scope, name)
                         for scope, name in self.references(path.read_text(encoding="utf-8"))}
         # doc_convert is the converter adapter: it imports and calls MarkItDown, never

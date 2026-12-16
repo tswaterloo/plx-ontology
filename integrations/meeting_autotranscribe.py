@@ -36,7 +36,8 @@ Scope and safety:
   only where the meeting still holds what the pass set;
 * the one write path is the guarded ``onlinemeeting`` write system
   (``live_source_guard.WRITE_SHAPES``: that PATCH shape, the three Boolean keys only); the
-  token is the meetings app's (``AZURE``: OnlineMeetings.ReadWrite.All). Never retried; a lost
+  token is the meetings capture's app (``PLX_MEETINGS_GRAPH_CREDENTIALS``, the app the
+  Teams application access policy names). Never retried; a lost
   answer is read back.
 
 A failure is a typed reason (``autotranscribe:...``) in the run report; the host's meetings
@@ -163,7 +164,10 @@ def journal(state_dir: str | Path) -> dict[str, dict[str, Any]]:
 
 def _transport(environ: Mapping[str, str], send: Any = None, bearer: Any = None) -> Any:
     from .write_transports import GraphWriteTransport
-    env = {**environ, "PLX_ACTIONS_GRAPH_CREDENTIALS": "AZURE"}   # the meetings app's token
+    # the meetings capture's app (PLX_MEETINGS_GRAPH_CREDENTIALS, default AZURE): the app the
+    # tenant's Teams application access policy names, so lookups and writes share one grant
+    from .capture_meetings import credential_prefix
+    env = {**environ, "PLX_ACTIONS_GRAPH_CREDENTIALS": credential_prefix(environ)}
     return GraphWriteTransport(SYSTEM, env, send=send, bearer=bearer)
 
 

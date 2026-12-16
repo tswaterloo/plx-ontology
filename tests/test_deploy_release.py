@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
 PG_ONLY_UNITS = (
     "plx-api", "plx-api@", "plx-api-check@", "plx-ai-watcher", "plx-autopilot-fast-serve",
-    "plx-autopilot-follow", "plx-proactive", "plx-proactive-inc", "plx-proactive-nightly",
+    "plx-autopilot-follow", "plx-proactive-inc",
     "plx-proactive-whole", "plx-delta", "plx-delta-compact", "plx-ontology-pg-follow",
     "plx-search-follow", "plx-search-generation", "plx-rag-backfill", "plx-truth-check",
     "plx-comm-text", "plx-assist-readings", "plx-assist-readings-fresh", "plx-comms-indexes", "plx-daily-changes",
@@ -51,7 +51,7 @@ class DeployFilesTest(unittest.TestCase):
         # budget; the pass's budget plus at least an hour's margin must sit inside the
         # unit's timeout, the pool must fit its cap, and a pass finding another running
         # must skip (exit 0), never wait on the lock
-        for name in ("plx-proactive", "plx-proactive-whole", "plx-proactive-nightly"):
+        for name in ("plx-proactive-whole",):   # the 2-hourly and nightly ones are retired
             unit = (ROOT / f"deploy/systemd/{name}.service").read_text()
             if name == "plx-proactive-whole":
                 # the Spark transport carries the pass flags in its runner, not the unit
@@ -128,11 +128,13 @@ class DeployFilesTest(unittest.TestCase):
             subprocess.run(["python3", str(DEPLOY / "render.py"), "--out", f"{tmp}/out",
                             "--env", str(env)], check=True, capture_output=True)
             out = Path(tmp, "out")
-            proactive = (out / "plx-proactive.service").read_text()
-            self.assertIn("Environment=PLX_ONTOLOGY_PG=only", proactive)
-            self.assertIn("--refresh calling", proactive)
-            self.assertNotIn("--refresh always", proactive)
-            for name in ("plx-proactive-inc.service", "plx-proactive-nightly.service"):
+            # the 2-hourly and nightly passes are retired (12-15): the whole-store pass and the
+            # incremental one are the proactive units
+            for name in ("plx-proactive.service", "plx-proactive.timer",
+                         "plx-proactive-nightly.service", "plx-proactive-nightly.timer",
+                         "plx-proactive-inc.path"):
+                self.assertFalse((out / name).exists(), name)
+            for name in ("plx-proactive-inc.service", "plx-proactive-whole.service"):
                 text = (out / name).read_text()
                 self.assertIn("User=someone", text, name)
                 self.assertIn("WorkingDirectory=/srv/rel/current", text, name)
@@ -154,8 +156,7 @@ class DeployFilesTest(unittest.TestCase):
             self.assertIn("--cleanup-ship", inc_runner)
             self.assertIn("INC_APPLY", inc_runner)
             self.assertIn("RELEASE.json", inc_runner)
-            self.assertTrue((out / "plx-proactive-inc.path").is_file())
-            self.assertTrue((out / "plx-proactive-nightly.timer").is_file())
+            self.assertTrue((out / "plx-proactive-inc.timer").is_file())
             whole = (out / "plx-proactive-whole.service").read_text()
             self.assertIn("deploy/spark/proactive_whole.sh", whole)
             runner = (ROOT / "deploy/spark/proactive_whole.sh").read_text()
@@ -184,9 +185,9 @@ class DeployFilesTest(unittest.TestCase):
         self.assertRegex(unit, r"(?m)^CPUWeight=15$")
         self.assertRegex(unit, r"(?m)^UMask=0077$")
         runner = (ROOT / "deploy/spark/search_follow.sh").read_text()
-        self.assertIn("SEARCH_FOLLOW_EMBED_BATCH:-16", runner)
+        self.assertIn("SEARCH_FOLLOW_EMBED_BATCH:-64", runner)
         self.assertIn("SEARCH_FOLLOW_EMBED_ROWS:-32", runner)
-        self.assertIn("SEARCH_FOLLOW_EMBED_WRITE_MB_PER_HOUR:-256", runner)
+        self.assertIn("SEARCH_FOLLOW_EMBED_WRITE_MB_PER_HOUR:-3072", runner)
         self.assertIn("SEARCH_FOLLOW_LAYER_SECONDS:-600", runner)
         self.assertIn("SEARCH_FOLLOW_MIN_FREE_GB:-60", runner)
         self.assertIn("--prepare-dir", runner)
@@ -1118,10 +1119,15 @@ class ReleaseRestart(unittest.TestCase):
                     release_owner: str = "", probe: str | None = None,
                     mint_version: int = 0, release_mint_version: int = 0,
                     measures: tuple[str, str] | None = None, follow: int | None = None,
-                    host_install: int | None = None) -> subprocess.CompletedProcess:
+                    host_install: int | None = None, stale: int = 0,
+                    proc: str | None = None) -> subprocess.CompletedProcess:
         tmp = self.tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", tmp]))
         rel = Path(tmp, "rel")
+        for i in range(stale):   # older releases nothing runs in (mtime in the past)
+            Path(rel, f"stale{i}").mkdir(parents=True)
+            Path(rel, f"stale{i}", "RELEASE.json").write_text("{}")
+            os.utime(Path(rel, f"stale{i}"), (1_000_000 + i, 1_000_000 + i))
         for rid in ("old", "new"):
             Path(rel, rid).mkdir(parents=True)
             Path(rel, rid, "RELEASE.json").write_text("{}")
@@ -1220,6 +1226,8 @@ class ReleaseRestart(unittest.TestCase):
                         "PLX_VENV": str(venv.parent), "PLX_WORKBENCH_API_KEY": "k3y"})
         if probe is not None:
             env["PLX_RELEASE_AUTH_PROBE"] = probe
+        if proc is not None:
+            env["PLX_PROC"] = proc
         if host_install is not None:
             env["PLX_RELEASE_HOST_INSTALL"] = "1"   # this root is a test's: only the stub runs
         if preflight is not None:
@@ -1241,6 +1249,30 @@ class ReleaseRestart(unittest.TestCase):
         self.assertIn("health=200 auth=ok", got.stdout)
         # the job-queue worker loads the new release too (it served a 6 h old one, 11-13)
         self.assertIn("plx-jobq-worker", self.history)
+
+    def test_a_restart_that_serves_prunes_stale_releases(self) -> None:
+        """12-15 live: deploys ran build, switch and restart, never ``deploy``, so its prune
+        never ran and 17 releases (~9 GB, +2.8 GB/day) piled up. A restart that serves
+        prunes: current and previous stay, the stale ones go."""
+        got = self.run_release("restart", stale=3)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        left = sorted(p.name for p in Path(self.tmp, "rel").iterdir()
+                      if p.is_dir() and not p.is_symlink() and (p / "RELEASE.json").exists())
+        self.assertEqual(left, ["new", "old"])
+        self.assertEqual(self.history.count("pruned stale"), 3, self.history)
+        self.assertFalse(any("not pruned" in a for a in self.alarms), self.alarms)
+
+    def test_a_prune_that_cannot_read_processes_keeps_everything_and_alarms(self) -> None:
+        """No readable process: nothing pruned (a release in use could go), the restart still
+        succeeds, and release-prune is raised, never a silent skip."""
+        empty = tempfile.mkdtemp()
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", empty]))
+        got = self.run_release("restart", stale=2, proc=empty)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertTrue(Path(self.tmp, "rel", "stale0").is_dir())
+        self.assertIn("post-restart prune skipped", got.stderr)
+        self.assertTrue(any("stale releases not pruned" in a and "nothing pruned" in a
+                            for a in self.alarms), self.alarms)
 
     def test_a_release_that_does_not_serve_rolls_back_by_itself_and_alarms(self) -> None:
         got = self.run_release("restart", health="000", health_after_rollback="200")
@@ -1671,6 +1703,108 @@ class SearchFollowRunnerTest(unittest.TestCase):
                 self.assertIn(f"--host {want} ", calls.read_text(), (preferred, ok_on))
                 if want != preferred:
                     self.assertIn("has no usable standby", got.stderr)
+
+    def test_passes_follow_each_other_while_a_backlog_is_left_and_nothing_stopped_them(self):
+        """12-15: one pass per ~17 min left 1.12M hashes behind. A pass whose apply stored
+        vectors and left some, its 5-minute window the only stop, is followed by another;
+        the WAL budget (or the run's time) ends the run."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            runner, calls, py_stub, spark_stub = self._setup(
+                tmp_p / "r", json.dumps({"sha": "a" * 40}))
+            reports = [{"embed": {"texts_embedded": 5, "pending_after": 10}},
+                       {"embed": {"texts_embedded": 5, "pending_after": 5,
+                                  "stopped": "apply_window"}},
+                       {"embed": {"texts_embedded": 5, "pending_after": 3,
+                                  "stopped": "write_budget_exhausted"}},
+                       {"embed": {"texts_embedded": 5, "pending_after": 1}}]
+            for i, rep in enumerate(reports, 1):
+                (tmp_p / f"apply{i}.json").write_text(json.dumps(rep))
+            text = py_stub.read_text().replace(
+                'done\n',
+                'done\n'
+                'case "$*" in *--apply-dir*)\n'
+                f'  n=$(grep -c -- --apply-dir {calls}); cat {tmp_p}/apply$n.json;;\n'
+                'esac\n')
+            py_stub.write_text(text)
+            env = {**os.environ, "SEARCH_FOLLOW_PYTHON": str(py_stub),
+                   "SEARCH_FOLLOW_SPARK_RUN": str(spark_stub), "SEARCH_FOLLOW_NO_HOST_PICK": "1"}
+            got = subprocess.run(["bash", str(runner), str(tmp_p / "state"), str(tmp_p / "o")],
+                                 env=env, capture_output=True, text=True)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertEqual(calls.read_text().count("--apply-dir"), 3)
+            self.assertIn('"stopped": "write_budget_exhausted"', got.stdout)
+
+            calls.write_text("")
+            got = subprocess.run(["bash", str(runner), str(tmp_p / "state"), str(tmp_p / "o")],
+                                 env={**env, "SEARCH_FOLLOW_RUN_SECONDS": "0"},
+                                 capture_output=True, text=True)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertEqual(calls.read_text().count("--apply-dir"), 1)
+            self.assertIn("still pending", got.stderr)
+
+    def test_a_pass_the_standby_cancelled_runs_again_and_a_run_that_never_ran_is_a_skip(self):
+        """12-16: the unit showed failed on 12 of ~45 runs, every one the standby's replay
+        cancelling the Spark pass's reads (exit 75 from operating/embed/follow.py) or no usable
+        standby (spark_run 94). A cancelled pass runs again while the run's time lasts; a run
+        that applied nothing exits 75 (the unit's SuccessExitStatus: a skip the timer alarm
+        counts); any other Spark failure still fails the unit."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            runner, calls, py_stub, spark_stub = self._setup(
+                tmp_p / "r", json.dumps({"sha": "a" * 40}))
+            codes = tmp_p / "codes"
+            spark_stub.write_text(
+                f'#!/bin/bash\necho "spark $*" >> {calls}\n'
+                'prev=""; out_dir=""\n'
+                'for a in "$@"; do [ "$prev" = "--out" ] && out_dir="$a"; prev="$a"; done\n'
+                f'rc=$(head -1 {codes}); sed -i 1d {codes}; [ -n "$rc" ] || rc=0\n'
+                '[ "$rc" = 0 ] && echo \'{"search_follow_transport":1}\' > "$out_dir/export.json"\n'
+                'exit $rc\n')
+            env = {**os.environ, "SEARCH_FOLLOW_PYTHON": str(py_stub),
+                   "SEARCH_FOLLOW_SPARK_RUN": str(spark_stub), "SEARCH_FOLLOW_NO_HOST_PICK": "1",
+                   "SEARCH_FOLLOW_CONFLICT_WAIT_S": "0"}
+            run = lambda **e: subprocess.run(
+                ["bash", str(runner), str(tmp_p / "state"), str(tmp_p / "o")],
+                env={**env, **e}, capture_output=True, text=True)
+            for rcs, extra, want, applies, said in (
+                    ("75\n75\n0\n", {}, 0, 1, "replay cancelled its reads; passing again"),
+                    ("75\n", {"SEARCH_FOLLOW_RUN_SECONDS": "0"}, 75, 0, "the run's 0 s are spent"),
+                    ("94\n", {}, 75, 0, "no usable standby"),
+                    ("1\n", {}, 1, 0, "")):
+                codes.write_text(rcs)
+                calls.write_text("")
+                got = run(**extra)
+                self.assertEqual(got.returncode, want, (rcs, got.stderr))
+                self.assertEqual(calls.read_text().count("--apply-dir"), applies, rcs)
+                self.assertIn(said, got.stderr)
+        unit = (ROOT / "deploy/systemd/plx-search-follow.service").read_text()
+        self.assertRegex(unit, r"(?m)^SuccessExitStatus=75$")
+
+    def test_a_spark_without_memory_for_the_model_is_passed_over(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            (tmp_p / "ssh-stub").write_text(
+                '#!/bin/bash\n'
+                'for a in "$@"; do case "$a" in sb4ec|s7d3d) h=$a;; esac; done\n'
+                'case "$*" in *MemAvailable*)\n'
+                '  [ "$h" = s7d3d ] && echo 3 || echo 40; exit 0;; esac\n'
+                'cat >/dev/null; echo "standby: 0 s behind" >&2; exit 0\n')
+            (tmp_p / "ssh-stub").chmod(0o755)
+            for preferred, want in (("s7d3d", "sb4ec"), ("sb4ec", "sb4ec")):
+                runner, calls, py_stub, spark_stub = self._setup(
+                    tmp_p / f"r-{preferred}", json.dumps({"sha": "a" * 40}))
+                shutil.copy(ROOT / "deploy/spark/standby_guard.py", runner.parent)
+                env = {**os.environ, "SEARCH_FOLLOW_PYTHON": str(py_stub),
+                       "SEARCH_FOLLOW_SPARK_RUN": str(spark_stub), "SPARK_HOST": preferred,
+                       "SEARCH_FOLLOW_SSH": str(tmp_p / "ssh-stub"), "SEARCH_FOLLOW_APPLY": "0"}
+                got = subprocess.run(["bash", str(runner), str(tmp_p / "state"),
+                                      str(tmp_p / f"out-{preferred}")],
+                                     env=env, capture_output=True, text=True)
+                self.assertEqual(got.returncode, 0, got.stderr)
+                self.assertIn(f"--host {want} ", calls.read_text(), preferred)
+                if preferred == "s7d3d":
+                    self.assertIn("s7d3d has 3 GB available, under 8 GB", got.stderr)
 
     def test_idle_prepare_skips_spark_and_cleans_ship(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -368,7 +368,7 @@ export const NAV_SECTIONS: NavSection[] = [
   },
   { key: "ask", href: "/ask", label: "Ask", place: "/ask", icon: MessageCircle, holds: [], group: "main", children: [] },
   { key: "insights", href: "/insights", label: "Insights", place: "/insights", icon: ChartColumn, holds: [], group: "main", children: [] },
-  { key: "artifacts", href: "/artifacts", label: "Artifacts", place: "/artifacts", icon: Layers, holds: ["/quotes"], group: "main", children: [] },
+  { key: "artifacts", href: "/artifacts", label: "Artifacts", place: "/artifacts", icon: Layers, holds: ["/shared"], group: "main", children: [] },
   {
     key: "records", href: "/records", label: "Data", place: "/records", icon: Database,
     holds: ["/orders", "/customers", "/suppliers", "/products", "/more", "/po", "/ao", "/order", "/customer", "/account", "/supplier", "/object", "/source", "/quality", "/files", "/projects"],
@@ -398,7 +398,7 @@ export const NAV_SECTIONS: NavSection[] = [
 /** Linked at the sidebar's foot (and in the phone's More menu), beside Give feedback. */
 export const HELP: NavPlace = { href: "/help", label: "Help" };
 
-type NavReader = (Parameters<typeof hasTeamGrant>[0] & { ops_reader?: boolean; feedback_admin?: boolean; owner?: boolean; team_leader?: boolean; roles?: string[] | null }) | null | undefined;
+type NavReader = (Parameters<typeof hasTeamGrant>[0] & { ops_reader?: boolean; feedback_admin?: boolean; owner?: boolean; team_leader?: boolean; raci_editor?: boolean; roles?: string[] | null }) | null | undefined;
 
 function placeFor(p: NavPlace, me: NavReader): boolean {
   if (p.owner) return !!me?.owner;
@@ -413,8 +413,9 @@ function placeFor(p: NavPlace, me: NavReader): boolean {
 export function navSectionsFor(me: NavReader): NavSection[] {
   const out: NavSection[] = [];
   for (const s of NAV_SECTIONS) {
-    // the Team page: leadership only (owner 12-02); the server refuses every Team read to anyone else
-    if (s.grant && !me?.team_leader) continue;
+    // the Team page: leadership only (owner 12-02), and the RACI matrix's editors for its "Who
+    // does what" (owner 12-15); the server refuses every other Team read to anyone else
+    if (s.grant && !me?.team_leader && !me?.raci_editor) continue;
     const children = s.children.filter((c) => placeFor(c, me));
     if (s.children.length && !children.length) continue;
     const gated = s.children.length > 0 && s.children.every((c) => c.ops || c.admin || c.owner);
@@ -1446,7 +1447,7 @@ function MobileTitleBar() {
 }
 
 /** Pages that draw their own Toolbar; the shell adds no phone title bar over them.*/
-export const TOOLBAR_PAGES: string[] = ["/meetings", "/team", "/ask", "/po", "/ao", "/customer", "/supplier", "/object", "/source", "/feedback", "/assist", "/ops", "/templates", "/help", "/account", "/order", "/insights", "/artifacts", "/quotes", "/data-health", "/quality", "/preview", "/notes"];
+export const TOOLBAR_PAGES: string[] = ["/meetings", "/team", "/ask", "/po", "/ao", "/customer", "/supplier", "/object", "/source", "/feedback", "/assist", "/ops", "/templates", "/help", "/account", "/order", "/insights", "/artifacts", "/data-health", "/quality", "/preview", "/notes", "/shared"];
 
 /** What the content area holds until the sign-in is read: drawn in the server's HTML too, so a
  * slow first load never shows an empty page (it fades in after 600 ms, so a fast one never flickers). */

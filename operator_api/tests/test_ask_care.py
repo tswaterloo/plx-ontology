@@ -70,8 +70,10 @@ def read(uid, event):
 
 
 def check(uid, args):
+    # the tool's own result: the gate takes the model's step line off before the tool
+    # (``agent_session.without_intent``); the stream carries the call as the model wrote it
     return [block_start("mcp__plx__plx_checking"), use(uid, "mcp__plx__plx_checking", args),
-            result(uid, ck.call(args))]
+            result(uid, ck.call({k: v for k, v in args.items() if k != "intent"}))]
 
 
 class Session:
@@ -143,6 +145,28 @@ class QuickThenChecked(unittest.TestCase):
         self.assertNotEqual(ask_answer_cache.extract_sources(ran)[1], "check_not_finished")
         self.assertNotEqual(ask_answer_cache.extract_sources(ran)[1],
                             "non_read_tool:plx.checking")
+
+    def test_a_check_carrying_the_models_step_line_is_kept_through_the_stream(self):
+        # 12-15 review: every tool asks the model for a step line (``agent_session.INTENT_ARG``);
+        # the stream reader passed it to plx.checking, which refused "unknown argument(s):
+        # intent", and every check was dropped (settle: final, unchecked)
+        said = {"intent": "Checking November revenue against the GL"}
+        lines = [start(), *read("t1", INVOICES), start(), delta(ANSWER),
+                 *check("t2", {"against": "Sage GL sales", **said}),
+                 start(), delta("Reading the GL to compare."), *read("t3", LEDGER),
+                 start(), delta("The GL agrees once credit notes are netted."),
+                 *check("t4", {"against": "Sage GL sales", "holds": True, **said})]
+        events = [INVOICES, {**CHECK_EVENT, "arguments": {"against": "Sage GL sales"}},
+                  LEDGER, {**CHECK_EVENT, "arguments": {"against": "Sage GL sales",
+                                                        "holds": True}}]
+        ran, shown = run_with(lines, events, "The GL agrees once credit notes are netted.")
+        self.assertIn("checking", [k for k, _ in shown])
+        self.assertEqual(ran.checked, {"against": "Sage GL sales", "why": None,
+                                       "state": "checked"})
+        # the step line reaches the progress, never a tool's arguments
+        calls = [d for k, d in shown if k == "call"]
+        self.assertTrue(all("intent" not in (d.get("input") or {}) for d in calls))
+        self.assertIn("Checking November revenue against the GL", [d.get("intent") for d in calls])
 
     def test_a_progress_line_written_at_the_check_start_is_never_in_the_final_answer(self):
         # 12-09 (chats 3a8624c18ac8def3, 7884253733c5b798): the model called plx.checking in

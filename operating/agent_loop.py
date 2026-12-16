@@ -859,8 +859,8 @@ class ClaudeCodePlanner:
     def __call__(self, request: Mapping[str, Any]) -> tuple[Any, int | None]:
         import os
 
-        from operating.card_text import mask_served   # no card or secret to the model
-        prompt = mask_served(PLANNER_RULES + "\n\n" + json.dumps(request, ensure_ascii=False))
+        from operating.card_text import mask_model   # no card or secret to the model
+        prompt = mask_model(PLANNER_RULES + "\n\n" + json.dumps(request, ensure_ascii=False))
         # The prompt goes on stdin: one argument is capped (Linux: 128 KiB, E2BIG) and the
         # transcript grows past it.
         argv = [self.binary, "-p", "--output-format", "json", "--setting-sources",
@@ -870,7 +870,8 @@ class ClaudeCodePlanner:
         from operating import model_ledger
         started = time.monotonic()
         try:
-            out = self.spawn(argv, agent_environment(os.environ), self.timeout, prompt)
+            from operating.card_text import spawn_model   # the one masked model entry
+            out = spawn_model(self.spawn, argv, agent_environment(os.environ), self.timeout, prompt)
         except OSError as error:
             name = errno.errorcode.get(error.errno or 0, type(error).__name__)
             model_ledger.record("agent_planner", prompt=prompt, ok=False, reason=name,

@@ -20,5 +20,5 @@ ExecStart=/data/venv/bin/python3 -m operating.spark_worker health --state ${PLX_
 Nice=10
 CPUWeight=20
 MemoryMax=256M
-TimeoutStartSec=3min
+TimeoutStartSec=6min
 UMask=0007

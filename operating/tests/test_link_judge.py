@@ -144,5 +144,63 @@ class Judging(unittest.TestCase):
             self.assertEqual(len(rows), sum(len(c["basis"]["holders"]) for c in cands), n)
 
 
+class ScheduledRun(unittest.TestCase):
+    """12-16: nothing scheduled export + apply, so links_unjudged cleared only by hand. ``run``
+    reads only a standby, applies its own file and says the run in status.json."""
+
+    def test_no_standby_reads_nothing(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(L, "export", side_effect=AssertionError("read")):
+            with self.assertRaises(SystemExit):
+                L.run(Path(tmp), standby=None, primary="host=primary", seconds=1)
+            self.assertFalse((Path(tmp) / "link-judge" / "status.json").exists())
+
+    def test_export_on_the_standby_then_apply_of_that_file_then_status(self):
+        import datetime as dt
+        import json
+        import tempfile
+        from pathlib import Path
+        seen_export, seen_apply = [], []
+
+        def export(dsn, out, *, seconds):
+            seen_export.append(dsn)
+            out.write_text('{"kind": "comm_domain"}\n')
+            return {"judged_now": 1, "left": 0}
+
+        def apply(conn, path):
+            seen_apply.append(path.read_text())
+            return {"lines": 1, "stored": 1}
+        conn = mock.MagicMock()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(L, "export", side_effect=export), \
+                mock.patch.object(L, "apply", side_effect=apply), \
+                mock.patch("psycopg.connect", return_value=conn) as connect:
+            got = L.run(Path(tmp), standby="host=standby", primary="host=primary", seconds=1,
+                        now=dt.datetime(2026, 12, 16, 7, tzinfo=dt.timezone.utc))
+            status = json.loads((Path(tmp) / "link-judge" / "status.json").read_text())
+            self.assertTrue((Path(tmp) / "link-judge" / "run-20261216T070000Z.jsonl").exists())
+        self.assertEqual(seen_export, ["host=standby"])
+        connect.assert_called_once_with("host=primary")
+        self.assertEqual(seen_apply, ['{"kind": "comm_domain"}\n'])
+        self.assertEqual((status["apply"], status["export"], status["file"]),
+                         ({"lines": 1, "stored": 1}, {"judged_now": 1, "left": 0},
+                          "run-20261216T070000Z.jsonl"))
+        self.assertEqual(got["at"], status["at"])
+
+    def test_nothing_judged_applies_nothing_and_still_says_the_run(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(L, "export", return_value={"judged_now": 0, "left": 0}), \
+                mock.patch.object(L, "apply", side_effect=AssertionError("applied")), \
+                mock.patch("psycopg.connect", side_effect=AssertionError("primary")):
+            L.run(Path(tmp), standby="host=standby", primary="host=primary", seconds=1)
+            status = json.loads((Path(tmp) / "link-judge" / "status.json").read_text())
+        self.assertEqual(status["apply"], {"lines": 0})
+
+
 if __name__ == "__main__":
     unittest.main()

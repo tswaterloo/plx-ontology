@@ -422,7 +422,18 @@ export interface GridSheet {
   rows: { i: number; px?: number; hidden?: boolean }[];
   merges: [number, number, number, number][];
   freeze: { rows: number; cols: number };
-  charts: { title: string; kind: string; series: GridChartSeries[]; at: GridAnchor }[];
+  /** ``reverse`` .. ``legend``: how the chart's own XML says Excel draws it (``xlsx_grid._chart_dress``). */
+  charts: {
+    title: string;
+    kind: string;
+    series: GridChartSeries[];
+    at: GridAnchor;
+    reverse?: boolean;
+    axes?: { category: boolean; value: boolean };
+    value_format?: string;
+    data_labels?: boolean;
+    legend?: string | null;
+  }[];
   pictures: { src: string; at: GridAnchor }[];
   notes: string[];
   gridlines: boolean;

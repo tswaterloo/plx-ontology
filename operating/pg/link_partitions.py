@@ -109,7 +109,7 @@ COLUMNS = ("link_id", "link_type", "from_object", "to_object", "tier", "binding_
            "reviewed_at", "review_action_id", "ek", "slots", "markings", "recorded_at",
            "superseded_at", "reason", "evidence_handles", "row_no")
 # The served table's indexes (0007, 0008, 0013; GA-F7's 0018 dropped the byte-order twin
-# ``by_id``), the primary key with the partition key (a partitioned unique index must hold
+# ``by_id``, 0148 the unread ``lead_from``), the primary key with the partition key (a partitioned unique index must hold
 # it). The key (link_id, link_type) also serves a step's prefix range where the database's
 # default collation is byte order (``operating.pg.byte_order.key_collate``), so the types a
 # step's prefix holds are read from it (:func:`step_change`), and :func:`audit` reads ids
@@ -118,8 +118,6 @@ INDEXES = (("by_row_no", "btree (row_no)"),
            ("by_type", "btree (link_type, tier)"),
            ("from", "btree (from_object, link_type)"),
            ("to", "btree (to_object, link_type)"),
-           ("lead_from", 'btree (from_object, link_id COLLATE "C") '
-                         "WHERE tier = 'lead' AND superseded_at IS NULL"),
            ("contra_from", "btree (from_object) INCLUDE (to_object, link_type) "
                            "WHERE tier = 'contradicted'"),
            # CC-P-07 (ops-1113d, migration 0019 on the plain table): the odd-evidence-slot

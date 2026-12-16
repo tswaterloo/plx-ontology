@@ -46,12 +46,13 @@ class GroupedCoverageReport(unittest.TestCase):
                   patch.object(sc, "undecided_counts", return_value={}),
                   patch.object(coa_identity, "has_certificate_key", return_value=keyed),
                   patch.object(sc, "_door_counts", return_value={
-                      "views": dict(ordinary), "records": {}}) as doors,
+                      "views": dict(ordinary), "records": {},
+                      "held": {k: v for k, v in ordinary.items() if k != "records"}}) as doors,
                   patch.object(sc, "_grouped_counts", return_value=counts) as grouped):
                 connect.return_value.__enter__.return_value = pg
                 report = sc.check("fixture", biz="biz")
                 doors.assert_called_once_with(pg, "biz", settings, ["records", *sorted(
-                    n for n in ordinary if n != "records")])
+                    n for n in ordinary if n != "records")], held)
                 if keyed:
                     grouped.assert_called_once_with(pg, "biz", settings, held, name)
                 else:

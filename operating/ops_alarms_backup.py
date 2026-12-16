@@ -27,7 +27,8 @@ still pages:
   errored, or the newest verified base has no passed restore test ``backup_store_hours``
   after it was taken.
 * ``disk_used:<host>:<mount>`` (never paused): a box filesystem by the box's one disk rule
-  (``ops_health.box_disk_check``: critical at its floor, a warning above it), a Spark's
+  (``ops_health.box_disk_check``: critical at its floor; above it the percentage is said,
+  never alarmed: the box's disk alarm is the days left, ``disk_forecast:*``), a Spark's
   over ``host_disk_used_pct`` (85) used (critical); a host whose reading is older than
   ``host_disk_reading_hours`` pages as unread. Read from the physical guard's status.
 
@@ -419,7 +420,6 @@ def _physical_restore(status: Mapping[str, Any], now: datetime, bound: float) ->
 
 def _disks(status: Mapping[str, Any], now: datetime, t: Mapping[str, float]) -> list[Check]:
     limit = float(t.get("host_disk_used_pct", 85))
-    warn = float(t.get("host_disk_warn_pct", 75))
     fresh = float(t.get("host_disk_reading_hours", 3))
     found = []
     disks = status.get("disks") if isinstance(status.get("disks"), Mapping) else {}
@@ -460,16 +460,17 @@ def _disks(status: Mapping[str, Any], now: datetime, t: Mapping[str, float]) -> 
                 c = box_disk_check(f"{DISK_PREFIX}{host}:{mount}", str(mount), float(pct),
                                    int(m["avail"]), t)
                 c["detail"] = f"{host} {c['detail']}"
+            elif on_box:
+                # the box's rule needs its free bytes (its floor; the days-left alarm is
+                # disk_forecast): a reading without them is not judged by its percentage
+                c = _check(f"{DISK_PREFIX}{host}:{mount}", float(pct), limit, None, "%",
+                           f"{host} {mount} {pct:g}% used: free space not in the reading")
+                c["tier"] = "unknown"
             elif pct >= limit:
                 c = _check(f"{DISK_PREFIX}{host}:{mount}", pct, limit, True, "%",
                            f"{host} {mount} {pct}% used, {avail_gb:.0f} GB free")
                 c["level"] = "critical"
                 c["tier"] = "critical"
-            elif on_box and pct >= warn:
-                c = _check(f"{DISK_PREFIX}{host}:{mount}", pct, warn, True, "%",
-                           f"{host} {mount} {pct}% used (warning >= {warn:g}%), {avail_gb:.0f} GB free")
-                c["level"] = "warning"
-                c["tier"] = "warn"
             else:
                 c = _check(f"{DISK_PREFIX}{host}:{mount}", pct, limit, False, "%", "")
                 c["tier"] = "ok"

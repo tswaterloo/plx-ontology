@@ -6,6 +6,7 @@ import type { AskEvent } from "./types";
 const seen: AbortSignal[] = [];
 const sentReqs: Record<string, unknown>[] = [];
 const stoppedIds: string[] = [];
+const stoppedRuns: (string | undefined)[] = [];
 const attachedIds: string[] = [];
 const fetchedThreads: { thread: string; fresh?: boolean }[] = [];
 let pushEvent: ((ev: AskEvent) => void) | null = null;
@@ -74,8 +75,9 @@ vi.mock("./api", () => ({
     if (workThreadOverride) return workThreadOverride(thread, fresh);
     return Promise.resolve({ resume: { turns: [] } });
   },
-  stopAskRun: (conversationId: string) => {
+  stopAskRun: (conversationId: string, clientRun?: string) => {
     stoppedIds.push(conversationId);
+    stoppedRuns.push(clientRun);
     return Promise.resolve({ stopped: true, conversation_id: conversationId });
   },
 }));
@@ -89,6 +91,7 @@ describe("useThread persistent lifecycle", () => {
     seen.length = 0;
     sentReqs.length = 0;
     stoppedIds.length = 0;
+    stoppedRuns.length = 0;
     attachedIds.length = 0;
     fetchedThreads.length = 0;
     pushEvent = null;
@@ -183,6 +186,10 @@ describe("useThread persistent lifecycle", () => {
     act(() => second.result.current.stop());
     expect(seen[0].aborted).toBe(true);
     expect(stoppedIds).toEqual([cid]);
+    // the stop names the ask it stops (its own id, sent with the ask): it stops it even when
+    // it reaches the API first (12-15)
+    expect(stoppedRuns).toEqual([sentReqs[0].client_run]);
+    expect(String(sentReqs[0].client_run)).toMatch(/^run-[0-9a-f]{16}$/);
     expect(nav.result.current.anyRunning).toBe(false);
     finishStream?.();
     second.unmount();
@@ -523,7 +530,7 @@ describe("useThread persistent lifecycle", () => {
         [{ question: "Earlier question", answer: { direct_answer: "Earlier answer." } as never }],
         {
           conversationId: "restart_cut_c3",
-          interruptedRun: { question: "Find all Sage expenses for Robertet in 2025", started_at: "2026-12-04T16:42:00Z" },
+          interruptedRun: { question: "Find all Sage expenses for Robertet in 2025", started_at: "2026-12-04T16:42:00Z", still_running: false },
         },
       );
       await new Promise((r) => setTimeout(r, 10));

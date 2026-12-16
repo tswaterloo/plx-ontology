@@ -71,6 +71,62 @@ class SlowAskBackend(MockBackend):
         self.finished.set()
 
 
+class ManyStepsBackend(MockBackend):
+    """A long run: ``first`` steps (one said twice in a row), a wait, then ``then`` more."""
+
+    def __init__(self, first: int, then: int) -> None:
+        super().__init__()
+        self.first, self.then = first, then
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def ask(self, reader, request: m.AskRequest):
+        conv = request.conversation_id or "conv_many"
+        for i in range(1, self.first + 1):
+            yield "status", m.StatusEvent(step="reading", message=f"Step {i} reading", elapsed_ms=i)
+            if i == 1:   # the same words again keep their number
+                yield "status", m.StatusEvent(step="reading", message="Step 1 reading", elapsed_ms=i)
+        self.started.set()
+        self.release.wait(5.0)
+        for i in range(self.first + 1, self.first + self.then + 1):
+            yield "status", m.StatusEvent(step="reading", message=f"Step {i} reading", elapsed_ms=i)
+        yield "answer", m.AnswerPayload(
+            answer_id=f"ans_{conv}", question=request.question, outcome="answered",
+            direct_answer="Done.", hidden=m.Hidden(count=0, by_owner=[], message=None),
+            freshness=m.Freshness(), conversation_id=conv, latency_ms=1)
+
+
+class AskRunProgressTests(unittest.TestCase):
+    """12-15 owner: "the timer keeps resetting"; the list dropped its first steps (kept 8)."""
+
+    def test_every_step_is_kept_numbered_once_for_any_count(self):
+        for n in (1, 10, 60):
+            with self.subTest(steps=n):
+                run = ask_runs.AskRun("staff:demo", "conv", "q")
+                for i in range(1, n + 1):
+                    run.emit("status", m.StatusEvent(step="reading", message=f"s{i}", elapsed_ms=i))
+                    run.emit("status", m.StatusEvent(step="reading", message=f"s{i}", elapsed_ms=i))
+                summary = run.active_summary()
+                self.assertEqual(summary["steps"], [f"s{i}" for i in range(1, n + 1)])
+                frames = []
+                gen = run.subscribe(snapshot=True, every=0.01)
+                run.emit("answer", {"direct_answer": "x"})
+                for chunk in gen:
+                    frames.append(chunk)
+                statuses = [d for e, d in _parse_sse("".join(frames)) if e == "status"]
+                self.assertEqual(len(statuses), 2 * n)       # every frame replayed, none cut
+                self.assertEqual([d["ordinal"] for d in statuses],
+                                 [i for i in range(1, n + 1) for _ in (0, 1)])
+
+    def test_elapsed_counts_from_the_runs_own_start_and_stops_at_its_end(self):
+        run = ask_runs.AskRun("staff:demo", "conv", "q")
+        with unittest.mock.patch.object(ask_runs.time, "monotonic", return_value=run._started_mono + 93.4):
+            self.assertEqual(run.elapsed_ms(), 93400)
+        run.finished_at = run._started_mono + 120.0
+        with unittest.mock.patch.object(ask_runs.time, "monotonic", return_value=run._started_mono + 500.0):
+            self.assertEqual(run.elapsed_ms(), 120000)
+
+
 class AskRunsHttpTests(unittest.TestCase):
     def _client(self, backend: MockBackend, user: str = "staff:demo") -> TestClient:
         if getattr(backend, "work_log", None) is None:
@@ -214,6 +270,41 @@ class AskRunsHttpTests(unittest.TestCase):
             after["resume"]["turns"][0]["answer"]["direct_answer"],
             "Soapbox bottles split across air and boat.",
         )
+
+    def test_a_long_run_reattached_resumes_with_every_step_and_its_own_clock(self):
+        backend = ManyStepsBackend(first=12, then=3)
+        client = self._client(backend)
+        cid = "longrun1215"
+        posted: list[int] = []
+
+        def start_and_drop() -> None:
+            with client.stream("POST", "/api/ask",
+                               json={"question": "Long one", "conversation_id": cid}) as resp:
+                posted.append(int(resp.headers[ask_runs.RUN_ELAPSED_HEADER]))
+                for line in resp.iter_lines():
+                    if "Step 12 reading" in line:
+                        break   # the stream drops (reconnect, reload, tab closed)
+
+        t = threading.Thread(target=start_and_drop, daemon=True)
+        t.start()
+        self.assertTrue(backend.started.wait(3.0))
+        t.join(3.0)
+        time.sleep(0.05)
+        active = client.get(f"/api/work-log/threads/ask:{cid}").json()["resume"]["active_run"]
+        self.assertEqual(active["steps"], [f"Step {i} reading" for i in range(1, 13)])
+
+        backend.release.set()
+        again = client.get(f"/api/ask/runs/{cid}/stream")
+        self.assertEqual(again.status_code, 200, again.text)
+        # the reattach says how long the run has gone, by the run's own start: never less
+        # than the first response said, and at least the wait since
+        elapsed = int(again.headers[ask_runs.RUN_ELAPSED_HEADER])
+        self.assertGreaterEqual(elapsed, posted[0] + 50)
+        statuses = [d for e, d in _parse_sse(again.text) if e == "status"]
+        placed: dict[int, str] = {}
+        for d in statuses:
+            self.assertEqual(placed.setdefault(d["ordinal"], d["message"]), d["message"])
+        self.assertEqual(placed, {i: f"Step {i} reading" for i in range(1, 16)})
 
     def test_explicit_stop_cancels_in_flight_run(self):
         backend = SlowAskBackend()

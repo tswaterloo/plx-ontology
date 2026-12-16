@@ -83,6 +83,18 @@ WALK_INSIDE = frozenset({
     ("POST", "/api/ask"), ("POST", "/api/ask/chats/{conversation_id}"),
     ("POST", "/api/ask/chats/{conversation_id}/share"),
     ("DELETE", "/api/ask/chats/{conversation_id}/share/{recipient_key}"),
+    # shared items: in-app only (shared, co-edited, commented, versioned)
+    ("POST", "/api/shared/items"), ("PATCH", "/api/shared/items/{item_id}"),
+    ("DELETE", "/api/shared/items/{item_id}"),
+    ("POST", "/api/shared/items/{item_id}/access"),
+    ("DELETE", "/api/shared/items/{item_id}/access/{person_key}"),
+    ("POST", "/api/shared/items/{item_id}/updates"),
+    ("POST", "/api/shared/items/{item_id}/figures"),
+    ("POST", "/api/shared/items/{item_id}/comments"),
+    ("PATCH", "/api/shared/items/{item_id}/comments/{comment_id}"),
+    ("DELETE", "/api/shared/items/{item_id}/comments/{comment_id}"),
+    ("POST", "/api/shared/items/{item_id}/versions"),
+    ("POST", "/api/shared/notifications/read"),
     ("POST", "/api/ask/files"), ("DELETE", "/api/ask/files/{upload_id}"),
     ("POST", "/api/ask/optionality/resolve"), ("POST", "/api/ask/runs/{conversation_id}/stop"),
     ("POST", "/api/ask/warm"), ("POST", "/api/mcp"), ("POST", "/api/work/display"),
@@ -114,7 +126,21 @@ WALK_INSIDE = frozenset({
     ("POST", "/api/autopilot/items/{item_id:matter}/take"),
     ("POST", "/api/briefing/seen"), ("POST", "/api/briefing/watcher/{item_id}"),
     ("POST", "/api/charts/file"), ("POST", "/api/doc-fill"), ("POST", "/api/export/xlsx"),
-    ("PUT", "/api/digests/{digest_id}"),
+    # a file the model makes for the person in an Ask run (their reads, their door), kept
+    # for them only; attaching or saving it to SharePoint confirms on those desks
+    ("POST", "/api/model-files"),
+    # living documents: the person's own document store under /api/ask-docs (opened from an
+    # answer, a file Ask made or an original they may open; edited, versioned, commented);
+    # "file" keeps a Word copy among their Ask files (prepare with no target: no upload)
+    ("POST", "/api/ask-docs"), ("PUT", "/api/ask-docs/{doc_id}"),
+    ("POST", "/api/ask-docs/markdown"), ("POST", "/api/ask-docs/as-markdown"),
+    ("POST", "/api/ask-docs/{doc_id}/versions/{n}/restore"),
+    ("POST", "/api/ask-docs/{doc_id}/comments"),
+    ("POST", "/api/ask-docs/{doc_id}/comments/{cid}/replies"),
+    ("PATCH", "/api/ask-docs/{doc_id}/comments/{cid}"),
+    ("DELETE", "/api/ask-docs/{doc_id}/comments/{cid}"),
+    ("POST", "/api/ask-docs/{doc_id}/file"),
+    ("POST", "/api/files/sheet/save"), ("POST", "/api/files/sheet/restore"),   # a new file kept for the saver only
     ("POST", "/api/entries/{entry_id}/confirm"),
     ("POST", "/api/feedback"), ("POST", "/api/feedback/item"), ("POST", "/api/feedback/note"),
     ("POST", "/api/feedback/{feedback_id}/status"),
@@ -168,7 +194,6 @@ WALK_INSIDE = frozenset({
     ("POST", "/api/panels/{panel}/ask"),     # a Home panel's question to the Ask, as /api/ask
     ("POST", "/api/ask/runs/{conversation_id}/answer"),  # a reply to the run's own question
     ("PUT", "/api/alerts/audience/{event_type}"),        # which alert types are yours, in-app
-    ("POST", "/api/people/notes/correct"),               # your word on a note about you
 })
 READS = ("GET", "HEAD", "OPTIONS")
 

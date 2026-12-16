@@ -721,7 +721,39 @@ def _chart(z: zipfile.ZipFile, path: str, colours: _Colours) -> dict[str, Any]:
                                   "kind": kind, "stacked": stacked,
                                   **({"color": colour} if colour else {})})
     out["kind"] = kinds[0] if kinds else ""
+    out.update(_chart_dress(chart, plot))
     return out
+
+
+def _chart_dress(chart: ET.Element, plot: Optional[ET.Element]) -> dict[str, Any]:
+    """How the chart's own XML says it is drawn, so the viewer draws it as Excel does: the
+    category axis reversed (``maxMin``: the first category on top of a bar chart), each
+    axis shown or deleted, the value axis's number format (its own, else the first
+    series' cached one), value labels on the points, and the legend's place (none: no
+    legend)."""
+    def flag(el: Optional[ET.Element]) -> bool:
+        return el is not None and el.get("val", "1") in ("1", "true")
+    cat = next((a for tag in ("catAx", "dateAx") for a in
+                (plot.iterfind(f"{C}{tag}") if plot is not None else ())), None)
+    val = plot.find(f"{C}valAx") if plot is not None else None
+    fmt = val.find(f"{C}numFmt") if val is not None else None
+    code = fmt.get("formatCode", "") if fmt is not None else ""
+    if not code or code == "General":
+        cached = plot.find(f".//{C}val//{C}formatCode") if plot is not None else None
+        code = (cached.text or "") if cached is not None else code
+    legend = chart.find(f"{C}legend")
+    pos = legend.find(f"{C}legendPos") if legend is not None else None
+    return {
+        "reverse": cat is not None and (cat.find(f"{C}scaling/{C}orientation") is not None)
+        and cat.find(f"{C}scaling/{C}orientation").get("val") == "maxMin",
+        "axes": {"category": cat is None or not flag(cat.find(f"{C}delete")),
+                 "value": val is None or not flag(val.find(f"{C}delete"))},
+        "value_format": "" if code == "General" else code,
+        "data_labels": any(flag(d.find(f"{C}showVal")) for d in
+                           (plot.iter(f"{C}dLbls") if plot is not None else ())),
+        "legend": (pos.get("val", "r") if pos is not None else "r") if legend is not None
+        else None,
+    }
 
 
 def _drawing_colour(fill: Optional[ET.Element], colours: _Colours) -> Optional[str]:

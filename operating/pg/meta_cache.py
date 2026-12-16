@@ -92,12 +92,24 @@ class WatermarkCache:
             self._entries.move_to_end(key)
             return True, val
 
+    def _store(self, key: Any, value: Any) -> None:
+        """Keep ``value`` (the lock held). Entries past the safety TTL go first: no read is
+        ever served from one (``get`` drops it), but one under a key nobody asks again (a
+        superseded watermark) stayed until ``max_entries`` newer ones pushed it out. The
+        door's class tables are ~65 MB a copy and their watermark moves with the door's
+        stamp: the live API's main process held ~1.1M of their column-needs dicts (12-15),
+        25 copies' worth, ~1.6 GB."""
+        now = time.monotonic()
+        for old in [k for k, (at, _) in self._entries.items() if now - at >= MAX_SAFETY_TTL_S]:
+            del self._entries[old]
+        self._entries[key] = (now, value)
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+
     def put(self, key: Any, value: Any) -> None:
         with self._lock:
-            self._entries[key] = (time.monotonic(), value)
-            self._entries.move_to_end(key)
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+            self._store(key, value)
 
     def get_or_compute(
         self,
@@ -144,10 +156,7 @@ class WatermarkCache:
             with self._lock:
                 self._inflight.pop(key, None)
                 if keep:
-                    self._entries[key] = (time.monotonic(), val)
-                    self._entries.move_to_end(key)
-                    while len(self._entries) > self._max_entries:
-                        self._entries.popitem(last=False)
+                    self._store(key, val)
                 flight.value = val
                 flight.event.set()
             return copy_value(val) if copy_value is not None else val

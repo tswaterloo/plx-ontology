@@ -126,7 +126,26 @@ OPTIONAL_STATE_FILES = (
     "feedback/feedback.sqlite",  # the readers' feedback (operator_api.feedback)
     "work-log/work-log.sqlite",  # the work log (operator_api.work_log)
     "view-as/audit.jsonl",       # the owner's view-as audit (operator_api.view_as)
+    "notebook/notebook.sqlite",  # the data notebook (operator_api.notebook)
+    # the record door (operating.record_door.local, security plan v4): the key table holds
+    # only WRAPPED data keys (without them every sealed value is lost); the door's state
+    # (freezes, grants, signing keys first seen) and its hash-chained audit. Its interim
+    # KEKs are under /etc/plx/record-door (CONFIG_PATHS): the encrypted secrets archive
+    "record-door/keys.sqlite",
+    "record-door/state.sqlite",
+    "record-door/audit.jsonl",
 )
+# The stores of what people and Ask make (OWNER-ASKS 28/29, 12-15: none was backed up): the
+# files Ask wrote and the uploads (``operating.instruct_files``), the living docs
+# (``operator_api.living_docs``), the Assist documents (``operating.assist_doc_prep``) and the
+# shared items with their co-editing updates, comments and versions (``shared-items``). Every
+# file under each, SQLite stores by the online backup API; absent until first use. The API
+# keeps ``instruct`` and ``ask_docs`` private to its own user (0700/0600): the root pre-step
+# ``stage_private_state.sh`` copies them for this run (``PRIVATE_STAGE``); a file that is
+# still unreadable is a problem (``state_unreadable``), never a quiet omission.
+SQLITE_SIDE_FILES = ("-wal", "-shm", "-journal")
+MADE_STORES = ("instruct", "ask_docs", "assist-docs", "shared-items")
+PRIVATE_STAGE = "private-state"   # under ROOT_SECRETS_DIR
 # Outside the state dir, kept when present: the app's own data dir (feedback.jsonl, the
 # known readers, test records; ``operator_api.backend.DEFAULT_DATA_DIR``). A directory
 # stands for every file under it; ``~`` is the unit user's home.
@@ -594,19 +613,77 @@ def _extra_files(extra: list[str] | tuple[str, ...]) -> list[Path]:
     return out
 
 
+def _private_stage(directory: Path | None = None) -> Path | None:
+    """The copy of the private stores the root pre-step made for this run
+    (``stage_private_state.sh``): None unless it is this user's and fresh."""
+    d = (directory or Path(os.environ.get("PLX_BACKUP_ROOT_SECRETS_DIR", ROOT_SECRETS_DIR))) \
+        / PRIVATE_STAGE
+    try:
+        st = d.lstat()
+    except OSError:
+        return None
+    if not d.is_dir() or d.is_symlink() or st.st_uid != os.getuid() \
+            or time.time() - st.st_mtime > ROOT_SECRETS_MAX_AGE:
+        return None
+    return d
+
+
+def _store_files(state_dir: Path, stores: list[str] | tuple[str, ...],
+                 stage: Path | None) -> tuple[list[tuple[str, Path]], dict[str, Any], list[str]]:
+    """Every file of each made store (``MADE_STORES``) as (state-relative name, source): from
+    the root pre-step's copy when it holds the store, else the live store (SQLite ``-wal``,
+    ``-shm`` and ``-journal`` files, lock files and a writer's ``.tmp`` files left out: the
+    online backup holds their pages). Also where each store was read, and the problems: a store
+    that exists but cannot be listed, or a file that cannot be read."""
+    found: list[tuple[str, Path]] = []
+    counts: dict[str, Any] = {}
+    problems: list[str] = []
+    for store in stores:
+        if Path(store).is_absolute() or ".." in Path(store).parts:
+            problems.append(f"state_path_invalid:{store}")
+            continue
+        staged = stage / store if stage is not None else None
+        root = staged if staged is not None and staged.is_dir() else state_dir / store
+        if not root.exists():
+            continue    # not used yet on this host
+        try:
+            paths = sorted(p for p in root.rglob("*") if p.is_file() and not p.is_symlink()
+                           and not p.name.endswith((*SQLITE_SIDE_FILES, ".lock", ".tmp")))
+            # a sub-directory rglob could not enter is skipped by rglob without a word
+            for sub in [root, *(p for p in root.rglob("*") if p.is_dir())]:
+                os.listdir(sub)
+        except OSError as exc:
+            problems.append(f"state_unreadable:{store}:{type(exc).__name__}")
+            continue
+        for path in paths:
+            rel = f"{store}/{path.relative_to(root)}"
+            if not os.access(path, os.R_OK):
+                problems.append(f"state_unreadable:{rel}")
+                continue
+            found.append((rel, path))
+        counts[store] = {"read_from": "stage" if root == staged else "live"}
+    return found, counts, problems
+
+
 def _state_tar(state_dir: Path, files: list[str], target: Path, max_bytes: int, *,
                optional: list[str] | tuple[str, ...] = (),
                extra: list[str] | tuple[str, ...] = (), recipient: Any = None,
-               sealed: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[str]]:
+               sealed: dict[str, Any] | None = None,
+               stores: list[str] | tuple[str, ...] = (),
+               made: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[str]]:
     """The listed state files (relative to ``state_dir``; ``optional`` ones only when
-    present) and the ``extra`` absolute paths when present (archived as ``extra/<path>``).
+    present), every file of the made ``stores`` (``_store_files``; their counts into
+    ``made``) and the ``extra`` absolute paths when present (archived as ``extra/<path>``).
     The consistent copies are staged under ``PLX_BACKUP_PLAIN_STAGE`` (default: beside the
     set; with sealing on, point it at the data volume or a tmpfs so no plaintext copy touches
     the backup disk) and the archive streams into the (sealed) target."""
     included: dict[str, Any] = {}
-    problems: list[str] = []
+    store_files, store_counts, problems = _store_files(state_dir, stores, _private_stage())
+    if made is not None:
+        made.update(store_counts)
     wanted = [(rel, state_dir / rel, False) for rel in files] + \
         [(rel, state_dir / rel, True) for rel in optional if rel not in files] + \
+        [(rel, path, False) for rel, path in store_files] + \
         [("extra/" + str(path).lstrip("/"), path, True) for path in _extra_files(extra)]
     stage = Path(_env("PLX_BACKUP_PLAIN_STAGE", str(target.parent)))
     with tempfile.TemporaryDirectory(prefix="plx-state-", dir=stage) as tmp:
@@ -627,6 +704,9 @@ def _state_tar(state_dir: Path, files: list[str], target: Path, max_bytes: int, 
             kind = _copy_one(source, out)
             included[rel] = {"kind": kind, "source_bytes": size,
                              "backup_bytes": out.stat().st_size, "sha256": _sha256(out)}
+        # each store's count is what the archive holds (the restore test checks it)
+        for store, info in store_counts.items():
+            info["files"] = sum(1 for rel in included if rel.startswith(store + "/"))
         with _target(target, recipient, sealed if sealed is not None else {}) as out:
             with tarfile.open(fileobj=out, mode="w|gz") as tar:
                 for rel in sorted(included):
@@ -942,6 +1022,7 @@ def backup(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
     files = _listed("PLX_BACKUP_STATE_FILES", STATE_FILES)
     optional = [] if "PLX_BACKUP_STATE_FILES" in os.environ else list(OPTIONAL_STATE_FILES)
     extra = _listed("PLX_BACKUP_EXTRA_FILES", EXTRA_FILES)
+    stores = _listed("PLX_BACKUP_MADE_STORES", MADE_STORES)
     config_paths = _listed("PLX_BACKUP_CONFIG_PATHS", CONFIG_PATHS)
     passphrase = os.environ.get("PLX_BACKUP_SECRETS_PASSPHRASE_FILE") or None
     # the largest listed store, measured 12-10: ai-watcher/watcher.sqlite 602 MB (509 MB on
@@ -964,6 +1045,7 @@ def backup(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
         raise RuntimeError(f"backup_set_exists:{stamp}")
     pg_problem = None
     races: list[dict[str, str]] = []
+    made: dict[str, Any] = {}
     try:
         try:
             counts: dict[str, int | None] = _dump(dsn, dump, recipient, sealed, races)
@@ -977,7 +1059,8 @@ def backup(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
                           f"{Path(str(exc.cmd[0])).name} exited {exc.returncode}")
         included, problems = _state_tar(state_dir, files, state, max_bytes,
                                         optional=optional, extra=extra,
-                                        recipient=recipient, sealed=sealed)
+                                        recipient=recipient, sealed=sealed,
+                                        stores=stores, made=made)
         configured = _config_tar(config_paths, config, secrets, passphrase,
                                  recipient=recipient, sealed=sealed)
     except BaseException:
@@ -987,7 +1070,8 @@ def backup(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
     parts = [p for p in (dump, state, config, secrets) if p.exists()]
     body = {"format": "plx-backup/v2", "stamp": stamp, "table_counts": counts,
             "pg_schema_only": _schema_only(), "pg_problem": pg_problem, "pg_races": races,
-            "state_files": included, "state_problems": problems, "config": configured,
+            "state_files": included, "state_problems": problems, "made_stores": made,
+            "config": configured,
             "sealed": {name: info for name, info in sealed.items()
                        if (daily / name).exists()},
             "files": {p.name: {"bytes": p.stat().st_size, "sha256": _sha256(p)}
@@ -1001,6 +1085,7 @@ def backup(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
                            "rows": sum(v for v in counts.values() if v is not None),
                            "pg_problem": pg_problem, "pg_races": races,
                            "state_files": len(included), "state_problems": problems,
+                           "made_stores": {k: v["files"] for k, v in made.items()},
                            "config_files": configured["plain_files"],
                            "config_secrets": configured["secrets"],
                            "config_secret_files": len(configured["secret_files"]),
@@ -1281,6 +1366,16 @@ def _restore_set(daily: Path, stamp: str,
                         problems.append(f"state_corrupt:{rel}")
                 finally:
                     conn.close()
+        # each made store comes back whole: as many files as the backup read, every one
+        # under the store's own name (a set from before 12-15 carries no made_stores)
+        for store, info in sorted((manifest.get("made_stores") or {}).items()):
+            back = Path(tmp) / store
+            # (the integrity check above may have opened a WAL store: its -wal/-shm are not
+            # restored files)
+            got = sum(1 for p in back.rglob("*") if p.is_file()
+                      and not p.name.endswith(SQLITE_SIDE_FILES)) if back.is_dir() else 0
+            if got != info.get("files"):
+                problems.append(f"made_store_count:{store}:{info.get('files')}!={got}")
     if reason := _config_problem(manifest):
         problems.append(reason)
     if isinstance(manifest.get("config", {}), dict):
@@ -1308,6 +1403,8 @@ def _restore_set(daily: Path, stamp: str,
                                     "sealed": sorted(sealed),
                                     "rows": sum(v or 0 for v in restored.values()),
                                     "state_files": len(manifest["state_files"]),
+                                    "made_stores": {k: v.get("files") for k, v in
+                                                    (manifest.get("made_stores") or {}).items()},
                                     "config_files": config_files,
                                     "age_hours": int(age.total_seconds() // 3600),
                                     "problems": problems}

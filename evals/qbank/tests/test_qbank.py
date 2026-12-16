@@ -63,6 +63,81 @@ class GradeTest(unittest.TestCase):
         self.assertFalse(grade(item(numbers=[num(3, "n")]), None)[0])
 
 
+class GradeLikeACarefulReaderTest(unittest.TestCase):
+    """12-15 watch: right answers marked wrong (a count in words; a revenue total that states
+    the documents it leaves out and what they come to), and wrong answers marked right (a count
+    or a total found in an aside). Neither way may pass a wrong answer."""
+
+    Q = "How many batches of that product are on hold?"
+
+    def count(self, n):
+        return {"question": self.Q, "turns": ["What product is batch B-1?", self.Q],
+                "grading": spec("on hold", numbers=[num(n, "count")])}
+
+    def test_a_count_in_words_is_a_count_of_the_asked_thing_only(self):
+        self.assertTrue(grade(self.count(1), {"text": "One live Fit! Hand Soap (PT-FT500) batch is on hold: B-2. "
+                                                      "Seven are marked on hold; six were cancelled."})[0])
+        self.assertTrue(grade({**self.count(1), "turns": ["How many baches are on hold?"]},
+                              {"text": "Only one batch is on hold."})[0], "a typo'd question still names batches")
+        self.assertTrue(grade(self.count(25), {"text": "Twenty-five batches are on hold."})[0])
+        for said in ("Three batches are on hold, the one you asked about included.",
+                     "Three batches are on hold; one of them is new.",
+                     "Three batches are on hold, a one-time hold each.",
+                     "Three batches are on hold. Supplier number one shipped them.",
+                     "Three batches are on hold. One hundred more were released.",
+                     "Three batches are on hold. Only one supplier was late."):
+            self.assertFalse(grade(self.count(1), {"text": said})[0], said)
+        self.assertFalse(grade(self.count(4), {"text": "Five batches are on hold."})[0])
+        self.assertFalse(grade({"grading": spec("n", numbers=[num(1, "count")])}, {"text": "One batch is on hold."})[0],
+                         "with no question a word is never read as a count")
+
+    def test_a_count_is_judged_on_the_headline_where_it_states_one(self):
+        # 12-15 watch: the wrong product's batches, "None", passed a truth of 2 on a "2" further down
+        said = ("**None. No live batch of Crown Shave Cream is on hold.** 121 were made.\n\n"
+                "| Batch | Qty |\n|---|---|\n| B-9 | 2 |")
+        self.assertFalse(grade(self.count(2), {"text": said})[0])
+        self.assertFalse(grade(self.count(2), {"text": "**One live batch is on hold: B-2.** 2 more were cancelled."})[0])
+        self.assertTrue(grade(self.count(2), {"text": "**2 batches are on hold: B-2 and B-3.** 6 were cancelled."})[0])
+        self.assertTrue(grade(self.count(2), {"text": "Here is what I found.\n\nB-2 and B-3 are on hold, 2 in all."})[0],
+                        "a headline with no count of the asked thing: the figure is read where it is")
+
+    def total(self):
+        return {"grading": spec("month", numbers=[num("713593.94", "revenue CAD", currency="CAD"),
+                                                  num("567244.32", "revenue USD", currency="USD")], split_ok=True)}
+
+    def test_a_stated_exclusion_meets_a_money_total_over_many_documents(self):
+        f982 = ("In September 2026 we invoiced **CAD 458,367.42** and **USD 305,850.28** before tax, net of credit notes.\n\n"
+                "| Currency | Invoices | Before tax |\n|---|---:|---:|\n| CAD | 303 | 458,367.42 |\n| USD | 28 | 305,850.28 |\n\n"
+                "**Left out**\n- **Ten invoices dated 29 Sep, IN00000361-370, worth CAD 255,226.52 and USD 261,394.04.** "
+                "Year-end entries reversed them.\n")
+        self.assertTrue(grade(self.total(), {"text": f982})[0])
+        led = ("We invoiced CAD 458,367.42 and USD 305,850.28.\n\n**Ten invoices I left out.** They are worth "
+               "CAD 255,226.52 and USD 261,394.04.")
+        self.assertTrue(grade(self.total(), {"text": led})[0], "a paragraph led by the exclusion")
+        self.assertTrue(grade(self.total(), {"text": "CAD 713,593.94 and USD 567,244.32."})[0])
+        wrong = {
+            "no exclusion stated": "CAD 458,367.42 and USD 305,850.28.",
+            "a tax split": "CAD 458,367.42 and USD 305,850.28; of that, tax is CAD 255,226.52 and USD 261,394.04.",
+            "last month": "CAD 458,367.42 and USD 305,850.28 (last month CAD 255,226.52 and USD 261,394.04).",
+            "a line list": "Totals: CAD 458,367.42 and USD 305,850.28.\n\n- Line 1: CAD 255,226.52\n- Line 2: USD 261,394.04",
+            "excluded figure is the headline's pair, not the headline": "Left out: CAD 255,226.52 and USD 261,394.04. "
+                                                                         "Also CAD 458,367.42 and USD 305,850.28 elsewhere.",
+            "an exclusion off by cents": "CAD 458,367.42 and USD 305,850.28, excluding CAD 255,226.50 and USD 261,394.00.",
+        }
+        for why, said in wrong.items():
+            self.assertFalse(grade(self.total(), {"text": said})[0], why)
+        # a single record's amount has no scope: a stated exclusion never passes for a wrong total
+        one = item(numbers=[num("1500.00", "total", currency="USD")])
+        self.assertFalse(grade(one, {"text": "The total is USD 1,000.00, excluding USD 500.00 of freight."})[0])
+
+    def test_money_stated_to_the_cent_is_the_truth_to_the_cent(self):
+        # 12-08 watch: CAD 817,548.79 against 819,548.79 passed on the 1% tolerance
+        cad = item(numbers=[num("819548.79", "revenue CAD", currency="CAD")])
+        self.assertFalse(grade(cad, {"text": "Revenue was CAD 817,548.79."})[0])
+        self.assertTrue(grade(cad, {"text": "Revenue was CAD 819,548.79."})[0])
+        self.assertTrue(grade(cad, {"text": "Revenue was about CAD 820k."})[0], "a rounded figure keeps its tolerance")
+
+
 class SplitAndSampleTest(unittest.TestCase):
     def test_split_is_by_instance_and_holdout_is_guarded(self):
         ids = [f"fam:{i}" for i in range(4000)]
@@ -149,6 +224,29 @@ class MineTest(unittest.TestCase):
         self.assertEqual(mine.id_tokens("a total of 1,539 on 12/05"), [])
         self.assertEqual(mine.id_tokens("PO 4847 and OR1000117943, batch BC-26142I"),
                          ["PO4847", "PO-4847", "4847", "OR1000117943", "BC-26142I"])
+
+    def test_a_mined_question_that_names_no_record_is_not_scored(self):
+        # 12-15 watch: two bank items mined before the 12-02 reader fix kept a year and an amount
+        # as their record; the refresh and the watch's grading drop them by that rule, said why
+        def mined(q, key, kind="ap_doc"):
+            return {"id": f"mined:{key}", "source": "mined", "family": f"mined_{kind}_original_amount", "question": q,
+                    "params": {"kind": kind, "field": "original_amount", "key": key},
+                    "truth_sql": mine.truth_sql(kind, "original_amount")}
+        rows = [{"original_amount": "3600", "original_amount_currency": "CAD"}]
+        with mock.patch.object(db, "query", return_value=rows):
+            year = bank.resettle(mined("am I going with the last coded 2024 price or retail?", "2024"), dt.date(2026, 12, 15), {})
+            amount = bank.resettle(mined("153170 shipping cost was $1539.35. Can you post it?", "1539"), dt.date(2026, 12, 15), {})
+            named = bank.resettle(mined("How much is invoice 177073 for?", "177073"), dt.date(2026, 12, 15), {})
+        for it in (year, amount):
+            self.assertTrue(it["stale"])
+            self.assertIn("no longer names its record", it["stale_reason"])
+        self.assertFalse(named["stale"])
+        self.assertEqual(named["grading"]["numbers"][0]["value"], "3600")
+        # a named customer: its name in the question is its record; another customer's is not
+        cust = {"question": "Is Northwind Traders paid up?", "params": {"kind": "customer", "field": "ar_owed", "key": "NW1"}}
+        with mock.patch.object(db, "query", return_value=[{"name": "Northwind Traders Inc", "k": "NW1"}]):
+            self.assertTrue(mine.names_record(cust))
+            self.assertFalse(mine.names_record({**cust, "question": "Is Contoso paid up?"}))
 
     def test_reply_fact_picks_the_field_never_the_reply_value(self):
         rec = {"status": "closed", "customer": "Northwind Traders", "order_date": dt.date(2026, 10, 2),

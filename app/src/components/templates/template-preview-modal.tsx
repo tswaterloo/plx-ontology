@@ -106,11 +106,6 @@ export function TemplatePreviewModal({
     onUseInAsk(prompt);
   };
 
-  const currency = item.currencyPolicy as
-    | { primary_quote_currency?: string; secondary_currency?: string; default_functional_currency?: string }
-    | null
-    | undefined;
-
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 sm:p-6"
@@ -173,39 +168,6 @@ export function TemplatePreviewModal({
             </div>
           )}
 
-          {/* Structured Workbook Tabs / Sections */}
-          {item.tabs && item.tabs.length > 0 && (
-            <div className="space-y-2" data-testid="preview-tabs-section">
-              <h3 className="text-[12px] font-medium tracking-wide text-faint uppercase">
-                Structure ({item.tabs.length} {item.tabs.length === 1 ? "section" : "sections"})
-              </h3>
-              <div className="divide-y divide-border border-y border-border">
-                {item.tabs.map((tab) => (
-                  <div
-                    key={tab.name}
-                    className="grid grid-cols-1 gap-1 py-2.5 sm:grid-cols-[160px_minmax(0,1fr)] sm:gap-4"
-                  >
-                    <span className="text-[13px] font-medium text-fg">{tab.name}</span>
-                    <span className="text-[13px] leading-5 text-muted">{tab.purpose}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Currency Policy */}
-          {currency && (
-            <div className="space-y-1">
-              <h3 className="text-[12px] font-medium tracking-wide text-faint uppercase">
-                Currency policy
-              </h3>
-              <p className="font-mono text-[12.5px] text-fg">
-                Primary {currency.primary_quote_currency || "USD"} · Secondary{" "}
-                {currency.secondary_currency || "CAD"} · Functional{" "}
-                {currency.default_functional_currency || "CAD"}
-              </p>
-            </div>
-          )}
 
           {/* Fields / Placeholders */}
           {item.fields.length > 0 && (
@@ -238,22 +200,6 @@ export function TemplatePreviewModal({
             </div>
           )}
 
-          {/* Standard Terms */}
-          {item.standardTerms && item.standardTerms.length > 0 && (
-            <div className="space-y-2">
-              <h3 className="text-[12px] font-medium tracking-wide text-faint uppercase">
-                Standard terms
-              </h3>
-              <ul className="space-y-1.5 text-[13px] leading-5 text-muted">
-                {item.standardTerms.map((term, idx) => (
-                  <li key={idx} className="flex gap-2">
-                    <span className="font-mono text-[12px] text-faint">{idx + 1}.</span>
-                    <span>{term}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
 
           {/* Sharing info for owned templates */}
           {saved?.mine && (saved.shared_with ?? []).length > 0 && (
@@ -267,7 +213,7 @@ export function TemplatePreviewModal({
             </div>
           )}
 
-          {/* Inline Fill Runner (for saved templates) or Target Record Input (for repo/learned) */}
+          {/* Inline Fill Runner (for saved templates) or Target Record Input (for learned) */}
           <div className="space-y-3 border-t border-border pt-5">
             <h3 className="text-[12px] font-medium tracking-wide text-faint uppercase">
               {saved ? "Fill from a record" : "Target customer or record"}

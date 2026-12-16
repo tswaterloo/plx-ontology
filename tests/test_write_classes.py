@@ -232,7 +232,7 @@ class Classes(Base):
 
 
 @unittest.skipIf(psycopg is None, "psycopg not installed")
-class Journal(unittest.TestCase):
+class SeedTable(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.name, cls.dsn = pg_testdb.create_db()
@@ -249,37 +249,11 @@ class Journal(unittest.TestCase):
                      "0094_write_classes_bc_sales_quote_update.sql"):
             cls.pg.execute((MIGRATIONS_DIR / name).read_text("utf-8"))
 
-    def row(self, **over) -> None:
-        base = dict(prepared_id="p1", person="ann", origin="assist", system="bc",
-                    operation="purchase_order_comment", cls="A", event="prepared", auto=False,
-                    confirmed_by=None)
-        base.update(over)
-        self.pg.execute(
-            "INSERT INTO assist.write_journal (prepared_id, person, origin, system, operation, "
-            "class, event, auto, confirmed_by) VALUES (%(prepared_id)s, %(person)s, %(origin)s, "
-            "%(system)s, %(operation)s, %(cls)s, %(event)s, %(auto)s, %(confirmed_by)s)", base)
-
     def test_the_seed_loaded_by_the_migration_is_the_table(self):
         got = self.pg.execute("SELECT system, operation, class, b_rule, why FROM "
                               "assist.write_classes ORDER BY 1, 2").fetchall()
         self.assertEqual(got, sorted((r.system, r.operation, r.cls, r.b_rule, r.why)
                                      for r in wc.SEED))
-
-    def test_the_checks_reject_what_the_rules_forbid_and_accept_what_they_allow(self):
-        self.row(event="performed", auto=True)                       # class A, by itself
-        self.row(prepared_id="p2", cls="B", event="performed", confirmed_by="ann")   # a person
-        for what, over in (
-                ("an automatic class B", dict(cls="B", auto=True, event="prepared")),
-                ("an automatic class C", dict(cls="C", auto=True, event="prepared")),
-                ("performed by nobody", dict(cls="B", event="performed")),
-                ("a class C performed", dict(cls="C", event="performed", confirmed_by="ann")),
-                ("a class C confirmed", dict(cls="C", event="confirmed", confirmed_by="ann")),
-                ("an unknown class", dict(cls="D")), ("an unknown event", dict(event="sent"))):
-            with self.subTest(what):
-                with self.assertRaises(psycopg.errors.CheckViolation):
-                    self.row(prepared_id="bad", **over)
-        self.row(prepared_id="p3", cls="C", event="sheet_shown")      # a sheet is not a write
-
 
 if __name__ == "__main__":
     unittest.main()

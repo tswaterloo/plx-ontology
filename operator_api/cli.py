@@ -197,11 +197,11 @@ def masked_understanding(understand: Callable) -> Callable:
     def masked(question: str, *args: Any, **kwargs: Any) -> Any:
         if kwargs.get("llm") is None \
                 and os.environ.get("PLX_UNDERSTAND_LLM", "").lower() != "off":
-            from operating.card_text import mask_served, mask_served_in
+            from operating.card_text import mask_model_in, mask_model
             from operating.query_understanding import ClaudeUnderstander
             model = ClaudeUnderstander()
             kwargs["llm"] = lambda q, context, timeout: model(
-                mask_served(q), mask_served_in(context), timeout)
+                mask_model(q), mask_model_in(context), timeout)
         return understand(question, *args, **kwargs)
     return masked
 

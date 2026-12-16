@@ -186,10 +186,42 @@ class RecordParityTests(unittest.TestCase):
                 {"purchase_order": [row], "purchase_order_lines": [], "views_as_of": []}, {})):
             page = ps.order(object(), object(), "purchase_order", "po-h1")
         facts = {f.label: f.value for f in page.facts}
-        self.assertEqual((facts["FileMaker says"].text, facts["Portal says"].text),
-                         ("Cancel", "Cancel"))
-        self.assertIn("Status", facts)
+        # 12-15: where the systems state the same word it is one line with the status (the
+        # Status cell's why, systems named), never a line per system; the word is kept as written
+        self.assertNotIn("FileMaker says", facts)
+        self.assertEqual(facts["Status"].why, "FileMaker and Portal say Cancel")
         self.assertNotIn("Sage complete", facts)
+        # systems that state different words: each its own line, as before
+        row2 = {**row, "portal_status": "Pending"}
+        with mock.patch.object(ps, "read", return_value=(
+                {"purchase_order": [row2], "purchase_order_lines": [], "views_as_of": []}, {})):
+            page = ps.order(object(), object(), "purchase_order", "po-h1")
+        facts = {f.label: f.value for f in page.facts}
+        self.assertEqual((facts["FileMaker says"].text, facts["Portal says"].text), ("Cancel", "Pending"))
+
+    def test_a_zero_header_total_is_said_in_words_and_the_lines_stand_beside_it(self):
+        # 12-15 walk, PO5482: "Total (Portal) $0.00 CAD" headlined an order whose one verified
+        # line is $3,169.40. The header says it holds no total; the lines' sum is its own
+        # labelled figure; neither is promoted to the order's total (rule 12-14 stands)
+        row = {"po_number": "PO5482", "supplier": "Atlas", "supplier_handle": "s1", "status": "open",
+               "requested_date": None, "promised_date": None, "source_systems": "portal",
+               "handle": "po-h1", "lines_total": Decimal("3169.40"), "lines_total_currency": "CAD",
+               "lines_basis": "verified", "portal_total": Decimal("0"), "portal_total_currency": "CAD",
+               "portal_subtotal": Decimal("0"), "portal_subtotal_currency": "CAD",
+               "portal_tax": Decimal("0"), "portal_tax_currency": "CAD"}
+        def money(r):
+            with mock.patch.object(ps, "read", return_value=(
+                    {"purchase_order": [r], "purchase_order_lines": [], "views_as_of": []}, {})):
+                page = ps.order(object(), object(), "purchase_order", "po-h1")
+            return [(f.label, f.value.money.amount if f.value.money else f.value.text) for f in page.facts
+                    if f.label.startswith(("Total", "Before tax", "Tax", "Lines total"))]
+        got = money(row)
+        self.assertEqual(got[0], ("Total (Portal)", ps.NO_HEADER_TOTAL))
+        self.assertEqual(got[1], ("Lines total (before tax)", "3169.40"))
+        self.assertNotIn("Total (its lines, before tax)", [x[0] for x in got])
+        # a header that states a total keeps it as written
+        stated = {**row, "portal_subtotal": Decimal("3169.40"), "portal_total": Decimal("3581.42")}
+        self.assertEqual(money(stated)[0], ("Total (Portal)", "3581.42"))
 
     def test_a_po_total_no_trusted_line_backs_says_so_and_the_lines_say_how_many_are_unpriced(self):
         header = {"po_number": "PO-1", "supplier": "Azelis", "supplier_handle": "s1",

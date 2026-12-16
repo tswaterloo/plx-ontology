@@ -336,6 +336,27 @@ def truth_sql(kind: str, field: str) -> str:
     return f"SELECT {field}{extra} FROM {table} AND {col} = %(key)s"
 
 
+def names_record(item: Mapping[str, Any]) -> bool:
+    """Whether the question still names the record the item was mined on, read with today's
+    reader: an identifier among its ``id_tokens``, or a customer / supplier / product name that
+    belongs to that one record. A mined question that names no record has no recoverable context
+    (12-15 watch: "am I going with the last coded 2024 price or retail?" was scored on supplier
+    invoice 2024): it is not scored on one record's figure."""
+    kind, key = item["params"].get("kind"), str(item["params"].get("key") or "")
+    text = item.get("question") or ""
+    if not key or kind not in KINDS:
+        return False
+    if kind in NAMED:
+        rows = db.query(f"SELECT name, k FROM ({NAMED[kind]}) n WHERE k = %(k)s", {"k": key})
+        index: dict[str, list[tuple[str, str]]] = {}
+        for r in rows:
+            words = [w for w in norm(r["name"]).split() if w not in LEGAL_WORDS]
+            if words:
+                index[" ".join(words)] = [(kind, key)]
+        return (kind, key) in names_in(text, index)
+    return key.lower() in {t.lower() for t in id_tokens(text)}
+
+
 def regrade(item: Mapping[str, Any]):
     kind, field = item["params"].get("kind"), item["params"].get("field")
     return grade_for(kind, field) if kind in KINDS and field in KINDS[kind][2] else None

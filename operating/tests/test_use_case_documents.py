@@ -25,7 +25,7 @@ import unittest
 from unittest import mock
 
 from integrations.tests.test_capture_sharepoint import DRIVE, EMPLOYEE, OUTSIDER, QUALITY
-from integrations import capture_sharepoint as cs
+from integrations import capture_sharepoint as cs, captured_text as ct, doc_convert
 from operating import use_case_catalog as ucc
 from operating.case_runtime import CaseRuntime, LiveReaders
 from operating.case_tools_host import CaptureCaseHostTools, CaseCaptures
@@ -772,6 +772,16 @@ class TextlessCopyTests(UseCaseCase):
                              "superseded_at IS NULL").fetchone()[0]
         self.add(ZIP_MAP, ZIP_NAME, b"%PDF-1.7 pricing", drive=DRIVE, item="01FILEC")
         self.assertEqual(hashlib.sha256(b"%PDF-1.7 pricing").hexdigest(), content)
+        # The copy holds no text and no reader reads its bytes, whatever this host has
+        # installed (12-15: MarkItDown's PDF extra reads these plain bytes as their own text,
+        # at capture and again at each read): the fixture states it.
+        sp.execute("UPDATE items SET text_sha256=NULL WHERE item_id='01FILEC'")
+        sp.commit()
+        self.sp_text("unsupported")
+        for patch in (mock.patch.object(doc_convert, "installed_backend", return_value=None),
+                      mock.patch.object(ct, "_CACHE", ct._CACHE.empty())):
+            patch.start()
+            self.addCleanup(patch.stop)
         (self.store / "extractions" / f"{content}.txt").write_text(
             "# Map\n" + ZIP_FACT + "\n", encoding="utf-8")
         self.add(ZIP_MEMBER, "Pricing Disposition Map/map.html",

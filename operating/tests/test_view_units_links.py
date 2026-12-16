@@ -63,7 +63,9 @@ class EveryQuantityHasAUnit(unittest.TestCase):
         sm = units.pairing("stock_monthly", _columns(views["stock_monthly"]))
         self.assertEqual(len(sm), 10)
         self.assertTrue(all(v == (units.SIBLING, "unit") for v in sm.values()))
-        # only the four genuinely unitless columns remain declared unknown
+        # only the genuinely unitless columns remain declared unknown (assembly_orders'
+        # per-system copies carry their system's truth: FileMaker bare numbers, the Portal
+        # yield whose uom is its quantity's, not shown to be the yield's)
         unknowns = sorted(
             (name, col)
             for name, v in views.items()
@@ -71,6 +73,10 @@ class EveryQuantityHasAUnit(unittest.TestCase):
             if how == units.UNKNOWN)
         self.assertEqual(unknowns, [
             ("assembly_orders", "expected_quantity"),
+            ("assembly_orders", "filemaker_expected_quantity"),
+            ("assembly_orders", "filemaker_final_quantity"),
+            ("assembly_orders", "portal_expected_quantity"),
+            ("assembly_orders", "portal_final_quantity"),
             ("assembly_orders", "sample_quantity"),
             ("projects", "moq"),
             ("receipts", "total_received_qty")])
@@ -134,7 +140,9 @@ class MoneyIsNeverAQuantity(unittest.TestCase):
             money += sum(1 for k in kinds.values() if k == "money")
             self.assertEqual([c for c, (h, _d) in got.items() if h == units.NONE], [], name)
         self.assertGreater(money, 20)
-        self.assertEqual(found, 56)
+        # 56 + assembly_orders' four per-system quantities (filemaker_/portal_ expected and
+        # final quantity, landed with each system's own values 12-14)
+        self.assertEqual(found, 60)
         invoices = ch.typed("sales_invoices", [("remaining", "numeric"), ("subtotal", "numeric")])
         self.assertEqual(units.pairing("sales_invoices", invoices), {})
 

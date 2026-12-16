@@ -27,6 +27,8 @@ Environment=PLX_ONTOLOGY_PG=only
 Environment="PGOPTIONS=-c default_transaction_read_only=on -c max_parallel_workers_per_gather=0"
 ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock" 2>/dev/null || exit 0; exec /data/venv/bin/python3 -m ontology.window_lock check delta'
 ExecStart=@PLX_CURRENT@/deploy/spark/answer_bank.sh /data/plx-state /data/scratch/plx-answer-bank
+# a background job: in plx-bg.slice, whose weights keep the app and Postgres first
+Slice=plx-bg.slice
 Nice=19
 CPUWeight=20
 IOWeight=20

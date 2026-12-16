@@ -325,12 +325,22 @@ export function plainWords(text: string): string {
   return text.replace(/\bsales (orders?)\b/gi, (m, o: string) => (m[0] === "S" ? "Customer " : "customer ") + o);
 }
 
-/** "PurchaseOrder" -> "Purchase order"; unknown CamelCase types are split into words. */
+/** "PurchaseOrder" -> "Purchase order"; unknown CamelCase types are split into words, an
+ *  initialism kept as written ("MCApproval" -> "MC approval", never "Mcapproval"). */
 export function typeLabel(type: string | null | undefined): string {
   if (!type) return "Record";
   if (TYPE_LABELS[type]) return TYPE_LABELS[type];
-  const words = type.replace(/[_-]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2").trim().toLowerCase();
-  return words ? words[0].toUpperCase() + words.slice(1) : "Record";
+  const words = type
+    .replace(/[_-]+/g, " ")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => (w.length > 1 && w === w.toUpperCase() && /[A-Z]/.test(w) ? w : w.toLowerCase()));
+  if (!words.length) return "Record";
+  const first = words[0];
+  return [first[0].toUpperCase() + first.slice(1), ...words.slice(1)].join(" ");
 }
 
 /** The app route of an object page (same shape as operator_api's open_url). */

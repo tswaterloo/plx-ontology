@@ -497,33 +497,39 @@ def texts_for(conn: Any, shas: Sequence[str]) -> list[tuple[str, str]]:
 
 
 def store_embeddings(conn: Any, model: str, dim: int, shas: Sequence[str],
-                     vectors: np.ndarray, row_cap: int | None = None) -> int:
+                     vectors: np.ndarray, row_cap: int | None = None, *,
+                     wal: list[int] | None = None) -> int:
     """Store each hash's vector for every chunk holding it: appended to the narrow table
     in 'narrow' mode (``operating.pg.chunk_vectors``: no UPDATE of the wide row), else
     into ``search.chunks.embedding``. The chunk rows written. In the wide-table mode only
     rows still missing this model are updated; ``row_cap`` bounds that UPDATE's rows (a
-    hash left partly unwritten stays pending and continues on the next pass)."""
+    hash left partly unwritten stays pending and continues on the next pass). ``wal``:
+    the WAL bytes this write itself made are appended to it (``chunk_vectors.
+    explain_wal``: never another writer's), for the follower's write budget."""
     from operating.pg import chunk_vectors
     texts = [vector_text(v, dim) for v in vectors]
     if chunk_vectors.writing_narrow(conn):
-        return chunk_vectors.store(conn, model, dim, shas, texts)
+        return chunk_vectors.store(conn, model, dim, shas, texts, wal=wal)
     params = {"model": model, "shas": list(shas), "texts": texts, "cap": row_cap}
     if row_cap is None:
-        n = conn.execute(
-            f"UPDATE search.chunks c SET embedding = u.vec::halfvec({dim}), "
-            "embed_model = %(model)s FROM unnest(%(shas)s::text[], %(texts)s::text[]) "
-            "AS u(sha, vec) WHERE c.content_sha = u.sha AND (c.embedding IS NULL OR "
-            "c.embed_model IS DISTINCT FROM %(model)s)", params).rowcount
+        sql = (f"UPDATE search.chunks c SET embedding = u.vec::halfvec({dim}), "
+               "embed_model = %(model)s FROM unnest(%(shas)s::text[], %(texts)s::text[]) "
+               "AS u(sha, vec) WHERE c.content_sha = u.sha AND (c.embedding IS NULL OR "
+               "c.embed_model IS DISTINCT FROM %(model)s)")
     else:
-        n = conn.execute(
-            "WITH u AS (SELECT sha, vec, ord FROM unnest(%(shas)s::text[], "
-            "%(texts)s::text[]) WITH ORDINALITY AS x(sha, vec, ord)), targets AS ("
-            "SELECT c.chunk_id, u.sha, u.vec FROM u JOIN search.chunks c ON "
-            "c.content_sha = u.sha WHERE (c.embedding IS NULL OR c.embed_model IS "
-            "DISTINCT FROM %(model)s) ORDER BY u.ord, c.chunk_id LIMIT %(cap)s) "
-            f"UPDATE search.chunks c SET embedding = u.vec::halfvec({dim}), "
-            "embed_model = %(model)s FROM targets u WHERE c.chunk_id = u.chunk_id",
-            params).rowcount
+        sql = ("WITH u AS (SELECT sha, vec, ord FROM unnest(%(shas)s::text[], "
+               "%(texts)s::text[]) WITH ORDINALITY AS x(sha, vec, ord)), targets AS ("
+               "SELECT c.chunk_id, u.sha, u.vec FROM u JOIN search.chunks c ON "
+               "c.content_sha = u.sha WHERE (c.embedding IS NULL OR c.embed_model IS "
+               "DISTINCT FROM %(model)s) ORDER BY u.ord, c.chunk_id LIMIT %(cap)s) "
+               f"UPDATE search.chunks c SET embedding = u.vec::halfvec({dim}), "
+               "embed_model = %(model)s FROM targets u WHERE c.chunk_id = u.chunk_id")
+    if wal is None:
+        n = conn.execute(sql, params).rowcount
+    else:
+        # RETURNING: a plan's ModifyTable node counts the rows it returns, none without it
+        n, written = chunk_vectors.explain_wal(conn, sql + " RETURNING 1", params)
+        wal.append(written)
     conn.commit()
     return n
 

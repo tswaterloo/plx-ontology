@@ -13,8 +13,14 @@ Per binding of the compiled schema:
   ``oldest_unit_read`` (the relation is read in units, mailboxes, calendars, companies: the
   oldest unit's last read), or ``not_stated`` (the capture states neither: ``checked_at``
   empty, never guessed);
-* ``refreshed_at``: the last time its content was read (changes are current as of then;
-  an incremental read sees changes, never deletions);
+* ``refreshed_at``: the last read of its stalest part (one read for a Portal relation; the
+  oldest unit for a family read in units: a mail folder, a chat, a drive);
+* ``current_through``: the newest read of its content (the Portal relation's own read; for
+  a family read in units the newer of its newest unit and the served capture time the
+  delta moves with every read, ``store_meta`` ``freshness``): 12-15, mail said 12-13 and
+  Teams 11-10 to the model, the times of one quiet folder and one chat, while both were
+  read within the hour;
+* ``offered``: whether the Portal's current catalog still lists the relation;
 * ``check_in_progress_since``: a Portal key scan under way.
 
 Read from the mirror's file (read-only, one short read of its ~1,000 relation rows) and the
@@ -38,7 +44,10 @@ PORTAL = "portal_api"
 COLUMNS = (("source", "text PRIMARY KEY"), ("family", "text NOT NULL"),
            ("relation", "text NOT NULL"), ("checked_at", "timestamptz"),
            ("checked_by", "text NOT NULL"), ("refreshed_at", "timestamptz"),
-           ("check_in_progress_since", "timestamptz"), ("read_at", "timestamptz NOT NULL"))
+           ("check_in_progress_since", "timestamptz"), ("read_at", "timestamptz NOT NULL"),
+           ("current_through", "timestamptz"), ("offered", "boolean"))
+# added after the table was first made: added in place (``ddl``)
+ADDED = ("current_through", "offered")
 SHOWN = tuple(n for n, _ in COLUMNS)
 
 
@@ -66,12 +75,28 @@ def family_checked(entry: Mapping[str, Any] | None) -> tuple[str | None, str, st
     return None, "not_stated", refreshed
 
 
-def rows(schema: Any, freshness: Mapping[str, Any], mirror: sqlite3.Connection | None
-         ) -> list[dict[str, Any]]:
+def newest_read(entry: Mapping[str, Any] | None) -> str | None:
+    """The newest read of one relation of a capture family read in units (a mailbox
+    folder, a chat, a drive, a company) from its ``source_freshness`` entry: the newest unit
+    time, else its ``last_refresh_at`` (one read for the whole relation)."""
+    entry = entry if isinstance(entry, Mapping) else {}
+    units = sorted(t for t in (_ts(u) for u in entry.get("unit_times") or ()) if t)
+    return units[-1] if units else _ts(entry.get("last_refresh_at"))
+
+
+def rows(schema: Any, freshness: Mapping[str, Any], mirror: sqlite3.Connection | None,
+         served: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     """One row per binding with a relation (module doc). ``mirror`` None: the Portal's
-    bindings say ``not_stated`` (the mirror could not be read; never a guessed time)."""
+    bindings say ``not_stated`` (the mirror could not be read; never a guessed time).
+    ``served``: each family's served capture time (``store_meta`` ``freshness``
+    ``captured_at``, which each delta read moves to the newest unit read): a family whose
+    capture states only its stalest unit (mail folders, Teams chats, SharePoint drives)
+    is current through that time, the stalest unit's read kept in ``refreshed_at``."""
     from integrations.source_mirror import presence_confirmed
+    from ontology.delta import portal_offered
     portal = presence_confirmed(mirror) if mirror is not None else {}
+    offered = portal_offered(mirror) if mirror is not None else None
+    served = served or {}
     out = []
     for _tid, spec in sorted(schema.object_types.items()):
         for b in spec.get("bindings") or ():
@@ -85,18 +110,26 @@ def rows(schema: Any, freshness: Mapping[str, Any], mirror: sqlite3.Connection |
                 row.update(checked_at=_ts(held.get("at")),
                            checked_by=held.get("basis") if held.get("at") else "not_stated",
                            refreshed_at=_ts(held.get("last_refresh_at")),
+                           current_through=_ts(held.get("last_refresh_at")),
+                           offered=None if offered is None else relation in offered,
                            check_in_progress_since=_ts(held.get("scan_in_progress_since")))
             else:
-                at, by, refreshed = family_checked(
-                    (freshness.get(family) or {}).get(relation))
-                row.update(checked_at=at, checked_by=by, refreshed_at=refreshed)
+                entry = (freshness.get(family) or {}).get(relation)
+                at, by, refreshed = family_checked(entry)
+                through = max((t for t in (newest_read(entry), _ts(served.get(family)))
+                               if t), default=None)
+                row.update(checked_at=at, checked_by=by, refreshed_at=refreshed,
+                           current_through=through, offered=None)
             out.append(row)
     return out
 
 
 def ddl(schema: str) -> str:
+    kinds = dict(COLUMNS)
     return (f"CREATE TABLE IF NOT EXISTS {schema}.{TABLE} ("
-            + ", ".join(f"{n} {t}" for n, t in COLUMNS) + ")")
+            + ", ".join(f"{n} {t}" for n, t in COLUMNS) + "); "
+            + "; ".join(f"ALTER TABLE {schema}.{TABLE} ADD COLUMN IF NOT EXISTS {n} {kinds[n]}"
+                        for n in ADDED))
 
 
 def apply(write: Any, state_dir: Path, schema_name: str | None = None) -> dict[str, Any]:
@@ -107,6 +140,14 @@ def apply(write: Any, state_dir: Path, schema_name: str | None = None) -> dict[s
     got = write.execute("SELECT value FROM ontology.store_meta WHERE key = 'source_freshness'"
                         ).fetchone()
     freshness = json.loads(got[0]) if got and got[0] else {}
+    got = write.execute("SELECT value FROM ontology.store_meta WHERE key = 'freshness'"
+                        ).fetchone()
+    try:
+        entries = json.loads(got[0]) if got and got[0] else []
+        served = {e["source"]: e.get("captured_at") for e in entries
+                  if isinstance(e, dict) and e.get("source")}
+    except (ValueError, TypeError):
+        served = {}
     path = Path(state_dir) / "case-runtime" / "source-mirror.sqlite"
     mirror, error = None, None
     try:
@@ -114,10 +155,11 @@ def apply(write: Any, state_dir: Path, schema_name: str | None = None) -> dict[s
             mirror = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
         else:
             error = "mirror_absent"
-        found = rows(load_schema(), freshness, mirror)
+        found = rows(load_schema(), freshness, mirror, served)
     except sqlite3.Error as exc:
         error, found = f"mirror_unreadable: {type(exc).__name__}", rows(load_schema(),
-                                                                         freshness, None)
+                                                                         freshness, None,
+                                                                         served)
     finally:
         if mirror is not None:
             mirror.close()
@@ -158,13 +200,19 @@ ASK_DOC = (
     "which of these records exist (a record deleted there before then is gone from the "
     "data; one deleted after may still be here); checked_by: full_traversal or key_scan "
     "(Portal), full_read or oldest_unit_read (other systems), not_stated (unknown: say so). "
-    "refreshed_at: content current as of then. Say how old the check is when it matters.", {
+    "current_through: the newest read of this source's content (changes up to then are "
+    "here); refreshed_at: the read of its stalest part (for mail, Teams, SharePoint: the "
+    "mailbox folder, chat or drive read longest ago, which may be one quiet unit read "
+    "rarely); offered: false when the Portal no longer offers this table (its rows are as "
+    "of refreshed_at and will not change). Say how old the check is when it matters.", {
         "source": "text: the binding (records.source)",
         "family": "text: the system family (portal_api, bc, graph_mail, ...)",
         "relation": "text: the source table or collection",
         "checked_at": "timestamptz: last confirmation of which records exist (null: unknown)",
         "checked_by": "text: full_traversal, key_scan, full_read, oldest_unit_read, not_stated",
-        "refreshed_at": "timestamptz: last read of changed content",
+        "refreshed_at": "timestamptz: the read of the stalest unit of this relation",
+        "current_through": "timestamptz: the newest read of this source's content",
+        "offered": "boolean: the Portal still offers this table (null: not the Portal)",
         "check_in_progress_since": "timestamptz: a Portal key scan under way since",
         "read_at": "timestamptz: when this table was written"})
 

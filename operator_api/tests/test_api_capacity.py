@@ -227,11 +227,11 @@ class Blocking(MockBackend):
         super().__init__()
         self.release, self.inside, self._count = release, 0, threading.Lock()
 
-    def sidebar(self, reader):
+    def sidebar(self, reader, **kw):
         with self._count:
             self.inside += 1
         self.release.wait(20)
-        return super().sidebar(reader)
+        return super().sidebar(reader, **kw)
 
 
 class CheapRoutesNeverQueue(unittest.TestCase):

@@ -3,16 +3,9 @@
 import { Building2, Check, Loader2 } from "@/lib/icons";
 import { useEffect, useRef, useState } from "react";
 import { refusal } from "@/components/templates";
-import { cn } from "@/lib/cn";
 import { onViewingAs, viewingAs } from "@/lib/view-as";
 import { deleteBrandLogo, saveBrandKit } from "./studio-api";
-import {
-  BRAND_ACCENT_PRESETS,
-  isSafeLogoDataUrl,
-  isValidHexColor,
-  validateAndReadLogoFile,
-  type BrandKit,
-} from "./studio-types";
+import { isSafeLogoDataUrl, validateAndReadLogoFile, type BrandKit } from "./studio-types";
 
 export interface BrandKitPanelProps {
   kit: BrandKit | null;
@@ -23,9 +16,6 @@ export interface BrandKitPanelProps {
 /** Workspace Settings style Brand & Logo configuration (hairline rows, zero card clutter). */
 export function BrandKitPanel({ kit, loading = false, onUpdated }: BrandKitPanelProps) {
   const [companyName, setCompanyName] = useState(kit?.company_name ?? "");
-  const [headerText, setHeaderText] = useState(kit?.header_text ?? "");
-  const [footerText, setFooterText] = useState(kit?.footer_text ?? "");
-  const [accentColor, setAccentColor] = useState(kit?.accent_color ?? "#0f172a");
   const [logoDataUrl, setLogoDataUrl] = useState<string | null>(kit?.logo_data_url ?? null);
   const [logoFilename, setLogoFilename] = useState<string | null>(kit?.logo_filename ?? null);
   const [logoSizeBytes, setLogoSizeBytes] = useState<number>(kit?.logo_size_bytes ?? 0);
@@ -65,19 +55,13 @@ export function BrandKitPanel({ kit, loading = false, onUpdated }: BrandKitPanel
       return;
     }
     setCompanyName(kit.company_name ?? "");
-    setHeaderText(kit.header_text ?? "");
-    setFooterText(kit.footer_text ?? "");
-    setAccentColor(kit.accent_color || "#0f172a");
   }, [kit]);
 
   // Fail closed while loading, in View-As, or when server did not grant edit permission.
   const canEdit = Boolean(!loading && !inViewAs && kit?.can_edit);
   const isBusy = saving || removingLogo;
   const safeLogoSrc = isSafeLogoDataUrl(logoDataUrl) ? logoDataUrl.trim() : null;
-  const effectiveAccent = isValidHexColor(accentColor) ? accentColor : "#0f172a";
-  const displayCompany = companyName.trim() || "Your Company";
-  const displayHeader = headerText.trim() || "Commercial Operations · Quality & Supply";
-  const displayFooter = footerText.trim() || "Confidential, prepared for recipient review";
+  const displayCompany = companyName.trim() || "Company logo";
 
   const handleLogoSelected = async (file: File | null | undefined) => {
     if (!file || !canEdit || busyRef.current) return;
@@ -118,7 +102,7 @@ export function BrandKitPanel({ kit, loading = false, onUpdated }: BrandKitPanel
     try {
       const updated = await deleteBrandLogo();
       if (!mountedRef.current) return;
-      // Preserve any unsaved text/accent edits when clearing only the logo.
+      // Preserve an unsaved name edit when clearing only the logo.
       setLogoDataUrl(updated.logo_data_url ?? null);
       setLogoFilename(updated.logo_filename ?? null);
       setLogoSizeBytes(updated.logo_size_bytes ?? 0);
@@ -139,18 +123,11 @@ export function BrandKitPanel({ kit, loading = false, onUpdated }: BrandKitPanel
     if (!canEdit || busyRef.current) return;
     setError(null);
     setSavedNotice(false);
-    if (!isValidHexColor(accentColor)) {
-      setError("Accent color must be a 6-digit hex code such as #0f172a.");
-      return;
-    }
     busyRef.current = true;
     setSaving(true);
     try {
       const updated = await saveBrandKit({
         company_name: companyName.trim(),
-        header_text: headerText.trim(),
-        footer_text: footerText.trim(),
-        accent_color: accentColor.trim().toLowerCase(),
         ...(logoTouched
           ? { logo_data_url: logoDataUrl ?? "", logo_filename: logoFilename ?? null }
           : {}),
@@ -179,14 +156,14 @@ export function BrandKitPanel({ kit, loading = false, onUpdated }: BrandKitPanel
       <div className="pb-5">
         <h2
           id="brand-kit-heading"
-          className="text-[18px] font-semibold tracking-[-0.02em] text-fg"
+          className="text-[15px] font-semibold text-fg"
         >
-          Brand &amp; Logo
+          Company logo
         </h2>
         <p className="mt-1 text-[13px] leading-5 text-muted">
           {loading
             ? "Loading workspace brand settings..."
-            : "Configure the company logo, letterhead text, and accent color applied across generated documents and templates."}
+            : "The company's own logo and name. Ask may use the logo in a file it makes when it fits; how a file looks is up to the file."}
         </p>
       </div>
 
@@ -267,7 +244,7 @@ export function BrandKitPanel({ kit, loading = false, onUpdated }: BrandKitPanel
             <label htmlFor="brand-company-name" className="text-[13px] font-medium text-fg">
               Company name
             </label>
-            <p className="mt-0.5 text-[12px] text-muted">Shown in document headers and exports.</p>
+            <p className="mt-0.5 text-[12px] text-muted">How the company is named.</p>
           </div>
           <input
             id="brand-company-name"
@@ -283,184 +260,6 @@ export function BrandKitPanel({ kit, loading = false, onUpdated }: BrandKitPanel
             data-testid="brand-company-name"
             className={inputClass}
           />
-        </div>
-
-        {/* Row 3: Document Header */}
-        <div className="grid grid-cols-1 gap-4 py-5 sm:grid-cols-[220px_minmax(0,1fr)] sm:items-center">
-          <div>
-            <label htmlFor="brand-header-text" className="text-[13px] font-medium text-fg">
-              Document header
-            </label>
-            <p className="mt-0.5 text-[12px] text-muted">Tagline, department, or address line.</p>
-          </div>
-          <input
-            id="brand-header-text"
-            type="text"
-            value={headerText}
-            onChange={(e) => {
-              setHeaderText(e.target.value);
-              setSavedNotice(false);
-            }}
-            disabled={!canEdit}
-            maxLength={240}
-            placeholder="Commercial Operations · ISO Quality Certified"
-            data-testid="brand-header-text"
-            className={inputClass}
-          />
-        </div>
-
-        {/* Row 4: Document Footer */}
-        <div className="grid grid-cols-1 gap-4 py-5 sm:grid-cols-[220px_minmax(0,1fr)] sm:items-center">
-          <div>
-            <label htmlFor="brand-footer-text" className="text-[13px] font-medium text-fg">
-              Document footer
-            </label>
-            <p className="mt-0.5 text-[12px] text-muted">Standard confidentiality or validity line.</p>
-          </div>
-          <input
-            id="brand-footer-text"
-            type="text"
-            value={footerText}
-            onChange={(e) => {
-              setFooterText(e.target.value);
-              setSavedNotice(false);
-            }}
-            disabled={!canEdit}
-            maxLength={240}
-            placeholder="Confidential, prices valid 30 days from quote date"
-            data-testid="brand-footer-text"
-            className={inputClass}
-          />
-        </div>
-
-        {/* Row 5: Brand Accent Color */}
-        <div className="grid grid-cols-1 gap-4 py-5 sm:grid-cols-[220px_minmax(0,1fr)] sm:items-start">
-          <div>
-            <label htmlFor="brand-accent-input" className="text-[13px] font-medium text-fg">
-              Accent color
-            </label>
-            <p className="mt-0.5 text-[12px] text-muted">Used for subtle header rules and titles.</p>
-          </div>
-          <div className="space-y-3">
-            <div className="flex items-center gap-2.5">
-              <input
-                type="color"
-                value={effectiveAccent}
-                disabled={!canEdit}
-                onChange={(e) => {
-                  setAccentColor(e.target.value);
-                  setSavedNotice(false);
-                }}
-                aria-label="Pick brand accent color"
-                className="h-9 w-9 shrink-0 cursor-pointer rounded-md border border-border bg-bg p-0.5 disabled:cursor-not-allowed disabled:opacity-60"
-              />
-              <input
-                id="brand-accent-input"
-                type="text"
-                value={accentColor}
-                disabled={!canEdit}
-                onChange={(e) => {
-                  setAccentColor(e.target.value);
-                  setSavedNotice(false);
-                }}
-                maxLength={7}
-                placeholder="#0f172a"
-                data-testid="brand-accent-input"
-                className={cn(inputClass, "max-w-[140px] font-mono")}
-              />
-              <span
-                className="font-mono text-[11.5px] text-faint"
-                data-testid="brand-kit-accent-badge"
-              >
-                {effectiveAccent}
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {BRAND_ACCENT_PRESETS.map((preset) => {
-                const selected = effectiveAccent.toLowerCase() === preset.hex;
-                return (
-                  <button
-                    key={preset.hex}
-                    type="button"
-                    disabled={!canEdit}
-                    onClick={() => {
-                      setAccentColor(preset.hex);
-                      setSavedNotice(false);
-                    }}
-                    title={`${preset.label} (${preset.hex})`}
-                    aria-label={`Select ${preset.label}`}
-                    className={cn(
-                      "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2 text-[11.5px] transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-                      selected
-                        ? "border-fg text-fg font-medium"
-                        : "border-border text-muted hover:border-border-strong hover:text-fg",
-                    )}
-                  >
-                    <span
-                      className="size-2.5 rounded-full"
-                      style={{ backgroundColor: preset.hex }}
-                      aria-hidden
-                    />
-                    <span>{preset.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-
-        {/* Row 6: Letterhead Preview */}
-        <div className="grid grid-cols-1 gap-4 py-5 sm:grid-cols-[220px_minmax(0,1fr)] sm:items-start">
-          <div>
-            <p className="text-[13px] font-medium text-fg">Letterhead preview</p>
-            <p className="mt-0.5 text-[12px] leading-[1.45] text-muted">
-              Live header and footer layout for exported deliverables.
-            </p>
-          </div>
-          <div
-            data-testid="brand-kit-preview-card"
-            className="overflow-hidden rounded-md border border-border bg-bg"
-          >
-            <div className="h-[3px] w-full" style={{ backgroundColor: effectiveAccent }} />
-            <div className="space-y-4 p-5">
-              <div className="flex items-start justify-between gap-4 border-b border-border pb-3.5">
-                <div className="flex min-w-0 items-center gap-3">
-                  <div className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded border border-border bg-surface">
-                    {safeLogoSrc ? (
-                      <img
-                        src={safeLogoSrc}
-                        alt={displayCompany}
-                        className="max-h-7 max-w-7 object-contain"
-                      />
-                    ) : (
-                      <span
-                        className="text-[11px] font-semibold tracking-tight"
-                        style={{ color: effectiveAccent }}
-                      >
-                        {displayCompany.slice(0, 2).toUpperCase()}
-                      </span>
-                    )}
-                  </div>
-                  <div className="min-w-0">
-                    <p className="truncate text-[13.5px] font-semibold text-fg">{displayCompany}</p>
-                    <p className="truncate text-[11.5px] text-muted">{displayHeader}</p>
-                  </div>
-                </div>
-                <span className="shrink-0 font-mono text-[11px] text-muted">Q-2026-01</span>
-              </div>
-
-              <div className="space-y-2 py-1">
-                <div className="h-2.5 w-40 rounded-sm bg-surface-2" />
-                <div className="h-2 w-full rounded-sm bg-surface-2/70" />
-                <div className="h-2 w-5/6 rounded-sm bg-surface-2/70" />
-              </div>
-
-              <div className="border-t border-border pt-2.5 text-[11px] text-faint">
-                {displayFooter}
-              </div>
-            </div>
-          </div>
         </div>
 
         {/* Action Row */}

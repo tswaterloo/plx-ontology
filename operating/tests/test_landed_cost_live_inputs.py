@@ -14,12 +14,15 @@ Evidence label: isolated-fixture (synthetic rows, never live PLX data).
 
 from __future__ import annotations
 
+from contextlib import closing
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from ontology import store_ddl
 from ontology.types import Actor
@@ -148,6 +151,67 @@ class FreightChargeTest(unittest.TestCase):
             self.assertEqual(sum(r["charges"] for r in rates.values()), n)
             self.assertEqual(sum((r["freight_paid"] for r in rates.values()), D(0)),
                              D("1.10") * n)
+
+
+class MirrorReadTest(unittest.TestCase):
+    """The host timer's read (``--mirror``): the relations come from the source mirror file
+    with no key set; a row the mirror marked missing from the source is not read; a
+    relation the mirror does not hold is named (``not_served``), never a silent empty; the
+    artifact lands where the landed cost reads it."""
+
+    def mirror(self, path, relations):
+        import sqlite3
+        from operating.declared_schema.source_mirror import _DDL
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(_DDL)
+            for name, rows_ in relations.items():
+                cols = sorted({c for r, _ in rows_ for c in r})
+                db.execute(
+                    "INSERT INTO relation_state (relation, catalog_revision, catalog_entry_json,"
+                    " key_columns_json, columns_json, key_unique, last_full_capture_id,"
+                    " last_full_traversal_at, last_capture_id, last_refresh_at,"
+                    " last_refresh_mode, last_read_seconds, row_count, absent_count,"
+                    " null_since_rows, future_since_rows, health_before_json,"
+                    " health_after_json, identifier_columns_json) VALUES (?, 'r', '{}', "
+                    "'[\"k\"]', ?, 1, 1, 't', 1, ?, 'full', 0, ?, 0, 0, 0, '{}', '{}', '[]')",
+                    (name, json.dumps(cols), "2026-12-15T21:00:00Z", len(rows_)))
+                for n, (row, missing) in enumerate(rows_):
+                    db.execute(
+                        "INSERT INTO row_current (relation, key_json, run_index, run_length, "
+                        "row_json, row_digest, capture_id, first_seen_capture, first_seen_at, "
+                        "last_seen_capture, last_seen_at, missing_from_source_since) VALUES "
+                        "(?, ?, 0, 1, ?, 'd', 1, 1, 't', 1, 't', ?)",
+                        (name, json.dumps({"k": n}), json.dumps(row), missing))
+            db.commit()
+
+    def test_the_timer_reads_the_mirror_with_no_key_and_names_what_it_lacks(self):
+        import contextlib
+        import io
+        lines = [(line("F1", "INV1", "4110101", "100.00", glref="PO90000001"), None),
+                 (line("F1", "INV2", "4110101", "999.00", glref="PO90000002"),
+                  "2026-12-14T00:00:00Z")]   # deleted in Sage: not a charge any more
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "source-mirror.sqlite")
+            self.mirror(path, {"sage.gl_account": [(g, None) for g in GL],
+                               "sage.ap_vendor": [(v, None) for v in VENDORS],
+                               "sage.ap_pjd": lines})
+            reader = report.MirrorRelations(path)
+            got = report.read_all(reader)
+            self.assertEqual([r["idinvc"] for r in got["sage.ap_pjd"]], ["INV1"])
+            self.assertEqual(got["sage.po_header"], [])
+            reader.close()
+            out = io.StringIO()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("PLX_WORKBENCH")}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(report.main(["x", str(Path(tmp, "out")), "--state-dir", tmp,
+                                              "--mirror", str(path)]), 0)
+            printed = json.loads(out.getvalue())
+            self.assertEqual(printed["read_from"]["source"], "mirror")
+            self.assertEqual(printed["read_from"]["oldest_refresh_at"], "2026-12-15T21:00:00Z")
+            self.assertIn("sage.po_header", printed["read_from"]["not_served"])
+            self.assertNotIn("sage.ap_pjd", printed["read_from"]["not_served"])
+            self.assertTrue(Path(tmp, da.ARTIFACT_DIR, da.ARTIFACT_FILE).is_file())
 
 
 class ArtifactTest(unittest.TestCase):

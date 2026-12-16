@@ -6,13 +6,16 @@ captures only, and a sync writes only what changed. Evidence label: isolated-fix
 throwaway Postgres and a mirror file made here, the committed marking rules)."""
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
+from typing import Optional
 from unittest import mock
 from urllib.parse import quote
 
@@ -58,6 +61,68 @@ def mirror(path: Path, rows: dict[str, list[dict]], change: int = 1) -> None:
                        hashlib.sha256(text.encode()).hexdigest(), "2026-12-01T00:00:00Z"))
     c.commit()
     c.close()
+
+
+class LoggedMirror:
+    """A source mirror with the declared schema (its change counters and key log), written
+    as the mirror's writer writes it: a changed key's rows deleted and inserted again, a
+    missing or soft-deleted key labelled in place, a sighting moving only its last-seen
+    columns. Holds ``AR`` only."""
+
+    def __init__(self, path: Path, rows: list[dict]):
+        from operating.declared_schema.source_mirror import _CHANGE_DDL, _DDL, _KEY_LOG_DDL
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for old in path.parent.glob(path.name + "*"):
+            old.unlink()
+        self.db = sqlite3.connect(path, isolation_level=None)
+        self.db.executescript(_DDL + _CHANGE_DDL + _KEY_LOG_DDL)
+        self.capture = 1
+        self.db.execute(
+            "INSERT INTO relation_state (relation, catalog_revision, catalog_entry_json, "
+            "key_columns_json, columns_json, key_unique, last_full_capture_id, "
+            "last_full_traversal_at, last_capture_id, last_refresh_at, last_refresh_mode, "
+            "last_read_seconds, row_count, absent_count, null_since_rows, future_since_rows, "
+            "health_before_json, health_after_json, identifier_columns_json) VALUES (?, 'r', "
+            "'{}', ?, ?, 1, 1, 't', 1, 't', 'full', 0, 0, 0, 0, 0, '{}', '{}', '[]')",
+            (AR, json.dumps(KEYS[AR]), json.dumps(COLUMNS[AR])))
+        for row in rows:
+            self.put(row)
+        self.count()
+
+    def _insert(self, key: str, rows: list[dict], first: str = "2026-12-01T00:00:00Z") -> None:
+        for n, row in enumerate(rows):
+            text = json.dumps(row)
+            self.db.execute(
+                "INSERT INTO row_current (relation, key_json, run_index, run_length, row_json, "
+                "row_digest, capture_id, first_seen_capture, first_seen_at, last_seen_capture, "
+                "last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 't')",
+                (AR, key, n, len(rows), text, hashlib.sha256(text.encode()).hexdigest(),
+                 self.capture, first, self.capture))
+
+    def put(self, *run: dict) -> None:
+        """One key's rows, replacing what it held (a new or changed key)."""
+        key = _key(AR, run[0])
+        self.capture += 1
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.execute("DELETE FROM row_current WHERE relation = ? AND key_json = ?", (AR, key))
+        self._insert(key, list(run))
+        self.db.execute("COMMIT")
+
+    def label(self, row: dict, column: str, value: Optional[str]) -> None:
+        self.db.execute(f"UPDATE row_current SET {column} = ? WHERE relation = ? AND "
+                        "key_json = ?", (value, AR, _key(AR, row)))
+
+    def seen(self) -> None:
+        self.db.execute("UPDATE row_current SET last_seen_capture = last_seen_capture + 1, "
+                        "last_seen_at = 'later' WHERE relation = ?", (AR,))
+
+    def drop(self, row: dict) -> None:
+        self.db.execute("DELETE FROM row_current WHERE relation = ? AND key_json = ?",
+                        (AR, _key(AR, row)))
+
+    def count(self) -> None:
+        self.db.execute("UPDATE relation_state SET row_count = (SELECT count(*) FROM "
+                        "row_current WHERE relation = ?) WHERE relation = ?", (AR, AR))
 
 
 def capture(path: Path, rows: list[tuple[str, str, dict, dict]]) -> None:
@@ -688,6 +753,27 @@ class RawSourcesThroughTheDoor(Fixture, unittest.TestCase):
                                             "WHERE idcust = 'C7  '"}, OPS))
         self.assertEqual(staff, [["C7  ", None]])
 
+    def test_a_join_of_guarded_views_never_rereads_one_per_row_of_the_other(self):
+        """A guarded view is a security-barrier subquery no join can look rows up in, and
+        its guard hides its filters from the planner: a nested loop over two of them re-reads
+        the inner view once per outer row (12-14: an Ask GL read, 1.24M journal lines per
+        header row, 300 s; 1.6 s as a hash join). A reader's call plans them without nested
+        loops, and reads the same rows."""
+        import psycopg
+        sql = (f"SELECT count(*) AS n FROM {AR} a JOIN {AR} b ON b.idcust = a.idcust "
+               "WHERE a.qtyinvc = '2'")
+        self.assertEqual(str(self.cells(self.ask({"sql": sql}, OPS))[0][0]), "59")
+        tool = ts.SqlTool(self.base())
+        conn = tool._reader(OPS)[0]
+        settings, _masked, _allowed = tool._raw_settings(conn, sql, OPS)
+        self.assertEqual(settings.get("enable_nestloop"), "off")
+        with psycopg.connect(self.dsn, autocommit=True) as c, c.transaction():
+            for name, value in settings.items():
+                c.execute("SELECT set_config(%s, %s, true)", (name, value))
+            c.execute(f"SET LOCAL ROLE {rs.READER_ROLE}")
+            plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + sql).fetchall())
+        self.assertNotIn("Nested Loop", plan)
+
     def test_a_read_plans_its_cursor_for_every_row(self):
         """plx.sql reads every row of a result through one cursor: it is planned for all of
         them, never the first tenth a cursor is planned for by default."""
@@ -740,6 +826,417 @@ class RawSourcesThroughTheDoor(Fixture, unittest.TestCase):
                                                   pressure=0, force=True)}
         self.assertEqual(got[AR].mode, "busy")
         self.assertEqual(got[CREDIT].mode, "merge")
+
+    def _copy(self):
+        """Every row of the AR copy (every column, with its absence labels from beside it)
+        and its catalog row count."""
+        import psycopg
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            rows = c.execute(
+                f"SELECT t.*, a._missing_from_source_since, a._deleted_in_source FROM "
+                f"{rs.STORE}.sage__ar_oblj t LEFT JOIN {rs.STORE}.sage__ar_oblj__absent a "
+                "ON a._key = t._key AND a._run = t._run ORDER BY t._key, t._run").fetchall()
+            catalog = c.execute(f"SELECT rows FROM {rs.STORE}.relations WHERE relation = %s",
+                                (AR,)).fetchone()[0]
+            cursor = c.execute(f"SELECT log_seq FROM {rs.STORE}.{rs.CURSORS} WHERE "
+                               "relation = %s", (AR,)).fetchone()
+        return rows, catalog, cursor[0] if cursor else None
+
+    def _whole(self, state):
+        """The copy a whole copy of the mirror makes now (the markings moved: copied whole)."""
+        import psycopg
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute(f"UPDATE {rs.STORE}.relations SET marks_digest = 'old' WHERE "
+                      "relation = %s", (AR,))
+        got = {r.relation: r for r in rs.sync(self.dsn, state, only=[AR], workers=1,
+                                              pressure=0)}
+        self.assertEqual((got[AR].mode, got[AR].error), ("full", None))
+        return self._copy()
+
+    def _sync(self, state, **kw):
+        got = {r.relation: r for r in rs.sync(self.dsn, state, only=[AR], workers=1,
+                                              pressure=0, **kw)}
+        self.assertIsNone(got[AR].error)
+        return got[AR]
+
+    def test_a_keyed_pass_writes_the_copy_a_whole_copy_makes_reading_only_logged_keys(self):
+        state = Path(self.tmp.name) / "logged"
+        rows = [dict(r) for r in AR_ROWS]
+        m = LoggedMirror(state / rs.MIRROR, rows)
+        try:
+            self.assertEqual(self._whole(state)[1], 60)
+            first = self._copy()
+            self.assertIsNotNone(first[2])        # the whole copy set the cursor
+            m.put(dict(rows[5], amtduehc="999.990"))                       # changed
+            m.label(rows[6], "missing_from_source_since", "2026-12-14T00:00:00Z")  # missing
+            m.label(rows[8], "deleted_in_source", "2026-12-14T00:00:00Z")  # soft deleted
+            m.drop(rows[7])                                                # gone
+            m.put({"_sage_pk": "C99|IN99|1", "idcust": "C99", "amtduehc": "1.500",
+                   "qtyinvc": "1"})                                        # new
+            m.put(dict(rows[9]), dict(rows[9], qtyinvc="3"))               # one run to two
+            m.seen()                                                       # sighting only
+            m.count()
+            m.db.execute("UPDATE relation_change SET n = n + 1 WHERE relation = ?", (AR,))
+            traced: list[str] = []
+            real = rs._connect_mirror
+
+            def traced_mirror(path):
+                conn = real(path)
+                conn.set_trace_callback(traced.append)
+                return conn
+            with closing(rs._connect_mirror(state / rs.MIRROR)) as conn:
+                source = next(x for x in rs.sources(conn) if x.relation == AR)
+            # in this process (a pool worker's reads are its own): every mirror read traced
+            with mock.patch.object(rs, "_connect_mirror", traced_mirror):
+                got = rs.sync_relation(self.dsn, state / rs.MIRROR, source, (str(state),))
+            self.assertIsNone(got.error)
+            self.assertEqual((got.mode, got.note), ("keys", "keys:6"))
+            # run 0 of the key that grew a run is as it was: not written; the two labelled
+            # rows' labels are written beside the copy, never their wide rows
+            self.assertEqual((got.written, got.deleted, got.labelled), (3, 1, 2))
+            # the mirror was read by key, never relation-wide
+            reads = [t for t in traced if "FROM row_current" in t]
+            self.assertTrue(reads)
+            self.assertTrue(all("key_json IN" in t for t in reads), reads)
+            keyed = self._copy()
+            self.assertEqual(keyed[1], 61)
+            self.assertGreater(keyed[2], first[2])
+            self.assertEqual(keyed[:2], self._whole(state)[:2])
+            # nothing logged since: the next pass writes nothing
+            m.db.execute("UPDATE relation_change SET n = n + 1 WHERE relation = ?", (AR,))
+            again = self._sync(state)
+            self.assertEqual((again.mode, again.note, again.written, again.deleted),
+                             ("keys", "keys:0", 0, 0))
+        finally:
+            m.db.close()
+            rs.sync(self.dsn, self.state, only=[AR], workers=1, pressure=0, force=True)
+
+    def test_a_copy_without_a_usable_cursor_is_merged_whole_said(self):
+        """Fail closed: no cursor, another log, a cursor past the head or below what the log
+        still holds, or a window naming too many keys: the copy is merged whole, the reason
+        said, and the copy is the mirror's either way."""
+        import psycopg
+        from integrations.source_mirror import prune_key_log
+        state = Path(self.tmp.name) / "unusable"
+        rows = [dict(r) for r in AR_ROWS]
+        m = LoggedMirror(state / rs.MIRROR, rows)
+
+        def moved(n):
+            m.put(dict(rows[n], qtyinvc=str(100 + n)))
+            m.db.execute("UPDATE relation_change SET n = n + 1 WHERE relation = ?", (AR,))
+
+        def cursor(sql):
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                c.execute(sql, (AR,))
+        try:
+            self._whole(state)
+            cases = [
+                ("no_cursor", lambda: cursor(f"DELETE FROM {rs.STORE}.{rs.CURSORS} "
+                                             "WHERE relation = %s")),
+                ("other_key_log", lambda: m.db.execute(
+                    "UPDATE key_log_meta SET value = 'another' WHERE name = 'token'")),
+                ("cursor_past_head", lambda: cursor(
+                    f"UPDATE {rs.STORE}.{rs.CURSORS} SET log_seq = log_seq + 1000 "
+                    "WHERE relation = %s")),
+                ("cursor_pruned", lambda: prune_key_log(
+                    state / rs.MIRROR, keep_days=0,
+                    now=dt.datetime(2100, 1, 1, tzinfo=dt.timezone.utc))),
+            ]
+            for n, (reason, break_it) in enumerate(cases):
+                with self.subTest(reason=reason):
+                    moved(n)
+                    break_it()
+                    got = self._sync(state)
+                    self.assertEqual((got.mode, got.note), ("merge", reason))
+                    self.assertEqual(got.written, 1)
+            with self.subTest(reason="keys_over_share"):
+                for n in range(10, 17):   # 7 keys of 60: over a tenth
+                    moved(n)
+                got = self._sync(state)
+                self.assertEqual((got.mode, got.note), ("merge", "keys_over_share:7"))
+            self.assertEqual(self._copy()[:2], self._whole(state)[:2])
+        finally:
+            m.db.close()
+            rs.sync(self.dsn, self.state, only=[AR], workers=1, pressure=0, force=True)
+
+    def test_a_change_logged_past_the_head_a_run_read_is_copied_by_the_next(self):
+        """A key committed after the head a run read (as by a capture writing while the run
+        lists the counters) is never taken as copied: the cursor stops at the head read."""
+        state = Path(self.tmp.name) / "late"
+        rows = [dict(r) for r in AR_ROWS]
+        m = LoggedMirror(state / rs.MIRROR, rows)
+        real = rs.key_log
+        try:
+            self._whole(state)
+            m.put(dict(rows[2], qtyinvc="7"))
+            m.put(dict(rows[3], qtyinvc="8"))
+            m.db.execute("UPDATE relation_change SET n = n + 1 WHERE relation = ?", (AR,))
+            # the run reads the head as it stood before the last key's two entries
+            behind = lambda conn: (lambda log: log and rs.KeyLog(  # noqa: E731
+                log.token, log.seq - 2, log.floor, rs.log_mark(conn, log.seq - 2)))(real(conn))
+            with mock.patch.object(rs, "key_log", behind):
+                got = self._sync(state)
+            self.assertEqual((got.mode, got.note), ("keys", "keys:1"))
+            m.db.execute("UPDATE relation_change SET n = n + 1 WHERE relation = ?", (AR,))
+            later = self._sync(state)
+            self.assertEqual((later.mode, later.note), ("keys", "keys:1"))
+            self.assertEqual(self._copy()[:2], self._whole(state)[:2])
+        finally:
+            m.db.close()
+            rs.sync(self.dsn, self.state, only=[AR], workers=1, pressure=0, force=True)
+
+    def test_workers_starting_together_make_the_cursor_table_once(self):
+        """Rehearsal 12-15: four pool workers made the cursor table at once and one failed
+        ('tuple concurrently updated' on its grant): its relation was not synced."""
+        import threading
+        import psycopg
+        from operating.pg import pool
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            saved = c.execute(f"SELECT relation, log_token, log_seq FROM {rs.STORE}."
+                              f"{rs.CURSORS}").fetchall()
+        errors: list[BaseException] = []
+        for _round in range(3):
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                c.execute(f"DROP TABLE {rs.STORE}.{rs.CURSORS}")
+            gate = threading.Barrier(6)
+
+            def make():
+                try:
+                    with closing(pool.connect(self.dsn, attach_keys=False,
+                                              autocommit=True)) as pg:
+                        gate.wait()
+                        rs._ensure_cursors(pg)
+                except BaseException as exc:  # noqa: BLE001 - collected, asserted below
+                    errors.append(exc)
+            threads = [threading.Thread(target=make) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(errors, [])
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            for row in saved:
+                c.execute(f"INSERT INTO {rs.STORE}.{rs.CURSORS} (relation, log_token, "
+                          "log_seq) VALUES (%s, %s, %s)", row)
+
+    def test_a_mirror_restored_under_its_token_is_merged_whole_said(self):
+        """A mirror restored from a backup keeps its key log's token; once its new writes
+        push the head past a copy's cursor, the seqs past the backup's head name other keys
+        than the ones the copy was kept by. The entry the cursor stood on is no longer that
+        one: the copy is merged whole, said, never read by a window that skips the keys the
+        restore took back."""
+        import psycopg
+        state = Path(self.tmp.name) / "restored"
+        path = state / rs.MIRROR
+        rows = [dict(r) for r in AR_ROWS]
+        m = LoggedMirror(path, rows)
+        backup = sqlite3.connect(":memory:")
+
+        def moved(i, value):
+            m.put(dict(rows[i], qtyinvc=value))
+            m.db.execute("UPDATE relation_change SET n = n + 1 WHERE relation = ?", (AR,))
+        try:
+            self._whole(state)
+            m.db.backup(backup)                      # the backup, taken here
+            for i in range(10, 15):                  # kept by keyed passes past the backup
+                moved(i, f"after-backup-{i}")
+            self.assertEqual(self._sync(state).mode, "keys")
+            backup.backup(m.db)                      # restored in place: same file, token
+            for i in range(30, 45):                  # new writes: the head passes the cursor
+                moved(i, f"after-restore-{i}")
+            m.db.execute("UPDATE relation_change SET n = n + 100 WHERE relation = ?", (AR,))
+            got = self._sync(state)
+            self.assertEqual((got.mode, got.note), ("merge", "cursor_entry_changed"))
+            restored = self._copy()
+            self.assertEqual(restored[:2], self._whole(state)[:2])
+            # the rows the restore took back are the mirror's again, not the copy's
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                self.assertEqual(c.execute(
+                    f"SELECT qtyinvc FROM {rs.STORE}.sage__ar_oblj WHERE _key = %s",
+                    (_key(AR, rows[10]),)).fetchone()[0], rows[10]["qtyinvc"])
+            # a cursor kept before cursors were marked: merged whole once, said
+            moved(50, "unmarked")
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                c.execute(f"UPDATE {rs.STORE}.{rs.CURSORS} SET log_mark = NULL "
+                          "WHERE relation = %s", (AR,))
+            got = self._sync(state)
+            self.assertEqual((got.mode, got.note), ("merge", "cursor_unverified"))
+            moved(51, "marked again")
+            self.assertEqual(self._sync(state).note, "keys:1")
+        finally:
+            backup.close()
+            m.db.close()
+            rs.sync(self.dsn, self.state, only=[AR], workers=1, pressure=0, force=True)
+
+    def test_keyed_passes_of_1_10_and_60_keys_lose_and_double_no_row(self):
+        state = Path(self.tmp.name) / "cardinality"
+        rows = [dict(r) for r in AR_ROWS]
+        m = LoggedMirror(state / rs.MIRROR, rows)
+        try:
+            self._whole(state)
+            with mock.patch.object(rs, "KEY_BATCH", 7), mock.patch.object(rs, "KEYS_SHARE", 1.0):
+                for n in (1, 10, 60):
+                    with self.subTest(keys=n):
+                        for i in range(n):
+                            m.put(dict(rows[i], qtyinvc=f"{n}-{i}"))
+                        m.db.execute("UPDATE relation_change SET n = n + 1 WHERE relation = ?",
+                                     (AR,))
+                        got = self._sync(state)
+                        self.assertEqual((got.mode, got.note, got.written, got.rows),
+                                         ("keys", f"keys:{n}", n, 60))
+                        keyed = self._copy()
+                        self.assertEqual(len({(r[0], r[1]) for r in keyed[0]}), 60)
+                        self.assertEqual(keyed[:2], self._whole(state)[:2])
+        finally:
+            m.db.close()
+            rs.sync(self.dsn, self.state, only=[AR], workers=1, pressure=0, force=True)
+
+    def _xmins(self):
+        """(key, run) -> the transaction that wrote each wide row of the AR copy."""
+        import psycopg
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            return {(r[0], r[1]): r[2] for r in c.execute(
+                f"SELECT _key, _run, xmin::text FROM {rs.STORE}.sage__ar_oblj")}
+
+    def _labelled(self, actor, owner=False):
+        out = self.ask({"sql": f"SELECT _sage_pk, _missing_from_source_since, "
+                               f"_deleted_in_source FROM {AR} WHERE "
+                               "_missing_from_source_since IS NOT NULL OR "
+                               "_deleted_in_source IS NOT NULL ORDER BY 1"}, actor, owner=owner)
+        self.assertNotIn("error", out)
+        return self.cells(out)
+
+    def test_labels_of_1_10_and_60_rows_rewrite_no_wide_row_and_read_through_the_door(self):
+        """A key scan labelling rows writes their labels beside the copy, never the wide
+        rows again (12-16: 9.3M wide rows rewritten for a label were 12.6 GB of WAL); every
+        reader reads the labels through the view as before, a staff reader none of a row the
+        people rule keeps from them; clearing them, in a whole merge in key ranges, rewrites
+        nothing either; no row lost or doubled at 1, 10 and 60 rows."""
+        state = Path(self.tmp.name) / "labels"
+        rows = [dict(r) for r in AR_ROWS]
+        m = LoggedMirror(state / rs.MIRROR, rows)
+        try:
+            self._whole(state)
+            for n in (1, 10, 60):
+                with self.subTest(rows=n):
+                    before = self._xmins()
+                    for i in range(n):
+                        m.label(rows[i], "deleted_in_source" if i % 7 == 3 else
+                                "missing_from_source_since", f"2026-12-16T0{n % 10}:00:00Z")
+                    m.db.execute("UPDATE relation_change SET n = n + 1 WHERE relation = ?",
+                                 (AR,))
+                    with mock.patch.object(rs, "KEY_BATCH", 7), \
+                            mock.patch.object(rs, "KEYS_SHARE", 1.0):
+                        got = self._sync(state)
+                    self.assertEqual((got.mode, got.written, got.labelled, got.rows),
+                                     ("keys", 0, n, 60))
+                    self.assertEqual(self._xmins(), before)     # no wide row rewritten
+                    keyed = self._copy()
+                    self.assertEqual(len({(r[0], r[1]) for r in keyed[0]}), 60)
+                    self.assertEqual(keyed[:2], self._whole(state)[:2])
+                    owner = self._labelled(FULL, owner=True)
+                    self.assertEqual(len(owner), n)
+                    self.assertEqual({r[0] for r in owner}, {rows[i]["_sage_pk"]
+                                                            for i in range(n)})
+                    staff = self._labelled(OPS)
+                    self.assertNotIn(PARTNER["_sage_pk"], {r[0] for r in staff})
+                    self.assertEqual(len(staff), n - 1)
+                    # cleared again in a whole merge in key ranges: labels only
+                    before = self._xmins()
+                    for i in range(n):
+                        m.label(rows[i], "deleted_in_source" if i % 7 == 3 else
+                                "missing_from_source_since", None)
+                    m.db.execute("UPDATE relation_change SET n = n + 1 WHERE relation = ?",
+                                 (AR,))
+                    merged = {r.relation: r for r in rs.sync(
+                        self.dsn, state, only=[AR], workers=2, pressure=0, force=True,
+                        split_rows=10, part_rows=15)}[AR]
+                    self.assertEqual((merged.mode, merged.error, merged.written,
+                                      merged.labelled), ("merge", None, 0, n))
+                    self.assertEqual(self._xmins(), before)
+                    self.assertEqual(self._labelled(FULL, owner=True), [])
+                    self.assertEqual(self._copy()[:2], self._whole(state)[:2])
+        finally:
+            m.db.close()
+            rs.sync(self.dsn, self.state, only=[AR], workers=1, pressure=0, force=True)
+
+    def test_a_copy_made_before_the_move_is_moved_once_rewriting_no_row(self):
+        """A copy whose wide rows hold the labels (made before they moved): the next sync
+        copies them beside it and drops the two wide columns, rewriting no row; readers read
+        the same labels before and after; a moved row whose labels stay is never written
+        again, and one whose labels move is written once."""
+        import psycopg
+        state = Path(self.tmp.name) / "legacy"
+        rows = [dict(r) for r in AR_ROWS]
+        m = LoggedMirror(state / rs.MIRROR, rows)
+        old_meta = lambda column: f"t.{rs.q(column)}"  # noqa: E731
+        try:
+            for i in range(12):
+                m.label(rows[i], "deleted_in_source" if i == 5 else
+                        "missing_from_source_since", "2026-12-15T00:00:00Z")
+            # the copy as the code before the move made it: labels and their digest in the
+            # wide row, the view reading them there (raw-view/2)
+            with mock.patch.object(rs, "TABLE_HEAD", (*rs.TABLE_HEAD, *rs.META[2:])), \
+                    mock.patch.object(rs, "_meta", old_meta), \
+                    mock.patch.object(rs, "_absent_join", lambda table: ""), \
+                    mock.patch.object(rs, "VIEW_VERSION", "raw-view/2"), \
+                    mock.patch.object(rs, "row_digest", lambda r: rs._digest_of(
+                        r, r["missing_from_source_since"], r["deleted_in_source"])):
+                real_values, real_ddl = rs._row_values, rs.table_ddl
+
+                def old_values(source, marks, rec, extra):
+                    values, hidden, nul = real_values(source, marks, rec, extra)
+                    return values[:5] + [rec["missing_from_source_since"],
+                                         rec["deleted_in_source"]] + values[5:], hidden, nul
+
+                def old_ddl(table, columns, tablespace, capture=False):
+                    return real_ddl(table, ["_missing_from_source_since",
+                                            "_deleted_in_source", *columns], tablespace,
+                                    capture)
+                with mock.patch.object(rs, "_row_values", old_values), \
+                        mock.patch.object(rs, "table_ddl", old_ddl), \
+                        mock.patch.object(rs, "_write_labels", lambda *a: None), \
+                        mock.patch.object(rs, "absent_key_ddl", lambda *a: "SELECT 1"):
+                    with psycopg.connect(self.dsn, autocommit=True) as c:
+                        c.execute(f"UPDATE {rs.STORE}.relations SET marks_digest = 'old' "
+                                  "WHERE relation = %s", (AR,))
+                    old = {r.relation: r for r in rs.sync(self.dsn, state, only=[AR],
+                                                          workers=1, pressure=0)}[AR]
+                    self.assertEqual((old.mode, old.error), ("full", None))
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                c.execute(f"DROP TABLE {rs.STORE}.sage__ar_oblj__absent")
+                self.assertTrue(rs._legacy(c, "sage__ar_oblj"))
+            seen = self._labelled(FULL, owner=True)
+            self.assertEqual(len(seen), 12)
+            before = self._xmins()
+            got = self._sync(state)                         # nothing changed: moved only
+            self.assertEqual((got.mode, got.moved, got.written, got.labelled),
+                             ("unchanged", 12, 0, 0))
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                self.assertFalse(rs._legacy(c, "sage__ar_oblj"))
+            self.assertEqual(self._xmins(), before)         # no wide row rewritten
+            self.assertEqual(self._labelled(FULL, owner=True), seen)
+            self.assertNotIn(PARTNER["_sage_pk"], {r[0] for r in self._labelled(OPS)})
+            # merged: the moved rows' kept digests read as unchanged; one label cleared is
+            # that row written once with its labels beside it
+            m.label(rows[3], "missing_from_source_since", None)
+            m.db.execute("UPDATE relation_change SET n = n + 1 WHERE relation = ?", (AR,))
+            merged = self._sync(state, force=True)
+            self.assertEqual((merged.mode, merged.written, merged.labelled, merged.moved),
+                             ("merge", 1, 1, 0))
+            after = self._xmins()
+            self.assertEqual({k for k in before if before[k] != after[k]},
+                             {(_key(AR, rows[3]), 0)})
+            self.assertEqual(len(self._labelled(FULL, owner=True)), 11)
+            again = self._sync(state, force=True)
+            self.assertEqual((again.written, again.labelled), (0, 0))
+            # every cell and label as a whole copy makes them; a moved row keeps the
+            # digest it was written with (its labels counted in) until it is written again
+            content = lambda got: ([r[:2] + r[3:] for r in got[0]], got[1])  # noqa: E731
+            self.assertEqual(content(self._copy()), content(self._whole(state)))
+        finally:
+            m.db.close()
+            rs.sync(self.dsn, self.state, only=[AR], workers=1, pressure=0, force=True)
 
     def test_a_copy_marked_under_other_markings_is_refused_to_staff_until_synced(self):
         import psycopg

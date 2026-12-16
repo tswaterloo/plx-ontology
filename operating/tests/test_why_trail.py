@@ -420,6 +420,26 @@ class SchemaOnce(unittest.TestCase):
         self.assertEqual(compiled.call_count, 1)
 
 
+    def test_every_readers_host_shares_the_processs_one_schema(self):
+        # Live 12-15: each reader's workspace on each worker held its own ~24 MB copy
+        # (~85 of them in the API's main process).
+        from unittest import mock
+        from ontology.types import Actor
+        from operating import ontology_tools as ot
+        from operating.ontology_host import CaseHostTools
+        ot.shared_schema.cache_clear()
+        self.addCleanup(ot.shared_schema.cache_clear)
+        with mock.patch.object(ot, "default_schema", wraps=ot.default_schema) as compiled:
+            hosts = [CaseHostTools(None, Actor("plx", frozenset({who})))
+                     for who in ("a", "b", "c")]
+            first = hosts[0].schema
+            self.assertIsNotNone(first)
+            # one object for every host and the trails (not assertIs: its repr is ~6 MB)
+            self.assertTrue(all(h.schema is first for h in hosts))
+            self.assertTrue(wt.default_schema() is first)
+        self.assertEqual(compiled.call_count, 1)
+
+
 class NoCaseValues(unittest.TestCase):
     def test_plans_carry_no_figure_in_their_wording(self):
         for path in sorted(wt.PLAN_DIR.glob("*.json")):

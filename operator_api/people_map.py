@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from operating import people_evidence as pe
+from operating import standby_route as sr
 
 from . import feedback as fb
 from . import notebook as nb
@@ -135,7 +136,8 @@ class ClaudeCall:
                 "--tools", "", "--no-session-persistence", "--model", self.model]
         started = time.monotonic()
         try:
-            out = self.spawn(argv, agent_environment(os.environ), self.timeout, prompt)
+            from operating.card_text import spawn_model   # the one masked model entry
+            out = spawn_model(self.spawn, argv, agent_environment(os.environ), self.timeout, prompt)
         except Exception as exc:
             model_ledger.record("people_map", prompt=prompt, ok=False,
                                 seconds=time.monotonic() - started, reason=type(exc).__name__)
@@ -168,7 +170,7 @@ def prompt_for(evidence: pe.Evidence, notes: Sequence[Mapping[str, Any]], *,
                since: Optional[str], chars: int) -> tuple[str, dict[str, pe.Group]]:
     """The prompt for one person and the evidence ids it names (``e1``... in the order the
     model reads them)."""
-    from operating.card_text import mask_served_in
+    from operating.card_text import mask_model_in
     shown = evidence.for_model(chars)
     ids: dict[str, pe.Group] = {}
     items = []
@@ -191,7 +193,7 @@ def prompt_for(evidence: pe.Evidence, notes: Sequence[Mapping[str, Any]], *,
         "evidence": items,
         "left_out": evidence.withheld,
         "alert_types": alert_types()}
-    return PROMPT + "\n" + json.dumps(mask_served_in(context), ensure_ascii=False), ids
+    return PROMPT + "\n" + json.dumps(mask_model_in(context), ensure_ascii=False), ids
 
 
 def alert_types() -> list[dict[str, str]]:
@@ -424,12 +426,18 @@ def study(store: nb.NotebookStore, conn: Any, people: Sequence[pe.Person], *,
     first = [p for p in people if not marks[p.oid]]
     again = [p for p in people if marks[p.oid]]
     found: dict[str, pe.Evidence] = {}
+    # each read on the standby is repeated when its replay cancels it (standby_route.survive:
+    # 12-15 the Ask standby cancels reads that hold replay back 30 s); a read is read-only, so
+    # repeating it whole is the same read
     if first:
-        found.update(pe.gather(conn, first, now=now, guard=guard, clean_handle=_clean_handle))
+        found.update(sr.survive(lambda: pe.gather(conn, first, now=now, guard=guard,
+                                                  clean_handle=_clean_handle),
+                                what="people map: activity (first read)"))
     for p in again:
         since = datetime.fromisoformat(marks[p.oid])
-        found.update(pe.gather(conn, [p], now=now, guard=guard, clean_handle=_clean_handle,
-                               since=since))
+        found.update(sr.survive(lambda: pe.gather(conn, [p], now=now, guard=guard,
+                                                  clean_handle=_clean_handle, since=since),
+                                what="people map: activity since the last read"))
     fade_before = (now - timedelta(days=FADE_DAYS)).date().isoformat()
     for p in people:
         ev = found[p.oid]
@@ -537,7 +545,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     guard = _guard()
     conn = _connect(args.dsn)
     try:
-        people, skipped = pe.directory(staff(conn), guard)
+        people, skipped = pe.directory(sr.survive(lambda: staff(conn), what="people map: staff"),
+                                       guard)
         model = ClaudeCall(args.model)
         if args.cmd == "seed-file":
             wanted = {a.lower() for a in args.person}
@@ -546,7 +555,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             store = nb.NotebookStore(None)
             ran = study(store, conn, chosen, model=model, guard=guard)
             others = [p for p in people if p.email not in wanted]
-            counts = pe.counts(conn, others)
+            counts = sr.survive(lambda: pe.counts(conn, others), what="people map: counts")
             out = {"generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                    "model": model.model, "run": ran, "not_found": missing,
                    "directory_left_out": skipped, "people": export(store, [p.oid for p in chosen]),

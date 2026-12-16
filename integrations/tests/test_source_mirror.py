@@ -27,6 +27,7 @@ from integrations import source_mirror
 from integrations.source_mirror import (AudienceMap, SourceMirror, citation_generation, main,
                                         make_citation, parse_citation)
 from integrations.source_mirror_values import MirrorError, parse_decimal
+from operating.record_handles import record_key
 from integrations.http import SourceHttpError
 from integrations.workbench_read_api import WorkbenchReadApiClient
 from ontology.core import Actor
@@ -323,6 +324,37 @@ class RefreshCountTests(MirrorTestCase):
         self.assertEqual(dict(reopened._db.execute("SELECT relation, n FROM relation_change")),
                          counters)
         self.assert_counts(reopened, 3, 0)
+
+    def test_every_write_that_changes_a_copied_row_logs_its_key_and_a_sighting_does_not(self):
+        """The key log (the raw copy's change cursor): a refresh that changes, adds or marks a
+        key missing logs that key, in commit order; a refresh that only sees rows again logs
+        nothing. A file from before the log gains it at its writer open with no new change
+        epoch (every delta and build mark of the file still stands)."""
+        mirror = self.mirror()
+        mirror.refresh(OPS, self.REL)
+        log = lambda m: [(r, json.loads(k)) for r, k in m._db.execute(  # noqa: E731
+            "SELECT relation, key_json FROM key_log ORDER BY seq")]
+        first = log(mirror)
+        self.assertEqual(sorted(k["id"] for r, k in first if r == self.REL),
+                         sorted(row["id"] for row in self.fake.tables[self.REL]))
+        token = mirror._db.execute("SELECT value FROM key_log_meta WHERE name = 'token'"
+                                   ).fetchone()[0]
+        mirror.refresh(OPS, self.REL, full=True)       # every row seen again, none changed
+        self.assertEqual(log(mirror), first)
+        rows = self.fake.tables[self.REL]
+        changed, gone = rows[0]["id"], rows[1]["id"]
+        rows[0] = dict(rows[0], status="changed")
+        del rows[1]
+        mirror.refresh(OPS, self.REL, full=True)       # one changed, one missing
+        self.assertEqual({k["id"] for r, k in log(mirror)[len(first):]}, {changed, gone})
+        # an older file: the log dropped as the code before it left the file
+        epoch = mirror._meta("change_epoch")
+        mirror._db.executescript("DROP TABLE key_log; DROP TABLE key_log_meta;")
+        reopened = self.mirror()
+        self.assertEqual(reopened._meta("change_epoch"), epoch)
+        self.assertEqual(log(reopened), [])
+        self.assertNotEqual(reopened._db.execute(
+            "SELECT value FROM key_log_meta WHERE name = 'token'").fetchone()[0], token)
 
     def _paused_recount(self, mirror, expected):
         def pause(_deadline):
@@ -931,6 +963,44 @@ class CitationTests(MirrorTestCase):
         self.assertEqual(mirror.resolve_citation(
             make_citation("public.customer", {"id": "7"}, 1), OPS)["error"], "not_found")
         self.assertTrue(mirror.resolve_citation(item["citation"], OPS)["ok"])
+
+    def test_a_record_key_opens_its_row_as_held_now(self):
+        # 12-15 nightly: an answer's Sage rows read from the raw copies are cited by their
+        # record key (``raw_sources.source_key``: the citation without its version), and
+        # every one of them read as invalid, so 20 of 114 cited sources did not open
+        mirror = self.mirror()
+        first = self.by_id(mirror.rows(OPS, "public.app_purchase_order"))["po-a"]
+        key = record_key(first["citation"])
+        self.assertNotEqual(key, first["citation"])
+        got = mirror.resolve_citation(key, OPS)
+        self.assertTrue(got["ok"], got)
+        self.assertEqual((got["citation"], got["record_key"], got["status"]),
+                         (first["citation"], key, "current"))
+        self.assertEqual(got["row"]["status"], "OPEN")
+        self.fake.update("public.app_purchase_order", "po-a", status="CLOSED",
+                         updated_at="2026-09-29T11:58:00Z")
+        self.clock.advance(901)
+        changed = self.by_id(mirror.rows(OPS, "public.app_purchase_order"))["po-a"]
+        got = mirror.resolve_citation(key, OPS)
+        self.assertEqual((got["citation"], got["row"]["status"], got["changed_since"]),
+                         (changed["citation"], "CLOSED", False))
+        # the relation is decided first: a reader who may not read it learns nothing
+        refused = mirror.resolve_citation(key, OUTSIDER)
+        self.assertEqual((refused["ok"], refused["error"]), (False, "not_visible"))
+        self.assertNotIn("row", refused)
+        missing = make_citation("public.app_purchase_order", {"id": "po-zz"}, 1)
+        self.assertEqual(mirror.resolve_citation(record_key(missing), OPS)["error"],
+                         "not_found")
+        # the batch reads each the same way, beside versioned citations, in order
+        batch = mirror.resolve_citations(
+            [key, record_key(missing), first["citation"], "api://public.customer/7"], OPS)
+        results = batch["results"]
+        self.assertEqual([r.get("error") for r in results],
+                         [None, "not_found", None, "invalid_handle"])
+        self.assertEqual((results[0]["citation"], results[0]["record_key"]),
+                         (changed["citation"], key))
+        self.assertEqual(results[2]["status"], "superseded")
+        self.assertNotIn("record_key", results[2])
 
     def test_citation_round_trip_escapes_key_text(self):
         handle = make_citation("sage.po_header", {"_sage_pk": "a/b@c d"}, 12)

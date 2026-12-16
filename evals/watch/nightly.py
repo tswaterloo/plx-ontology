@@ -4,6 +4,7 @@
         [--holdout-k 5] [--needs-n 10] [--recall-m 5] [--days 2] [--only census,ask,needs,records,trust]
         [--conc 2]
     python3 -m evals.watch.nightly report --state-dir STATE [--day YYYY-MM-DD]
+    python3 -m evals.watch.nightly regrade --state-dir STATE --day YYYY-MM-DD [--out FILE]
 
 ``run``:
 1. census: every page, endpoint, Home module and Insights tile from the code (``census``);
@@ -13,7 +14,10 @@
    hard items of the bank's tune split (cross-system, multi-step, follow-ups, mined from real use:
    ``core.hard_pool``), rotating by role so the whole benchmark is asked every few nights, and, with
    ``QBANK_HOLDOUT=1``, the same ``holdout-k`` hard held-out items
-   every night, whose answers are graded and then deleted (only the score is kept);
+   every night, whose answers are graded and then deleted (only the score is kept); each
+   item's truth is read again at grading time (``truth_now``), never the bank's frozen figure;
+   a held-out item left unanswered (an error, a stream a restart cut) is asked once more, and
+   the record and line say how many and what the first errors were (``_reask_unanswered``);
 3. Needs you: precision and recall per person in ``--people`` (a JSON list of addresses; the
    host's file, never code), judged by a model (``needs``, ``judge``; Haiku by default);
 3b. records: 50 random records of each core type scored by rule on the standby
@@ -27,8 +31,7 @@
    mean by more than its noise or below 90%;
 5. the night's record goes to ``STATE/quality-watch/history.jsonl``; a score that fell past its
    limit (``core.regressions``) and a part that could not run go to
-   ``STATE/quality-watch/status.json``, which the reliability alarm reads
-   (``operating.ops_alarms_watch``: ops mail). The full report (items, answers, page texts)
+   ``STATE/quality-watch/status.json``, (no alarm reads it since 12-15). The full report (items, answers, page texts)
    stays in ``STATE/quality-watch/runs/<day>/`` (0700).
 
 Cost per night: the judge's turns as their replies state them, and the Ask's model calls from
@@ -100,10 +103,10 @@ PARTS = ("census", "ask", "needs", "records", "trust")
 
 
 def _recovery_conflict(exc: BaseException) -> bool:
-    """A read the standby cancelled to replay WAL (SQLSTATE 40001 with "conflict with
-    recovery"): the read itself was fine and may be repeated. Any other error is not."""
-    return (getattr(exc, "sqlstate", None) == "40001"
-            and "conflict with recovery" in str(exc))
+    """A read the standby cancelled to replay WAL: the read itself was fine and may be
+    repeated. Any other error is not (one definition: ``standby_route.recovery_conflict``)."""
+    from operating.standby_route import recovery_conflict
+    return recovery_conflict(exc)
 
 
 def _write(path: Path, value: Any, mode: int = 0o600) -> None:
@@ -184,9 +187,116 @@ def ask_items(n: int, night: int, holdout_k: int, pool: int) -> tuple[list[dict]
     return list(core.rotating_sample(tune, n, night)), list(core.fixed_slice([h for h in hold if core.is_hard(h)], holdout_k))
 
 
+def truth_now(items: Sequence[Mapping[str, Any]], day: Optional[dt.date] = None) -> list[dict[str, Any]]:
+    """Each item with its truth read again at grading time (``bank.resettle``: the family's
+    current SQL, today's records; a mined question that no longer names its record is stale),
+    never the number frozen when the bank was refreshed. An item whose truth cannot be read
+    now is stale with that reason: not scored, and said in the night's ``unscored``."""
+    from evals.qbank import bank, db
+    day = day or bank.today()
+    fams = {f.id: f for f in bank.families()}
+    out = []
+    for it in items:
+        it = json.loads(json.dumps(it, default=str))
+        try:
+            bank.resettle(it, day, fams)
+        except db.TruthError as exc:
+            it.update(stale=True, stale_reason=f"truth unreadable at grading: {exc}"[:200])
+        out.append(it)
+    return out
+
+
 def grade_asks(items: Sequence[Mapping[str, Any]], walked: Mapping[str, Any]) -> list[dict[str, Any]]:
     by = {a["id"]: a for a in walked.get("asks", ())}
     return [core.grade_ask(i, by.get(i["id"])) for i in items]
+
+
+def regrade(state: Path, day: str, out: Optional[Path] = None) -> dict[str, Any]:
+    """Grade a past night's saved answers again with today's grader and truth, offline: no
+    question is asked. The night's items are read from the bank by the ids its walk asked (an
+    id no longer in the bank is said, never dropped); returns old vs new per item."""
+    from evals.qbank import runner
+    folder = state / HOME / "runs" / day
+    walked = json.loads((folder / "walk" / "result.json").read_text())
+    asked = [a["id"] for a in json.loads((folder / "walk" / "job.json").read_text())["asks"]]
+    old = {r["id"]: r for r in json.loads((folder / "ask.json").read_text())["rows"]}
+    bank_items = {i["id"]: i for i in runner.eligible("tune")}
+    from evals.qbank import bank as qb
+    for i in qb.load(qb.ROOT / qb.TUNE):   # a stale item is graded too: the rule says why
+        bank_items.setdefault(i["id"], i)
+    missing = [i for i in asked if i not in bank_items]
+    items = truth_now([bank_items[i] for i in asked if i in bank_items])
+    rows = grade_asks(items, walked)
+    res = {"day": day, "summary": core.summarize(rows), "missing_from_bank": missing,
+           "items": [{"id": r["id"], "old": {"ok": old.get(r["id"], {}).get("ok"), "correct": old.get(r["id"], {}).get("correct"),
+                                             "why": old.get(r["id"], {}).get("why")},
+                      "new": {"ok": r["ok"], "correct": r["correct"], "scored": r.get("scored", True), "why": r["why"]}}
+                     for r in rows]}
+    if out:
+        _write(out, res)
+    return res
+
+
+RELEASES = Path(os.environ.get("PLX_RELEASES", "/data/plx-releases"))
+# the re-ask of unanswered held-out items waits for the API to take a walk (after a release
+# switch, the new release to serve): at most this many walks, this far apart (12-15: a cold switch kept the API down 4 min 26 s); said in the record
+REASK_WALKS = 4
+REASK_GAP_SECONDS = 120.0
+
+
+def serving_release() -> Optional[str]:
+    """The release the API serves (the ``current`` link's target); None when unreadable."""
+    try:
+        return os.readlink(RELEASES / "current")
+    except OSError:
+        return None
+
+
+def _answered(row: Mapping[str, Any]) -> bool:
+    """A row with an answer: no error and a non-empty answer object (one definition, used for
+    the grade and for the re-ask)."""
+    return not row.get("error") and isinstance(row.get("answer"), dict) and bool(row["answer"])
+
+
+def _reask_unanswered(results: list, asks: Sequence[Mapping[str, Any]], folder: Path, conc: int,
+                      before: Optional[str]) -> tuple[list, dict[str, Any]]:
+    """``results`` with every attempted ask that has no answer asked once more (owner 12-15: an
+    incomplete held-out part retries its unanswered items once, then reports honestly). 12-12 to
+    12-15 the held-out part was "incomplete" on deploy restarts (stream_interrupted, a 502, one
+    cut mid-answer); a re-ask only on a changed release missed a restart of the same release.
+    An aborted row (the walk itself was stopped) is never re-asked. Each item is asked again at
+    most once; the walk holding them may be started up to ``REASK_WALKS`` times while the API
+    does not take a walk. What happened is returned to be recorded and said in the line (how
+    many were re-asked, each first error's kind, whether the serving release changed, the walks
+    it took); a re-ask that could not run keeps the first errors, and a re-asked item that fails
+    again keeps its second error: the part stays incomplete."""
+    unanswered = [r for r in results if not r.get("aborted") and not _answered(r)]
+    if not unanswered:
+        return results, {}
+    after = serving_release()
+    note: dict[str, Any] = {"reasked": len(unanswered), "first_error_kinds": error_kinds(unanswered),
+                            "release_switched": (before != after) if before and after else None,
+                            "walks": 0}
+    again = [a for a in asks if a["id"] in {r["id"] for r in unanswered}]
+    sub = folder.parent / (folder.name + "-reask")
+    try:
+        for attempt in range(REASK_WALKS):
+            if attempt:
+                time.sleep(REASK_GAP_SECONDS)
+            note["walks"] = attempt + 1
+            if sub.exists():
+                shutil.rmtree(sub)
+            if walk({"asks": again, "ask_timeout_s": ask_wait_seconds()}, sub, conc) is None:
+                redone = {r["id"]: r for r in json.loads((sub / "result.json").read_text())["asks"]}
+                if set(redone) - {a["id"] for a in again}:
+                    raise ValueError("unexpected holdout result")
+                note["reask"] = "ran"
+                return [redone.get(r["id"], r) if r in unanswered else r for r in results], note
+        note["reask"] = "did not run: the API did not take a walk again"
+        return results, note
+    finally:
+        if sub.exists():
+            shutil.rmtree(sub)
 
 
 def _holdout(held, requested, folder, conc):
@@ -196,10 +306,12 @@ def _holdout(held, requested, folder, conc):
         raise ValueError("duplicate holdout items")
     asks = [{"id": i["id"], "turns": i.get("turns") or [i["question"]]} for i in held]
     try:
+        before = serving_release()
         why = walk({"asks": asks, "ask_timeout_s": ask_wait_seconds()}, folder, conc)
         if why:
             raise ValueError("holdout walk failed")
         results = json.loads((folder / "result.json").read_text())["asks"]
+        results, reasked = _reask_unanswered(results, asks, folder, conc, before)
         seen = set()
         valid = []
         aborted = 0
@@ -209,10 +321,11 @@ def _holdout(held, requested, folder, conc):
             seen.add(row["id"])
             if row.get("aborted"):
                 aborted += 1
-            elif not row.get("error") and isinstance(row.get("answer"), dict) and row["answer"]:
+            elif _answered(row):
                 valid.append(row)
         # A failed attempt earns no credit. Never treat a transport failure as
         # an answer, even for a question whose correct outcome is abstention.
+        held = truth_now(held)
         s = core.summarize(grade_asks(held, {"asks": valid}))
         n = len(seen) - aborted  # original non-aborted attempt denominator
         complete = s["n"] == len(held) == requested
@@ -225,6 +338,7 @@ def _holdout(held, requested, folder, conc):
                     unanswered=len(held) - n, ok=s["ok"], attempted_pct=core._pct(s["ok"], len(seen)),
                     cohort=hashlib.sha256(cohort.encode()).hexdigest(),
                     question_set=hashlib.sha256(json.dumps(asks, sort_keys=True).encode()).hexdigest(),
+                    **({"reask": reasked} if reasked else {}),
                     **{k: s[k] if complete else None for k in ("pct", "correct_pct", "sources_open_pct")})
     finally:
         if folder.exists():
@@ -303,7 +417,7 @@ def run(state: Path, *, people_file: Optional[Path], n: int, holdout_k: int, poo
                 parts["holdout"] = ({"status": "ok"} if h["pct"] is not None else
                                     {"status": "failed", "reason": "incomplete holdout"})
     if walked and "ask" in only and not parts.get("ask"):
-        rows = grade_asks(items, walked)
+        rows = grade_asks(truth_now(items, day), walked)
         summary = core.summarize(rows)
         _write(out / "ask.json", {"summary": summary, "rows": rows})
         record["ask"] = {k: v for k, v in summary.items() if k not in ("by_family",)}
@@ -455,6 +569,8 @@ def line(rec: Mapping[str, Any]) -> str:
     a = rec.get("ask")
     if a:
         bits.append(f"Ask {a['ok']}/{a['n']} right with sources ({a['pct']}%), sources open {a['sources_open_pct']}%")
+        if a.get("unscored"):
+            bits.append(f"Ask {a['unscored']} not scored: " + ", ".join(f"{k} {v}" for k, v in (a.get("unscored_why") or {}).items()))
         if a.get("error_kinds"):
             bits.append("Ask errors: " + ", ".join(f"{k} {v}" for k, v in a["error_kinds"].items()))
     h = rec.get("holdout")
@@ -467,6 +583,12 @@ def line(rec: Mapping[str, Any]) -> str:
         if any(r.get("metric") == "holdout.pct" and r.get("unmeasured")
                for r in rec.get("regressions", ())):
             bits.append("no comparable holdout baseline")
+    sw = (h or {}).get("reask") or (h or {}).get("after_switch")   # after_switch: records before 12-16
+    if sw:
+        switched = "the release switched during the walk; " if sw.get("release_switched") else ""
+        bits.append(f"held-out: {switched}{sw['reasked']} unanswered re-asked once "
+                    f"({sw.get('reask')}; first errors: "
+                    + (", ".join(f"{k} {v}" for k, v in sw["first_error_kinds"].items()) or "no answer") + ")")
     nd_ = (rec.get("needs") or {}).get("all")
     if nd_:
         bits.append(f"Needs you precision {nd_['precision']['pct']}% of {nd_['precision']['n']}, "
@@ -528,10 +650,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     r.add_argument("--conc", type=int, default=2)
     rp = sub.add_parser("report")
     rp.add_argument("--state-dir", type=Path, required=True)
+    rg = sub.add_parser("regrade")
+    rg.add_argument("--state-dir", type=Path, required=True)
+    rg.add_argument("--day", required=True)
+    rg.add_argument("--out", type=Path)
     a = ap.parse_args(argv)
     if not a.state_dir.is_dir():
         print(f"state dir unreadable: {a.state_dir}", file=sys.stderr)
         return 2
+    if a.cmd == "regrade":
+        print(json.dumps(regrade(a.state_dir, a.day, a.out), default=str))
+        return 0
     if a.cmd == "report":
         h = _history(a.state_dir / HOME)
         for rec in h[-14:]:
@@ -553,7 +682,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     status = run(a.state_dir, people_file=a.people, n=a.n, holdout_k=a.holdout_k, pool=a.pool, needs_n=a.needs_n,
                  recall_m=a.recall_m, days=a.days, only=only, conc=a.conc)
     print(json.dumps({k: status[k] for k in ("day", "parts", "regressions", "line")}, default=str))
-    return 0 if status["parts"] and all(p.get("status") != "failed" for p in status["parts"].values()) else 2
+    # 12-16 (owner: a job that ran correctly is not a failed unit): the watch ran and wrote its
+    # status, so it exits 0; a part that failed and a score that fell are its findings, carried by
+    # the status record (no alarm reads it since 12-15). It exits non-zero only when it could not run (bad arguments, an unreadable state
+    # directory, an exception before the status was written).
+    return 0
 
 
 if __name__ == "__main__":

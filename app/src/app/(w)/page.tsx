@@ -52,6 +52,7 @@ const preloadFullWeek = () => {
 import { ago, at, clock, money, useLoad } from "../(main)/live";
 import { jobTitle, readyCount, useHome, useMe } from "../_core/data";
 import { nextStep, useNeedActions } from "../_core/run";
+import { askedFigureWords, keptFigureWords } from "@/lib/kept-figure";
 import { useUrlState } from "../_core/url";
 import { bucketParts } from "@/lib/late";
 import {
@@ -162,7 +163,9 @@ function Desk() {
   }, []);
   const h = useHome();
   const me = useMe();
-  const homeDecisionsCount = h.groups.you.length;
+  // the Home badge is the Needs you list's own count (its "N open"), one meaning (12-15: the badge
+  // counted Decisions only, 5, beside "22 open")
+  const homeDecisionsCount = h.needs.data?.items?.length ?? 0;
   useEffect(() => {
     if (!h.needs.loading && !h.needs.error && h.needs.data) {
       publishHomeDecisions(va?.key ?? "", homeDecisionsCount);
@@ -1598,7 +1601,15 @@ function MeasureKpi({ m, lay, editing, catalog, measures, onSetAlert, siblingKpi
 
   const hasDualCur = (f?.others.length ?? 0) > 0 || !!f?.combined;
   const leftOutTotal = f?.combined?.leftOut ?? [];
-  const period = f ? (f.period ? (f.running ? `So far in ${f.period}` : f.period) : asOfWords(r.data?.as_of)) : missing ? "Pick another metric" : stuck ? "Not available now: still being prepared" : updating ? "Updating, it fills in shortly" : r.error ? "Not available now" : "";
+  // a figure kept from one of the person's own answers (not a measure with history) says so:
+  // why it has no comparison and no trend, and the dates it holds (12-15 walk: "Gross margin,
+  // November" read only "As of Dec 9, 12:14 p.m." beside tiles that compare and trend)
+  const asOfSaid = r.data?.as_of ? asOfWords(r.data.as_of) : null;
+  const keptWords = f?.period ? null
+    : item?.saved ? keptFigureWords(item.fixed_dates, asOfSaid)
+    : item?.asked ? askedFigureWords(asOfSaid)
+    : null;
+  const period = f ? (f.period ? (f.running ? `So far in ${f.period}` : f.period) : keptWords ?? asOfWords(r.data?.as_of)) : missing ? "Pick another metric" : stuck ? "Not available now: still being prepared" : updating ? "Updating, it fills in shortly" : r.error ? "Not available now" : "";
   const deltas = f ? kpiDeltas(f) : [];
   // the small second line: what the total is made of (each currency), the month before while this
   // one runs, the month under way while a finished one is shown; the full sum with each currency's
@@ -1972,6 +1983,17 @@ function PanelAsk({ answer, onAsked, openHref }: { answer: PanelAnswer | null; o
   };
   const label = answer.status === "not_asked" ? "Ask" : "Ask again";
   const said = answer.status === "ready" ? (answer.asked_at ? `Worked out ${at(answer.asked_at) || "earlier"}` : null) : answer.note;
+  if (answer.status === "not_asked") {
+    // Nothing is worked out ahead (cost). Said as a choice, one compact row with its
+    // button, never as a sentence that reads like a failure (12-15 walk: "Not asked yet. Press Ask...")
+    return (
+      <div className="mt-1 flex items-center justify-between gap-3" data-testid={`panel-ask-${answer.panel}`} title={answer.question}>
+        <span className="min-w-0 text-[13px] leading-[18px] text-[var(--w-ink-3)]">Worked out from the data when you ask.</span>
+        <button type="button" disabled={busy} className="btn btn-sm shrink-0 disabled:opacity-60" data-testid={`panel-ask-btn-${answer.panel}`} onClick={() => void ask()}>{busy ? "Asking…" : label}</button>
+        {failed && <span className="block text-[13px] text-[var(--w-bad,#b42318)]">{failed}</span>}
+      </div>
+    );
+  }
   return (
     <p className="mt-2 text-[13px] leading-[18px] text-[var(--w-ink-3)]" data-testid={`panel-ask-${answer.panel}`} title={answer.question}>
       {said && <span>{said} </span>}

@@ -9,76 +9,16 @@ from types import SimpleNamespace
 from unittest import mock
 
 from operating.agent_session import AgentRun
-from operator_api import ask_plan, simple_ask as sa
+from operator_api import simple_ask as sa
 
 
-class PlanLineTest(unittest.TestCase):
-    def test_initial_plan_names_records_and_entities_at_zero_ms(self):
-        self.assertEqual(
-            ask_plan.initial_plan("What is the status of PO100523 from Croda?"),
-            "Reading PO100523 and Croda",
-        )
-        self.assertEqual(
-            ask_plan.initial_plan("How many late purchase orders?"),
-            "Checking the business records",
-        )
-        self.assertEqual(
-            ask_plan.initial_plan("is this order late?", record="PurchaseOrder:bc:PO999"),
-            "Reading PO999",
-        )
+class StepWordsTest(unittest.TestCase):
+    """Owner 12-15: the steps read as canned host labels ("Checking the business records",
+    "That read failed", "44 rows"). The MODEL decides each step's words: what it said the call
+    is for (``agent_session.INTENT_ARG``); the host adds none of its own."""
 
-    def test_calls_plan_combines_parallel_reads_into_one_readable_line(self):
-        calls = [
-            ("plx.sql", {"record": "PO100523"}),
-            ("plx.sql", {"sql": "SELECT * FROM purchase_orders LIMIT 5"}),
-            ("plx.search", {"query": "Croda", "sources": ["graph_mail"]}),
-        ]
-        self.assertEqual(
-            ask_plan.calls_plan(calls),
-            "Reading PO100523, purchase orders and mail for \u201cCroda\u201d",
-        )
-
-    def test_calls_plan_skips_legs_when_reads_run_in_same_turn_and_uses_legs_when_alone(self):
-        with_reads = [
-            ("plx.legs", {"legs": [{"part": "late POs", "sources": ["purchase_orders"]}]}),
-            ("plx.sql", {"sql": "SELECT * FROM purchase_orders"}),
-        ]
-        self.assertEqual(ask_plan.calls_plan(with_reads), "Reading purchase orders")
-        legs_only = [
-            ("plx.legs", {"legs": [{"part": "late POs", "sources": ["purchase_orders"]},
-                                   {"part": "Croda mail", "sources": ["graph_mail"]}]}),
-        ]
-        self.assertEqual(ask_plan.calls_plan(legs_only), "Checking late POs and Croda mail")
-
-
-    def test_progress_plan_and_steps_never_leak_raw_uuids(self):
-        uid = "a3b3038e-336f-f111-8070-002248ae586a"
-        opaque = f'PurchaseOrder:bc.purchase_orders:{{"id":"{uid}"}}'
-        plan_with_po = ask_plan.initial_plan("What is the status of PO 106001?", record=opaque)
-        self.assertNotIn(uid, plan_with_po)
-        self.assertIn("PO 106001", plan_with_po)
-        plan_without_po = ask_plan.initial_plan("Is this order late?", record=opaque)
-        self.assertEqual(plan_without_po, "Reading that purchase order")
-        self.assertNotIn(uid, plan_without_po)
-        self.assertNotIn(uid, ask_plan.calls_plan([("plx.sql", {"record": opaque})]) or "")
-        self.assertNotIn(uid, ask_plan.calls_plan([("plx.sql", {"chain": uid})]) or "")
-        self.assertNotIn(uid, ask_plan.calls_plan([("plx.sql", {"names": uid})]) or "")
-        self.assertNotIn(uid, sa.call_step("plx.sql", {"record": opaque}))
-        self.assertNotIn(uid, sa.call_step("plx.search", {"query": uid}))
-        self.assertEqual(
-            ask_plan.scrub_uuids(f'Reading "{uid}" and PO 106001'),
-            "Reading that record and PO 106001",
-        )
-
-
-class StreamedPlanAndSentenceTest(unittest.TestCase):
-    def test_multi_call_turn_attaches_combined_plan_and_keeps_call_events(self):
-        msg = {"type": "assistant", "message": {"content": [
-            {"type": "tool_use", "id": "u1", "name": "mcp__plx__plx_sql",
-             "input": {"record": "PO100523"}},
-            {"type": "tool_use", "id": "u2", "name": "mcp__plx__plx_search",
-             "input": {"query": "Croda", "sources": ["graph_mail"]}},
-        ]}}
+    def _run(self, content):
+        msg = {"type": "assistant", "message": {"content": content}}
 
         class Agent:
             def __init__(self, on_line):
@@ -92,13 +32,27 @@ class StreamedPlanAndSentenceTest(unittest.TestCase):
         asker = SimpleNamespace(_host_for=lambda s: SimpleNamespace(),
                                 _agent_for=lambda on: Agent(on))
         with mock.patch.object(sa, "warm_enabled", lambda: False):
-            sa.run(asker, object(), "PO100523 Croda", emit=lambda k, d: emitted.append((k, d)))
-        calls = [(k, d) for k, d in emitted if k == "call"]
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0][1].get("plan"),
-                         "Reading PO100523 and mail for \u201cCroda\u201d")
-        self.assertTrue(calls[1][1].get("batched"))
+            sa.run(asker, object(), "q", emit=lambda k, d: emitted.append((k, d)))
+        return [d for k, d in emitted if k == "call"]
 
+    def test_each_call_of_a_turn_is_its_own_step_in_the_models_words(self):
+        uid = "a3b3038e-336f-f111-8070-002248ae586a"
+        calls = self._run([
+            {"type": "tool_use", "id": "u1", "name": "mcp__plx__plx_sql",
+             "input": {"record": "PO100523", "intent": "Opening  PO100523 to see its\nship date"}},
+            {"type": "tool_use", "id": "u2", "name": "mcp__plx__plx_search",
+             "input": {"query": "Croda", "intent": f"Looking for Croda's mail about \"{uid}\""}},
+            # a call the model said nothing about: no step is made up for it
+            {"type": "tool_use", "id": "u3", "name": "mcp__plx__plx_sql", "input": {"sql": "SELECT 1"}},
+        ])
+        self.assertEqual([(c["tool"], c["intent"]) for c in calls], [
+            ("plx.sql", "Opening PO100523 to see its ship date"),
+            ("plx.search", "Looking for Croda's mail about that record"),
+            ("plx.sql", None)])
+        self.assertTrue(all("plan" not in c and "batched" not in c for c in calls))
+
+
+class StreamedPlanAndSentenceTest(unittest.TestCase):
     def test_first_sentence_streams_immediately_even_when_split_inside_a_delta(self):
         emitted = []
         # the number is the person's own (asked): a figure no result or question holds is

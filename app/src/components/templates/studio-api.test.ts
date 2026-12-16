@@ -6,7 +6,6 @@ import {
   deleteBrandLogo,
   extractTemplateFile,
   getBrandKit,
-  getRepoTemplates,
   saveBrandKit,
 } from "./studio-api";
 
@@ -39,18 +38,10 @@ describe("studio-api client parity", () => {
       }),
     );
 
-    await getRepoTemplates();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const repoHeaders = fetchMock.mock.calls[0][1]?.headers as Record<string, string>;
-    expect(repoHeaders[VIEW_AS_HEADER]).toBe(VIEW_KEY);
-
     fetchMock.mockResolvedValueOnce(
       new Response(
         JSON.stringify({
           company_name: "",
-          header_text: "",
-          footer_text: "",
-          accent_color: "#0f172a",
           logo_data_url: null,
           logo_filename: null,
           logo_mime: null,
@@ -64,18 +55,13 @@ describe("studio-api client parity", () => {
     );
     const kit = await getBrandKit();
     expect(kit.can_edit).toBe(false);
-    const brandHeaders = fetchMock.mock.calls[1][1]?.headers as Record<string, string>;
+    const brandHeaders = fetchMock.mock.calls[0][1]?.headers as Record<string, string>;
     expect(brandHeaders[VIEW_AS_HEADER]).toBe(VIEW_KEY);
 
     fetchMock.mockClear();
 
     await expect(
-      saveBrandKit({
-        company_name: "Blocked",
-        header_text: "",
-        footer_text: "",
-        accent_color: "#0f172a",
-      }),
+      saveBrandKit({ company_name: "Blocked" }),
     ).rejects.toMatchObject({ status: 403, code: "view_as_refused" });
 
     await expect(deleteBrandLogo()).rejects.toMatchObject({
@@ -102,13 +88,13 @@ describe("studio-api client parity", () => {
           }),
       )
       .mockResolvedValueOnce(
-        new Response(JSON.stringify({ templates: [] }), {
+        new Response(JSON.stringify({ company_name: "Acme", can_edit: false }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         }),
       );
 
-    const pending = getRepoTemplates();
+    const pending = getBrandKit();
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     resolveFirst(
       new Response(
@@ -121,7 +107,7 @@ describe("studio-api client parity", () => {
     settleAuth();
 
     const result = await pending;
-    expect(result.templates).toEqual([]);
+    expect(result.company_name).toBe("Acme");
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const retryHeaders = fetchMock.mock.calls[1][1]?.headers as Record<string, string>;
     expect(retryHeaders.Authorization).toBe("Bearer entra-token-123");

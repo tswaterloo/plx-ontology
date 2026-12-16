@@ -8,8 +8,10 @@ from __future__ import annotations
 import base64
 from datetime import datetime, timedelta, timezone
 import json
+import re
 import tempfile
 import unittest
+from unittest import mock
 
 from operator_api import instruct_assist as ia
 from pathlib import Path
@@ -85,6 +87,23 @@ class World(MockBackend):
 
     def ask_withheld(self, reader, handles, **_kw):
         return "withheld" if self.withheld & set(handles) else None
+
+    def ask(self, reader, request, **kw):
+        """The model's own run for a drafted document, scripted: it builds the file asked
+        for from the words given (as ``plx.build_file`` keeps one) and names it; any other
+        question is the mock's Ask."""
+        from operating import plain_files
+        got = re.match(r"Make the file (.+?) \((\w+)\) ", request.question)
+        if got is None:
+            yield from super().ask(reader, request, **kw)
+            return
+        self.__dict__.setdefault("asked", []).append(request.question)
+        name, kind = got.group(1), got.group(2)
+        data = plain_files.document(kind, request.question.split("\n\n", 1)[1])
+        row = self._uploads().prepare(reader.key, name=name, kind=kind, data=data, target=None)
+        yield "answer", {"direct_answer": f"Made {name}.", "documents": [
+            {"name": name, "kind": kind, "size": len(data),
+             "download_url": f"/api/instruct/files/{row['file_id']}"}]}
 
     def source(self, reader, handle, text_offset):
         if handle not in self.readable.get(reader.session.subject_oid, ()):
@@ -273,6 +292,28 @@ class InstructApi(Desk):
         thread = self.ana.get(f"/api/work-log/threads/ask:{got['conversation_id']}").json()
         self.assertEqual(thread["resume"]["turns"][0]["answer"]["drafts"][0]["id"],
                          draft["id"])
+
+    def test_a_drafted_document_is_the_models_own_file_and_a_miss_is_said(self):
+        """Owner 12-14: no house layout. The drafted words go to an Ask run for the person
+        that makes the file (plx.build_file); a run that made no such file is said with
+        what it answered, never replaced by a file laid out here."""
+        self.backend.instruct_call = Model("[[DOCUMENT docx]]\nName: Ship date note\n"
+                                           "PO 90412 moves to 20 November.\n[[END]]")
+        page = {"kind": "record", "object_type": "PurchaseOrder",
+                "object_id": "PurchaseOrder:90412"}
+        got = self.instruct(self.ana, "write a note on the new ship date", page).json()
+        self.assertEqual(got["documents"][0]["name"], "Ship date note.docx")
+        asked = self.backend.asked[-1]
+        self.assertTrue(asked.startswith("Make the file Ship date note.docx (docx) "), asked)
+        self.assertIn("\n\nPO 90412 moves to ", asked)   # the drafted words, as drafted
+
+        def idle(reader, request, **kw):
+            yield "answer", {"direct_answer": "I could not build it.", "documents": []}
+        self.backend.instruct_call = Model("[[DOCUMENT docx]]\nName: Other note\n"
+                                           "Something else.\n[[END]]")
+        with mock.patch.object(self.backend, "ask", idle):
+            out = self.instruct(self.ana, "write another note", page)
+        self.assertIn("Other note.docx was not made: I could not build it.", out.text)
 
     def test_nothing_is_sent_written_or_uploaded_without_the_persons_approval(self):
         self.backend.instruct_call = Model(
@@ -746,6 +787,7 @@ class InstructApi(Desk):
         self.assertEqual(len(self.ana.get("/api/writes").json()["items"]), 1)
         self.assertEqual(first["documents"][0]["upload_id"],
                          second["documents"][0]["upload_id"])
+        self.assertEqual(len(self.backend.asked), 1)   # the model made the file once
 
     def test_what_the_reader_may_not_open_is_refused_before_any_model_call(self):
         model = self.backend.instruct_call = Model("[[DRAFT email]]\nSubject: x\ny\n[[END]]")

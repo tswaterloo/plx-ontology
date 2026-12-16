@@ -6,10 +6,15 @@ from __future__ import annotations
 
 import datetime as dt
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from operating.tests import pg_testdb
 from operating.tests.test_pg_change_feed import LINK_COLS, _db, _link
+
+
+LINKS_MIGRATION = (Path(__file__).resolve().parents[1] / "pg" / "migrations" /
+                   "0137_change_feed_links.sql")
 
 
 class TargetEndFilterUnitTests(unittest.TestCase):
@@ -272,6 +277,205 @@ class ChangeFeedLinkSoundnessPgTests(unittest.TestCase):
         })
 
 
+class LinkTypesBehindLinkRowsPgTests(ChangeFeedLinkSoundnessPgTests):
+    """The feed names the link types behind each ``l`` row (migration 0137), and a view is
+    moved by an ``l`` row only through a link type its build read; never when unsure."""
+
+    def setUp(self):
+        super().setUp()
+        import psycopg
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            pg.execute(LINKS_MIGRATION.read_text(encoding="utf-8"))
+            pg.execute("TRUNCATE ontology.change_feed_links")
+
+    # every link type the schema held when the read sets were measured (these tests')
+    KNOWN = ["ReceiptLine.receives_line", "PurchaseOrderLine.line_of", "SalesOrderLine.pegged_to",
+             "SalesOrderLine.pegged_to_stock", "SalesOrderLine.line_of"]
+
+    def _moved(self, read_links, types=("PurchaseOrderLine",), known=None):
+        import psycopg
+        from operating.pg import business_views_access as access
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            return access.moved_since(c, 0, list(types), read_links=read_links,
+                                      known=self.KNOWN if known is None else known)
+
+    def test_a_link_apply_names_the_link_types_behind_its_l_rows(self):
+        import psycopg
+        self._seed_objects([("PurchaseOrderLine:pol1", "PurchaseOrderLine"),
+                            ("ReceiptLine:rl1", "ReceiptLine")])
+        self._apply_links("s1", inserted=[
+            _link("k1", "ReceiptLine.receives_line", "ReceiptLine:rl1",
+                  "PurchaseOrderLine:pol1")])
+        with psycopg.connect(self.dsn) as pg:
+            got = set(pg.execute("SELECT object_id, link_type FROM ontology.change_feed_links"))
+            ends = {r[0] for r in pg.execute(
+                "SELECT object_id FROM ontology.change_feed WHERE kind = 'l'")}
+        # every l row named with the link behind it, and nothing beside them
+        self.assertEqual(ends, {"PurchaseOrderLine:pol1", "ReceiptLine:rl1"})
+        self.assertEqual(got, {(e, "ReceiptLine.receives_line") for e in ends})
+        # a view that read that link type moves; one that read others does not
+        self.assertTrue(self._moved(["ReceiptLine.receives_line"]))
+        self.assertFalse(self._moved(["PurchaseOrderLine.line_of"]))
+        self.assertFalse(self._moved([]))
+        # unmeasured or every link type: moved, as before
+        self.assertTrue(self._moved(None))
+        self.assertTrue(self._moved("*"))
+        # a type the view does not read: not moved by its l row
+        self.assertFalse(self._moved(["ReceiptLine.receives_line"], types=("Customer",)))
+        # a link type the schema did not hold when the read set was measured (a new identity
+        # link type): read as one it reads; and a read set without its universe is not used
+        self.assertTrue(self._moved(["PurchaseOrderLine.line_of"],
+                                    known=["PurchaseOrderLine.line_of"]))
+        self.assertTrue(self._moved(["PurchaseOrderLine.line_of"], known=[]))
+
+    def test_a_whole_steps_run_names_the_link_types_it_changed(self):
+        import time
+        import psycopg
+        from ontology import store_ddl
+        from operating.pg import whole_steps
+        self._seed_objects([("Product:p1", "Product"), ("SalesOrderLine:s1", "SalesOrderLine"),
+                            ("PurchaseOrderLine:pol1", "PurchaseOrderLine")])
+        old = _link("peg:1", "SalesOrderLine.pegged_to", "SalesOrderLine:s1",
+                    "PurchaseOrderLine:pol1")
+        new = _link("peg:2", "SalesOrderLine.pegged_to_stock", "SalesOrderLine:s1",
+                    "Product:p1")
+        cols = list(store_ddl.LINK_COLUMNS)
+        with psycopg.connect(self.dsn) as pg, pg.cursor() as cur:
+            cur.execute(f"INSERT INTO ontology.link_rows ({', '.join(cols)}) VALUES "
+                        f"({', '.join(['%s'] * len(cols))})", old)
+            served = {"peg:1": dict(zip(cols, old))}
+            _counts, ends = whole_steps._write(cur, {"peg:2": new}, served, lambda r: True)
+            whole_steps._record(cur, ends, 1, time.time())
+            # an undo known only by its ends: no link type named
+            whole_steps._record(cur, {"Product:p1"}, 2, time.time() + 1)
+        with psycopg.connect(self.dsn) as pg:
+            got = set(pg.execute(
+                "SELECT k.object_id, k.link_type FROM ontology.change_feed_links k JOIN "
+                "ontology.change_cycles c USING (cycle_id) WHERE c.source = 'whole_steps'"))
+            cycles = pg.execute("SELECT count(*) FROM ontology.change_cycles WHERE source = "
+                                "'whole_steps'").fetchone()[0]
+        self.assertEqual(cycles, 2)
+        self.assertEqual(got, {("SalesOrderLine:s1", "SalesOrderLine.pegged_to"),
+                               ("PurchaseOrderLine:pol1", "SalesOrderLine.pegged_to"),
+                               ("SalesOrderLine:s1", "SalesOrderLine.pegged_to_stock"),
+                               ("Product:p1", "SalesOrderLine.pegged_to_stock")})
+        # the typed cycle moves a reader of pegged_to only; the untyped one every reader
+        self.assertTrue(self._moved(["SalesOrderLine.pegged_to"], types=("SalesOrderLine",)))
+        self.assertFalse(self._moved(["SalesOrderLine.line_of"], types=("SalesOrderLine",)))
+        self.assertTrue(self._moved([], types=("Product",)))
+
+    def test_an_l_row_with_no_link_types_named_moves_every_reader(self):
+        import psycopg
+        self._seed_objects([("Product:p1", "Product")])
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute("INSERT INTO ontology.change_cycles (name, source) VALUES ('w', "
+                      "'whole_steps')")
+            c.execute("INSERT INTO ontology.change_feed (cycle_id, object_id, object_type, "
+                      "kind) SELECT max(cycle_id), 'Product:p1', 'Product', 'l' FROM "
+                      "ontology.change_cycles")
+        self.assertTrue(self._moved([], types=("Product",)))
+
+    def test_rows_other_than_link_only_move_a_view_whatever_it_read(self):
+        import psycopg
+        self._seed_objects([("Product:p1", "Product")])
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute("INSERT INTO ontology.change_cycles (name, source) VALUES ('d', 'delta')")
+            for kind, oid, otype in (("c", "Product:p1", "Product"),
+                                     ("l", "Person:x", None)):   # untyped, no link named
+                c.execute("INSERT INTO ontology.change_feed (cycle_id, object_id, "
+                          "object_type, kind) SELECT max(cycle_id), %s, %s, %s FROM "
+                          "ontology.change_cycles", (oid, otype, kind))
+        self.assertTrue(self._moved([], types=("Product",)))
+        self.assertTrue(self._moved([], types=("Customer",)))   # the untyped row
+
+    def test_pruned_cycles_take_their_link_types_with_them(self):
+        import psycopg
+        from operating.pg import change_feed
+        self._seed_objects([("PurchaseOrderLine:pol1", "PurchaseOrderLine"),
+                            ("Product:p1", "Product")])
+        self._apply_links("s1", inserted=[
+            _link("k1", "PurchaseOrderLine.for_item", "PurchaseOrderLine:pol1", "Product:p1")])
+        with psycopg.connect(self.dsn, autocommit=True) as pg, pg.cursor() as cur:
+            cur.execute("UPDATE ontology.change_cycles SET applied_at = now() - interval "
+                        "'30 days'")
+            change_feed.prune(cur, keep_days=1)
+            cur.execute("SELECT count(*) FROM ontology.change_feed_links")
+            self.assertEqual(cur.fetchone()[0], 0)
+
+
+class ReadsMeasuredWhileABuildRuns(unittest.TestCase):
+    """``business_views_reads``: a link table read is the typed read's types, or every link
+    type; what a cache read is counted in every view that takes it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dsn = _db(cls, feed=False)
+
+    def test_untyped_link_reads_are_every_link_type_and_caches_carry_their_reads(self):
+        import threading
+        import psycopg
+        from operating.pg import business_views_reads as reads
+        reads.hook()
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            with reads.measure() as typed:
+                with reads.attributed(["A.x"]):
+                    c.execute("SELECT count(*) FROM ontology.link_rows").fetchone()
+                c.execute("SELECT 1").fetchone()   # no link table: nothing
+            self.assertEqual((typed.note(), typed.every_link), (["A.x"], False))
+            with reads.measure() as untyped:
+                c.execute("SELECT count(*) FROM ontology.links").fetchone()
+            self.assertEqual(untyped.note(), "*")
+            # a statement another thread runs while a view builds is seen
+            with reads.measure() as threaded:
+                def other():
+                    with psycopg.connect(self.dsn, autocommit=True) as d:
+                        d.execute("SELECT count(*) FROM ontology.link_rows").fetchone()
+                t = threading.Thread(target=other)
+                t.start()
+                t.join()
+            self.assertEqual(threaded.note(), "*")
+            store: dict = {}
+
+            def make():
+                with reads.attributed(["B.y"]):
+                    return c.execute("SELECT count(*) FROM ontology.link_rows").fetchone()[0]
+            with reads.measure() as first:
+                reads.cached(store, "k", make)
+            with reads.measure() as later:      # taken from the cache: no statement runs
+                reads.cached(store, "k", make)
+            self.assertEqual((first.note(), later.note()), (["B.y"], ["B.y"]))
+
+
+class LinkShareFolders(unittest.TestCase):
+    def test_a_run_folder_is_private_and_old_leftovers_are_swept(self):
+        """A refresh's link folder is made 0700 under the process's own temp folder and goes
+        with the run; at a run's start the folders killed refreshes left are swept, only
+        this user's, only those older than a day, never a symlink's target."""
+        import os
+        import tempfile
+        import time
+        from operating.pg import link_share
+        with tempfile.TemporaryDirectory() as place:
+            old = os.path.join(place, link_share.PREFIX + "old")
+            fresh = os.path.join(place, link_share.PREFIX + "new")
+            target = os.path.join(place, "kept")
+            for d in (old, fresh, target):
+                os.mkdir(d)
+            os.utime(old, (time.time() - 2 * 86400,) * 2)
+            os.utime(target, (time.time() - 2 * 86400,) * 2)
+            os.symlink(target, os.path.join(place, link_share.PREFIX + "link"))
+            with mock.patch.object(link_share.tempfile, "gettempdir", return_value=place):
+                self.assertEqual(link_share.sweep_stale(), 1)
+                from operating.tmp import process_dir
+                with link_share.run() as folder:
+                    self.assertEqual(os.stat(folder).st_mode & 0o777, 0o700)
+                    self.assertEqual(os.path.dirname(folder), str(process_dir()))
+            self.assertFalse(os.path.exists(folder))
+            self.assertEqual(sorted(p for p in os.listdir(place) if p != "plx-tmp"),
+                             sorted([link_share.PREFIX + "new", link_share.PREFIX + "link",
+                                     "kept"]))
+
+
 class SharedMemoAndStaleViewPgTests(unittest.TestCase):
     """End-to-end Postgres tests using the full ``business_views`` test fixture."""
 
@@ -363,6 +567,219 @@ class SharedMemoAndStaleViewPgTests(unittest.TestCase):
                 c.execute("DROP TABLE IF EXISTS assist.po_events")
                 c.execute("DROP TABLE IF EXISTS ontology.change_feed, ontology.change_cycles, "
                           "ontology.change_cursors")
+
+    def test_a_link_of_a_type_no_build_read_leaves_the_view_as_a_rebuild_makes_it(self):
+        """The precise rule's claim on real builds: every view whose build read named link
+        types is rebuilt after a link of a type it did not read is added at records it
+        reads; its rows are the same. Its notes say what it read."""
+        import json
+        import psycopg
+        from operating.pg import business_views as bv, business_views_parallel as par
+        names = [n for n, v in bv.VIEWS.items() if v.fill is None]
+        built, failed = par._each(self.dsn, names, self.schema, self.as_of, None)
+        self.assertEqual(failed, {})
+
+        def dump(n):
+            with psycopg.connect(self.dsn) as c:
+                return sorted(map(repr, c.execute(f"SELECT * FROM {bv.SCHEMA}.{n}")))
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            notes = {v: (n if isinstance(n, dict) else json.loads(n or "{}")).get("read_links")
+                     for v, n in c.execute(f"SELECT view, notes FROM {bv.SCHEMA}.state")}
+        self.assertTrue(all(notes.get(n) is not None for n in names), notes)
+        typed = [n for n in names if isinstance(notes[n], list)]
+        self.assertTrue(typed, notes)
+        checked = []
+        for n in typed:
+            with self.subTest(view=n):
+                v = bv.VIEWS[n]
+                with psycopg.connect(self.dsn, autocommit=True) as c:
+                    ends = [r[0] for r in c.execute(
+                        "SELECT object_id FROM ontology.objects WHERE object_type = ANY(%s) "
+                        "ORDER BY object_id LIMIT 2", (list(v.reads),))]
+                if len(ends) < 2:
+                    continue
+                before = dump(n)
+                unread = "Zz.never_read_by_any_view"
+                self.assertNotIn(unread, notes[n])
+                with psycopg.connect(self.dsn, autocommit=True) as c:
+                    c.execute(f"INSERT INTO ontology.link_rows ({', '.join(LINK_COLS)}) VALUES "
+                              f"({', '.join(['%s'] * len(LINK_COLS))})",
+                              _link(f"unread-{n}", unread, ends[0], ends[1]))
+                try:
+                    _b, again = par._each(self.dsn, [n], self.schema, self.as_of, None)
+                    self.assertEqual(again, {})
+                    self.assertEqual(dump(n), before)
+                    checked.append(n)
+                finally:
+                    with psycopg.connect(self.dsn, autocommit=True) as c:
+                        c.execute("DELETE FROM ontology.link_rows WHERE link_id = %s",
+                                  (f"unread-{n}",))
+        self.assertTrue(checked, f"no view rebuilt and compared ({typed})")
+        # the heaviest view on the box (1.27M rows, 11-13 min a rebuild) is among them
+        self.assertIn("stock_history", checked, (typed, checked))
+
+    def test_a_view_that_read_another_view_follows_its_changes(self):
+        """A build's statements naming another business view make it an input (measured,
+        never declared: 12-15 the certificates read emails' parties outside the feed and
+        sat 107 rows behind, called current). Once that view changes after the reader's
+        build began the reader is stale; before, nothing moves it."""
+        import datetime as dtm
+        import json
+        import psycopg
+        from operating.pg import business_views as bv, business_views_access as access
+        from operating.pg import business_views_reads as reads
+        reads.hook()
+        reader, read_view = "sales_orders", "customers"
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            with reads.measure() as read:   # a statement of the reader's build
+                c.execute(f"SELECT count(*) FROM {bv.SCHEMA}.{read_view}").fetchone()
+                c.execute(f"SELECT count(*) FROM {bv.SCHEMA}.{reader}").fetchone()  # its own
+            self.assertEqual(read.views(bv.VIEWS, reader), [read_view])
+            notes, digest = c.execute(f"SELECT notes, digest FROM {bv.SCHEMA}.state WHERE "
+                                      "view = %s", (reader,)).fetchone()
+            notes = notes if isinstance(notes, dict) else json.loads(notes or "{}")
+            began = dtm.datetime.now(dtm.timezone.utc)
+            try:
+                c.execute(f"UPDATE {bv.SCHEMA}.state SET notes = notes || %s::jsonb WHERE "
+                          "view = %s", (json.dumps({access.READ_VIEWS_NOTE: [read_view],
+                                                    access.READ_AT_NOTE: began.isoformat()}),
+                                        reader))
+                for at, want in ((began - dtm.timedelta(minutes=1), []),
+                                 (began + dtm.timedelta(seconds=5), [reader])):
+                    c.execute(f"UPDATE {bv.SCHEMA}.state SET notes = notes || %s::jsonb WHERE "
+                              "view = %s", (json.dumps({access.CHANGED_AT_NOTE: at.isoformat()}),
+                                            read_view))
+                    self.assertEqual(access.stale_views(c, {reader: bv.VIEWS[reader]}, digest,
+                                                        self.as_of), want, at)
+            finally:
+                c.execute(f"UPDATE {bv.SCHEMA}.state SET notes = %s::jsonb WHERE view = %s",
+                          (json.dumps(notes), reader))
+
+    def test_a_view_built_before_its_reads_were_measured_is_rebuilt_once(self):
+        """After the deploy: a view whose notes say nothing of what it read is never judged
+        current by the rules that need them; rebuilt once, then measured."""
+        import json
+        import psycopg
+        from operating.pg import business_views as bv, business_views_access as access
+        from operating.pg import business_views_parallel as par
+        view = "sales_orders"
+        par._each(self.dsn, [view], self.schema, self.as_of, None)
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            notes, digest = c.execute(f"SELECT notes, digest FROM {bv.SCHEMA}.state WHERE "
+                                      "view = %s", (view,)).fetchone()
+            notes = notes if isinstance(notes, dict) else json.loads(notes or "{}")
+            for key in (access.READ_AT_NOTE, access.READ_LINKS_UNIVERSE_NOTE):
+                self.assertIn(key, notes)
+            self.assertEqual(access.stale_views(c, {view: bv.VIEWS[view]}, digest, self.as_of), [])
+            old = {k: v for k, v in notes.items() if k not in (
+                access.READ_AT_NOTE, access.READ_VIEWS_NOTE, access.READ_LINKS_NOTE,
+                access.READ_LINKS_UNIVERSE_NOTE)}
+            c.execute(f"UPDATE {bv.SCHEMA}.state SET notes = %s::jsonb WHERE view = %s",
+                      (json.dumps(old), view))
+            self.assertEqual(access.stale_views(c, {view: bv.VIEWS[view]}, digest, self.as_of),
+                             [view])
+        par._each(self.dsn, [view], self.schema, self.as_of, None)
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            digest = c.execute(f"SELECT digest FROM {bv.SCHEMA}.state WHERE view = %s",
+                               (view,)).fetchone()[0]
+            self.assertEqual(access.stale_views(c, {view: bv.VIEWS[view]}, digest, self.as_of), [])
+
+    def test_each_link_type_is_read_once_and_every_view_counts_it(self):
+        """``Reader.link_rows`` reads a link type once, at every tier, and serves every later
+        ask from it: the rows a read of the store for the same types and tiers gives, each
+        type's in the store's order; every ask, read or taken, counts its link types in the
+        views building (their read sets decide staleness). Through a refresh's folder
+        (``link_share``) another process's Reader takes them with no statement; the folder
+        goes with the run; a folder without the refresh's feed mark is refused."""
+        import os
+        from operating.pg import business_views as bv, business_views_reads as reads
+        from operating.pg import link_share
+        from operating.pg.sqlite_compat import PgCompatConnection
+        real = bv.Reader._link_rows
+        stmts: list = []
+
+        def counting(rd, types, tiers):
+            stmts.append(tuple(types))
+            return real(rd, types, tiers)
+
+        def reader():
+            conn = PgCompatConnection(self.dsn)
+            self.addCleanup(conn.close)
+            return bv.Reader(conn, self.schema)
+        a, b = "Customer.same_record_as", "SalesInvoice.bills"
+        plain = reader()
+        cases = [([a, b], ["verified", "reviewed"]), ([a], ["lead"]), ([b], None),
+                 ([b, a], None), ([a], ["verified", "reviewed", "lead", "corroborated"])]
+        rd = reader()
+        with mock.patch.object(bv.Reader, "_link_rows", counting):
+            for types, tiers in cases:
+                with reads.measure() as took:
+                    got = rd.link_rows(types, tiers)
+                fresh = real(plain, types, tiers)
+                self.assertEqual(sorted(got), sorted(fresh), (types, tiers))
+                for t in types:
+                    self.assertEqual([r for r in got if r[3] == t],
+                                     [r for r in fresh if r[3] == t], (types, tiers))
+                self.assertEqual(took.note(), sorted(types))
+        self.assertEqual(stmts, [(a, b)])   # one read of both types, every later ask served
+        self.assertGreater(len(rd.link_rows([a, b], None)), 0)
+        rd.keep_links({b})
+        self.assertEqual(sorted(rd._link_cache), [b])
+        stmts.clear()
+        with link_share.run() as folder, mock.patch.object(bv.Reader, "_link_rows", counting):
+            one, two = reader(), reader()
+            one.share = link_share.open_share(folder)
+            two.share = link_share.open_share(folder)
+            first = one.link_rows([a, b], None)
+            with reads.measure() as took:
+                second = two.link_rows([b, a], ["verified"])
+            self.assertEqual(stmts, [(a,), (b,)])   # the second Reader ran no statement
+            self.assertEqual(sorted(second), sorted(r for r in first if r[4] == "verified"))
+            self.assertEqual(took.note(), sorted([a, b]))
+            self.assertEqual((one.share.read, two.share.loaded), (2, 2))
+        self.assertFalse(os.path.exists(folder))
+        with self.assertRaisesRegex(ValueError, "feed mark"):
+            bv.build_many(self.dsn, ["customers"], schema=self.schema, as_of=self.as_of,
+                          link_folder="/nonexistent")
+
+    def test_a_refresh_shares_one_link_folder_under_one_feed_mark(self):
+        """The refresh hands every build process the run's link folder and the feed head it
+        took before the folder held anything: each built view's feed mark is that one (a
+        link read early in the run is never newer than a view's mark); the folder goes."""
+        import json
+        import os
+        import psycopg
+        from operating.pg import business_views as bv, business_views_parallel as par
+        from operating.pg import change_feed
+        seen: list = []
+        real = par.build
+
+        def watched(*a, **kw):
+            seen.append((kw.get("link_folder"), kw.get("seen"),
+                         os.path.isdir(kw.get("link_folder") or "")))
+            return real(*a, **kw)
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute(change_feed.DDL)
+            try:
+                c.execute("INSERT INTO ontology.change_cycles (name, source) VALUES ('t', "
+                          "'delta')")
+                c.execute("INSERT INTO ontology.change_feed (cycle_id, object_id, object_type, "
+                          "kind) VALUES (1, 'Customer:x', 'Customer', 'c')")
+                head = bv.feed_head(c)
+                with mock.patch.object(par, "build", watched):
+                    got = bv.refresh(self.dsn, schema=self.schema, as_of=self.as_of)
+                marks = {v: (n if isinstance(n, dict) else json.loads(n or "{}")).get("feed")
+                         for v, n in c.execute(f"SELECT view, notes FROM {bv.SCHEMA}.state")}
+            finally:
+                c.execute("DROP TABLE IF EXISTS ontology.change_feed, ontology.change_cycles, "
+                          "ontology.change_cursors")
+        self.assertTrue(seen)
+        self.assertEqual({(f is not None, s, d) for f, s, d in seen}, {(True, head, True)})
+        self.assertFalse(any(os.path.exists(f) for f, _s, _d in seen))
+        built = [g["view"] for g in got.get("built", ())
+                 if isinstance(g, dict) and bv.VIEWS[g["view"]].fill is None]
+        self.assertTrue(built)
+        self.assertEqual({marks[n] for n in built}, {head})
 
     def test_co_located_pairs_share_reader_memo_and_isolate_errors(self):
         import psycopg

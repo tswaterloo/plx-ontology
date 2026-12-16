@@ -8,6 +8,7 @@ presses a live confirm against a real system. Evidence label: injected-transport
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -105,7 +106,7 @@ class PreparedRoutes(unittest.TestCase):
         self.assertEqual(ana.post(f"/api/prepared/{pid}/undo").json()["state"], "undone")
 
     def test_a_document_the_ask_made_goes_out_attached_only_after_the_confirm(self):
-        """``plx.make_document`` then ``plx.prepare_write`` mail with the file's id: the
+        """A file the Ask made, then ``plx.prepare_write`` mail with the file's id: the
         card shows the attachment (name, size, the link that opens it, never the bytes);
         the send carries exactly those bytes; another person's file, or a file handed over
         as bytes, is refused."""
@@ -129,20 +130,25 @@ class PreparedRoutes(unittest.TestCase):
 
         def tools(who):
             reader = Reader(session=own(who), mode="mock", display_name=who[0], email=who[0])
-            return {t.spec["name"]: t for t in b.prepared_tools(reader)
-                    + b.assistant_tools(reader)}
+            out = {t.spec["name"]: t for t in b.prepared_tools(reader) + b.assistant_tools(reader)}
+
+            def made(args):   # a file the Ask made and kept for this person (plx.build_file)
+                from operating import plain_files
+                name = f"{args['name']}.docx"
+                people = sorted(set(re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+",
+                                               args["content"])))   # as its keeper records them
+                row = b._uploads().prepare(reader.key, name=name, kind="docx",
+                                           data=plain_files.document("docx", args["content"]),
+                                           target=None, people=people)
+                url = f"/api/instruct/files/{row['file_id']}"
+                return {"file_id": row["file_id"], "name": name, "size": row["size"],
+                        "download_url": url}
+            out["made"] = made
+            return out
         ana, sam = tools(OWNER), tools(STAFF)
-        made = ana["plx.make_document"].call({"name": "Late POs", "kind": "docx",
+        made = ana["made"]({"name": "Late POs",
                                               "content": "Late POs\nPO 1 is 9 days late."})
         self.assertEqual(made["name"], "Late POs.docx")
-        # the Markdown the Ask writes becomes Word's own table, never pipes on the page
-        import io
-        import zipfile
-        table = ana["plx.make_document"].call({"name": "T", "kind": "docx", "content":
-                                               "# Late\n| PO | Days |\n|---|---|\n| 1 | 9 |"})
-        page = zipfile.ZipFile(io.BytesIO(b._uploads().file(
-            b._uploads()._rows()[-1]["reader"], table["file_id"]))).read("word/document.xml")
-        self.assertEqual((page.count(b"<w:tbl>"), page.count(b"<w:tr>"), b"|" in page), (1, 2, False))
         mail = {"system": "mail", "operation": "send_email", "target": {},
                 "change": {"to": [STAFF[0]], "subject": "Late POs", "body": "Attached.",
                            "attachments": [made["file_id"]]}, "reason": "You asked."}
@@ -153,7 +159,7 @@ class PreparedRoutes(unittest.TestCase):
         # a file of theirs naming someone excluded since it was made is still theirs to
         # attach; the
         # people it names travel with it for the send to clear
-        later = ana["plx.make_document"].call({"name": "Note", "kind": "docx",
+        later = ana["made"]({"name": "Note",
                                                "content": f"Ask {STAFF[0]} first."})
         now_excluded = PeopleExclusion([STAFF[1]])
         now_excluded.attach_directory([(OWNER[1], OWNER[0], []), (STAFF[1], STAFF[0], [])])
@@ -194,7 +200,7 @@ class PreparedRoutes(unittest.TestCase):
                              display_name="x", email=OWNER[0])
             self.assertEqual((b.assistant_tools(viewing), b.prepared_tools(viewing)), ([], []))
         # someone the file names, excluded between prepare and confirm: nothing is sent
-        named = ana["plx.make_document"].call({"name": "Ask Sam", "kind": "docx",
+        named = ana["made"]({"name": "Ask Sam",
                                                "content": f"Ask {STAFF[0]} first."})
         later = ana["plx.prepare_write"].call(
             {**mail, "change": {**mail["change"], "to": [OWNER[0]],
@@ -234,44 +240,6 @@ class PreparedRoutes(unittest.TestCase):
         # the audit keeps what went where, never the file's bytes
         journal = "".join(p.read_text() for p in self.root.rglob("*.jsonl"))
         self.assertNotIn("UEsDB", journal)
-
-    def test_a_csv_the_ask_makes_holds_the_rows_and_never_runs_a_formula(self):
-        """``plx.make_document`` kind csv: the rows the Ask wrote (a Markdown table's outer
-        pipes and rule row dropped, a comma kept inside its cell), downloaded as text/csv
-        with a byte-order mark; a cell a spreadsheet would run as a formula is text, a
-        negative number stays a number; charts are refused (a CSV never drops one
-        silently), so is the carrier never written about."""
-        import csv
-        import io
-        b = self.backend
-        b.people_guard = lambda: b.autopilot_guard
-        b.instruct_uploads = None
-        b.state_dir = self.root
-        mine = fixture_session("plx", ["staff:ana"], channel=CHANNEL_CONSOLE,
-                               subject_email=OWNER[0], subject_oid=OWNER[1])
-        reader = Reader(session=mine, mode="mock", display_name=OWNER[0], email=OWNER[0])
-        make = {t.spec["name"]: t for t in b.assistant_tools(reader)}["plx.make_document"]
-        self.assertIn("csv", make.spec["inputSchema"]["properties"]["kind"]["enum"])
-        made = make.call({"name": "Open orders.csv", "kind": "csv", "content":
-                          "| Order | Customer | Balance | Note |\n|---|:--|--:|---|\n"
-                          "| SO-1 | Acme, Inc. | -12.5 | =HYPERLINK(\"http://x\") |\n"
-                          "SO-2 | Beta | 1,200.00 | @SUM(A1)\n\n"})
-        self.assertEqual((made["name"], made["kind"]), ("Open orders.csv", "csv"))
-        client = TestClient(create_app(b, DevAuth(lambda: mine, mode="mock"),
-                                       secure_cookie=False), base_url="http://testserver")
-        client.post("/api/auth/dev-login", json={})
-        got = client.get(made["download_url"])
-        self.assertEqual(got.status_code, 200)
-        self.assertTrue(got.headers["content-type"].startswith("text/csv"))
-        self.assertTrue(got.content.startswith(b"\xef\xbb\xbf"))
-        rows = list(csv.reader(io.StringIO(got.content.decode("utf-8-sig"))))
-        self.assertEqual(rows, [["Order", "Customer", "Balance", "Note"],
-                                ["SO-1", "Acme, Inc.", "-12.5", "'=HYPERLINK(\"http://x\")"],
-                                ["SO-2", "Beta", "1,200.00", "'@SUM(A1)"]])
-        self.assertIn("refused", make.call({"name": "C", "kind": "csv", "content": "a | b",
-                                            "charts": [{"sql": "SELECT 1", "type": "bar",
-                                                        "y": ["x"]}]}))
-        self.assertEqual(len(b._uploads()._rows()), 1)   # nothing made for a refusal
 
     def test_staff_may_only_what_their_own_grants_allow(self):
         refused = self.tool(STAFF).call(TASK)["refused"]
@@ -824,9 +792,9 @@ class PreparedRoutes(unittest.TestCase):
                           "plx.give_files",   # the workspace's own (plx-give), never listed
                           "plx.hand_off",
                           "plx.look",   # sees what it made or may read (aacdfee292)
-                          "plx.make_document",
                           "plx.notes", "plx.prepare_write", "plx.quote",
                           "plx.read_document", "plx.read_web_link", "plx.remember",
+                          "plx.skill",   # Anthropic's public file skills (12-14)
                           "plx.template"])
         self.assertEqual([n for n, t in tools.items() if getattr(t, "shell_only", False)],
                          ["plx.give_files"])

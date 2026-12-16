@@ -218,3 +218,106 @@ def reset() -> None:
         _PROBED.clear()
         _PROBING.clear()
         _LAG.clear()
+
+
+# ------------------------------------------------------------------ reads that survive replay
+# A hot standby fed by archive shipping (max_standby_archive_delay 30 s, hot_standby_feedback
+# off) cancels a read that holds back WAL replay for 30 s: SQLSTATE 40001, "conflict with
+# recovery" (12-15: link_judge's export on the Ask's standby was cancelled three times running).
+# The delay stays (replay freshness depends on it); a long read is made of short statements
+# instead: ``keyed_pages`` reads a whole relation in keyset pages, each its own autocommit
+# statement well under the delay, and ``survive`` repeats one statement the replay cancelled.
+# Nothing is cut: every page is read, and a statement still cancelled after ``CONFLICT_TRIES``
+# raises (the job fails and says so), never returns a partial answer.
+CONFLICT_TRIES = 6
+CONFLICT_BACKOFF_S = 2.0     # doubled per try: 2, 4, 8, 16, 32 s (the replay moves on meanwhile)
+PAGE_ROWS = 5000             # 12-16 on the Ask standby: a 5,000-row page of biz.emails, 22 ms
+
+
+def recovery_conflict(exc: BaseException) -> bool:
+    """A read the standby cancelled to replay WAL: SQLSTATE 40001 with "conflict with recovery"
+    (one definition: the quality watch, the link judge and every standby reader use it)."""
+    return (getattr(exc, "sqlstate", None) == "40001"
+            or getattr(getattr(exc, "diag", None), "sqlstate", None) == "40001") \
+        and "conflict with recovery" in str(exc)
+
+
+def survive(read: Any, *, what: str = "a standby read", tries: int = CONFLICT_TRIES,
+            backoff_s: float = CONFLICT_BACKOFF_S, sleep: Any = time.sleep) -> Any:
+    """``read()``, repeated when the standby cancelled it for replay (logged each time); any
+    other error, and the last cancel after ``tries``, is raised. ``read`` must be one short
+    statement on an autocommit connection (a transaction the cancel aborted is not reusable)."""
+    for attempt in range(1, tries + 1):
+        try:
+            return read()
+        except Exception as exc:   # noqa: BLE001 - only a recovery conflict is repeated
+            if not recovery_conflict(exc) or attempt == tries:
+                if recovery_conflict(exc):
+                    LOG.error("%s: cancelled by the standby's replay %d times in a row; giving up",
+                              what, attempt)
+                raise
+            wait = backoff_s * (2 ** (attempt - 1))
+            LOG.warning("%s: cancelled by the standby's replay (try %d of %d); again in %.0f s",
+                        what, attempt, tries, wait)
+            sleep(wait)
+    raise AssertionError("unreachable")
+
+
+def keyed_pages(conn: Any, select: str, key: str, *, params: Optional[Mapping[str, Any]] = None,
+                page_rows: int = PAGE_ROWS, what: str = "a keyed standby read",
+                sleep: Any = time.sleep):
+    """Every row of ``select`` (a SELECT whose FIRST column is named ``key``, e.g.
+    ``t.object_ids[1] AS k``: an indexed expression, never NULL, unique per row; parameters by
+    name only), in ``key`` order, read in
+    pages of ``page_rows`` (``key > last`` ``LIMIT n``), each page its own statement under
+    ``survive``. ``conn`` must be in autocommit (each page its own snapshot, so no statement or
+    transaction holds the replay back). The planner folds ``select`` into the page statement,
+    so ``key``'s index serves it. Yields row tuples (the key included)."""
+    if not getattr(conn, "autocommit", True):
+        raise ValueError(f"{what}: keyed_pages needs an autocommit connection")
+    if page_rows < 1:
+        raise ValueError(f"{what}: page_rows must be positive, not {page_rows}")
+    base = dict(params or {})
+    first = (f"SELECT * FROM ({select}) page ORDER BY 1 LIMIT {int(page_rows)}")
+    after = (f"SELECT * FROM ({select}) page WHERE {key} > %(plx_after)s "
+             f"ORDER BY 1 LIMIT {int(page_rows)}")
+    last: Any = None
+    started = True
+    while True:
+        sql, args = (first, base) if started else (after, {**base, "plx_after": last})
+        rows = survive(lambda: conn.execute(sql, args).fetchall(), what=what, sleep=sleep)
+        started = False
+        if not rows:
+            return
+        yield from rows
+        if len(rows) < page_rows:
+            return
+        last = rows[-1][0]
+
+
+def key_ranges(conn: Any, select: str, key: str, *, params: Optional[Mapping[str, Any]] = None,
+               page_rows: int = PAGE_ROWS * 10, what: str = "a keyed standby read",
+               sleep: Any = time.sleep):
+    """The key ranges ``(after, upto)`` that cover every row of ``select`` (its first column
+    named ``key``, as ``keyed_pages``) in ``page_rows`` rows each: ``after`` None for the first,
+    a range holds ``key > after AND key <= upto``. For a read that aggregates on the standby
+    (only the result crosses the wire): run it per range, each its own short statement (under
+    ``survive``). Each bound is one index read of keys only."""
+    if not getattr(conn, "autocommit", True):
+        raise ValueError(f"{what}: key_ranges needs an autocommit connection")
+    if page_rows < 1:
+        raise ValueError(f"{what}: page_rows must be positive, not {page_rows}")
+    base = dict(params or {})
+    after: Any = None
+    while True:
+        where = "" if after is None else f"WHERE {key} > %(plx_after)s "
+        sql = (f"SELECT max({key}), count(*) FROM (SELECT {key} FROM ({select}) page {where}"
+               f"ORDER BY 1 LIMIT {int(page_rows)}) bound")
+        args = base if after is None else {**base, "plx_after": after}
+        upto, n = survive(lambda: conn.execute(sql, args).fetchone(), what=what, sleep=sleep)
+        if not n:
+            return
+        yield after, upto
+        if n < page_rows:
+            return
+        after = upto

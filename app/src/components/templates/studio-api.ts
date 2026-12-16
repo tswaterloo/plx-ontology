@@ -5,7 +5,6 @@ import type {
   BrandKit,
   BrandKitSaveInput,
   ExtractTemplateFileResponse,
-  RepoTemplateListResponse,
 } from "./studio-types";
 
 function studioRequest<T>(
@@ -13,10 +12,6 @@ function studioRequest<T>(
   init: { method?: "GET" | "POST" | "PUT" | "DELETE"; json?: unknown; signal?: AbortSignal } = {},
 ): Promise<T> {
   return apiJson<T>(path, init);
-}
-
-export function getRepoTemplates(signal?: AbortSignal): Promise<RepoTemplateListResponse> {
-  return studioRequest<RepoTemplateListResponse>("/api/templates/repo", { method: "GET", signal });
 }
 
 export function extractTemplateFile(

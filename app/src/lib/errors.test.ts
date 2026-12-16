@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ApiError, apiErrorFrom, GENERIC_ERROR, incidentOf, plainError, userMessage } from "./errors";
+import { ApiError, apiErrorFrom, GENERIC_ERROR, incidentOf, plainError, statementError, userMessage } from "./errors";
 import { say } from "@/app/_core/run";
 import { splitTables } from "./markdown";
 
@@ -58,5 +58,15 @@ describe("answer tables", () => {
     if (t.kind !== "table") return;
     expect(t.rows[0][1]).toBe("107065: 500 KG\n107066: 500 KG");
     expect(t.rows[0][1]).not.toMatch(/<br/i);
+  });
+});
+
+describe("statementError", () => {
+  // 12-15: a refused statement read under an answer said "Try rephrasing it"
+  it("never asks to rephrase a statement the person did not type, and keeps the server's own sentence", () => {
+    const refused = statementError(new ApiError(422, "invalid_request", "9f3a01bc"));
+    expect(refused).not.toMatch(/rephras/i);
+    expect(refused).toContain("9f3a01bc");
+    expect(statementError(new ApiError(422, "filter_unworkable", undefined, "the statement has no such filter"))).toBe("the statement has no such filter");
   });
 });

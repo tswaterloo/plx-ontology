@@ -285,6 +285,7 @@
       "operating.tests.test_source_precedence",
       "operating.tests.test_deep_investigation",
       "operating.tests.test_pg_backup",
+      "operating.tests.test_made_store",
       "operating.tests.test_ops_alarms",
       "operating.tests.test_pg_permissions",
       "operating.tests.test_pg_platform",

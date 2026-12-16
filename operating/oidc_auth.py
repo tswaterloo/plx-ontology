@@ -65,7 +65,7 @@ from urllib.parse import urlsplit
 
 from .employee_permissions import EmployeePermissionResolver, EmployeePrincipal
 from . import session_identity
-from .session_identity import SessionIdentity, SessionIdentityRefused
+from .session_identity import SessionIdentity, SessionIdentityRefused, SessionRightsUnresolved
 
 RESOURCE_SCHEMA = "plx-entra-resource/v1"
 COMMITTED_RESOURCE = Path(__file__).with_name("entra_resource.json")
@@ -489,7 +489,10 @@ def entra_session(resolver: EmployeePermissionResolver, claims: Mapping[str, Any
         raise SessionIdentityRefused("employee_principal_invalid") from None
     entitlement = resolver.resolve(principal)
     if entitlement.actor is None:
-        raise SessionIdentityRefused(entitlement.denied_reason or "denied")
+        # a provider outage (``rights_unresolved``) is its own refusal: nothing is served
+        # either way, but the person is told to try again, not that they have no access
+        raise (SessionRightsUnresolved if entitlement.rights_unresolved
+               else SessionIdentityRefused)(entitlement.denied_reason or "denied")
     return SessionIdentity(
         tenant=resolver.policy.tenant, channel=channel,
         author_kind=session_identity.CHANNEL_AUTHOR[channel], proof=session_identity.PROOF_ENTRA,

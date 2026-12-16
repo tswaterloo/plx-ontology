@@ -348,5 +348,76 @@ class RewriteLeavesAlone(unittest.TestCase):
                     "biz_sql.narrow("), n)
 
 
+class _FakeCursor:
+    def __init__(self, cols, rows):
+        self.description = [(c,) for c in cols]
+        self._rows = list(rows)
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+class NestedSeqScanPlanGuardTests(unittest.TestCase):
+    def test_switches_to_hash_join_on_nested_loop_seq_scan_and_restores_on_non_equijoin(self):
+        from operating import ontology_tools_sql_narrow as narrow
+
+        bad_plan = [{
+            "Plan": {
+                "Node Type": "Nested Loop",
+                "Total Cost": 34718.5,
+                "Plans": [
+                    {"Node Type": "Subquery Scan", "Total Cost": 1876.8, "Plan Rows": 1},
+                    {"Node Type": "Seq Scan", "Relation Name": "sales_invoice_lines", "Total Cost": 32792.9},
+                ],
+            }
+        }]
+        hash_plan = [{
+            "Plan": {
+                "Node Type": "Hash Join",
+                "Total Cost": 34699.9,
+                "Plans": [
+                    {"Node Type": "Seq Scan", "Relation Name": "sales_invoice_lines", "Total Cost": 32792.9},
+                    {"Node Type": "Hash", "Total Cost": 1876.8},
+                ],
+            }
+        }]
+        disabled_plan = [{
+            "Plan": {
+                "Node Type": "Nested Loop",
+                "Total Cost": 10000034724.6,
+                "Plans": [
+                    {"Node Type": "Subquery Scan", "Total Cost": 1876.8},
+                    {"Node Type": "Seq Scan", "Relation Name": "sales_invoice_lines", "Total Cost": 32792.9},
+                ],
+            }
+        }]
+        self.assertTrue(narrow.has_nested_seq_scan(bad_plan[0]["Plan"]))
+        self.assertFalse(narrow.has_nested_seq_scan(hash_plan[0]["Plan"]))
+
+        class _FakeExplainPG:
+            def __init__(self, alt):
+                self.alt = alt
+                self.stmts: list[str] = []
+
+            def execute(self, sql, params=None):
+                self.stmts.append(sql)
+                return _FakeCursor(["QUERY PLAN"], [(self.alt,)])
+
+        pg_ok = _FakeExplainPG(hash_plan)
+        got = narrow.avoid_nested_seq_scan(pg_ok, "SELECT 1", bad_plan)
+        self.assertEqual(got, hash_plan)
+        self.assertEqual(pg_ok.stmts[0], "SET LOCAL enable_nestloop = off")
+        self.assertNotIn("SET LOCAL enable_nestloop = on", pg_ok.stmts)
+
+        pg_fallback = _FakeExplainPG(disabled_plan)
+        got2 = narrow.avoid_nested_seq_scan(pg_fallback, "SELECT 1", bad_plan)
+        self.assertEqual(got2, bad_plan)
+        self.assertIn("SET LOCAL enable_nestloop = off", pg_fallback.stmts)
+        self.assertIn("SET LOCAL enable_nestloop = on", pg_fallback.stmts)
+
+
 if __name__ == "__main__":
     unittest.main()

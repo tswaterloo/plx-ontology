@@ -2,7 +2,7 @@
 // Source: the production structure (a structure-only dump restored into a
 // throwaway cluster), which equals operating/pg/migrations plus
 // PRODUCTION_ONLY_INDEXES in tools/gen_prisma.py.
-// Migrations: sha256 b706de387a3a219ca6f520f9197715ac80fa151de7ddc2493744788e0a8bffe1 (operating/pg/migrations).
+// Migrations: sha256 1035649142bf85bc7717e78b554a164841e5f5d5fa1ddf12323c9e9a24cc3947 (operating/pg/migrations).
 // The Workbench does not use Prisma Client: this file describes the database for
 // readers who know Prisma. Reads go through operating/ (docs/data-model.md).
 //
@@ -158,6 +158,15 @@ model change_feed {
   @@schema("ontology")
 }
 
+model change_feed_links {
+  cycle_id  BigInt
+  object_id String
+  link_type String
+
+  @@id([cycle_id, object_id, link_type])
+  @@schema("ontology")
+}
+
 /// Relations below are logical (relationMode "prisma"): the database declares no foreign key and does not enforce them.
 model chunk_words {
   chunk_id BigInt                  @id
@@ -281,32 +290,12 @@ model identifiers {
   @@schema("ontology")
 }
 
-model item_acl_state {
-  l1_handle   String    @id
-  acl_digest  String
-  captured_at DateTime? @db.Timestamptz(6)
-  valid_until DateTime? @db.Timestamptz(6)
-  roster      String
-  decided_at  DateTime  @default(now()) @db.Timestamptz(6)
-
-  @@schema("ontology")
-}
-
 model item_audience_rosters {
   roster       String
   audience_key String
   recorded_at  DateTime @default(now()) @db.Timestamptz(6)
 
   @@id([audience_key, roster])
-  @@schema("ontology")
-}
-
-model item_audiences {
-  l1_handle    String
-  audience_key String
-
-  @@id([l1_handle, audience_key])
-  @@index([audience_key, l1_handle], map: "item_audiences_by_key")
   @@schema("ontology")
 }
 
@@ -385,7 +374,6 @@ model link_marks_write_slots {
 /// check link_rows_check: CHECK (((reason_id IS NULL) = (reason IS NOT NULL)))
 /// check link_rows_check1: CHECK (((evidence_id IS NULL) = (evidence_handles IS NOT NULL)))
 /// index not expressible in Prisma: CREATE INDEX link_rows_contra_from ON ONLY ontology.link_rows USING btree (from_object) INCLUDE (to_object, link_type) WHERE (tier = 'contradicted'::text)
-/// index not expressible in Prisma: CREATE INDEX link_rows_lead_from ON ONLY ontology.link_rows USING btree (from_object, link_id COLLATE "C") WHERE ((tier = 'lead'::text) AND (superseded_at IS NULL))
 /// index not expressible in Prisma: CREATE INDEX link_rows_odd_slots ON ONLY ontology.link_rows USING gin ((slots[1:ek])) WHERE (evidence_id IS NOT NULL)
 /// trigger: CREATE TRIGGER link_marks_bump AFTER INSERT OR DELETE OR UPDATE OR TRUNCATE ON ontology.link_rows FOR EACH STATEMENT EXECUTE FUNCTION ontology.link_marks_bump()
 /// trigger: CREATE TRIGGER link_marks_dirty_del AFTER DELETE ON ontology.link_rows REFERENCING OLD TABLE AS lm_old FOR EACH STATEMENT EXECUTE FUNCTION ontology.link_marks_note_types()
@@ -432,7 +420,6 @@ model link_rows {
 /// This model contains an expression index which requires additional setup for migrations. Visit https://pris.ly/d/expression-indexes for more info.
 /// check link_rows_check: CHECK (((reason_id IS NULL) = (reason IS NOT NULL)))
 /// check link_rows_check1: CHECK (((evidence_id IS NULL) = (evidence_handles IS NOT NULL)))
-/// index not expressible in Prisma: CREATE INDEX link_rows_default_0_from_object_link_id_idx ON ontology.link_rows_default_0 USING btree (from_object, link_id COLLATE "C") WHERE ((tier = 'lead'::text) AND (superseded_at IS NULL))
 /// index not expressible in Prisma: CREATE INDEX link_rows_default_0_from_object_to_object_link_type_idx ON ontology.link_rows_default_0 USING btree (from_object) INCLUDE (to_object, link_type) WHERE (tier = 'contradicted'::text)
 /// index not expressible in Prisma: CREATE INDEX link_rows_odd_slots_d0 ON ontology.link_rows_default_0 USING gin ((slots[1:ek])) WHERE (evidence_id IS NOT NULL)
 /// trigger: CREATE TRIGGER link_marks_bump AFTER INSERT OR DELETE OR UPDATE OR TRUNCATE ON ontology.link_rows_default_0 FOR EACH STATEMENT EXECUTE FUNCTION ontology.link_marks_bump()

@@ -28,7 +28,8 @@ class CaptureBackupTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="plx-capture-backup-"))
         self.addCleanup(shutil.rmtree, self.tmp)
         state = self.tmp / "state"
-        for rel in ("mail-capture/capture.db", "feedback/feedback.sqlite"):
+        for rel in ("mail-capture/capture.db", "feedback/feedback.sqlite",
+                    "teams-capture/hosted.sqlite"):
             (state / rel).parent.mkdir(parents=True, exist_ok=True)
             db = sqlite3.connect(state / rel)
             db.execute("PRAGMA journal_mode=WAL")
@@ -70,19 +71,20 @@ class CaptureBackupTest(unittest.TestCase):
                                 for p in self.root.rglob("*") if p.is_file()),
                          ["blobs/mail-aa.tar.zst", "blobs/mail-bb.tar.zst",
                           "db/feedback.sqlite.zst", "db/mail-capture.sqlite.zst",
-                          "files.tar.zst", "lists/blobs_mail-aa.tar.zst.gz",
+                          "db/teams-hosted.sqlite.zst", "files.tar.zst", "lists/blobs_mail-aa.tar.zst.gz",
                           "lists/blobs_mail-bb.tar.zst.gz", "lists/files.tar.zst.gz",
                           "manifest.json"])
         self.assertEqual(oct(self.root.stat().st_mode & 0o777), "0o700")
         self.assertNotIn("source-mirror", json.dumps(
             json.loads((self.root / "manifest.json").read_text())["pieces"]))
         code, checked = self.cb.restore_test()
-        self.assertEqual((code, checked["problems"], checked["checked"]), (0, [], 5), checked)
+        # every piece opened, the Teams pictures store with them (12-15: not copied at first)
+        self.assertEqual((code, checked["problems"], checked["checked"]), (0, [], 6), checked)
         # A new blob in one shard rewrites that shard only.
         (self.blobs / "bb" / "bb02.z").write_bytes(b"new")
         with self.stage_free:
             code, out = self.cb.backup()
-        self.assertEqual((code, out["written"] - 3, out["kept"]), (0, 1, 1), out)
+        self.assertEqual((code, out["written"] - 4, out["kept"]), (0, 1, 1), out)
         manifest = json.loads((self.root / "manifest.json").read_text())
         self.assertEqual(manifest["pieces"]["blobs/mail-bb.tar.zst"]["members"], 2)
         self.assertEqual(self.cb.restore_test()[0], 0)
@@ -403,7 +405,7 @@ class CaptureBackupTest(unittest.TestCase):
         os.environ["PLX_CAPTURE_BACKUP_ENCRYPT"] = "on"
         with self.stage_free:
             code, out = self.cb.backup()
-        self.assertEqual((code, out["kept"], out["written"]), (0, 0, 5), out)
+        self.assertEqual((code, out["kept"], out["written"]), (0, 0, 6), out)
         manifest = json.loads((self.root / "manifest.json").read_text())
         self.assertTrue(all(p.get("sealed") for p in manifest["pieces"].values()))
         for key in manifest["pieces"]:
@@ -411,7 +413,7 @@ class CaptureBackupTest(unittest.TestCase):
             self.assertTrue(data.startswith(b"PLXF"), key)
             self.assertNotIn(b"\x28\xb5\x2f\xfd", data[:200])   # no bare zstd frame header
         code, checked = self.cb.restore_test()
-        self.assertEqual((code, checked["problems"], checked["checked"]), (0, [], 5), checked)
+        self.assertEqual((code, checked["problems"], checked["checked"]), (0, [], 6), checked)
         with self.stage_free:   # sealed and unchanged: the shards are kept as they are
             self.assertEqual(self.cb.backup()[1]["kept"], 2)
         del os.environ["PLX_CAPTURE_BACKUP_RECIPIENT"]

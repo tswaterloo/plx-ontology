@@ -4,6 +4,7 @@ PLX_ACTIONS_LIVE + PLX_ACTIONS_SENDERS (Vince-only on host), and Teams delivery 
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -264,16 +265,16 @@ class BriefEmailTest(unittest.TestCase):
             },
         }
         self.backend._instruct_guard = guard_without_bob
-        from operating import instruct_files as _files
+        from operating import plain_files as _plain
         captured_charts = []
-        real_make = _files.make
+        real_export = _plain.export
 
-        def spy_make(kind, content, charts=(), tables=()):
-            captured_charts.extend(charts)
-            return real_make(kind, content, charts=charts, tables=tables)
+        def spy_export(**kw):
+            captured_charts.extend(kw.get("charts") or ())
+            return real_export(**kw)
 
         with mock.patch("operating.card_actions.exclusion_for", side_effect=lambda *_: guard_without_bob()), \
-                mock.patch("operator_api.brief_email.files.make", side_effect=spy_make):
+                mock.patch("operating.plain_files.export", side_effect=spy_export):
             res = vince.post("/api/email-draft", json={
                 "title": "PO brief excluded@plx.example and title-bob@outside.example",
                 "summary": "Clean summary with token sk_test_1234567890abcdef123456.",
@@ -282,7 +283,7 @@ class BriefEmailTest(unittest.TestCase):
                     "label": "excluded@plx.example source",
                     "sql": "SELECT * FROM t WHERE cc='cite-bob@outside.example' AND x='excluded@plx.example'",
                 }],
-                "format": "docx",
+                "format": "xlsx",
                 "attach_file": True,
             })
             self.assertEqual(res.status_code, 200, res.text)
@@ -345,6 +346,75 @@ class BriefEmailTest(unittest.TestCase):
                 "format": "xlsx",
             })
             self.assertEqual(res.status_code, 422, f"Expected 422 for {bad!r}, got {res.status_code}: {res.text}")
+
+    def test_the_attachment_is_a_plain_workbook_never_a_designed_document(self):
+        """Owner 12-14: no house layout; a brief carries a plain workbook of what was shown
+        (the answer, the chart's rows, the Sources sheet). A designed Word, PowerPoint or PDF
+        attachment is refused with where to make one, never made here or swapped silently."""
+        import io
+        import zipfile
+        vince = self._client("staff:vince", "vince@plx.example", VINCE_OID)
+        for fmt in ("docx", "pptx", "pdf"):
+            # a designed attachment is the model's own: made first (POST /api/model-files),
+            # then attached; never laid out here
+            res = vince.post("/api/email-draft", json={
+                "title": "Spend brief", "summary": "Spend is up.", "charts": [_sample_chart()],
+                "format": fmt, "attach_file": True})
+            self.assertEqual((res.status_code, res.json()["error"]["code"]),
+                             (422, "make_file_first"), (fmt, res.text))
+        made = self.backend._uploads().prepare("staff:vince", name="Spend brief.docx",
+                                               kind="docx", data=b"PK model-made",
+                                               target=None, people=["pat@plx.example"])
+        res = vince.post("/api/email-draft", json={
+            "title": "Spend brief", "summary": "Spend is up.", "format": "docx",
+            "attachment_file_id": made["file_id"]})
+        self.assertEqual(res.status_code, 200, res.text)
+        draft = res.json()
+        self.assertEqual(draft["attachment_name"], "Spend brief.docx")
+        kept = self.backend._uploads().get("staff:vince", draft["upload_id"])
+        self.assertIn("pat@plx.example", kept["people"])   # who the file names travels with it
+        other = vince.post("/api/email-draft", json={
+            "title": "x", "summary": "y", "attachment_file_id": "f_" + "0" * 24})
+        self.assertEqual(other.status_code, 404)
+        res = vince.post("/api/email-draft", json={
+            "title": "Spend brief", "summary": "Spend is up.", "charts": [_sample_chart()],
+            "format": "xlsx", "attach_file": True})
+        self.assertEqual(res.status_code, 200, res.text)
+        draft = res.json()
+        upload = self.backend._uploads().get("staff:vince", draft["upload_id"])
+        data = self.backend._uploads().file("staff:vince", upload["file_id"])
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            book = z.read("xl/workbook.xml").decode()
+            styles = z.read("xl/styles.xml").decode()
+        self.assertIn('name="Answer"', book)
+        self.assertIn('name="Sources"', book)
+        self.assertNotIn("<fill><patternFill patternType=\"solid\"", styles)   # nothing designed
+
+    def test_export_and_chart_file_are_plain_workbooks_and_nothing_else(self):
+        """The app's Export to Excel and a chart's file are plain workbooks of what was
+        shown (owner 12-14); a chart as PowerPoint, Word or PDF is refused with where a
+        designed one is made."""
+        import io
+        import zipfile
+        vince = self._client("staff:vince", "vince@plx.example", VINCE_OID)
+        got = vince.post("/api/export/xlsx", json={
+            "title": "Open POs", "summary": "Two open.",
+            "tables": [{"title": "Open", "columns": ["PO", "Open"],
+                        "rows": [["PO-1", "10.00"], ["PO-2", "5"]], "total_rows": 5,
+                        "truncated": True}]})
+        self.assertEqual(got.status_code, 200, got.text)
+        with zipfile.ZipFile(io.BytesIO(got.content)) as z:
+            book = z.read("xl/workbook.xml").decode()
+            names = z.namelist()
+            src = z.read("xl/worksheets/sheet3.xml").decode()
+        self.assertEqual(re.findall(r'<sheet name="([^"]+)"', book), ["Answer", "Open", "Sources"])
+        self.assertIn("2 of 5 rows shown (preview)", src)
+        self.assertFalse([n for n in names if "chart" in n or "drawing" in n])
+        ok = vince.post("/api/charts/file", json={"chart": _sample_chart(), "format": "xlsx"})
+        self.assertEqual(ok.status_code, 200, ok.text)
+        for fmt in ("pptx", "docx", "pdf"):
+            self.assertEqual(vince.post("/api/charts/file", json={
+                "chart": _sample_chart(), "format": fmt}).status_code, 422, fmt)
 
     def test_corrupt_drafts_json_fails_loudly_without_overwriting(self):
         from operator_api.brief_email import _DraftStore

@@ -90,6 +90,9 @@ An item is settled only when a later message shows it is done:
 it is done; or the asker withdraws it or says it is handled.
 - a wait: someone gives what the person waited for, or says plainly it will not come.
 - a promise: the person delivers what they promised or says plainly it is done.
+- any item: a later message shows it is no longer needed: the one who needed it says they do \
+not want it any more or that it is handled another way, someone else already did it or \
+answered it, or what it was for was decided or resolved without it.
 Not settled by: an out-of-office or automatic reply, a bounce, a read receipt, a thank-you or \
 acknowledgement that does not give the thing ("thanks, noted", "got it, will check"), a "+1" or \
 comment from someone copied, a promise to do it later, a reply about something else, or a \
@@ -318,8 +321,14 @@ def parse(reply: Any, batch: Sequence[Mapping[str, Any]]) -> Optional[list[Optio
     return [by_n.get(i) for i in range(1, len(batch) + 1)]
 
 
+# typographic marks a model may copy as their plain forms (a quote is bound word for word;
+# its letters and words are never loosened)
+_PLAIN = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
+                        "\u2013": "-", "\u2014": "-", "\u00a0": " ", "\u2026": "..."})
+
+
 def _norm(text: str) -> str:
-    return " ".join(str(text).split()).casefold()
+    return " ".join(str(text).translate(_PLAIN).split()).casefold()
 
 
 def verdict_of(item: Mapping[str, Any], got: Optional[Mapping[str, Any]], model: str

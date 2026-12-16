@@ -849,11 +849,6 @@ export function RecordList({
                         summaryMarkdown:
                           summaryRows.length > 0 ? summaryRows.map((line) => `- ${line}`).join("\n") : undefined,
                         linkedRecords,
-                        suggestedPrompts: [
-                          question,
-                          `Compare due dates, risks, and blockers across these ${picked.size} records`,
-                          `Which of these ${picked.size} records need follow-up first?`,
-                        ],
                         prefillPrompt: question,
                       });
                       router.push(askPortHref(port.id));

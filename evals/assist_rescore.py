@@ -380,7 +380,8 @@ def _call(prompt: str, model: str, seconds: int = 900) -> tuple[str, Any]:
     home = os.environ.get("GRADE_HOME")
     if home:
         env.update(HOME=home, CLAUDE_CONFIG_DIR=home + "/.claude")
-    done = subprocess.run(["claude", "-p", "--setting-sources", "", "--tools", "",
+    from operating.card_text import run_model   # the one masked model entry
+    done = run_model(["claude", "-p", "--setting-sources", "", "--tools", "",
                            "--no-session-persistence", "--max-turns", "1",
                            "--output-format", "json", "--model", model],
                           input=prompt, capture_output=True, text=True, timeout=seconds,

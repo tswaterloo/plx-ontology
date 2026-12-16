@@ -6,6 +6,10 @@
 #      SHARD=i/n   run only share i (0-based) of n of the list (greedy by recorded timings)
 #      SKIP=<file> ids that passed on this tree (tools/run_cache.py): not run, printed as "cached pass"
 #                  by share 0 with a "cached: N" line (spark_test.sh counts them as passes)
+#      SHARE_OUT=<file> this host's share after the split (its ids to run + the cached ids it reports): a share the
+#                  lander preempts re-runs from it (IDS=<it>, SKIP=what passed since, no SHARD), so it never
+#                  takes ids of the other host's share and never drops its own
+# main_ci prints a "progress:" line per module as it ends (PLX_MAIN_CI_PROGRESS=1): the passes of a run cut short are kept
 set -uo pipefail
 sha=$1 workers=$2; shift 2
 here=$(cd "$(dirname "$0")" && pwd)
@@ -143,9 +147,9 @@ for d in $("$PG/psql" -h "$T/run" -p 5433 -d postgres -Atc "select datname from 
   pid=$(echo "$d" | sed -E 's/^plx_[a-z]+(_[a-z]+)?_([0-9]+)(_[0-9]+)?$/\2/'); [[ "$pid" =~ ^[0-9]+$ ]] && [ ! -d /proc/$pid ] && "$PG/psql" -h "$T/run" -p 5433 -d postgres -Atqc "drop database if exists \"$d\" with (force)" >/dev/null
 done
 # clean env: no credential-shaped variables; only the non-secret test env
-IDS=${IDS:-} SHARD=${SHARD:-} SKIP=${SKIP:-}
+IDS=${IDS:-} SHARD=${SHARD:-} SKIP=${SKIP:-} SHARE_OUT=${SHARE_OUT:-}
 # 12-10: these are this run's alone: a test that starts a run of its own (test_run_cache) must not inherit share i/n
-export -n IDS SHARD SKIP
+export -n IDS SHARD SKIP SHARE_OUT
 for v in $(compgen -e | grep -E '(KEY|SECRET|TOKEN|PASSWORD|PASSWD|DSN|CREDENTIAL)'); do unset "$v"; done
 [ -d "$HOME/plx-ocr/bin" ] && PATH="$HOME/plx-ocr/bin:$PATH"
 # OCR for the tests: tesseract (a conda env in ~/plx-ocr) is linked into the test venv, inside
@@ -172,10 +176,11 @@ else LAND_TIMINGS=$T/land-timings.work.json python3 "$here/land_shard.py" "$@" >
 cached=$T/out/$sha.cached.$$
 python3 "$here/run_cache.py" split --mods "$mods" ${SKIP:+--skip "$SKIP"} ${SHARD:+--shard "$SHARD"} \
   --timings "$T/land-timings.work.json" --cached-out "$cached" || { echo "shard split failed" >&2; exit 99; }
+if [ -n "$SHARE_OUT" ]; then cat "$mods" "$cached" > "$SHARE_OUT.tmp" && mv -f "$SHARE_OUT.tmp" "$SHARE_OUT" || { echo "share list failed" >&2; exit 99; }; fi
 if [ -s "$cached" ]; then sed 's/^/cached pass    0.0s /' "$cached"; echo "cached: $(grep -c . "$cached")"; fi
 rm -f "$cached"
 [ -s "$mods" ] || { echo "0 modules: 0 pass, 0 known red, 0 FAIL; 0 s with $workers workers"; exit 0; }
-rc=0; python3 tools/main_ci.py --repo "$wt" --workers "$workers" --no-audit --timings "$T/land-timings.work.json" --modules @"$mods" || rc=$?
+rc=0; PLX_MAIN_CI_PROGRESS=1 python3 tools/main_ci.py --repo "$wt" --workers "$workers" --no-audit --timings "$T/land-timings.work.json" --modules @"$mods" || rc=$?
 # the run's measured memory (spark-capacity-1210: the worker size spark_test.sh uses is checked against it)
 [ -z "$own" ] || echo "run memory peak: $(( $(cat "$own/memory.peak" 2>/dev/null || echo 0) / 1048576 )) MB with $workers workers"
 [ -z "${dog:-}" ] || kill "$dog" 2>/dev/null

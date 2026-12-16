@@ -78,14 +78,13 @@ All Spark workloads read the Spark's local hot standby Postgres (`--pg standby` 
 |---|---|---|---|
 | `00:55 EST` (`05:55 UTC`) | `plx-capture-backup.timer` | VM (`/data2`) | `10m` |
 | `01:15` (every 4h) | `plx-proactive-whole.timer` | Spark `sb4ec` | `120s` |
-| `01:30` | `plx-suite.timer` | Sparks `s7d3d` + `sb4ec` | `120s` |
 | `01:55` | `plx-usage-review.timer` | VM (lightweight) | `180s` |
+| `02:00` | `plx-suite.timer` | Sparks `s7d3d` + `sb4ec` | `120s` |
 | `02:15` | `plx-search-dedup.timer` | VM | `300s` |
 | `02:35` | `plx-qbank-refresh.timer` | Spark `s7d3d` | `180s` |
 | `02:50` | `plx-sheet-readings.timer` | VM | `300s` |
 | `03:05` | `plx-system-activity.timer` | VM | `300s` |
 | `03:15` | `plx-backup.timer` | VM | `300s` |
-| `03:30` | `plx-proactive-nightly.timer` | VM | `180s` |
 | `03:40` | `plx-tls-files.timer` | VM (lightweight) | — |
 | `03:55` | `plx-assist-routines.timer` | VM | `300s` |
 | `04:05` (Sun) | `plx-work-graph.timer` | Spark `sb4ec` | `300s` |

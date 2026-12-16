@@ -229,6 +229,10 @@ host's cycle lock refuses the second).
    `ingest.builds: "off"` (the host never builds; the settings `builds` and `build_inputs`
    are retired, any other value is named in the host's warnings and builds nothing); with
    `--priority-mailbox` it writes the mail scope beside it with that `priority` order.
+   A file of the repository is written `repo:<path>`: the host reads it from the release it
+   runs (`/data/plx-releases/current`), never from a checkout; a config path into a git
+   checkout shows on Home as `<key>:outside_release` (`config_keys_ignored`). An older
+   config converts with `sed -i 's#/data/OntologyProject/#repo:#g' <config>`.
 3. `/etc/plx/ingest.env`: `PLX_INGEST_STATE=/data/plx-state` and
    `PLX_INGEST_CONFIG=/data/scratch/cfg/ingest_continuous.local.json`; then
    `sudo cp deploy/systemd/plx-ingest.service /etc/systemd/system/ && sudo systemctl

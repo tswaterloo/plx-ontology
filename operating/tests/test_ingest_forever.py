@@ -604,6 +604,43 @@ class IngestModeTest(unittest.TestCase):
         self.assertIn("capture settings not applied: ingest.future_knob", alarm["line"])
         self.assertFalse(alarm["start_loop"])
 
+    def test_config_paths_read_the_running_release_never_a_checkout(self) -> None:
+        """12-15: the live config named /data/OntologyProject/integrations/... (the main
+        checkout), so a scope fix deployed in a release never reached the capture. A
+        ``repo:`` path reads the code the host runs; a path into another git checkout is a
+        config warning (on Home); a ``repo:`` path that leaves the code is refused; the
+        generator writes the repository's own files as ``repo:``."""
+        sys.path.insert(0, str(ROOT / "scripts"))
+        self.addCleanup(sys.path.remove, str(ROOT / "scripts"))
+        import ingest_continuous_config as generator
+        checkout = self.tmp / "checkout"
+        (checkout / ".git").mkdir(parents=True)
+        (checkout / "scope.json").write_text("{}", encoding="utf-8")
+        config = self.config({"sharepoint": {
+            "scope": "repo:integrations/sharepoint_estate_scope.json",
+            "live_audience": str(checkout / "scope.json")}},
+            capture_audience="repo:examples/ingest_all.capture-audience.json")
+        loaded = host_module.HostConfig.from_file(config)
+        self.assertEqual(loaded.sources["sharepoint"]["scope"],
+                         str(forever.CODE_ROOT / "integrations" / "sharepoint_estate_scope.json"))
+        self.assertEqual(loaded.capture_audience,
+                         forever.CODE_ROOT / "examples" / "ingest_all.capture-audience.json")
+        self.assertEqual(loaded.config_warnings, ["sharepoint.live_audience:outside_release"])
+        escape = self.config({"sharepoint": {"scope": "repo:../../etc/hostname"}},
+                             capture_audience="repo:examples/ingest_all.capture-audience.json")
+        with self.assertRaises(host_module.HostError) as refused:
+            host_module.HostConfig.from_file(escape)
+        self.assertEqual(refused.exception.code, "host_config_invalid:sharepoint")
+        written = generator.continuous(
+            {"capture_audience": "ingest_all.capture-audience.json",
+             "sharepoint": {"scope": "../integrations/sharepoint_estate_scope.json"},
+             "mail": {"scope": str(checkout / "scope.json")}}, ROOT / "examples")
+        self.assertEqual((written["capture_audience"], written["sharepoint"]["scope"],
+                          written["mail"]["scope"]),
+                         ("repo:examples/ingest_all.capture-audience.json",
+                          "repo:integrations/sharepoint_estate_scope.json",
+                          str(checkout / "scope.json")))
+
     def test_live_check_config_on_the_real_table(self) -> None:
         """The live check's own config on the real capture table, without credentials:
         every source is blocked with a typed cause, no capture runs, nothing leaks."""
@@ -1631,6 +1668,12 @@ class LiveCycleRepairTest(unittest.TestCase):
                 self.assertRaisesRegex(LookupError, "parsed"):
             source_mirror.main(argv[argv.index("-m") + 2:])
         self.assertEqual(parsed["args"].workers, MAX_SYNC_WORKERS)
+        # deletions (12-15 audit: the rotation had no caller, large relations unconfirmed
+        # for a week): every cycle reserves a bounded share of its budget for key scans
+        budget = float(config.sources["portal"]["budget_seconds"])
+        self.assertEqual(parsed["args"].absence_rotation_seconds,
+                         budget * forever.ABSENCE_ROTATION_SHARE)
+        self.assertLess(parsed["args"].absence_rotation_seconds, budget)
         scope = json.loads(Path(config.sources["mail"]["scope"]).read_text())
         self.assertTrue(scope["all_mailboxes"]["enabled"])
         # SharePoint (business rule everything, 2026-10-27): every document library of every
@@ -1641,10 +1684,44 @@ class LiveCycleRepairTest(unittest.TestCase):
         self.assertIsNotNone(sharepoint.discover)
         self.assertEqual((sharepoint.discover.exclude, list(sharepoint.targets)), ([], []))
         self.assertEqual((sharepoint.discover.max_depth, sharepoint.discover.max_folders),
-                         (20, 5000))   # the largest walk bounds the scope accepts
+                         (20, None))   # the deepest walk the scope accepts; no folder
+        # bound (2026-12-15): a walk resumes across runs, and a library over the old 5000
+        # restarted from scratch at every folder_bound end, never completing
         # Teams: the census reaches every chat (the largest cap; past it, it rotates).
         teams = json.loads(Path(config.sources["teams"]["scope"]).read_text())
         self.assertEqual(teams["census"]["max_chats"], 100000)
+
+class PortalDeletionRotationTest(unittest.TestCase):
+    """The Portal sync's deletion rotation: its seconds are bounded by the budget, a value
+    the section gives outside it is refused, and a failed scan makes the source partial
+    with its code (never a silent complete)."""
+
+    def test_the_rotation_is_bounded_and_a_bad_value_is_refused(self):
+        rot = forever.absence_rotation_seconds
+        self.assertEqual(rot({"budget_seconds": 3600}), 360.0)
+        self.assertEqual(rot({}), forever.ABSENCE_ROTATION_SECONDS)
+        self.assertEqual(rot({"budget_seconds": 3600, "absence_rotation_seconds": 900}), 900.0)
+        for bad in (0, -5, 3600, 4000):
+            with self.assertRaises(ValueError):
+                rot({"budget_seconds": 3600, "absence_rotation_seconds": bad})
+
+    def test_a_failed_scan_makes_the_source_partial_with_its_code(self):
+        run = {"relation": "sage.oe_order_header", "outcome": "captured", "mode": "incremental",
+               "pages": 2}
+        clean = {"runs": [run], "absence_rotation": {"scans": [
+            {"relation": "sage.oe_order_detail", "outcome": "in_progress"},
+            {"relation": "sage.oe_invoice_header", "outcome": "complete"}]}}
+        result = forever._judge(forever._base(forever.SOURCES["portal"]),
+                                forever.summarize_portal(clean))
+        self.assertEqual(result["status"], "complete")
+        failed = {**clean, "absence_rotation": {"scans": [
+            {"relation": "sage.oe_order_detail", "outcome": "failed",
+             "error_code": "paging_defect"}]}}
+        result = forever._judge(forever._base(forever.SOURCES["portal"]),
+                                forever.summarize_portal(failed))
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("absence_scan_paging_defect", result["reasons"])
+
 
 class DrainAndFreshnessTest(unittest.TestCase):
     """2026-11-13/14: mail capture went stale three times in one night. A post-capture

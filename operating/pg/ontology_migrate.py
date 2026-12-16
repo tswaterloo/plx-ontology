@@ -529,8 +529,8 @@ def _cutoff_compare(cur: Any, record: Mapping[str, Any], plan: Mapping[str, Any]
     # objects are queued for the delta (as the objects newer than the mark), not refused
     cut = sorted(t for t in plan["types"]
                  if t not in diffs or (t in source and not source[t]["schema"]))
-    out["types"] = {t: {"why": "rows equal served outside the added properties no step "
-                               "reads" + (" and the re-queued objects' newer source data"
+    out["types"] = {t: {"why": "rows equal served outside the added or re-ranked "
+                               "properties no step reads" + (" and the re-queued objects' newer source data"
                                           if t in diffs else ""),
                         "ignored": plan["types"][t]["ignore"]} for t in cut}
     out["not_cut"] = {t: diffs[t] for t in sorted(diffs)

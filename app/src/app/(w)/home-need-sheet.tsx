@@ -34,8 +34,8 @@ import {
 } from "@/lib/api";
 import { assistItemPortPayload, portToAsk } from "@/lib/ask-port";
 import { viewingAs } from "@/lib/view-as";
-import { MC_TASKS, readableFields } from "../_core/records";
-import type { HomeNeedItem } from "@/lib/types";
+import { readableFields } from "../_core/records";
+import type { HomeNeedItem, WhoActivity } from "@/lib/types";
 import { useHostDrawer } from "@/components/ui/sheet";
 import { cleanSenderName } from "@/components/comms/clean-message";
 import { ago, at } from "../(main)/live";
@@ -354,6 +354,26 @@ function PreparedNeedLayout({
   );
 }
 
+/** Who does it, decides it and should know, as the company's RACI matrix says (the model matched
+ * the item to the activity; the people and the status come from the matrix). Unknown stays unknown. */
+export function WhoLine({ who }: { who: WhoActivity }) {
+  return (
+    <div className="rounded-[12px] border border-[var(--w-line)] px-4 py-3 text-[14px] leading-[21px]" data-testid="need-who">
+      <div className="t-meta">Who does what · {who.area} / {who.action}</div>
+      <ul className="mt-1 space-y-0.5">
+        {(who.roles ?? []).map((r) => (
+          <li key={r.letter} className="text-[var(--w-ink-2)]">
+            <span className="font-semibold text-[var(--w-ink)]">{r.letter}: </span>
+            {r.role}
+            {(r.people ?? []).length > 0 ? ` (${(r.people ?? []).join(", ")})` : r.unknown ? <span className="text-[var(--w-ink-3)]"> (unknown: {r.unknown})</span> : null}
+          </li>
+        ))}
+      </ul>
+      <div className="t-meta mt-1">Per the company&apos;s RACI matrix ({who.document}, as of {who.as_of}), {who.status || "no status"}</div>
+    </div>
+  );
+}
+
 export function NeedSheet({
   item,
   onClose,
@@ -602,12 +622,20 @@ export function NeedSheet({
   }, [item]);
 
   const uncutMessage = useMemo(() => {
-    const candidates = [fullMessage, preparedMatch?.message, item?.quote]
+    // a message's own words; the model's quoted evidence is one only for a message (mail,
+    // Teams): for a record it is shown once, as the quoted lines above
+    const candidates = [fullMessage, preparedMatch?.message, isCommsItem ? item?.quote : null]
       .map((s) => (s ? cleanNeedCopy(s, item?.title) : ""))
       .filter(Boolean)
       .sort((a, b) => b.length - a.length);
     return candidates[0] ?? null;
-  }, [fullMessage, preparedMatch?.message, item?.quote, item?.title]);
+  }, [fullMessage, preparedMatch?.message, item?.quote, item?.title, isCommsItem]);
+
+  // the quoted lines, each once, and none the message shown below already holds
+  const quotedLines = useMemo(() => {
+    const shown = (uncutMessage ?? "").toLowerCase();
+    return [...new Set(item?.facts ?? [])].filter((f) => !shown || !shown.includes(cleanNeedCopy(f, item?.title).toLowerCase()));
+  }, [item?.facts, item?.title, uncutMessage]);
 
   const draftText = (preparedMatch?.body || item?.body || "").trim();
   const assistItemHref = preparedMatch?.item_id
@@ -682,19 +710,12 @@ export function NeedSheet({
     return out;
   }, [item?.links, ref?.appHref, hasOpenInAssistAbove, assistItemHref]);
 
+  // where the item opens in its own system: the server's link for its record (MC: the approval
+  // on the Approvals screen), never one guessed from its words
   const needExternalAction = useMemo(() => {
     if (!item) return null;
-    const extMc = dedupedLinks.find((l) => l.external && l.href.toLowerCase().includes("mc.plxcustomer.io"));
-    if (extMc) return { label: extMc.label, href: extMc.href };
-    const blob = `${item.title ?? ""} ${item.line ?? ""} ${item.ask ?? ""}`;
-    const taskMatch = /\b(TASK-\d{2,7})\b/i.exec(blob);
-    if (item.source === "mc" || taskMatch) {
-      return {
-        label: "Open in Mission Control",
-        href: taskMatch ? `${MC_TASKS}${taskMatch[1].toUpperCase()}` : MC_TASKS.replace(/\/+$/, ""),
-      };
-    }
-    return null;
+    const ext = dedupedLinks.find((l) => l.external);
+    return ext ? { label: ext.label, href: ext.href } : null;
   }, [item, dedupedLinks]);
   const curated = useMemo(() => (item && facts ? curatedFacts(item, facts) : []), [item, facts]);
   const extraFacts = useMemo(() => {
@@ -789,7 +810,7 @@ export function NeedSheet({
       )}
       {item.matter_id && <CardEvidencePanel itemId={item.matter_id} open />}
       {(dedupedLinks.length > 0 || safeHref(needExternalAction?.href)) && (
-        <div className="flex flex-wrap items-center gap-2" data-testid="need-source-links">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2" data-testid="need-source-links">
           {needExternalAction && safeHref(needExternalAction.href) && !dedupedLinks.some((l) => l.href === needExternalAction.href) && (
             <a
               href={safeHref(needExternalAction.href)!}
@@ -803,21 +824,26 @@ export function NeedSheet({
             </a>
           )}
           {dedupedLinks.map((lk, idx) => {
+            // one clear destination (the record's own page, the server's first); every other
+            // place it opens is a quiet link beside it
+            const primary = lk.external && lk.href === needExternalAction?.href;
             const linkHref = safeHref(lk.href);
             if (!linkHref) return null;
+            const cls = primary ? "btn btn-sm inline-flex items-center gap-1" : "more-link inline-flex items-center gap-1";
             return lk.external ? (
               <a
                 key={`${lk.href}-${idx}`}
                 href={linkHref}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="btn btn-sm inline-flex items-center gap-1"
+                className={cls}
+                data-testid={primary ? "need-open-primary" : "need-open-also"}
               >
                 <span>{lk.label}</span>
                 <ExternalLink className="size-3.5" aria-hidden />
               </a>
             ) : (
-              <Link key={`${lk.href}-${idx}`} href={linkHref} prefetch={false} onClick={onClose} className="btn btn-sm inline-flex items-center gap-1">
+              <Link key={`${lk.href}-${idx}`} href={linkHref} prefetch={false} onClick={onClose} className={cls} data-testid="need-open-also">
                 <span>{lk.label}</span>
                 <ArrowUpRight className="size-3.5" aria-hidden />
               </Link>
@@ -846,9 +872,10 @@ export function NeedSheet({
           <span className="text-[var(--w-ink-2)]">{cleanNeedCopy(item.ask, item.title)}</span>
         </div>
       )}
-      {(item.facts ?? []).length > 0 && !preparedMatch && (
-        <ul className="space-y-1.5 rounded-[12px] bg-[var(--w-well)] px-4 py-3 text-[14px] leading-[20px] text-[var(--w-ink-2)]">
-          {(item.facts ?? []).map((f, idx) => (
+      {item.who && <WhoLine who={item.who} />}
+      {quotedLines.length > 0 && !preparedMatch && (
+        <ul className="space-y-1.5 rounded-[12px] bg-[var(--w-well)] px-4 py-3 text-[14px] leading-[20px] text-[var(--w-ink-2)]" data-testid="need-quoted">
+          {quotedLines.map((f, idx) => (
             <li key={idx} className="flex gap-2">
               <span className="text-[var(--w-ink-3)]">•</span>
               <span className="min-w-0 flex-1 break-words"><Inline text={cleanNeedCopy(f, item.title)} /></span>

@@ -1076,6 +1076,39 @@ class TeamsThroughTheDoor(ttp.TableTeamsParity):
                 "WHERE chat_type IS DISTINCT FROM 'channel' AND cardinality(members) > 0"
             ).fetchone()[0], 0)
 
+    def test_refresh_of_an_unchanged_conversation_writes_no_message_again(self):
+        """12-15 storage: a conversation version (membership or topic) puts every message of
+        its chat in the refresh's scope; served, each refresh wrote every message of each
+        active chat again (members, then words: ~4M row versions a day for ~430 new
+        messages, each a whole row and its ~20 index entries in WAL). A new version with
+        the same values rewrites no message, and every row reads as before."""
+        import psycopg
+        rows_sql = ("SELECT handle, xmin::text, row_to_json(t)::text FROM biz.teams_messages t "
+                    "WHERE chat_type IS DISTINCT FROM 'channel'")
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            chat_oid = pg.execute(
+                "SELECT object_id FROM ontology.objects WHERE object_type = 'TeamsChat' LIMIT 1"
+            ).fetchone()[0]
+            before = {h: (x, j) for h, x, j in pg.execute(rows_sql)}
+            self.assertEqual(len(before), 63)
+            old_ver = pg.execute(
+                "SELECT ver FROM ontology.object_versions WHERE object_id = %s "
+                "AND superseded_at IS NULL", (chat_oid,)).fetchone()[0]
+            top_ver = pg.execute("SELECT max(ver) FROM ontology.object_versions").fetchone()[0]
+            (state,) = pg.execute("SELECT notes FROM biz.state WHERE view = 'teams_messages'"
+                                  ).fetchone()
+            pg.execute("UPDATE ontology.object_versions SET ver = %s WHERE object_id = %s "
+                       "AND superseded_at IS NULL", (top_ver + 1, chat_oid))
+            pg.execute("UPDATE ontology.value_sources SET ver = %s WHERE ver = %s",
+                       (top_ver + 1, old_ver))
+            got = bc.refresh_changed(pg, "teams_messages", state["marks"])
+            # the chat was in scope: all 63 of its messages read again
+            self.assertEqual(got["marks"]["members"]["rows"], 63)
+            after = {h: (x, j) for h, x, j in pg.execute(rows_sql)}
+        self.assertEqual({h: j for h, (_x, j) in after.items()},
+                         {h: j for h, (_x, j) in before.items()})
+        self.assertEqual(sorted(h for h in after if after[h][0] != before[h][0]), [])
+
     def test_teams_linker_resolves_bare_and_prefixed_codes_and_skips_ambiguous(self):
         """ASK-GENIE 20 #8: teams_links resolves bare item codes and prefixed PO numbers from
         unmarked Teams text into records, ignores ambiguous same-system codes, and feeds

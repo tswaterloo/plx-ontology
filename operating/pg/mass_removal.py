@@ -35,11 +35,19 @@ they would have held every other change back for days. Here instead, per scan:
    reports seconds per batch. Each batch waits at most ``LOCK_WAIT`` for the delta's lock
    (refused ``delta_lock_busy``; a re-run resumes).
 
+``auto`` (12-16, ``plx-portal-removals.timer``, hourly): the normal path. Every unapplied
+scan is planned, verified and applied in turn with ``AUTO_MAX_SHARE`` as the accepted
+share: a fixed safety bound (never read from the plan, so a scan fault that marks a table
+gone cannot vouch for itself). A scan above it, one whose verify does not pass, one not
+complete or applied then undone is held for a person, with why, in
+``<state>/mass-removal/auto.json``, which the alarm names. One run at a time (a lock beside
+it); each apply is the same batched, lock-bounded, resumable apply as by hand.
+
 ``status``: the scans whose removals are not applied (``unapplied``, also an alarm:
 ``operating.ops_alarms_portal``). The plan and verify files are kept under
 ``<state>/mass-removal/<scan>/`` (0600: object ids and Portal keys, no business value).
 
-    python3 -m operating.pg.mass_removal plan|verify|apply|run|undo|status --state DIR
+    python3 -m operating.pg.mass_removal plan|verify|apply|run|undo|status|auto --state DIR
         [--scan N] [--dsn DSN] [--max-share S] [--fraction F]
 """
 from __future__ import annotations
@@ -69,6 +77,13 @@ PLAN_SCHEMA = "plx-mass-removal-plan/v1"
 VERIFY_SCHEMA = "plx-mass-removal-verify/v1"
 BASIS = "missing_from_source"
 PREFIX = "mass_removal:"
+# ``auto``'s accepted share: the most of a binding's served objects one scan removes with no
+# person reading its plan. A safety bound (owner 12-15: removals applied on the normal path,
+# never a wipe), not a meaning: the open scans of 12-16 plan 0 of 7,208 (damage) and 5 of
+# 30,254 (status, 0.017%); a scan fault reads near 1 (the runbook's "stop and ask").
+AUTO_MAX_SHARE = 0.02
+AUTO_SCHEMA = "plx-mass-removal-auto/v1"
+AUTO_FILE = "auto.json"
 
 
 class Refused(Exception):
@@ -578,11 +593,85 @@ def status(state: Path, dsn: str) -> dict[str, Any]:
         return {"unapplied": unapplied(mirror, applied)}
 
 
+def auto_path(state: Path) -> Path:
+    return Path(state) / "mass-removal" / AUTO_FILE
+
+
+def read_auto(state: Path) -> dict[str, Any] | None:
+    """The last ``auto`` run's record, or None when it never ran (or cannot be read)."""
+    try:
+        got = json.loads(auto_path(state).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return got if isinstance(got, dict) and got.get("schema") == AUTO_SCHEMA else None
+
+
+def auto(state: Path, dsn: str, client: Any, *, max_share: float = AUTO_MAX_SHARE,
+         log: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """Plan, verify and apply every unapplied scan whose plan removes at most ``max_share``
+    of its served objects (module doc); each other scan held with its reason. Writes and
+    returns the run's record (``auto.json``). ``client``: the GET-only Workbench API client
+    (None: every scan with something to verify is held, ``source_unavailable``)."""
+    import fcntl
+    lock_path = auto_path(state).with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("auto_running", "another automatic apply holds the lock") from None
+        scans = []
+        # a scan held for its share stays held (its plan reads the relation's served objects
+        # again, up to 10-30 min for the largest): a person reads the plan; said each run
+        before = {int(e["scan_id"]): e for e in (read_auto(state) or {}).get("scans") or ()
+                  if isinstance(e, dict) and e.get("held") == "share_above_automatic_bound"}
+        for scan in status(state, dsn)["unapplied"]:
+            sid = int(scan["scan_id"])
+            entry: dict[str, Any] = {"scan_id": sid, "relation": scan["relation"],
+                                     "keys_missing": scan["keys_missing"],
+                                     "closed_at": scan.get("closed_at")}
+            scans.append(entry)
+            if scan.get("undone"):
+                entry["held"] = "applied_then_undone"
+                continue
+            held = before.get(sid)
+            if held is not None and held.get("closed_at") == scan.get("closed_at") \
+                    and isinstance(held.get("plan"), dict):
+                entry.update(held=held["held"], plan=held["plan"],
+                             held_since=held.get("held_since") or held.get("ran_at"))
+                continue
+            try:
+                planned = plan(state, dsn, sid)
+                entry["plan"] = {k: planned[k] for k in ("objects_served", "objects_to_remove",
+                                                         "objects_reprojected", "share")}
+                if planned["share"] > max_share:
+                    entry["held"] = "share_above_automatic_bound"
+                    entry["held_since"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    continue
+                if client is None:
+                    raise Refused("source_unavailable", "no Workbench API URL or key")
+                checked = verify(state, sid, client)
+                if not checked["passed"]:
+                    entry["held"] = "verify_failed"
+                    entry["failed_keys"] = list(checked.get("failed_keys") or ())[:5]
+                    continue
+                done = apply(state, dsn, sid, max_share=max_share, log=log)
+                entry["applied"] = {k: done.get(k) for k in ("objects_removed", "reprojected",
+                                                             "complete", "batches_run")}
+            except Refused as exc:
+                entry["held"] = exc.code
+                entry["detail"] = str(exc)[:300]
+        out = {"schema": AUTO_SCHEMA, "max_share": max_share, "scans": scans,
+               "ran_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        _write_json(auto_path(state), out)
+    return out
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from operating.pg import config
     parser = argparse.ArgumentParser(prog="python3 -m operating.pg.mass_removal")
     parser.add_argument("command", choices=("plan", "verify", "apply", "run", "undo",
-                                            "status"))
+                                            "status", "auto"))
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--scan", type=int)
     parser.add_argument("--dsn")
@@ -594,7 +683,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--key-env", default="PLX_WORKBENCH_API_KEY")
     args = parser.parse_args(argv)
     dsn = args.dsn or config.dsn()
-    if args.command != "status" and args.scan is None:
+    if args.command not in ("status", "auto") and args.scan is None:
         parser.error("--scan is required")
     if args.command in ("apply", "run") and args.max_share is None:
         parser.error("--max-share is required: the share of served objects the plan "
@@ -602,6 +691,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "status":
             out: Any = status(args.state, dsn)
+        elif args.command == "auto":
+            from integrations.source_mirror import _build_client
+            out = auto(args.state, dsn, _build_client(args.base_url, args.key_env),
+                       log=lambda line: print(line, file=sys.stderr, flush=True))
         elif args.command == "undo":
             out = undo(args.state, dsn, args.scan)
         else:

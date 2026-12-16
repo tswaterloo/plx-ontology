@@ -145,6 +145,13 @@ def grade_ask(item: Mapping[str, Any], ask: Mapping[str, Any] | None) -> dict[st
         return {"id": item["id"], "answered": False, "ok": False, "correct": False,
                 "why": ["not asked"], "role": role_of(item), "system": item.get("system"),
                 "kind": item.get("kind"), "family": item.get("family")}
+    if item.get("stale"):   # its truth no longer grades (said why), so the answer is not scored
+        src = sources_verdict(ask)
+        return {"id": item["id"], "answered": True, "scored": False, "ok": False, "correct": False,
+                "why": ["not scored: " + str(item.get("stale_reason") or "truth does not grade")],
+                "sources": src, "seconds": ask.get("seconds"), "error": ask.get("error"),
+                "outcome": (ask.get("answer") or {}).get("outcome"), "role": role_of(item), "system": item.get("system"),
+                "kind": item.get("kind"), "family": item.get("family"), "variant": item.get("variant")}
     ans = dict(ask.get("answer") or {})
     if ans:
         ans["text"] = ans.get("direct_answer") or ""
@@ -168,8 +175,10 @@ def _pct(k: int, n: int) -> float | None:
 
 def summarize(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Pass rates overall and per role, system and family; answered and unanswered counted
-    apart (an item not asked is never in a rate's denominator silently: ``unanswered``)."""
-    done = [r for r in rows if r["answered"]]
+    apart (an item not asked is never in a rate's denominator silently: ``unanswered``), and an
+    answered item whose truth no longer grades apart too (``unscored`` with its reasons)."""
+    unscored = [r for r in rows if r["answered"] and r.get("scored") is False]
+    done = [r for r in rows if r["answered"] and r.get("scored") is not False]
 
     def block(rs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         src = [r for r in rs if r.get("sources", {}).get("n")]
@@ -187,7 +196,8 @@ def summarize(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         return {k: block(v) for k, v in sorted(groups.items())}
 
     secs = sorted(r["seconds"] for r in done if isinstance(r.get("seconds"), (int, float)))
-    return {"sampled": len(rows), "answered": len(done), "unanswered": len(rows) - len(done),
+    return {"sampled": len(rows), "answered": len(done) + len(unscored), "unanswered": len(rows) - len(done) - len(unscored),
+            "unscored": len(unscored), "unscored_why": dict(collections.Counter(r["why"][0].split(" (")[0] for r in unscored)),
             **block(done), "seconds_p50": secs[len(secs) // 2] if secs else None,
             "seconds_p90": secs[min(len(secs) - 1, int(0.9 * len(secs)))] if secs else None,
             "by_role": by("role"), "by_system": by("system"), "by_family": by("family"),

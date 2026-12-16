@@ -3,8 +3,7 @@
 Covers:
 2. Batch & single `plx.open` post-firewall trimming safety net (`operating/mcp_server.py`,
    `operating/ontology_tools_search.py`)
-3. Measure & package ergonomics (`operating/result_profile.py`, `operating/measures.json`,
-   `operating/ontology_tools_packages.py`)
+3. Measure ergonomics (`operating/result_profile.py`, `operating/measures.json`)
 4. SharePoint doc-read & stale full-read gate fixes (`operating/case_tools_host_gates.py`,
    `operator_api/doc_read_tool.py`, `operator_api/prepared_area.py`)
 
@@ -12,21 +11,19 @@ Covers:
 """
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
 import io
 import json
 import tempfile
 import unittest
 import zipfile
-from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from integrations import capture_sharepoint as cs
 from integrations.people_exclusion import PeopleExclusion
-from operating import mcp_server, measures, ontology_tools_packages as pkg
+from operating import mcp_server, measures
 from operating import ontology_tools_search as ots, result_profile
 from operating.case_tools_host_gates import _GatesMixin
 from operating.session_identity import CHANNEL_CONSOLE, fixture_session
@@ -243,64 +240,6 @@ class TestWave32cMeasureAndPackageErgonomics(unittest.TestCase):
         sql, meta = measures.statement("order_value_booked", by="customer_handle", unchecked=True)
         self.assertIn("customer_handle", sql)
         self.assertEqual(meta["by"], "customer_handle")
-
-    def test_party_relationship_brief_labels_shipment_days_late(self) -> None:
-        c1 = "api://cust/1@v1"
-
-        class _FakeCur:
-            def __init__(self, cols, rows):
-                self.description = [(c,) for c in cols]
-                self._rows = rows
-
-            def fetchall(self):
-                return self._rows
-
-        class _FakePG:
-            def execute(self, sql, params=None):
-                if "FROM customer_balances" in sql:
-                    return _FakeCur(["customer_handle", "amount_due", "amount_due_currency",
-                                     "live_days_overdue", "due_date", "handle", "withheld"], [])
-                if "FROM sales_orders" in sql and "GROUP BY customer_handle" in sql and "value_currency" not in sql:
-                    return _FakeCur(["customer_handle", "live_count", "inactive_count",
-                                     "non_of_rec_count", "total_open_count"], [(c1, 1, 0, 0, 1)])
-                if "FROM sales_orders" in sql and "GROUP BY customer_handle, value_currency" in sql:
-                    return _FakeCur(["customer_handle", "value_currency", "order_count", "total_value"],
-                                    [(c1, "CAD", 1, Decimal("500.00"))])
-                if "FROM sales_orders" in sql and "ROW_NUMBER() OVER" in sql:
-                    return _FakeCur(
-                        ["customer_handle", "order_number", "customer_po", "order_date",
-                         "required_date", "status", "open_state", "of_record", "days_late",
-                         "value", "value_currency", "handle", "withheld"],
-                        [(c1, "SO-1", "PO-1", dt.date(2026, 4, 1), dt.date(2026, 5, 1),
-                          "open", "live", True, 213, Decimal("500.00"), "CAD", "api://so/1", [])],
-                    )
-                if "FROM shipments" in sql:
-                    self.assert_ship_sql = sql
-                    return _FakeCur(
-                        ["customer_handle", "shipment_number", "ship_date", "order_number",
-                         "required_date", "on_time", "shipment_days_late", "carrier",
-                         "status", "pilot", "handle", "withheld"],
-                        [(c1, "SH-1", dt.date(2026, 10, 26), "SO-0", dt.date(2026, 5, 1),
-                          False, 178, "Carrier X", "shipped", False, "api://sh/1", [])],
-                    )
-                return _FakeCur([], [])
-
-        pg = _FakePG()
-        tool = object.__new__(pkg.PackageTools)
-        out = tool._enrich_customers(
-            pg,
-            [{"name": "Synth Co", "handle": c1, "party_handles": [c1]}],
-            include_contact=False,
-            internal_doms=[],
-            withheld=set(),
-        )
-        self.assertIn("days_late AS shipment_days_late", pg.assert_ship_sql)
-        open_order = out[0]["open_sales_orders"]["orders"][0]
-        ship = out[0]["recent_shipments"][0]
-        self.assertEqual(open_order["days_late"], 213)
-        self.assertEqual(ship["shipment_days_late"], 178)
-        self.assertNotIn("days_late", ship)
-
 
 class TestWave32cSharePointDocRead(unittest.TestCase):
     def test_full_read_stale_normalizes_blank_modifier_and_blank_identity_while_keeping_exclusions(self) -> None:

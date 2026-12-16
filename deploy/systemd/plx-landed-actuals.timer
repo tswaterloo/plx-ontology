@@ -1,0 +1,12 @@
+[Unit]
+Description=PLX landed-cost recorded actuals, nightly
+
+[Timer]
+# 05:40 UTC, 12:40 AM ET: the day's AP postings are in the mirror; before the morning's quotes
+OnCalendar=*-*-* 05:40:00
+RandomizedDelaySec=10min
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

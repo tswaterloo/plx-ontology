@@ -145,9 +145,10 @@ class LinkTest(unittest.TestCase):
         got = source_links.resolve_external_links_batch(
             [{"handle": task}, {"handle": approval}, {"handle": project}], state_dir=self.state, environ={})
         self.assertEqual(got[task], ("https://mc.plxcustomer.io/tasks/TASK-5277", "Open in Mission Control"))
-        self.assertEqual(got[approval][0], "https://mc.plxcustomer.io/tasks/TASK-6250")
-        self.assertNotIn(project, got)
-        self.assertIn("tasks only", source_links.no_link_reason(project, "MC"))
+        # an approval opens on the Approvals screen (MC's own gate link), a project on its page
+        self.assertEqual(got[approval][0], "https://mc.plxcustomer.io/?screen=approvals&gate=apg_1")
+        self.assertEqual(got[project][0], "https://mc.plxcustomer.io/projects/PRJ-PORTAL-GOLIVE")
+        self.assertIn("no page of its own", source_links.no_link_reason("mc://live/knowledge/k1", "MC"))
 
     def test_ask_evidence_links_through_the_reader_and_ranks_what_the_answer_names(self) -> None:
         mail_h = "graph-mail://mbx-1/MSG001@v1"

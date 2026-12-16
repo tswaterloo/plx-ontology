@@ -39,9 +39,30 @@ class PromptStructureTest(unittest.TestCase):
     principles; the security rules are in it and the Ask's tools are the core set."""
 
     def test_the_system_prompt_does_not_balloon(self):
-        # a cost guard on what every turn re-sends (generated catalogues can grow), never a
-        # limit on what the Ask reads or writes: ~26k at the 12-05 reset
-        self.assertLess(len(sa.system_prompt()), 40_000)
+        # A cost guard on what every turn re-sends (generated catalogues can grow), never a
+        # limit on what the Ask reads or writes. Measured need, 12-15: 25.1k without the
+        # who-does-what index (~26k at the 12-05 reset), 39.9k with Luis's 148-row matrix in
+        # its full R/A/I form (14.8k; the index's budget, org_raci.INDEX_BUDGET, is 16k).
+        # Guard: the rest plus the index budget (41.1k) and a ~10% margin for catalogue growth.
+        # Why that size is cheap: the system prompt is cached; on 5 real Asks of 12-15 (Opus
+        # 5.5, high) cache reads were 5,449,695 of 5,952,218 input tokens (91.6%) over 93
+        # turns, so 2k more characters (~500 tokens) is ~10k cached tokens an Ask.
+        # Measured with a fixture matrix of real size and of twice it, never with whatever the
+        # test host's Postgres holds; past the budget the index says less and plx.who reads it.
+        from operating import org_raci
+        from operating.tests import org_raci_fixture as fx
+        guard = 45_000
+        real = fx.matrix_of()
+        self.assertGreaterEqual(len(real.index_text(10 ** 6)), fx.REAL_FULL_INDEX)
+        self.assertIn("Every activity with R, A and I", real.index_text())   # today: in full
+        for rows in (fx.REAL_ROWS, 2 * fx.REAL_ROWS):
+            with self.subTest(rows=rows), mock.patch.object(
+                    org_raci, "cached_matrix", lambda dsn=None, m=fx.matrix_of(rows): (m, "")):
+                prompt = sa.system_prompt()
+                index = fx.matrix_of(rows).index_text()
+                self.assertIn(index, prompt)
+                self.assertLessEqual(len(index), org_raci.INDEX_BUDGET)
+                self.assertLess(len(prompt), guard)
 
     def test_the_prompt_carries_the_data_account_and_the_safety_rules(self):
         """Owner 12-08: the prompt says what data exists and where, never how to think: no
@@ -118,8 +139,8 @@ class PromptStructureTest(unittest.TestCase):
 
         reader = SimpleNamespace(key="r", session=SimpleNamespace(view_as=False, canary=False))
         bound = {t.spec["name"] for t in sa.write_tools(Backend(), reader)}
-        self.assertEqual(bound, {"plx.prepare_write", "plx.edit_document", "plx.notes", "plx.remember",
-                                 "plx.template", "plx.make_document", "plx.read_document",
+        self.assertEqual(bound, {"plx.prepare_write", "plx.edit_document", "plx.notes", "plx.who", "plx.remember",
+                                 "plx.template", "plx.read_document",
                                  "plx.read_web_link", "plx.quote", "plx.watch_measure",
                                  "plx.hand_off"})
         self.assertEqual(set(sa.TOOLS), {"plx.sql", "plx.search", "plx.open",
@@ -478,6 +499,13 @@ class SessionTest(unittest.TestCase):
         self.assertIsNone(sa.agent_for(SimpleNamespace(claude_bin="claude")).max_steps)
         from operator_api import models as m
         self.assertFalse(m.AskRequest(question="q").deep)
+
+    def test_a_service_logins_ask_is_metered_as_that_login(self):
+        # 12-15: the quality watch's walk (service ops_walk) was metered as plx-api's people
+        for session, want in ((SimpleNamespace(service="ops_walk"), "ops_walk"),
+                              (SimpleNamespace(service=None), None), (None, None)):
+            agent = sa.agent_for(SimpleNamespace(claude_bin="claude"), session=session)
+            self.assertEqual(agent.for_service, want)
 
     def test_effort_names_a_level_or_falls_back_to_default(self):
         for value, want in (("medium", "medium"), ("HIGH", "high"), ("default", None),
@@ -1518,63 +1546,6 @@ class StreamTest(unittest.TestCase):
         self.assertEqual(tokens[0].text, events[-1][1].direct_answer)
 
 
-class ProgressTest(unittest.TestCase):
-    """While the Ask works, each step says what it is looking at and what came back, from
-    the session's own calls and results (never a made-up step)."""
-
-    def test_steps_name_the_views_searched_words_and_rows_returned(self):
-        import json
-        sql_text = ("SELECT p.number, s.name, EXTRACT(year FROM p.ordered) FROM "
-                    'biz_sql."purchase_orders" p JOIN suppliers s ON s.id = p.supplier '
-                    "WHERE p.open")
-        calls = [("plx.sql", {"sql": sql_text},
-                  {"result": "sql://a", "columns": ["number"], "row_count": 2,
-                   "truncated": False, "views": ["purchase_orders", "suppliers"],
-                   "rows": []}, False),
-                 ("plx.search", {"query": "croda   price increase"}, {"documents": []}, False),
-                 ("plx.sql", {"sql": "SELECT * FROM generate_series(1, 3)"},
-                  {"error": "refused"}, False),
-                 ("plx.sql", {"sql": "SELECT count(*) FROM teams_messages"},
-                  {"row_count": 50, "truncated": True, "views": ["teams_messages"]}, False),
-                 ("plx.open", {"handle": "x"}, "not json", True)]
-        lines = []
-        for n, (tool, args, result, error) in enumerate(calls):
-            lines.append({"type": "assistant", "message": {"content": [
-                {"type": "tool_use", "id": f"t{n}", "name": "mcp__plx__" + tool.replace(
-                    ".", "_"), "input": args}]}})
-            lines.append({"type": "user", "message": {"content": [
-                {"type": "tool_result", "tool_use_id": f"t{n}", "is_error": error,
-                 "content": [{"type": "text", "text": json.dumps(result)}]}]}})
-
-        class Agent:
-            def __init__(self, on_line):
-                self.on_line = on_line
-
-            def run(self, prompt, host):
-                for line in lines:
-                    self.on_line(json.dumps(line))
-                return AgentRun(events=[], final_text="Done.", usage={"subtype": "success"})
-
-        emitted = []
-        asker = SimpleNamespace(_host_for=lambda s: SimpleNamespace(),
-                                _agent_for=lambda on: Agent(on))
-        with mock.patch.object(sa, "warm_enabled", lambda: False):
-            sa.run(asker, object(), "q", emit=lambda kind, data: emitted.append((kind, data)))
-        steps = [sa.call_step(d["tool"], d["input"]) if k == "call" else
-                 sa.result_step(d["tool"], d["result"], d["error"]) for k, d in emitted]
-        self.assertEqual(steps, [
-            "Querying purchase orders and suppliers",
-            "2 rows from purchase orders and suppliers",
-            "Searching mail, Teams and documents for \u201ccroda price increase\u201d",
-            "No matches in mail, Teams and documents",
-            "Querying the business records",       # no served view named
-            "That read failed",
-            "Querying Teams messages",
-            "50+ rows from Teams messages",
-            "Reading a message or document",
-            "That read failed"])
-
-
 class CitedTest(unittest.TestCase):
     def test_sources_are_the_results_the_session_got(self):
         failed = {"type": "tool_call", "name": "plx.sql", "is_error": False,
@@ -1875,14 +1846,17 @@ class NeverAnEmptyAnswer(unittest.TestCase):
     ended the Ask with no answer at all. A step that fails says which step it was, and an Ask
     whose own processing raises still answers, saying what broke and which steps failed."""
 
-    def ask(self, fake_run):
+    def ask(self, fake_run, seen=None):
         from concurrent.futures import Future
 
         def drain(events, done: Future, timeout, cancel):
-            while not done.done():
-                time.sleep(0.01)
-            if False:
-                yield
+            import queue as queue_mod
+            while True:   # what the run put out, as the backend's drain passes it on
+                try:
+                    yield events.get(timeout=0.01)
+                except queue_mod.Empty:
+                    if done.done():
+                        return
 
         backend = SimpleNamespace(_sessions=SessionSlots(1, available=lambda: None),
                                   agent_ask=SimpleNamespace(), _drain=drain,
@@ -1898,23 +1872,45 @@ class NeverAnEmptyAnswer(unittest.TestCase):
                 mock.patch.object(sa, "_ask_freshness", return_value=None):
             try:
                 while True:
-                    next(gen)
+                    got = next(gen)
+                    if seen is not None:
+                        seen.append(got)
             except StopIteration as stop:
                 return stop.value
 
-    def test_a_failed_document_step_is_named_never_called_a_read(self):
-        failed = json.dumps({"ok": False, "error": "local_tool_failed", "kind": "TypeError"})
-        self.assertEqual(sa.result_step("plx.make_document", failed, False),
-                         "Making the document failed")
-        self.assertEqual(sa.result_step("plx.make_document", "{}", True),
-                         "Making the document failed")
-        self.assertEqual(sa.result_step("plx.sql", "{}", True), "That read failed")
+    def test_the_steps_are_the_models_words_and_a_failed_read_is_quiet(self):
+        # owner 12-15: canned host lines ("Querying the business records", "That read
+        # failed", "44 rows"); the MODEL says what each call is for, a failed read it
+        # retries adds no line
+        def fake_run(asker, session, question, history, emit, *a, **k):
+            emit("call", {"tool": "plx.sql", "input": {}, "intent": "Looking up Westside's contract price for AC300"})
+            emit("result", {"tool": "plx.sql", "intent": "Looking up Westside's contract price for AC300",
+                            "error": True, "result": "timeout"})
+            emit("call", {"tool": "plx.sql", "input": {}, "intent": "Trying the price list for AC300 instead"})
+            emit("result", {"tool": "plx.sql", "intent": "Trying the price list for AC300 instead",
+                            "error": False, "result": json.dumps({"row_count": 44})})
+            emit("call", {"tool": "plx.open", "input": {}, "intent": None})
+            raise TypeError("stop here")
+        said = []
+        with self.assertLogs("operator_api.ask", "WARNING"):
+            answer = self.ask(fake_run, seen=said)
+        steps = [getattr(p, "message", "") for k, p in said if k == "status"]
+        model = ["Looking up Westside's contract price for AC300",
+                 "Trying the price list for AC300 instead"]
+        self.assertEqual([s for s in steps if s in model], model)
+        for canned in ("That read failed", "44 rows", "Querying the business records",
+                       "Checking the business records", "Reading the records"):
+            self.assertFalse(any(canned in s for s in steps), (canned, steps))
+        # the failure the model could not recover from is said in the answer, in its words
+        self.assertIn("Looking up Westside's contract price for AC300", answer.direct_answer)
 
     def test_an_ask_whose_processing_raises_answers_what_broke(self):
         def fake_run(asker, session, question, history, emit, *a, **k):
-            emit("result", {"tool": "plx.make_document", "error": False, "result": json.dumps(
+            emit("result", {"tool": "plx.make_document", "intent": "Making the sales deck",
+                            "error": False, "result": json.dumps(
                 {"ok": False, "error": "local_tool_failed", "kind": "TypeError"})})
-            emit("result", {"tool": "plx.sql", "error": False, "result": json.dumps(
+            emit("result", {"tool": "plx.sql", "intent": "Querying this year's sales",
+                            "error": False, "result": json.dumps(
                 {"result": "sql://" + "a" * 20, "row_count": 3})})
             raise TypeError("expected string or bytes-like object, got 'dict'")
         with self.assertLogs("operator_api.ask", "WARNING") as logged:
@@ -1923,7 +1919,7 @@ class NeverAnEmptyAnswer(unittest.TestCase):
         self.assertIn("couldn't finish this answer", answer.direct_answer)
         self.assertEqual((answer.outcome, answer.assistant_unavailable), ("not_found", "error"))
         self.assertIn("(TypeError)", answer.direct_answer)
-        self.assertIn("making the document", answer.direct_answer)
+        self.assertIn("Making the sales deck", answer.direct_answer)
         self.assertNotIn("querying", answer.direct_answer.lower())   # a read that worked
         self.assertNotIn("got 'dict'", answer.direct_answer)   # the message never shown
         self.assertTrue(any("ask_broken" in line for line in logged.output))

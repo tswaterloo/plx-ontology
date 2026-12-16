@@ -62,7 +62,10 @@ EXCLUDED_B = {**ENV, "PLX_EXCLUDED_PEOPLE_OIDS": BOX_B}
 MIGRATIONS = [Path(people_excluded.__file__).parent / "migrations" / name
               for name in ("0006_ontology.sql", "0007_ontology_compact.sql",
                            "0008_ontology_read.sql", "0009_schema_migrations.sql",
-                           "0027_item_audiences.sql", "0040_people_excluded_objects.sql")]
+                           "0027_item_audiences.sql", "0040_people_excluded_objects.sql",
+                           # the gates as served now: 0054's full and owner branch, nothing
+                           # recorded (the recorded audiences were dropped)
+                           "0145_item_gate_without_recorded_audiences.sql")]
 MORE = 59   # 60 cleared messages in all
 TEAMS = "teams-chat://chat/19:abc/m1@g-none-1"
 
@@ -613,6 +616,33 @@ class PeopleExcludedFreshnessTests(_Answers, unittest.TestCase):
                     mock.patch.object(people_excluded, "_pause", delta_ends):
                 self.assertEqual(people_excluded.watermark(pg), self.covered + 10)
             self.assertEqual(pauses, [people_excluded.WATERMARK_PAUSE_SECONDS])
+
+    def test_a_busy_delta_is_a_visible_skip_then_an_alarm(self):
+        """The CLI exits 0 with "skipped: delta busy" while the delta holds its lock, and
+        fails once the skips have run SKIP_ALARM_HOURS in a row."""
+        import io, json, tempfile, contextlib, psycopg
+        sd = str(self.state)
+        self.addCleanup(lambda: Path(sd, people_excluded.SKIP_FILE).unlink(missing_ok=True))
+        with psycopg.connect(self.dsn) as delta, \
+                mock.patch.object(people_excluded, "WATERMARK_LOCK_TIMEOUT", "100ms"), \
+                mock.patch.object(people_excluded, "WATERMARK_TRIES", 1), \
+                mock.patch("operating.pg.config.dsn", return_value=self.dsn), \
+                mock.patch.dict(os.environ, EXCLUDED_B):
+            delta.execute(people_excluded.DELTA_LOCK_SQL)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(people_excluded.main(["update", "--state-dir", sd]), 0)
+            self.assertEqual(json.loads(out.getvalue())["skipped"], "delta busy")
+            people_excluded.note_skip(sd, now=0)   # skipping since long ago
+            Path(sd, people_excluded.SKIP_FILE).write_text(json.dumps({"since": 0}))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(people_excluded.main(["update", "--state-dir", sd]), 1)
+            delta.rollback()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(people_excluded.main(["update", "--state-dir", sd]), 0,
+                                 out.getvalue())
+            self.assertFalse(Path(sd, people_excluded.SKIP_FILE).exists())
 
 
 if __name__ == "__main__":

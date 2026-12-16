@@ -586,10 +586,11 @@ class CapturedOriginals:
         if set(extraction["source_methods"]) <= TEXT_ONLY_METHODS:
             return "original_text"
         return "machine_converted"
-    def _view(self, entry: _Entry, handle: str, page: str | None
+    def _view(self, entry: _Entry, handle: str, page: str | None, *, rehash: bool = True
               ) -> tuple[dict[str, Any], dict[str, Any]]:
         receipt = entry.receipt
-        self._bytes_ok(receipt)
+        if rehash:
+            self._bytes_ok(receipt)
         extraction = self._extraction(receipt)
         unit = entry.unit or {}
         view: dict[str, Any] = {
@@ -637,17 +638,27 @@ class CapturedOriginals:
         return {**view, "page_citations": [f"{handle}#page={p['page']}"
                                            for p in extraction["pages"]]}
 
-    def text_document(self, handle: Any, actor: Any) -> dict[str, Any]:
-        """The whole extracted text of a file citation, after ``resolve``'s checks."""
+    def text_document(self, handle: Any, actor: Any, *, rehash: bool = True
+                      ) -> dict[str, Any]:
+        """The whole extracted text of a file citation, after ``resolve``'s checks.
+
+        ``rehash=False`` (a search matching texts, ``EvidenceTools._original_documents_in``)
+        runs the same gate and reads the same stored text but does not re-hash the stored
+        bytes: ``bytes_checked`` False says so, and such a text is never served; the caller
+        reads it again with ``rehash`` before it lists or quotes the original. The stored
+        extracted text is named by the bytes' SHA-256 (``extractions/<sha256>.txt``), so it
+        is the text of the receipt's bytes either way; the re-hash proves the bytes are
+        still held unchanged. A re-hash costs a read of every byte of the original (live
+        12-15: 0.3-2 s of a cold host's originals search over 122 originals)."""
         match = HANDLE.fullmatch(handle) if isinstance(handle, str) else None
         if match is None or match.group(2):
             raise CitationUnresolvable("original_file_citation_required")
         entry = self._visible_entry(match.group(1), actor)
-        view, extraction = self._view(entry, handle, None)
+        view, extraction = self._view(entry, handle, None, rehash=rehash)
         return {"view": view, "text": extraction["text"], "pages": list(extraction["pages"]),
                 "ocr_pages": list(extraction["ocr_pages"]),
                 "warnings": list(extraction["warnings"]),
-                "text_sha256": extraction["text_sha256"]}
+                "text_sha256": extraction["text_sha256"], "bytes_checked": rehash}
 
     def _stored_words(self, receipt: Mapping[str, Any]) -> tuple[str, ...]:
         """The vocabulary of a readable receipt's stored extracted text (no text: none).

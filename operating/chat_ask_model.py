@@ -17,7 +17,7 @@ the invoice", "Update me on the PO"), and no list can follow how people write in
 
 Fail open toward showing the item: a timeout, an error, a reply that does not parse or a
 message the reply skips is a "yes" never cached (the next cycle may ask again). A verdict is
-cached per message and reader in the queue (``Queue.chat_ask`` / ``note_chat_asks``), so a
+cached per message and reader in the queue (``Queue.chat_triage`` / ``note_chat_asks``), so a
 message is read by the model once.
 
 Never sent to the model (the message is kept, unread by it): a message of a chat holding a
@@ -348,14 +348,14 @@ def claude_classify(binary: Optional[str] = None, model: Optional[str] = None,
     def classify(batch: Sequence[Mapping[str, Any]]) -> list[Verdict]:
         from . import humanize, model_ledger
         from .agent_environment import agent_environment
-        from .card_text import mask_served
+        from .card_text import mask_model
         if not batch:
             return []
         exe = binary or os.environ.get(BINARY_ENV) or BINARY
         cfg_home = os.environ.get(HOME_ENV) or CLAUDE_HOME
         if not credential_path_safe(exe, cfg_home):
             return [None] * len(batch)
-        prompt = mask_served(batch_lines(batch))
+        prompt = mask_model(batch_lines(batch))
         argv = [exe, "-p", "--setting-sources", "", "--tools", "",
                 "--no-session-persistence", "--max-turns", "1", "--output-format", "json",
                 "--system-prompt", SYSTEM_PROMPT, "--exclude-dynamic-system-prompt-sections",
@@ -366,7 +366,8 @@ def claude_classify(binary: Optional[str] = None, model: Optional[str] = None,
             env["HOME"] = cfg_home
             env["CLAUDE_CONFIG_DIR"] = os.path.join(cfg_home, ".claude")
             limit = seconds or float(os.environ.get(SECONDS_ENV) or SECONDS)
-            done = run(argv, input=prompt, capture_output=True, text=True, timeout=limit,
+            from operating.card_text import run_model   # the one masked model entry
+            done = run_model(argv, runner=run, input=prompt, capture_output=True, text=True, timeout=limit,
                        env=env, cwd=humanize.neutral_dir(), start_new_session=True)
             reply = json.loads(done.stdout or "{}")
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
@@ -491,7 +492,6 @@ class Judge:
                 record = str(event.get("object_id") or "")
                 if len(verdict) == 3 and record and record != note["message_id"]:
                     # also by the message's record id: what the reply list's lines name
-                    # (``autopilot_triage.readings``)
                     notes.append({**note, "message_id": record})
             if notes:
                 with queue.conn:

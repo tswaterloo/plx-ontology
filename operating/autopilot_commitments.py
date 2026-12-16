@@ -111,7 +111,6 @@ def model_commitments(text: str, *, call: Callable[..., Any] | None = None,
     import subprocess
     from . import chat_ask_model as cm
     from .agent_environment import agent_environment
-    from .card_text import mask_served
     run = call or subprocess.run
     if len(text) > READ_MOST:
         return ["commits:unchecked"]          # more than the reader holds: it waits
@@ -122,9 +121,10 @@ def model_commitments(text: str, *, call: Callable[..., Any] | None = None,
     try:
         env = dict(agent_environment(os.environ))
         env.update(HOME=home, CLAUDE_CONFIG_DIR=os.path.join(home, ".claude"))
-        done = run([exe, "-p", "--setting-sources", "", "--tools", "",
+        from operating.card_text import run_model   # the one masked model entry
+        done = run_model([exe, "-p", "--setting-sources", "", "--tools", "",
                     "--no-session-persistence", "--max-turns", "1", "--output-format",
-                    "json", "--model", model], input=mask_served(COMMITS_PROMPT % text),
+                    "json", "--model", model], runner=run, input=COMMITS_PROMPT % text,
                    capture_output=True, text=True, timeout=seconds, env=env,
                    start_new_session=True)
         result = json.loads(done.stdout or "{}").get("result")

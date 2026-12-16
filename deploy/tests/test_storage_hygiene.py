@@ -296,6 +296,7 @@ class CliAndDeploymentWiringTests(unittest.TestCase):
                     "--mirror-db", str(db_path),
                     "--scratch-dir", str(scratch),
                     "--skip-offload",
+                    "--skip-data-offload",
                 ])
             self.assertEqual(rc, 0)
             out = json.loads(buf.getvalue())
@@ -433,6 +434,120 @@ class OffloadTests(unittest.TestCase):
                                      proc_dir=self.proc, now=NOW, require_other_disk=False)
         self.assertIn("missing", missing["errors"][0]["error"])
         self.assertFalse(cold.is_symlink())
+
+
+class DataOffloadTests(unittest.TestCase):
+    """Step 5 (owner 12-15: /data must last a year unattended): cold MC task copies, work
+    worktrees and scratch folders move to /data2 behind a symlink; nothing host
+    configuration names ever moves."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        t = Path(self._tmp.name)
+        self.root, self.dest, self.proc, self.cfg = t / "data", t / "d2" / "cold", t / "proc", t / "cfg"
+        for d in (self.root / "scratch" / "wt", self.root / "plx-state/mc-agents/threads",
+                  t / "d2", self.proc, self.cfg):
+            d.mkdir(parents=True)
+
+    def _tree(self, rel: str, days_ago: float) -> Path:
+        path = self.root / rel
+        path.mkdir(parents=True)
+        (path / "f.bin").write_bytes(os.urandom(1024))
+        for p in (path / "f.bin", path):
+            _set_age(p, days_ago)
+        return path
+
+    def _named(self, unit_text: str, script: tuple[str, str] | None = None
+               ) -> tuple[set[str], list[str]]:
+        (self.cfg / "plx-x.service").write_text(unit_text)
+        if script:
+            Path(script[0]).write_text(script[1])
+            _set_age(Path(script[0]), 30)
+        return sh.host_config_paths([str(self.cfg)], crontab="",
+                                    roots=[str(self.root / "scratch"),
+                                           str(self.root / "plx-state")])
+
+    def _run(self, named: tuple[set[str], list[str]], **kw: object) -> dict:
+        return sh.hygiene_data_offload(self.root, self.dest, config_paths=named,
+                                       proc_dir=self.proc, floor_gb=0,
+                                       require_other_disk=False, now=NOW, **kw)
+
+    def test_cold_entries_move_named_and_fresh_ones_stay(self) -> None:
+        task = self._tree("plx-state/mc-agents/threads/task-1", 4)
+        fresh_task = self._tree("plx-state/mc-agents/threads/task-2", 1)
+        tree_a = self._tree("scratch/wt/tree-a", 8)
+        fresh_tree = self._tree("scratch/wt/tree-b", 3)
+        old = self._tree("scratch/old-eval", 30)
+        unit = self._tree("scratch/dispatcher-live", 30)     # a unit's script cd's into it
+        infra = self._tree("scratch/wt/landtool", 60)        # DATA_OFFLOAD_NEVER
+        cfg = self._tree("scratch/cfg", 60)                  # a protected scratch name
+        run_sh = str(self.root / "scratch" / "run.sh")
+        named = self._named(f"[Service]\nExecStart={run_sh}\n",
+                            (run_sh, f"cd {unit}\nexec node x.mjs\n"))
+        self.assertIn(str(unit), named[0])                   # found one level on
+
+        out = self._run(named)
+
+        self.assertEqual(out["errors"], [])
+        self.assertEqual({m["entry"] for m in out["moved"]}, {str(task), str(tree_a), str(old)})
+        for path in (task, tree_a, old):
+            self.assertTrue(path.is_symlink(), path)
+            self.assertEqual(Path(os.readlink(path)), self.dest / path.relative_to(self.root))
+            self.assertEqual(len((path / "f.bin").read_bytes()), 1024)   # still opens
+        for path in (fresh_task, fresh_tree, unit, cfg, infra, Path(run_sh)):
+            self.assertFalse(path.is_symlink(), path)
+        for path in (unit, cfg, infra):
+            self.assertIn(str(path), out["protected"])
+        # a second run moves nothing twice
+        self.assertEqual(self._run(named)["moved"], [])
+
+    def test_an_unreadable_config_source_moves_nothing(self) -> None:
+        old = self._tree("scratch/old-eval", 30)
+        out = self._run((set(), ["/etc/systemd/system"]))
+        self.assertEqual(out["moved"], [])
+        self.assertIn("host configuration unreadable", out["errors"][0]["error"])
+        self.assertFalse(old.is_symlink())
+
+    def test_an_unsearchable_entry_is_skipped_not_fatal(self) -> None:
+        """12-15 dry run on the box: a scratch folder this user cannot search raised
+        PermissionError out of the walk and ended the whole run."""
+        if os.geteuid() == 0:
+            self.skipTest("root searches every folder")
+        locked = self._tree("scratch/locked", 30)
+        inner = locked / "inner"
+        inner.mkdir()
+        (inner / "x").write_text("x")
+        _set_age(inner / "x", 30)
+        _set_age(inner, 30)
+        _set_age(locked, 30)
+        inner.chmod(0)
+        self.addCleanup(inner.chmod, 0o755)
+        old = self._tree("scratch/old-eval", 30)
+        out = self._run(self._named(""))
+        self.assertEqual(out["errors"], [])
+        self.assertIn({"entry": str(locked), "why": "unreadable"}, out["skipped"])
+        self.assertEqual([m["entry"] for m in out["moved"]], [str(old)])
+        self.assertFalse(locked.is_symlink())
+
+    def test_a_run_writes_the_status_the_output_alarm_reads(self) -> None:
+        status = Path(self._tmp.name) / "status"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sh.main(["--skip-usage", "--skip-mirror", "--skip-offload",
+                          "--scratch-dir", str(self.root / "scratch"),
+                          "--data-offload-root", str(self.root),
+                          "--data-offload-dest", str(Path(self._tmp.name) / "nowhere" / "x"),
+                          "--status-dir", str(status)])
+        last = json.loads((status / "last.json").read_text())
+        # the destination is missing: an error, said in the status (ok false) and the exit
+        self.assertEqual(rc, 1)
+        self.assertFalse(last["ok"])
+        self.assertIn("finished_at", last)
+        rows = json.loads((ROOT / "deploy/ops/expected-outputs.json").read_text())["outputs"]
+        row = next(r for r in rows if r.get("producer") == "storage_hygiene")
+        self.assertEqual((row["target"], row["time_field"], row["expect"], row["late_h"]),
+                         ("storage-hygiene/last.json", "finished_at", {"ok": True}, 28))
 
 
 if __name__ == "__main__":

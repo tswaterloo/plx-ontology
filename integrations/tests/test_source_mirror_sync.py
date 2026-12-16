@@ -918,6 +918,42 @@ class AbsenceTests(SyncTestCase):
         self.assertEqual(set(self.by_id(mirror.rows(OPS, "public.big", max_staleness=3600))),
                          set(range(30)) - gone)
 
+    def test_a_locked_mirror_is_said_in_the_rotation_never_an_uncaught_error(self):
+        # 12-15/16: another writer held the mirror's write lock past the 10 s busy timeout as
+        # the rotation began dropping an earlier scan's keys; the "database is locked" was
+        # uncaught, the whole Portal sync ended uncaught:OperationalError and no absence scan
+        # had run since 12-09. Now the drop waits under a scan's lock rules and a busy store
+        # is said in the report; the scans still take their turns.
+        import integrations.source_mirror as smod
+        generated_relation(self.fake, "public.big", 10)
+        mirror = self.mirror(_busy_timeout_ms=100)
+        mirror.sync(OPS, relations=["public.big"])
+        self.clock.advance(60)
+        holder = sqlite3.connect(str(self.path), timeout=0)
+        self.addCleanup(holder.close)
+        drop = mirror._drop_scan_keys
+
+        calls = []
+
+        def held_while_dropping(deadline):   # another writer holds the lock at that moment
+            calls.append(deadline)
+            if len(calls) > 1:               # a scan's own close: the lock is free again
+                return drop(deadline)
+            holder.execute("BEGIN IMMEDIATE")
+            try:
+                return drop(deadline)
+            finally:
+                holder.execute("ROLLBACK")
+        with patch.object(smod, "LOCK_WAIT_ALLOWANCE_SECONDS", 0.3), \
+                patch.object(mirror, "_drop_scan_keys", side_effect=held_while_dropping):
+            report = mirror.sync(OPS, relations=["public.big"], absence_rotation_seconds=300)
+        rotation = report["absence_rotation"]
+        self.assertEqual(rotation["earlier_keys"], {"dropped": 0, "error_code": "mirror_store_busy"})
+        self.assertEqual(rotation["scans_complete"], 1, rotation)      # the scans still took their turns
+        rotation = mirror.sync(OPS, relations=["public.big"],
+                               absence_rotation_seconds=300)["absence_rotation"]
+        self.assertEqual(rotation["earlier_keys"], {"dropped": 0})
+
     def test_sync_without_a_budget_gives_the_rotation_its_seconds_after_the_refreshes(self):
         generated_relation(self.fake, "public.big", 5)
         mono = [0.0]
@@ -1187,8 +1223,8 @@ class LineageTests(SyncTestCase):
         mirror.close()
         with contextlib.closing(sqlite3.connect(str(self.path))) as db:
             for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' "
-                                      "AND name LIKE 'change_%'").fetchall():
-                db.execute(f"DROP TRIGGER {name}")   # a file that old had no change counters
+                                      "AND (name LIKE 'change_%' OR name LIKE 'key_log_%')").fetchall():
+                db.execute(f"DROP TRIGGER {name}")   # a file that old had no change counters or key log
             for table, columns in (("row_current", ("missing_from_source_since",
                                                     "missing_basis", "lineage",
                                                     "lineage_basis")),

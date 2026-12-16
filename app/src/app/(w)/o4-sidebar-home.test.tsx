@@ -116,7 +116,7 @@ afterEach(() => {
 });
 
 describe("Track O4-FE: Clean 6-item sidebar, sidebar pins, Cmd+K Workspaces, and Home Full week sheet", () => {
-  it("keeps the sidebar to the exact 6 core items (Home, Ask, Assist, Insights, Team, Admin) with no Workspaces group, and renders + unpins sidebar-pins cleanly", async () => {
+  it("keeps the sidebar to the core items (Home, Ask, Assist, Insights, Artifacts, Team, Admin) with no Workspaces group, and renders + unpins sidebar-pins cleanly", async () => {
     pinToSidebar(
       {
         id: "workflow:wf_late_po",
@@ -134,15 +134,17 @@ describe("Track O4-FE: Clean 6-item sidebar, sidebar pins, Cmd+K Workspaces, and
     );
 
     const navEl = await screen.findByRole("navigation", { name: "Workbench" });
-    // Sidebar has zero Workspaces group and exact core 6 items
+    // Sidebar has zero Workspaces group and exactly the core items
     expect(navEl.querySelector('[data-group="workspaces"]')).toBeNull();
-    for (const gone of ["Quotes", "Quality", "Artifacts", "Meetings", "Documents", "Records", "Data"]) {
+    for (const gone of ["Quotes", "Quality", "Meetings", "Documents", "Records", "Data"]) {
       expect(within(navEl).queryByRole("link", { name: gone })).toBeNull();
     }
     expect(within(navEl).getByRole("link", { name: /^Home/ })).toHaveAttribute("href", "/");
     expect(within(navEl).getByRole("link", { name: "Ask" })).toHaveAttribute("href", "/ask");
     expect(within(navEl).getByRole("link", { name: /^Assist/ })).toHaveAttribute("href", "/assist");
     expect(within(navEl).getByRole("link", { name: "Insights" })).toHaveAttribute("href", "/insights");
+    // the library of everything made in Ask: people could not find /artifacts (12-15 walk)
+    expect(within(navEl).getByRole("link", { name: "Artifacts" })).toHaveAttribute("href", "/artifacts");
     expect(within(navEl).getByRole("link", { name: "Team" })).toHaveAttribute("href", "/team");
     expect(within(navEl).getByRole("link", { name: "Admin" })).toHaveAttribute("href", "/ops");
     expect(navEl.querySelector('[data-group="people"], [data-group="admin"]')).toBeNull();
@@ -241,6 +243,8 @@ describe("Track O4-FE: Clean 6-item sidebar, sidebar pins, Cmd+K Workspaces, and
       expect(within(navEl).getByRole("link", { name: /^Home/ })).toHaveAttribute("href", "/");
       expect(within(navEl).getByRole("link", { name: /^Assist/ })).toHaveAttribute("href", "/assist");
       expect(within(navEl).getByRole("link", { name: "Insights" })).toHaveAttribute("href", "/insights");
+      // the library is the person's own: not offered while viewing as someone
+      expect(within(navEl).queryByRole("link", { name: "Artifacts" })).toBeNull();
     } finally {
       setViewingAs(null);
     }
@@ -262,7 +266,7 @@ describe("Track O4-FE: Clean 6-item sidebar, sidebar pins, Cmd+K Workspaces, and
 
     await userEvent.clear(box);
     await userEvent.type(box, "Artifacts");
-    expect(within(await screen.findByTestId("cmdk-pages-group")).getByText("Deliverables & Form Fill")).toBeInTheDocument();
+    expect(within(await screen.findByTestId("cmdk-pages-group")).getByText("Artifacts")).toBeInTheDocument();
   });
 
   it("opens search on a ?find= address (an old Records, Files or Projects link) and drops the param", async () => {

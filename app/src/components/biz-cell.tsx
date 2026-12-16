@@ -29,5 +29,6 @@ export function Cell({ c, numeric, fixedCents }: { c: BizCell; numeric?: boolean
   ) : (
     text
   );
-  return <span className={numeric ? "tabular-nums" : undefined}>{body}</span>;
+  // why the value reads as it does (each system's own word where they agree, a pilot order...)
+  return <span className={numeric ? "tabular-nums" : undefined} title={c.why ?? undefined}>{body}</span>;
 }

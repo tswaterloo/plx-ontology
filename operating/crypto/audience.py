@@ -74,8 +74,8 @@ class Column:
 
 # THE list of audience-key and domain columns of the business database (one definition;
 # measured on the s7d3d build copy pi-fill-1123, 12-01, information_schema).
-# ``ontology.item_audiences`` / ``item_audience_rosters`` hold reader-key hashes
-# (``r:<sha256>``, ``full:``), never a unit's name: not listed.
+# ``ontology.item_audience_rosters`` (empty; 0145 dropped the recorded audiences) holds
+# reader-key hashes (``r:<sha256>``), never a unit's name: not listed.
 COLUMNS: tuple[Column, ...] = (
     Column("ontology.objects", "audience_key", KIND_AUDIENCE, "text", "ontology store load"),
     Column("ontology.store_meta", "value", KIND_AUDIENCE, "jsonb",

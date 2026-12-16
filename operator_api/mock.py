@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
+import os
 import re
 import secrets
 import threading
@@ -20,10 +21,11 @@ from urllib.parse import quote
 
 from operating.answer_gate import _sentences
 
-from . import ask_progress, models as m, presentation, proposals
+from . import models as m, presentation, proposals
 from .actions import ActionsMixin
 from .brief_email import BriefEmailMixin
 from .quote_api import QuoteMixin
+from .model_files import ModelFilesMixin
 from .autopilot_api import AutopilotMixin
 from .autopilot_area import AutopilotAreaMixin
 from .prepared_area import PreparedWritesMixin
@@ -593,7 +595,7 @@ _UNJUDGED = [("SalesOrder:demo:51007", "Sales order 51007"),
 class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMixin, AutopilotMixin, AutopilotAreaMixin,
                   AutopilotStudioMixin, InstructMixin, DocFillMixin, DocStyleMixin,
                   PreparedWritesMixin, AssistantToolsMixin, EntryCreateMixin, MockWatchMixin,
-                  AskDraftsMixin, QuoteMixin):
+                  AskDraftsMixin, QuoteMixin, ModelFilesMixin):
     data_label = LABEL
 
     # the demo's autopilot studio (``mock_studio.install``, ``serve --mock`` only)
@@ -734,6 +736,28 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
         yield "status", m.StatusEvent(step="understanding", message="Reading your question",
                                       elapsed_ms=ms())
         self._pause()
+        # an e2e run names a word that makes the fixture's run fail here (a run whose only
+        # turn failed); never set for the demo
+        fail_word = (os.environ.get("PLX_MOCK_ASK_FAIL_WORD") or "").strip().lower()
+        if fail_word and fail_word in request.question.lower():
+            raise RuntimeError("fixture: the Ask run failed")
+        # asked for a file: the fixture keeps one while it works, as the Ask does
+        made: list[m.AskDocument] = []
+        if re.search(r"workbook|spreadsheet|excel|xlsx", request.question.lower()):
+            # a real workbook kept for the reader, so the viewer and the editor open it
+            from operating import plain_files
+            data = plain_files._xlsx(
+                "## Top customers last month\n| Customer | Revenue (CAD) |\n|---|---|\n"
+                "| Glow Botanicals | 12000 |\n| Maple Leaf Soapworks | 9800 |\n"
+                "| Northwind Spa | 7400 |")
+            kept = self._uploads().prepare(reader.key, name="customers.xlsx", kind="xlsx",
+                                           data=data, target=None)
+            made = [m.AskDocument(name="customers.xlsx", kind="xlsx", size=len(data),
+                                  download_url=f"/api/instruct/files/{kept['file_id']}")]
+            yield "status", m.StatusEvent(step="answering", message="Building customers.xlsx",
+                                          elapsed_ms=ms())
+            yield "documents", m.DocumentsEvent(documents=made)
+            self._pause()
         entities = []
         if build is _late_answer or build is _landed_answer:
             entities.append(m.UnderstoodEntity(text="the soap order", resolved=PO_REF))
@@ -741,7 +765,7 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
             intent=intent, entities=entities, time_frame=None,
             rewrites=["purchase order lavender soap bars Maple Leaf Soapworks late",
                       "PO expected receipt date delay supplier email"])
-        # The agent path's plain-words steps (``ask_progress``), as the fixture's records
+        # The fixture's plain-words steps, as the fixture's records
         # would give them: the record found, the sources read, the check.
         if entities:
             steps = [("searching", f"Finding {PO_REF.label}"),
@@ -756,7 +780,7 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
         cited = {s.handle: s for f in parts["facts"] for s in f.sources}
         if cited:
             yield "sources", m.SourcesEvent(sources=list(cited.values()))
-        yield "status", m.StatusEvent(step="checking", message=ask_progress.GATE_STEP,
+        yield "status", m.StatusEvent(step="checking", message="Checking the answer against the records",
                                       elapsed_ms=ms())
         self._pause()
         first = next((s for s, _gap in _sentences(parts["direct_answer"]) if s.strip()), "")
@@ -770,6 +794,8 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
         answer = m.AnswerPayload(answer_id=answer_id, question=request.question,
                                  freshness=FRESH, conversation_id=conversation,
                                  latency_ms=ms(), **parts)
+        if made:
+            answer.documents = made
         answer.follow_ups = presentation.follow_ups(request.question, answer)
         if getattr(reader.session, "canary", False):
             # the Ask canary's service session is nobody's own: nothing kept for the
@@ -980,7 +1006,7 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
                                                        as_of=_iso(0.5), late_total=len(late)),
                       recent_questions=recent, freshness=FRESH)
 
-    def sidebar(self, reader: Reader) -> m.Sidebar:
+    def sidebar(self, reader: Reader, *, ahead: bool = False) -> m.Sidebar:
         late = self._late()
         counts: dict[str, int] = {}
         for po in late:
@@ -1615,25 +1641,6 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
 
     def served_version(self) -> str:
         return "fixture"
-
-    def digest_list(self, reader: Reader) -> list[dict[str, Any]]:
-        """Mock digests catalog (all off until explicitly configured in live mode)."""
-        from operating import digests
-        return [
-            {
-                "id": spec["id"],
-                "title": spec["title"],
-                "when": spec["when"],
-                "on": False,
-                "hour": spec["hour"],
-                "last_run": None,
-                "next_run": None,
-                "last_result": None,
-                "report": None,
-                "report_at": None,
-            }
-            for spec in digests.CATALOG
-        ]
 
     def events_mark(self) -> Optional[str]:
         """Fixture backend has no Postgres delta store; skip lazy ontology_reader import on /api/events."""

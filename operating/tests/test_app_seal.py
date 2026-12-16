@@ -114,8 +114,8 @@ class Off(unittest.TestCase):
             self.assertEqual(app_seal.opened_sql("r.quote", "assist.readings", "quote", "r"),
                              "plx_open_text(r.quote, 'assist.readings', 'quote', "
                              "r.source || '|' || r.message_key)")
-            self.assertIn("::jsonb", app_seal.opened_sql("j.target", "assist.write_journal",
-                                                         "target", "j"))
+            self.assertIn("::jsonb", app_seal.opened_sql("a.fields", "assist.actions",
+                                                         "fields", "a"))
             rel = app_seal.relation("assist.matters")
             self.assertIn("plx_open_text(o.title, 'assist.matters', 'title', o.matter_id) AS title", rel)
             self.assertIn("'sources.promise'", rel)       # the commitment's words, not the keys
@@ -181,9 +181,9 @@ class OnPython(Keyed, unittest.TestCase):
 
     def test_json_columns_open_to_the_jsonb_object(self):
         target = {"record": "S1", "a": [1, {"zz": 2, "b": None}]}
-        [out] = app_seal.seal_rows("assist.write_journal",
-                                   [{"prepared_id": "p", "event": "prepared", "target": target}])
-        got = app_seal.open_one("assist.write_journal", "target", "p|prepared", out["target"])
+        [out] = app_seal.seal_rows("assist.actions",
+                                   [{"action_key": "a1", "person": "p-ann", "fields": target}])
+        got = app_seal.open_one("assist.actions", "fields", "a1", out["fields"])
         self.assertEqual(got, target)
         self.assertEqual(list(got), ["a", "record"])                  # jsonb's own key order
 
@@ -303,7 +303,6 @@ class Census(unittest.TestCase):
         "operating.assist_plan": "the basis reading's keys and handles only",
         "operating.assist_prepared": "the basis reading's handles only",
         "operating.assist_worker": "the basis reading's handles only",
-        "operating.assist_sheets": "the journal's writer; reads matter ids and events only",
         "operating.pg.swap_dependents": "re-creates the items view (DDL)",
         "operator_api.assist_routes": "matter ids, existence and times only",
         "operator_api.ask_answer_cache": "max(read_at) and counts only",
@@ -787,45 +786,6 @@ class CopySets(InDb, unittest.TestCase):
             got = pg.execute(f"WITH v(a) AS (SELECT %s::text[]) SELECT "
                              f"{app_seal.copy_source_sql('v.a')} FROM v", (auds,)).fetchone()[0]
             self.assertEqual(got, app_seal.copy_source(auds), auds)
-
-
-@unittest.skipUnless(_pg_config(), "needs gcc and the Postgres server headers (run on a Spark)")
-class SealedJournal(InDb, unittest.TestCase):
-    def test_the_sheet_verdicts_are_sealed_and_open_to_what_was_written(self):
-        import psycopg
-        from operating import assist_sheets as sh
-        from operating.pg.migrate import MIGRATIONS_DIR
-        from operating.assist_readings import ddl
-        pg = self.attach(psycopg.connect(self.dsn, autocommit=True))
-        self.addCleanup(pg.close)
-        pg.execute("DROP SCHEMA IF EXISTS assist CASCADE")
-        for stmt in ddl():
-            pg.execute(stmt)
-        pg.execute("CREATE SCHEMA IF NOT EXISTS biz")
-        for name in ("0063_assist_work.sql", "0065_assist_api.sql",
-                     "0073_assist_items_view_columns.sql", "0076_assist_activity.sql"):
-            pg.execute((MIGRATIONS_DIR / name).read_text(encoding="utf-8"))
-        fields = [{"name": "qty", "value": 10, "source": "trigger.q"}]
-        for key, rec in (("m1", "S1"), ("m2", "S2")):
-            pg.execute("INSERT INTO assist.matters (matter_id, owner_person, kind, subject_key, sources, "
-                       "basis_at, title, plan) VALUES (%s, 'p-ann', 'routine', %s, %s, %s, 't', %s)",
-                       (f"matter-{key}", rec, json.dumps({"records": [rec], "act_kind": "invoice"}), NOV,
-                        json.dumps({"prepared": {"system": "sage", "sheet": {"fields": fields}}})))
-        out = sh.verify(pg, lambda rec, kind: {"S1": {"qty": "10"}, "S2": {"qty": 12}}.get(rec))
-        self.assertEqual((out["matched"], out["mismatch"]), (1, 1))
-        got = _untreated(pg, "assist.write_journal", ("target", "sources"))
-        self.assertEqual(got, {"target": (2, 0), "sources": (2, 0)})
-        rows = pg.execute("SELECT prepared_id, event, target, sources FROM assist.write_journal "
-                          "ORDER BY prepared_id").fetchall()
-        opened = [(p, app_seal.open_one("assist.write_journal", "target", f"{p}|{e}", t),
-                   app_seal.open_one("assist.write_journal", "sources", f"{p}|{e}", s))
-                  for p, e, t, s in rows]
-        self.assertEqual(opened, [("sheet:matter-m1", {"record": "S1"}, {"differ": [], "checked": 1}),
-                                  ("sheet:matter-m2", {"record": "S2"},
-                                   {"differ": [{"name": "qty", "captured": 12, "prepared": 10}],
-                                    "checked": 1})])
-        again = sh.verify(pg, lambda rec, kind: {"S1": {"qty": "10"}, "S2": {"qty": 12}}.get(rec))
-        self.assertEqual(again["open"], 0)                 # the event column stays a plain code
 
 
 if __name__ == "__main__":

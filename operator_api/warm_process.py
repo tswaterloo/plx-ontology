@@ -1,4 +1,5 @@
-"""The readers' read-ahead in its own process, at the lowest CPU priority.
+"""The readers' read-ahead in its own process, at the lowest CPU priority (nice 19,
+``lowest_priority``).
 
 The API process serves requests; reading ahead there (Today's lists, the briefing, the
 pages a reader opened last) took its read workers and its one interpreter lock from the
@@ -550,6 +551,22 @@ def warm_app_name(api: Optional[str]) -> str:
     return base if base.endswith("-warm") else base + "-warm"
 
 
+def lowest_priority() -> str:
+    """Put this process (and the threads it starts after) at nice 19: in the API's own
+    control group it shares the unit's CPU with the API's requests, and the module doc's
+    "lowest CPU priority" was not set since 11-19 (6e2423eea3 dropped ``os.nice``): on 12-16
+    the warm-up child ran at nice 0 and 75% of a core for 90 min beside a page p90 of
+    1.7 s. ``_after_live`` only waits for this API's live requests, not for the CPU they
+    need once begun. Returns the line said in the log (a failure is said, never silent)."""
+    try:
+        now = os.nice(0)
+        if now < 19:
+            now = os.nice(19 - now)
+        return f"warm-up process at nice {now}"
+    except (AttributeError, OSError) as error:
+        return f"warm-up process priority not lowered: {type(error).__name__}"
+
+
 def child(conn: Any, argv: list[str], settings: dict[str, Any], mode: str,
           fixtures: Any = None, live: Any = None, warmed: Any = None) -> int:
     """The warm-up process: its own runtime (``fixtures``: the fixture world's module, for
@@ -558,6 +575,8 @@ def child(conn: Any, argv: list[str], settings: dict[str, Any], mode: str,
     once the first pass is kept (``first_pass``)."""
     logging.basicConfig(level=logging.INFO,   # the warm-up's timings, in the app's log
                         format="%(asctime)s %(name)s %(message)s")
+    if fixtures is None:   # a test's thread shares its process: never renice that
+        LOG.info(lowest_priority())
     # its reads on the hot standby when one is named and current (``standby_reads``): the
     # store, the page reads and the backend's own pool all take the DSN from here
     from . import standby_reads
@@ -575,6 +594,10 @@ def child(conn: Any, argv: list[str], settings: dict[str, Any], mode: str,
         # query parameters to a Spark standby were 6.3 TB of box egress)
         from operating.standby_route import ASK_DSN_ENV
         os.environ.pop(ASK_DSN_ENV, None)
+        # it reads pages ahead, never a model's session: no Ask session is made ready here
+        # (the screens it reads would otherwise start a Claude Code process per reader)
+        from .simple_ask import ready_sessions_off
+        ready_sessions_off("the read-ahead process")
     if on_standby:
         settings = {**settings, "pg_dsn": dsn}
         os.environ["PLX_PG_DSN"] = dsn

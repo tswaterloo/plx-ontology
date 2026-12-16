@@ -261,6 +261,7 @@ for (const theme of THEMES) for (const { role, as } of WALKS) {
     const themed = await page.evaluate(() => document.documentElement.classList.contains("dark"));
     if (themed !== (theme === "dark")) faults.push(`theme: asked for ${theme}, the page shows ${themed ? "dark" : "light"}`);
 
+    // the nav: the sections the product shows, and nothing gated shown to the wrong reader
     const nav = await navPlaces(page, phone);
     report.nav = nav;
     // viewing as someone, the nav is still the owner's own; the person's pages are what is walked

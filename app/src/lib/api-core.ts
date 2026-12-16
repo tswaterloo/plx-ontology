@@ -68,7 +68,10 @@ export function isPrincipalResolved(): boolean {
   return principalResolved;
 }
 
-type TokenProvider = () => Promise<string | null>;
+/** The Microsoft token for a request; ``rejected``: the token the server just refused (a 401),
+ *  so another one is fetched. null: none (only the person can go on). Throws an ApiError when
+ *  no token could be had for now (`sign_in_unreachable`: still signed in, retry). */
+type TokenProvider = (opts?: { rejected?: string | null }) => Promise<string | null>;
 let tokenProvider: TokenProvider | null = null;
 
 /** Entra mode installs a provider; dev/mock mode leaves none (cookie session). */
@@ -113,7 +116,10 @@ export function settleAuth(): void {
   authSettle?.();
   authSettle = null;
 }
-function waitForAuthSettled(maxMs = 5000): Promise<void> {
+// The wait for the sign-in check is only a guard against a check that never settles (it always
+// settles in `refresh`'s finally): renewing a Microsoft token on a slow network takes longer
+// than 5 s, and a read sent without the token then read as a 401 "session ended".
+function waitForAuthSettled(maxMs = 60_000): Promise<void> {
   if (!authPending || !authSettledP) return Promise.resolve();
   let t: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
@@ -126,13 +132,56 @@ function waitForAuthSettled(maxMs = 5000): Promise<void> {
   });
 }
 
-export async function headers(extra: Record<string, string>): Promise<Record<string, string>> {
+export async function headers(extra: Record<string, string>, rejected?: string | null): Promise<Record<string, string>> {
   const h: Record<string, string> = { ...extra };
   if (tokenProvider) {
-    const token = await tokenProvider();
+    const token = await tokenProvider(rejected ? { rejected } : undefined);
     if (token) h.Authorization = `Bearer ${token}`;
   }
   return h;
+}
+
+function bearerOf(h: Record<string, string>): string | null {
+  const v = h.Authorization;
+  return v && v.startsWith("Bearer ") ? v.slice(7) : null;
+}
+
+/** One request with this session's identity, sent again with a new Microsoft token when
+ *  the server refuses the one it carried (401; at most twice, each time with a token not yet refused): an access token can be refused while this tab
+ *  still holds it (expired during a sleep, revoked, a clock that ran ahead), and that is a
+ *  renewal, not the end of the session. Only a refusal of the renewed token (or no token to
+ *  renew: Microsoft needs the person) is reported to the auth layer (`onUnauthorized`). A body
+ *  that cannot be sent twice (a stream) is not resent. */
+export async function sendWithIdentity(
+  path: string,
+  build: (h: Record<string, string>) => RequestInit,
+  extra: Record<string, string>,
+): Promise<Response> {
+  // a write (or an Ask) sent while the sign-in check has not chosen cookie or token yet would go
+  // without the Microsoft token and be refused: it waits for the check (reads are sent at once
+  // and, if refused for that reason, sent again by `call`). The sign-in's own calls (/api/auth/:
+  // the access-link redemption runs inside the check) never wait for it.
+  const method = (build({}).method ?? "GET").toUpperCase();
+  if (method !== "GET" && authPending && !tokenProvider && !path.startsWith("/api/auth/")) await waitForAuthSettled();
+  const h = await headers(extra);
+  const init = build(h);
+  let res = await fetch(path, init);
+  if (res.status !== 401 || !tokenProvider) return res;
+  // sent with a token the server refused, or sent before the token was installed (a read that
+  // left in the instant before the sign-in check set it): once more with a token it has not refused
+  // (at most twice: no token -> the installed token -> a renewed one; each must be new)
+  let sent = bearerOf(h);
+  const resendable = !(typeof ReadableStream !== "undefined" && init.body instanceof ReadableStream);
+  for (let tries = 0; resendable && res.status === 401 && tries < 2; tries++) {
+    const again = await headers(extra, sent);
+    const next = bearerOf(again);
+    if (!next || next === sent) break;
+    void res.body?.cancel?.().catch(() => undefined);
+    res = await fetch(path, build(again));
+    sent = next;
+  }
+  if (res.status === 401 && path.startsWith("/api/") && !path.startsWith("/api/auth/") && path !== "/api/me") notifyUnauthorized();
+  return res;
 }
 
 /** True when requests carry a Microsoft token (Entra mode): a plain `<a href="/api/...">` then
@@ -145,9 +194,8 @@ export function usesBearerToken(): boolean {
  * as the session owner (a plain link never carried View-As either). A refusal is an ApiError
  * (a 401 ends the session like any other settled read). */
 export async function fetchApiFile(path: string, signal?: AbortSignal): Promise<Response> {
-  if (authPending) await waitForAuthSettled(5000);
-  const res = await fetch(path, { credentials: "same-origin", signal, headers: await headers({}) });
-  if (res.status === 401 && !authPending) notifyUnauthorized();
+  if (authPending) await waitForAuthSettled();
+  const res = await sendWithIdentity(path, (h) => ({ credentials: "same-origin", signal, headers: h }), {});
   if (!res.ok) throw await apiErrorFrom(res);
   return res;
 }
@@ -211,6 +259,18 @@ function watchBody(res: Response, restart: () => void, stop: () => void, wasStal
 // queues beside the page's own reads on the server (measured on the private API: a page's
 // read alone 0.50 s median, with the sidebar's Home and late reads beside it 0.94 s).
 let callsOpen = 0;
+
+/** Waits before a read refused with 503 `access_check_unavailable` is sent again (the server's
+ *  permission inputs failed for a moment); after these it is shown as that plain, retryable notice. */
+const ACCESS_CHECK_RETRY_MS = [1000, 3000];
+async function isAccessCheckUnavailable(res: Response): Promise<boolean> {
+  try {
+    const body = (await res.clone().json()) as { error?: { code?: unknown } };
+    return body?.error?.code === "access_check_unavailable";
+  } catch {
+    return false;
+  }
+}
 // the same, without read-aheads (W5/W6: a page is complete when its own reads are answered)
 let pageCallsOpen = 0;
 const callListeners = new Set<() => void>();
@@ -301,30 +361,40 @@ export async function call(path: string, init: RequestInit & { json?: unknown; a
     for (const f of [...callListeners]) f();
   }
   try {
-    const send = async () =>
-      fetch(path, {
-        credentials: "same-origin",
-        ...rest,
-        signal: ctl.signal,
-        headers: await headers({
-          Accept: "application/json",
-          ...(method === "GET" && path.startsWith("/api/") && !path.includes("/stream") ? { "X-PLX-Wire": "1" } : {}),
-          ...(json !== undefined ? { "Content-Type": "application/json" } : {}),
-          ...as,
-          ...(ahead ? { "X-PLX-Ahead": "1" } : {}),
-          ...(method === "GET" && ifNoneMatch ? { "If-None-Match": ifNoneMatch } : {}),
-          ...(extraHeaders ?? {}),
-        }),
-        body: json !== undefined ? JSON.stringify(json) : rest.body,
-      });
+    const hdrs: Record<string, string> = {
+      Accept: "application/json",
+      ...(method === "GET" && path.startsWith("/api/") && !path.includes("/stream") ? { "X-PLX-Wire": "1" } : {}),
+      ...(json !== undefined ? { "Content-Type": "application/json" } : {}),
+      ...as,
+      ...(ahead ? { "X-PLX-Ahead": "1" } : {}),
+      ...(method === "GET" && ifNoneMatch ? { "If-None-Match": ifNoneMatch } : {}),
+      ...(extraHeaders ?? {}),
+    };
+    const build = (h: Record<string, string>): RequestInit => ({
+      credentials: "same-origin",
+      ...rest,
+      signal: ctl.signal,
+      headers: h,
+      body: json !== undefined ? JSON.stringify(json) : rest.body,
+    });
+    const send = () => sendWithIdentity(path, build, hdrs);
     const tokenBefore = tokenProvider !== null;
     res = await send();
     if (res.status === 401 && method === "GET" && !tokenBefore && authPending && authSettledP) {
-      await waitForAuthSettled(5000);
+      await waitForAuthSettled();
       if (tokenProvider) res = await send();   // sent too early for Microsoft mode: once more, with the token
     }
-    if (res.status === 401 && !authPending && path.startsWith("/api/") && !path.startsWith("/api/auth/") && path !== "/api/me") {
-      notifyUnauthorized();
+    if (res.status === 401 && !tokenProvider && !authPending && path.startsWith("/api/") && !path.startsWith("/api/auth/") && path !== "/api/me") {
+      notifyUnauthorized();   // cookie mode: a 401 is the answer (Microsoft mode reported it in sendWithIdentity)
+    }
+    // the server could not check this person's access just now (its directory or Portal read
+    // failed): the same read again shortly, never "no access"
+    for (const wait of ACCESS_CHECK_RETRY_MS) {
+      if (res.status !== 503 || method !== "GET" || !(await isAccessCheckUnavailable(res))) break;
+      void res.body?.cancel?.().catch(() => undefined);
+      await new Promise((r) => setTimeout(r, wait));
+      if (ctl.signal.aborted) break;
+      res = await send();
     }
   } catch (e) {
     stop();

@@ -73,7 +73,6 @@ OVER_LIMIT = {
     "operating/ontology_tools.py": 2750,
     "operating/ontology_tools_aggregate.py": 2750,
     "operating/ontology_tools_evidence.py": 4350,
-    "operating/ontology_tools_packages.py": 3700,
     "operating/ontology_tools_sql.py": 4500,
     "operating/ontology_tools_traverse.py": 5850,
     "operating/pg/business_views.py": 3500,

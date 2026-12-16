@@ -60,7 +60,10 @@ def num(value: Any, label: str, tol: float | None = None, alts: Sequence[Any] = 
 def spec(rule: str, *, numbers: Sequence[dict] = (), min_numbers: int | None = None,
          names: Sequence[str] = (), min_names: int | None = None, dates: Sequence[Any] = (),
          min_dates: int | None = None, date_tol_days: int = 0, cannot: bool = False,
-         zero_ok: bool = False, must_any: Sequence[str] = (), forbid_any: Sequence[str] = ()) -> dict[str, Any]:
+         zero_ok: bool = False, must_any: Sequence[str] = (), forbid_any: Sequence[str] = (),
+         split_ok: bool = False) -> dict[str, Any]:
+    """A grading spec. ``split_ok``: the truth is money summed over many documents, so its
+    scope is a definition, and an answer may meet it by a stated split (``grade.split_ok``)."""
     names = [[str(a) for a in n if a is not None and str(a).strip()] if isinstance(n, (list, tuple)) else str(n)
              for n in names if n is not None and str(n).strip()]
     names = [n for n in names if n]
@@ -70,7 +73,8 @@ def spec(rule: str, *, numbers: Sequence[dict] = (), min_numbers: int | None = N
             "names": names, "min_names": (len(names) if min_names is None else min_names) if names else 0,
             "dates": dates, "min_dates": (len(dates) if min_dates is None else min_dates) if dates else 0,
             "date_tol_days": date_tol_days, "cannot": cannot, "zero_ok": zero_ok,
-            "must_any": [m for m in must_any if m], "forbid_any": list(forbid_any)}
+            "must_any": [m for m in must_any if m], "forbid_any": list(forbid_any),
+            **({"split_ok": True} if split_ok else {})}
 
 
 def cannot(rule: str) -> dict[str, Any]:

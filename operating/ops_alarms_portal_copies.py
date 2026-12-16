@@ -1,11 +1,8 @@
 """The Portal's permission data the Workbench uses (``operating.ops_alarms``, high; owner 12-10).
 
-* ``portal_departments``: the Portal's department catalogue (``app_department`` in the source
-  mirror, ``operating.portal_departments``) reads, and every active staff member's Entra
-  department (``biz.staff.department``, the directory as captured) names a Portal department
-  or a Portal alias. An unknown or ambiguous department is a breach (warning) naming it and
-  how many people hold it; an unreadable catalogue is high: those people get no department code, so no restricted-file or QC
-  clearance, until the Portal adds the department or the directory is corrected.
+A staff member whose Entra department names no Portal department gets no restricted-file or QC
+clearance, by design (owner 12-15): ``operating.portal_departments`` fails closed and nothing alarms.
+
 * ``portal_copies``: what the Portal keeps only in code, and the Workbench therefore pins
   (the roster aliases in ``portal_departments.ALIASES``, ``RESTRICTED_CLASS_READERS`` and
   ``QC_READER_DEPARTMENTS`` in ``doc_metadata_taxonomy``, the role matrix, capability
@@ -32,10 +29,8 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from .ops_health import Check, _check
 
-DEPARTMENTS = "portal_departments"
 COPIES = "portal_copies"
-LABELS = {DEPARTMENTS: "Staff departments the Portal knows",
-          COPIES: "Portal permission rules the Workbench pins"}
+LABELS = {COPIES: "Portal permission rules the Workbench pins"}
 NAMED = 8
 REPO = "plx-customer-portal"
 CHECKOUT_ENV = "PLX_DRIFT_CHECKOUT_PLX_CUSTOMER_PORTAL"
@@ -357,86 +352,17 @@ def copies_check(state: Path, now: datetime,
     return check
 
 
-# ------------------------------------------------------------------ staff departments
-
-def staff_departments(dsn: str) -> dict[str, int]:
-    """Active staff per Entra department (``biz.staff``: the directory as captured)."""
-    import psycopg
-    with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as pg, pg.cursor() as cur:
-        cur.execute("SELECT department, count(*) FROM biz.staff WHERE active "
-                    "AND coalesce(btrim(department), '') <> '' GROUP BY 1")
-        return {str(d): int(n) for d, n in cur.fetchall()}
-
-
-def routed_codes() -> frozenset[str]:
-    from . import answerers
-    return answerers.departments()
-
-
-def departments_check(state: Path, dsn: Optional[str],
-                      people: Callable[[str], Mapping[str, int]] = staff_departments,
-                      routed_codes: Callable[[], frozenset[str]] = routed_codes
-                      ) -> Optional[Check]:
-    from . import portal_departments
-    source = portal_departments.MirrorCatalogue(state)
-    if not source.path.is_file():
-        return None   # no Portal source on this host
-    try:
-        catalogue = source()
-    except portal_departments.DepartmentsUnavailable as exc:
-        check = _check(DEPARTMENTS, None, 0, True, "departments",
-                       f"the Portal's department catalogue could not be read ({exc.reason}): "
-                       "no employee gets a department code, so no restricted-file clearance")
-        check["level"] = "high"
-        return check
-    try:
-        if not dsn:
-            raise RuntimeError("no Postgres")
-        held = people(dsn)
-    except Exception as exc:  # noqa: BLE001 - unknown, never ok
-        check = _check(DEPARTMENTS, None, 0, None, "departments",
-                       f"{len(catalogue.names)} Portal departments read; staff departments "
-                       f"could not be read ({type(exc).__name__})")
-        check["level"] = "high"
-        return check
-    loud = sorted(((n, d, r.status) for d, n in held.items()
-                   if (r := catalogue.resolve(d)).loud), key=lambda x: (-x[0], x[1]))
-    people_n = sum(n for n, _, _ in loud)
-    named = ", ".join(f"{d!r} ({n}, {s})" for n, d, s in loud[:NAMED])
-    # the codes work is routed to (operating.answerers: the process format's owner_role)
-    routed = sorted(set(routed_codes()) - set(catalogue.names))
-    parts = []
-    if loud:
-        parts.append(f"{len(loud)} Entra departments of {people_n} active staff name no Portal "
-                     f"department (no department code, so no restricted-file or QC "
-                     f"clearance): {named}" + (" ..." if len(loud) > NAMED else "")
-                     + "; add the department in the Portal or correct the directory")
-    if routed:
-        parts.append(f"{len(routed)} department codes work is routed to are not Portal "
-                     f"departments: {', '.join(routed)} (ontology/schema/process owner_role)")
-    detail = ("; ".join(parts) if parts else
-              f"every active staff department ({len(held)}) and routed code names one of the "
-              f"Portal's {len(catalogue.names)} departments")
-    check = _check(DEPARTMENTS, len(loud) + len(routed), 0, bool(parts), "departments",
-                   detail)
-    # fails closed (no clearance), so a directory/Portal data gap warns; an unreadable
-    # catalogue (everyone uncleared) or a changed Portal rule is high
-    check["level"] = "warning"
-    return check
-
-
 def checks(state: Path, now: datetime, dsn: Optional[str],
            environ: Mapping[str, str] | None = None) -> list[Check]:
-    """Both checks on a host holding the Portal source (its source mirror); none elsewhere."""
+    """The copies check on a host holding the Portal source (its source mirror); none elsewhere."""
     from . import portal_departments
     if not portal_departments.mirror_path(state).is_file():
         return []
-    return [c for c in (departments_check(state, dsn), copies_check(state, now, environ))
-            if c is not None]
+    return [c for c in (copies_check(state, now, environ),) if c is not None]
 
 
-__all__ = ["COPIES", "DEPARTMENTS", "LABELS", "Unparsed", "access_levels", "bootstrap_levels",
+__all__ = ["COPIES", "LABELS", "Unparsed", "access_levels", "bootstrap_levels",
            "capability_registry", "checkout", "checks", "compare", "copies_check",
-           "data_keys", "departments_check", "permissions", "pinned", "policy_version",
+           "data_keys", "permissions", "pinned", "policy_version",
            "qc_reader_departments", "restricted_class_readers", "role_levels",
-           "role_permissions", "roster_aliases", "staff_departments"]
+           "role_permissions", "roster_aliases"]

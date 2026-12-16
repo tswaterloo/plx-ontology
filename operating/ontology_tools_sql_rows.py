@@ -22,7 +22,13 @@ from operating.pg import business_views as bv
 # sized to the client's old 50,000-character result; it now shows 400,000
 # (``mcp_server_evidence.CLIENT_SHOWN_CHARS``), sent twice in the envelope (text and
 # structured) inside ASK_RESULT_BYTES
-MAX_BYTES = 340_000
+# 12-14 (owner: Ask as fast as Claude; context by reference, never by truncation): every turn
+# re-reads the whole session, so a 340,000-byte page re-read on 50 turns was most of a file
+# run's input (10.4M cached tokens on the 12-14 dashboard). The page in the session is now
+# this size; the result stays whole under its id (``{"page": id, "offset": n}``, ``{"over":
+# id}`` queries it further, the shell reads all of it with no session cost), and its scope
+# and profile say what it holds. Nothing of a result is dropped.
+MAX_BYTES = 48_000
 # no row count of its own bounds a page: MAX_BYTES does (its smallest rows come to about
 # 8,500); SHOWN_ROWS is above that, kept as the one name a test sets to page a small result
 SHOWN_ROWS = 10_000

@@ -130,6 +130,11 @@ SHELL_LINE = ("You also have a shell with psql and python, connected as the pers
               "plx-source reads the capture stores that are not in Postgres (Business Central, "
               "the directory, ...) as captured, each row with when it was captured.")
 
+# a file the Ask makes is its own design (owner 12-14: no house style), made with the know-how
+# Claude's own file skills carry and looked at before it is handed over (``file_build``)
+FILES_LINE = ("You can make any file or page. Anthropic's public skills for making them "
+              "(the ones Claude uses) are in plx.skill and, in the shell, at "
+              "/opt/plx-skills/<skill>/SKILL.md; what you make is shown to you as images.")
 # the Ask's own sessions only (``agent_for``'s ``web_search``): the CLI's built-in WebSearch
 WEB_SEARCH = "WebSearch"
 WEB_LINE = ("You can search the public web (results are public; what you search for leaves "
@@ -139,6 +144,23 @@ WEB_LINE = ("You can search the public web (results are public; what you search 
 NOTEBOOK_LINE = ("plx.notes is a notebook of what people have learned about this company's "
                  "data and its systems, each note with its evidence and whether it is "
                  "confirmed; check it, and add to it.")
+
+# who does what (owner 12-15): the compact index of the company's RACI matrix is always in
+# the prompt (``org_raci.prompt_index``: per person, the areas where they do, decide, are asked
+# and are told), its rows and the org chart in ``plx.who``; the model decides when it matters
+WHO_LINE = ("People act on these answers. The company's own map of who does what is below "
+            "and in plx.who (each activity with who does it, decides, is asked and is told, "
+            "its status and source; the org chart's role cards). When what you find is "
+            "someone's work (a discrepancy, a decision, a hold, a change someone must know of), "
+            "say who does it, who decides and who should know, with the matrix's status, also "
+            "when the question did not ask who: that is often what the person acts on next. A "
+            "cell that is Open or marked ? is unknown, and you say so.")
+# a draft, job or assistant session has no plx.who: the index below is all it holds
+_BACKGROUND_WHO_LINE = ("People act on this work. The company's own map of who does what is "
+                        "below (its RACI matrix: who does, decides and is told of each "
+                        "activity, or in less detail when it is large). When the work is someone else's to "
+                        "do, decide or know of, say who, from the map; a role it leaves Open or "
+                        "marked ? is unknown, and you say so.")
 
 # What the answers are for (owner 12-08, as context, never a method): people act on them,
 # and the systems keep books a figure can be checked against
@@ -249,8 +271,10 @@ def system_prompt(blocks: bool = True, web: Optional[bool] = None) -> str:
     lines = [INTRO, CARE_LINE + (" " + CARE_TOOLS_LINE if blocks else ""), "",
              DATA if blocks else _BACKGROUND_DATA, "",
              TOOLS_LINE if blocks else _BACKGROUND_TOOLS,
-             *([NOTEBOOK_LINE, ask_history.PROMPT_LINE] if blocks else []),
+             *([NOTEBOOK_LINE, ask_history.PROMPT_LINE, FILES_LINE] if blocks else []),
              *([WEB_LINE] if (blocks if web is None else web) else [])]
+    from operating import org_raci
+    lines += ["", WHO_LINE if blocks else _BACKGROUND_WHO_LINE, org_raci.prompt_index()]
     if ask_shell.available()[0]:
         lines.append(SHELL_LINE)
     further = sql.reach().schemas
@@ -342,7 +366,10 @@ WRITE_RULE = ("Writes: you never change, send or post anything yourself. Prepare
               "message or reminder with plx.prepare_write (an edit to a file with "
               "plx.edit_document); the person confirms it, so say it is prepared, never that "
               "it is done. A reply or draft asked for is written in the answer; prepare it to "
-              "send only when the person asks for it to be sent or queued.")
+              "send only when the person asks for it to be sent or queued. A customer quote you "
+              "make is the exception: once its document is made, prepare its record with "
+              "plx.quote (the email, the Business Central quote, the Sage lines; nothing is "
+              "sent until they confirm).")
 PREPARE_TOOLS = ("plx.prepare_write", "plx.edit_document")
 
 
@@ -418,7 +445,7 @@ def prepared_ids(events: Sequence[Mapping[str, Any]]) -> list[str]:
             continue
         result = _parsed(event.get("result"))
         if name == "plx_quote" and isinstance(result, Mapping):
-            # a finished quote's email and BC quote, each prepared for the person's confirm
+            # a quote's email and BC quote, each prepared for the person's confirm
             pids = [(result.get(k) or {}).get("prepared_id") for k in ("email", "bc")
                     if isinstance(result.get(k), Mapping)]
         elif name in {t.replace(".", "_") for t in PREPARE_TOOLS}:
@@ -1129,7 +1156,7 @@ class Streamed:
                     "seq": len(self._parsed_events),
                     "type": "tool_call",
                     "name": name,
-                    "arguments": block.get("input") or {},
+                    "arguments": call_args(block.get("input"))[0],
                     "result": None,
                     "is_error": None,
                 }
@@ -1285,7 +1312,7 @@ class Streamed:
                     or str(block.get("id")) in self._check_ids:
                 continue
             self._check_ids.add(str(block.get("id")))   # a block said twice counts once
-            args = block.get("input") if isinstance(block.get("input"), Mapping) else {}
+            args = call_args(block.get("input"))[0]
             words = (self.text if self.text.strip() else self.prior).strip()
             self.checks.append((dict(args), words))
             if ask_checking.refused(args) is not None:
@@ -1942,7 +1969,7 @@ def agent_for(asker: Any, on_line: Callable[[str], None] = lambda line: None,
               tools: Sequence[Any] = (), deep: bool = False,
               effort_override: Optional[str] = None,
               run_settings: Optional[tuple[str, Optional[str]]] = None,
-              web_search: bool = False) -> Any:
+              web_search: bool = False, session: Any = None) -> Any:
     """The simple agent (``web_search``: the Ask's own session may search the public web;
     never a background run, ``run_settings``): ``settings()``'s model at its effort (read here, as the session
     starts), its whole system prompt ``system_prompt()``, the reply streamed as it is
@@ -1972,6 +1999,9 @@ def agent_for(asker: Any, on_line: Callable[[str], None] = lambda line: None,
         extra_args=["--include-partial-messages", "--system-prompt",
                     system_prompt(web=web_search)])
     agent.effort = level
+    # a service login's Ask (the quality watch's walk, the canary) is metered as that job
+    service = getattr(session, "service", None)
+    agent.for_service = service if isinstance(service, str) and service else None
     if web_search:
         agent.builtin_tools = (WEB_SEARCH,)
     return _bind(agent, tools)
@@ -2180,22 +2210,16 @@ def run(asker: Any, session: Any, question: str, history: Sequence[Any] = (),
                     raw = str(block.get("name") or "")
                     name = raw.split("__", 2)[-1].replace("_", ".", 1) if raw.startswith(
                         "mcp__") else raw
-                    uses.append((str(block.get("id")), name, block.get("input")))
-            plan = ask_plan.calls_plan([(n, inp) for _, n, inp in uses]) if len(uses) > 1 else None
-            for idx, (uid, name, inp) in enumerate(uses):
-                pending[uid] = name
-                payload: dict[str, Any] = {"tool": name, "input": inp}
-                if plan:
-                    if idx == 0:
-                        payload["plan"] = plan
-                    else:
-                        payload["batched"] = True
-                emit("call", payload)
+                    uses.append((str(block.get("id")), name, *call_args(block.get("input"))))
+            for uid, name, inp, said in uses:
+                pending[uid] = (name, call_step(name, said))
+                emit("call", {"tool": name, "input": inp, "intent": pending[uid][1]})
         elif kind == "user":
             for block in blocks:
                 if isinstance(block, Mapping) and block.get("type") == "tool_result":
-                    name = pending.pop(str(block.get("tool_use_id")), "")
-                    emit("result", {"tool": name, "error": bool(block.get("is_error")),
+                    name, intent = pending.pop(str(block.get("tool_use_id")), ("", None))
+                    emit("result", {"tool": name, "intent": intent,
+                                    "error": bool(block.get("is_error")),
                                     "result": block.get("content")})
 
     allow_records = allowed_sources is None or "records" in allowed_sources
@@ -2237,7 +2261,7 @@ def run(asker: Any, session: Any, question: str, history: Sequence[Any] = (),
         try:
             agent = agent_for(asker, on_line, tools, deep=deep,
                               effort_override=effort_override, run_settings=run_settings,
-                              web_search=run_settings is None)
+                              web_search=run_settings is None, session=session)
             if halt is not None:
                 agent.cancel_event = halt
             shown = shown_images(files)
@@ -2394,7 +2418,11 @@ def run(asker: Any, session: Any, question: str, history: Sequence[Any] = (),
     inert = taint_mod.inert_note(tstate, gone) if tstate is not None else None
     # the session's circuit breaker froze it (``operating.session_breaker``): the person is
     # told why in plain words, as a notice now and in the answer's working; never cached
-    frozen = ((getattr(ran, "agent", None) or {}).get("breaker") or {}).get("frozen")
+    breaker_said = (getattr(ran, "agent", None) or {}).get("breaker") or {}
+    frozen = breaker_said.get("frozen")
+    # outbound calls the taint rule held (nothing sent; the chat went on): said in the working
+    from operating.session_breaker import HELD_NOTE
+    held = HELD_NOTE.format(n=len(breaker_said["held"])) if breaker_said.get("held") else None
     if frozen:
         emit("note", {"text": frozen["reason"]})
         can_cache = False
@@ -2412,6 +2440,7 @@ def run(asker: Any, session: Any, question: str, history: Sequence[Any] = (),
                     presentation=card,
                     working=[*got.working, *web_queries(ran.events),
                              *notes_read_lines(read_notes), *([inert] if inert else []),
+                             *([held] if held else []),
                              *([frozen["reason"]] if frozen else [])],
                     blocks=list(got.blocks),
                     raw=ask_rerender.raw(shown, made.today, made.shower, got.blocks),
@@ -2450,6 +2479,27 @@ SPARE_WAIT_SECONDS = 90
 
 def warm_enabled(environ: Mapping[str, str] = os.environ) -> bool:
     return environ.get(WARM_ENV, "1").strip() != "0"
+
+
+# Ask sessions made ready ahead (``WarmSessions.prepare``: a Claude Code process on the
+# reader's own tool host, ~0.5 GB together) are made only by the API that serves readers, on
+# a reader's own request. A process that only reads ahead (the warm-up process,
+# ``warm_process.child``) and the deploy's standby (it serves readers only for the minute of
+# a switch, ``server``) make none: what they read ahead is pages, never a model's session
+# (12-15: the warming standby started 7 idle sessions and their hosts, 9.9 GB with 3.6 GB
+# swapped). Why this process makes none, or None.
+_READY_OFF: Optional[str] = None
+
+
+def ready_sessions_off(why: str) -> None:
+    """No Ask session is made ready ahead in this process from here on (``why`` logged)."""
+    global _READY_OFF
+    _READY_OFF = str(why)
+    _LOG.info("ask: no Ask sessions made ready ahead here: %s", why)
+
+
+def ready_sessions_on() -> bool:
+    return _READY_OFF is None
 
 
 def spares_per_reader(environ: Mapping[str, str] = os.environ) -> int:
@@ -2900,6 +2950,8 @@ class WarmSessions:
         most = spares_per_reader()
         if most <= 0 or not warm_enabled() or getattr(session, "canary", False):
             return False   # a service session (the Ask canary) is nobody's: none kept
+        if not ready_sessions_on():
+            return False   # a read-ahead process or the deploy's standby (``_READY_OFF``)
         try:
             key = _reader_key(asker, session)   # ReaderRefused first: nothing started
         except Exception as err:  # noqa: BLE001 - no spare for a reader who cannot ask
@@ -2933,7 +2985,8 @@ class WarmSessions:
                     raise LookupError("unknown start")
                 ready.digest = digest
                 host = host_for(asker, session)
-                opened = agent_for(asker, tools=tools, web_search=True).open_session(host, prestart=True)
+                opened = agent_for(asker, tools=tools, web_search=True,
+                                   session=session).open_session(host, prestart=True)
                 prepared = _Kept(opened, host, digest, "")
                 with self._lock:
                     self._failed.pop(key, None)
@@ -3114,7 +3167,8 @@ class WarmSessions:
             else:
                 host = host_for(asker, session)   # ReaderRefused first
                 try:
-                    opened = agent_for(asker, on_line, tools, web_search=True).open_session(host)
+                    opened = agent_for(asker, on_line, tools, web_search=True,
+                                       session=session).open_session(host)
                 except BaseException:
                     close = getattr(host, "close", None)
                     if close is not None:
@@ -3157,7 +3211,8 @@ class WarmSessions:
                 )
                 new_host = host_for(asker, session)
                 try:
-                    new_opened = agent_for(asker, on_line, tools, web_search=True).open_session(new_host)
+                    new_opened = agent_for(asker, on_line, tools, web_search=True,
+                                           session=session).open_session(new_host)
                 except BaseException:
                     close = getattr(new_host, "close", None)
                     if close is not None:
@@ -3253,10 +3308,13 @@ class WarmSessions:
 WARM = WarmSessions()
 
 
-def ready(backend: Any, reader: Any) -> bool:
+def ready(backend: Any, reader: Any, *, ahead: bool = False) -> bool:
     """On the person's Home or Ask page: a session made ready for their next question
     (``WarmSessions.prepare``, in the background), when the simple Ask serves them. Never
-    fails the page."""
+    fails the page. ``ahead``: the page is read ahead for them (the API's own warm-up
+    request, not theirs): no session, it is made when they open a page."""
+    if ahead:
+        return False
     try:
         if getattr(getattr(reader, "session", None), "view_as", False):
             return False
@@ -3284,102 +3342,20 @@ __all__ = ["AGENT", "TOOLS", "WARM", "SimpleRun", "effort", "ready", "warm_statu
 
 # ---------------------------------------------------------------------------- the app's Ask
 
-CALL_STEPS = {"plx.sql": "Querying the business records",
-              "plx.search": "Searching mail, Teams and documents",
-              "plx.open": "Reading a message or document",
-              "plx.prepare_write": "Preparing it for your confirm",
-              "plx.edit_document": "Preparing the document change",
-              "plx.remember": "Updating your memory",
-              "plx.template": "Reading your templates",
-              "plx.quote": "Working on the quote",
-              "plx.make_document": "Making the document",
-              "plx.build_file": "Building the file",
-              "plx.look": "Looking at the file",
-              "plx.hand_off": "Handing it to the drafting desk",
-              "plx.watch_measure": "Setting up your watch",
-              "plx.ask_person": "Asking you"}
-# the views a statement reads, as it names them: FROM / JOIN <view> (a schema prefix,
-# quotes and a function call such as generate_series(...) left out; only served view
-# names count, so EXTRACT(year FROM o.ordered) names none)
-_READS = re.compile(r'\b(?:from|join)\s+(?:"?[A-Za-z_]\w*"?\s*\.\s*)?"?([A-Za-z_]\w*)"?(?!\s*\()',
-                    re.I)
+def call_args(arguments: Any) -> "tuple[dict[str, Any], Optional[str]]":
+    """``agent_session.call_args`` (the runner is imported when first needed)."""
+    from operating.agent_session import call_args as split
+    return split(arguments)
 
 
-def _view_words(names: Iterable[str]) -> str:
-    """'purchase_orders', 'teams_messages' -> 'purchase orders and Teams messages'."""
-    words = []
-    for name in names:
-        said = re.sub(r"\bteams\b", "Teams", str(name).replace("_", " ")).strip()
-        if said and said not in words:
-            words.append(said)
-    if len(words) > 3:
-        words = [*cut_list(words, 3, say="a progress line names three views", noun="views").items, "more"]
-    return ", ".join(words[:-1]) + " and " + words[-1] if len(words) > 1 else "".join(words)
-
-
-def call_step(tool: str, arguments: Any) -> str:
-    """What a tool call is looking at, in plain words, from the call's own arguments: the
-    views a ``plx.sql`` statement reads, the words a ``plx.search`` looks for; else the
-    tool's step (``CALL_STEPS``)."""
-    args = arguments if isinstance(arguments, Mapping) else {}
-    if tool == "plx.sql" and isinstance(args.get("sql"), str):
-        from operating.pg import business_views as bv
-        names = [n.lower() for n in _READS.findall(args["sql"]) if n.lower() in bv.VIEWS]
-        if names:
-            return f"Querying {_view_words(names)}"
-    if tool == "plx.sql" and isinstance(args.get("record"), str) and args["record"].strip():
-        label = ask_plan.safe_record_label(args["record"], fallback="a record") or "a record"
-        return f"Reading {label}"
-    if tool == "plx.sql" and isinstance(args.get("chain"), str) and args["chain"].strip():
-        label = ask_plan.safe_record_label(args["chain"], fallback="that record") or "that record"
-        return f"Reading {label} and its linked records"
-    if tool == "plx.sql" and isinstance(args.get("names"), str) and args["names"].strip():
-        raw_names = args["names"].strip()
-        if ask_plan.is_opaque_id(raw_names):
-            return "Reading a record"
-        return f"Reading what \u201c{raw_names}\u201d names"
-    if tool == "plx.legs":
-        got = ask_plan.calls_plan([(tool, args)])
-        if got:
-            return got
-    if tool == "plx.sql" and args.get("describe"):
-        return "Checking what the business records hold"
-    if tool == "plx.search" and isinstance(args.get("query"), str) and args["query"].strip():
-        words = " ".join(args["query"].split())
-        if len(words) > 60:
-            words = cut(words, 59, say="a progress label").text.rsplit(" ", 1)[0] + _ELLIPSIS
-        words = ask_plan.scrub_uuids(words, replacement="that record")
-        if words == "that record":
-            return "Searching mail, Teams and documents"
-        return f"Searching mail, Teams and documents for \u201c{words}\u201d"
-    return CALL_STEPS.get(tool, "Reading the records")
-
-
-def result_step(tool: str, result: Any, error: bool) -> Optional[str]:
-    """What came back, in plain words, from the result the session got: rows read and
-    from which views, matches found, or that the read failed (a step that is no read, making
-    a document, says which step failed). None: nothing to say."""
-    failed = (f"{CALL_STEPS[tool]} failed" if tool in CALL_STEPS and tool not in TOOLS
-              else "That read failed")
-    if error:
-        return failed
-    got = _parsed(result)
-    if not isinstance(got, Mapping):
-        return "Looking at what came back"
-    if "error" in got:
-        return failed
-    if tool == "plx.sql" and isinstance(got.get("row_count"), int):
-        rows, views = got["row_count"], [str(v) for v in got.get("views") or []]
-        where = f" from {_view_words(views)}" if views else ""
-        if rows == 0:
-            return f"No matching rows{where}"
-        more = "+" if got.get("truncated") else ""
-        return f"{rows:,}{more} row{'' if rows == 1 and not more else 's'}{where}"
-    if isinstance(got.get("documents"), list):
-        hits = len(got["documents"])
-        return (f"{hits} match{'' if hits == 1 else 'es'} in mail, Teams and documents"
-                if hits else "No matches in mail, Teams and documents")
-    return "Looking at what came back"
+def call_step(tool: str, said: Optional[str]) -> Optional[str]:
+    """A call's step as the person sees it: what the model said the call is for, in its own
+    words (``agent_session.INTENT_ARG``, asked of every call; ``call_args`` reads it). None
+    when it said nothing: no step is made up for it (12-15: no host label per tool)."""
+    if not isinstance(said, str) or not said.strip():
+        logging.getLogger("operator_api.ask").info(json.dumps({"ask_call_without_intent": str(tool)[:60]}))
+        return None
+    return ask_plan.scrub_uuids(" ".join(said.split()), replacement="that record")
 
 
 HANDED_OFF = "Should I draft this for your approval?"
@@ -3408,7 +3384,7 @@ def broken_run(error: BaseException, failed_steps: Sequence[str], seconds: float
     """The run an answer whose own processing raised becomes (``ask``): no text of the
     session's is shown (it was never checked or printed), and the answer says what broke and
     which steps failed on the way, so the person never gets an empty answer or a bare error."""
-    steps = list(dict.fromkeys(CALL_STEPS.get(t, "A read").lower() for t in failed_steps if t))
+    steps = list(dict.fromkeys(t for t in failed_steps if t))
     said = (" Before that, these steps failed: " + "; ".join(steps) + ".") if steps else ""
     logging.getLogger("operator_api.ask").warning(json.dumps({
         "ask_broken": type(error).__name__, "failed_steps": len(failed_steps)}),
@@ -3460,9 +3436,11 @@ def answer_payload(ran: SimpleRun, question: str, conversation: str, latency_ms:
                    find_rows: Optional[Any] = None,
                    record_systems: Optional[Any] = None,
                    portal_ids: Optional[Any] = None,
-                   file_places: Optional[Any] = None) -> Any:
+                   file_places: Optional[Any] = None,
+                   earlier_versions: Optional[Mapping[str, Any]] = None) -> Any:
     """The app's answer from one simple run: the gated reply as the direct answer, never
-    blank (a stopped or failed session says so in words)."""
+    blank (a stopped or failed session says so in words). ``earlier_versions``: the version
+    chains of the files the chat's earlier answers showed (``file_build.chat_versions``)."""
     from . import ask_evidence
     from . import assistant_tools
     from . import models as m
@@ -3554,7 +3532,8 @@ def answer_payload(ran: SimpleRun, question: str, conversation: str, latency_ms:
         definitions=[m.MeasureCited(**d) for d in measure_defs],
         follow_ups=[],
         prepared=prepared_ids(ran.events),
-        documents=[m.AskDocument(**d) for d in assistant_tools.documents(ran.events)],
+        documents=[m.AskDocument(**d) for d in assistant_tools.documents(
+            ran.events, earlier_versions)],
         charts=[m.AskChart(**c) for c in ran.charts],
         state_cards=[],
         not_found=[m.NotFound(**g) for g in gaps],
@@ -3642,7 +3621,27 @@ def session_phases(ran: Any) -> dict[str, Any]:
             "fed_ms": usage.get("fed_ms"), "session_start": usage.get("session_start"),
             "cached": bool(getattr(ran, "cached", False)),
             "host_wait_calls_ms": call_phases.waited_total(getattr(ran, "events", ()) or ()),
-            "slow_calls": slow_calls(getattr(ran, "events", ()) or ())}
+            "slow_calls": slow_calls(getattr(ran, "events", ()) or ()),
+            "failed_calls": failed_calls(getattr(ran, "events", ()) or ()),
+            "calls": timeline(getattr(ran, "events", ()) or ())}
+
+
+def _mode(e: Mapping[str, Any]) -> Optional[str]:
+    """A call's mode as ``ask_phases`` names it (which argument it was called with; never an
+    argument's value)."""
+    args = e.get("arguments") if isinstance(e.get("arguments"), Mapping) else {}
+    return next((k for k in ("record", "names", "measure", "chain", "page", "describe",
+                             "sql", "query", "participant", "citation", "citations")
+                 if k in args), None)
+
+
+def timeline(events: Sequence[Mapping[str, Any]]) -> list[list[Any]]:
+    """Every call of the session in order, as ``ask_phases`` logs it: [tool, mode, start ms,
+    ms] (names and ms only), so where a long answer's time went between and in its calls is
+    read from the log, step by step (12-15: a 555 s page answer left only its slow calls)."""
+    return [[cut(str(e.get("name") or ""), 40, say="a log key").text, _mode(e),
+             e.get("start_ms"), e.get("elapsed_ms")]
+            for e in events if e.get("type") == "tool_call"]
 
 
 
@@ -3660,16 +3659,49 @@ def slow_calls(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         if e.get("type") != "tool_call" or not isinstance(e.get("elapsed_ms"), int) \
                 or e["elapsed_ms"] < SLOW_CALL_MS:
             continue
-        args = e.get("arguments") if isinstance(e.get("arguments"), Mapping) else {}
-        mode = next((k for k in ("record", "names", "measure", "chain", "page", "describe",
-                                 "sql", "query", "participant", "citation", "citations")
-                     if k in args), None)
+        mode = _mode(e)
         phases = e.get("phases") if isinstance(e.get("phases"), Mapping) else {}
         out.append({"tool": str(e.get("name") or ""), "mode": mode, "ms": e["elapsed_ms"],
                     "start_ms": e.get("start_ms"), "waited_ms": call_phases.waited(e),
                     "phases": {cut(str(k), 40, say="a log key").text: v for k, v in phases.items()
                                if isinstance(v, (list, tuple)) and len(v) == 2
                                and isinstance(v[1], (int, float)) and v[1] >= 1000}})
+    return out
+
+
+_ERROR_CODE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+
+
+def failed_calls(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Each call of the session that came back as an error, as ``ask_phases`` logs it: the
+    tool, its mode (``slow_calls``' modes; never an argument's value) and the error's code
+    (a tool's fixed code, ``other`` when the code is not one; ``is_error`` when the result
+    names none). A failed read is a model turn spent on a round trip (live 12-12..15: 212
+    failed reads in 201 Asks, their reasons nowhere in the log)."""
+    out = []
+    for e in events:
+        if e.get("type") != "tool_call":
+            continue
+        body = e.get("result")
+        if isinstance(body, list):
+            body = "".join(str(part.get("text") or "") for part in body
+                           if isinstance(part, Mapping))
+        code = None
+        if isinstance(body, str) and body.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(body)
+            except ValueError:
+                parsed = None
+            error = parsed.get("error") if isinstance(parsed, Mapping) else None
+            if isinstance(error, Mapping):
+                raw = str(error.get("code") or "")
+                code = raw if _ERROR_CODE.match(raw) else "other"
+        if code is None and e.get("is_error") is True:
+            code = "is_error"
+        if code is None:
+            continue
+        out.append({"tool": cut(str(e.get("name") or ""), 40, say="a log key").text,
+                    "mode": _mode(e), "code": code})
     return out
 
 
@@ -3769,24 +3801,41 @@ def ask(backend: Any, reader: Any, request: Any, conversation: str,
                   if ahead > 0 else "") + (f" ({int(waited)} s so far)" if waited >= 1
                                            else ""))
 
-    failed_steps: list[str] = []   # the tool steps that failed, said if the answer breaks
+    failed_steps: list[str] = []   # the steps that failed (the model's words), said if the answer breaks
     answered: list[int] = []   # when the words that stayed on screen were first shown
+    # the results that kept files for the person so far: each kept file is shown at once
+    # (``documents`` events, the answer's own ``documents`` as they stand), a page opening
+    # while the answer still works (12-15: 26 s to 60 s between a page and the words)
+    making: list[dict[str, Any]] = []
+    shown_files: list[Any] = []
+    # the version chains of the files this chat's earlier answers showed (read once, in
+    # work()): a new version of one of them keeps every earlier version
+    chains: dict[str, list[dict[str, Any]]] = {}
+
+    def made(data: Mapping[str, Any]) -> None:
+        from .assistant_tools import documents
+        making.append({"type": "tool_call", "name": str(data.get("tool") or ""),
+                       "result": data.get("result")})
+        docs = documents(making, chains)
+        if docs and docs != shown_files:
+            shown_files[:] = docs
+            mark("first_file_ms")
+            events.put(("documents", m.DocumentsEvent(
+                documents=[m.AskDocument(**d) for d in docs])))
 
     def emit(kind: str, data: Mapping[str, Any]) -> None:
         if kind == "result" and (data.get("error") or (
                 isinstance(_parsed(data.get("result")), Mapping)
                 and "error" in _parsed(data.get("result")))):
-            failed_steps.append(str(data.get("tool") or ""))
+            failed_steps.append(str(data.get("intent") or ""))
+        elif kind == "result" and str(data.get("tool") or "") in ("plx.build_file",
+                                                                    "plx.shell"):
+            made(data)
         if kind == "call":
-            if data.get("plan"):
-                status("reading", str(data["plan"]))
-            elif not data.get("batched"):
-                status("reading", call_step(str(data.get("tool")), data.get("input")))
-        elif kind == "result":
-            said = result_step(str(data.get("tool")), data.get("result"),
-                               bool(data.get("error")))
-            if said:
-                status("reading", said)
+            # the step is the model's own line for the call; a failed read is not said
+            # (the model reads again or says in its answer what it could not read)
+            if data.get("intent"):
+                status("reading", str(data["intent"]))
         elif kind == "text":
             mark("first_words_ms")
             # the answer's own first words: narration shown before a read is replaced
@@ -3842,7 +3891,19 @@ def ask(backend: Any, reader: Any, request: Any, conversation: str,
                 sources=req_sources,
                 focus=getattr(request, "focus", None),
             )
-            base_ctx = about_lines + brief_lines + opt_lines
+            # the files made earlier in this chat, so a new session edits them, never
+            # rebuilds them (12-15: "the earlier page didn't carry over to this session")
+            from . import file_build
+            if getattr(request, "history", None):
+                chains.update(file_build.chat_versions(backend, reader, conversation))
+            made_lines = file_build.chat_files_line(
+                file_build.chat_files(backend, reader, conversation)) \
+                if getattr(request, "history", None) else []
+            # the layouts this person (or the company) keeps for kinds of documents: the
+            # same layout each time once chosen (12-15, ``layout_choices``)
+            from . import layout_choices
+            layout_lines = layout_choices.context_lines(backend, reader)
+            base_ctx = about_lines + brief_lines + opt_lines + made_lines + layout_lines
             for gap in ao.scope_gaps(req_sources):      # what the Sources choice could not leave out
                 emit("note", {"text": gap})
             mark("context_ms")
@@ -3906,8 +3967,6 @@ def ask(backend: Any, reader: Any, request: Any, conversation: str,
                 if files is not None and files.read:
                     status("reading", "Reading your attachment"
                            + ("s" if len(files.read) > 1 else ""))
-                status("searching", ask_plan.initial_plan(
-                    asked.question, record=rec_str))
                 # a stated instruction is kept first, so the answer can tell the truth
                 # about it and the memory the session is told already holds it
                 kept.append(stated(backend, reader, asked.question, conversation))
@@ -3979,7 +4038,8 @@ def ask(backend: Any, reader: Any, request: Any, conversation: str,
     def payload(ran: Any) -> Any:
         return answer_payload(
             ran, request.question, conversation, ms(), secrets.token_hex(12),
-            freshness=_ask_freshness(backend, ran), **_payload_places(backend, reader))
+            freshness=_ask_freshness(backend, ran), earlier_versions=chains,
+            **_payload_places(backend, reader))
     try:
         answer = payload(ran)
     except errors.UserFacing:

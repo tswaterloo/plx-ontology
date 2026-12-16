@@ -1,6 +1,6 @@
-"""Tests for ``operator_api.adoption`` and the owner-only ``GET /api/adoption`` endpoint:
+"""Tests for ``operator_api.adoption`` and its host-side summary:
 content-free per-person usage counts, kinds and times, real ``PeopleExclusion`` fail-closed
-checks, owner-only gate, and automatic route recording without logging warm/service/view-as reads."""
+checks, and automatic route recording without logging warm/service/view-as reads."""
 
 from __future__ import annotations
 
@@ -187,7 +187,7 @@ class AdoptionApiTests(unittest.TestCase):
         people = backend.adoption_log.summary(days=1)["people"]
         self.assertEqual(people[0]["pages"], {"home": 2, "autopilot": 1})
 
-    def test_owner_only_and_records_pages_and_questions_without_content(self):
+    def test_records_pages_and_questions_without_content_and_serves_no_route(self):
         backend = _OwnerMockBackend(owner_key="staff:owner")
         alice = _client(backend, "staff:alice")
         owner = _client(backend, "staff:owner")
@@ -198,13 +198,13 @@ class AdoptionApiTests(unittest.TestCase):
         r_ask = alice.post("/api/ask", json={"question": secret_question})
         self.assertEqual(r_ask.status_code, 200, r_ask.text)
 
-        # Non-owner is refused 403
-        self.assertEqual(alice.get("/api/adoption").status_code, 403)
+        # the log is read on the host (``python3 -m operator_api.adoption``); the HTTP read no
+        # screen called was removed 12-15, for the owner and everyone else
+        self.assertEqual(alice.get("/api/adoption").status_code, 404)
+        self.assertEqual(owner.get("/api/adoption?days=1").status_code, 404)
 
-        # Owner reads adoption summary
-        r_own = owner.get("/api/adoption?days=1")
-        self.assertEqual(r_own.status_code, 200, r_own.text)
-        body = r_own.json()
+        log = backend.adoption_log
+        body = log.summary(days=1, exclude_readers=("staff:owner",))
         self.assertNotIn(secret_question, json.dumps(body))
         self.assertTrue(body["anyone_queried_today"])
         self.assertEqual(body["people_active_today"], 1)
@@ -213,13 +213,12 @@ class AdoptionApiTests(unittest.TestCase):
         self.assertEqual(body["people"][0]["pages"].get("home"), 1)
         self.assertEqual(body["people"][0]["questions_asked"], 1)
 
-        # Owner opens Home too: omitted by default, shown when include_owner=true
+        # Owner opens Home too: left out when asked, counted otherwise
         self.assertEqual(owner.get("/api/home").status_code, 200)
-        excl = owner.get("/api/adoption?days=1").json()
+        excl = log.summary(days=1, exclude_readers=("staff:owner",))
         self.assertEqual([p["reader_key"] for p in excl["people"]], ["staff:alice"])
-        incl = owner.get("/api/adoption?days=1&include_owner=true").json()
+        incl = log.summary(days=1)
         self.assertEqual({p["reader_key"] for p in incl["people"]}, {"staff:alice", "staff:owner"})
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -271,6 +271,10 @@ class ProjectDetail(BaseModel):
 class ProjectPerson(BaseModel):
     name: str
     email: str
+    raci: Optional[str] = Field(None, description="Where the company's RACI matrix has them "
+                                "doing (R) and deciding (A), by area, to pick who should own "
+                                "shared work (operating.org_raci); none when it names them "
+                                "nowhere.")
 
 
 class ProjectPeople(BaseModel):
@@ -475,8 +479,14 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
     @app.get("/api/projects/people", response_model=ProjectPeople, tags=["projects"],
              responses={401: {"model": m.ErrorResponse}})
     def projects_people(who: Reader = Depends(reader)) -> ProjectPeople:
-        """The staff directory, to pass a project to one person."""
-        return ProjectPeople(people=[ProjectPerson(**p) for p in _s().people(backend, who)])
+        """The staff directory, to pass a project to one person, each with where the
+        company's RACI matrix has them doing and deciding (``who_tool.person_summary``)."""
+        from . import who_tool
+        people = _s().people(backend, who)
+        held = who_tool.person_summary(backend, [p.get("person_id") for p in people])
+        return ProjectPeople(people=[ProjectPerson(name=p["name"], email=p["email"],
+                                                   raci=held.get(p.get("person_id") or ""))
+                                     for p in people])
 
     @app.get("/api/projects/ledger", response_model=ProjectLedger, tags=["projects"],
              responses={401: {"model": m.ErrorResponse}})

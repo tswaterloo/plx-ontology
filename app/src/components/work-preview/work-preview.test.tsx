@@ -1,8 +1,8 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import type { AssistJob, AssistPiece, PreparedItem, QuoteView } from "@/lib/api";
+import type { AssistJob, AssistPiece, PreparedItem } from "@/lib/api";
 import type { ProjectItem } from "@/lib/projects-api";
-import { buildMoved, dayWords, itemFollowUps, itemNoticed, leadSentence, pieceFollowUps, quoteGroups, sentence, topDecision } from "./model";
+import { buildMoved, dayWords, itemFollowUps, itemNoticed, leadSentence, pieceFollowUps, sentence, topDecision } from "./model";
 import { driveLines, plural } from "./drive";
 import { ledgerOrder, progressWords } from "./ledger";
 
@@ -23,13 +23,6 @@ const job = (over: Partial<AssistJob> = {}): AssistJob => ({
   found: "", not_found: "", nothing: "", planned: 0, unread: [], fallbacks: [], plan_reads: [], unread_reads: [], pieces: [], ...over,
 });
 
-const quote = (id: string, customer: string, code: string, pct: string | null, making = true): QuoteView => ({
-  status: "ok",
-  draft: { id, status: "draft", version: 1, updated_at: "2026-12-02", customer: { name: customer, customer_code: code }, product: { name: `P ${id}` }, assumptions: [], selected: "A", options: [] },
-  figures: { currency: "USD", selected: "A", options: [] },
-  headline: { quantity: "48", unit: "CSE", price: pct ? "45.00" : null, margin_pct: pct, making_money: pct ? making : null },
-});
-
 const project = (over: Partial<ProjectItem>): ProjectItem => ({
   id: "mc:X", title: "X", source: "mc", scope: "company", stage: "active", priority: "normal", pool_status: "claimed", owner: "", collaborators: [],
   ball_in_court: "", ball_mine: false, passed_to_me: false, mine: false, waiting_on: "", progress_pct: null, measure: null, measure_note: "",
@@ -47,30 +40,19 @@ describe("work preview: what Assist moved", () => {
       readyItems: [item({ item_id: "ap_2", body: "Yes, Vince needs to add you.", message: "Thanks, I got the page.\nRequest Id: 1" })],
       waitingItems: [item({ item_id: "m1", matter_kind: "wait", sender: "Ross", to: ["Gia"], summary: "Waiting for the BOL from Gia." })],
       suggestions: [],
-      quotes: [quote("qd_a", "Diversified", "DIVE11", "52.0"), quote("qd_b", "Diversified", "DIVE11", "39.5"), quote("qd_c", "Other Co", "OTH", null)],
     });
-    expect(lists.ready.map((m) => m.kind)).toEqual(["decision", "draft", "quote", "quote"]);
+    expect(lists.ready.map((m) => m.kind)).toEqual(["decision", "draft"]);
     expect(topDecision(lists)?.key).toBe("job:j1");
     expect(lists.ready[0].noticed).toBe("Ricardo's two decisions are still open.");
     expect(lists.ready[0].prepared).toBe("2 choices to pick from.");
     expect(lists.ready[1].noticed).toBe("Ricardo Savelli Fuzito wrote in Teams: “Thanks, I got the page.”");
     expect(lists.ready[1].prepared).toBe("Reply drafted: “Yes, Vince needs to add you.”");
-    // one row per customer's set of drafts, margins as the server figured them
-    expect(lists.ready[2]).toMatchObject({ key: "quote:qd_a,qd_b", noticed: "Quote for Diversified: 2 products drafted.", prepared: "Priced at 39.5% to 52.0% margin; all make money." });
-    expect(lists.ready[3].prepared).toBe("Draft started; no price yet.");
     // a wait names whom it waits on, never the reader who sent it
     expect(lists.waiting[0]).toMatchObject({ who: "Gia", noticed: "Waiting for the BOL from Gia." });
     expect(leadSentence(lists, { you: "you", your: "your" }, 0)).toBe(
-      "Assist prepared 4 things for you, one of them a decision, and is tracking 1 answer still awaited from others.");
+      "Assist prepared 2 things for you, one of them a decision, and is tracking 1 answer still awaited from others.");
     expect(leadSentence({ ready: [], waiting: [], noticed: [] }, { you: "Ross Pennino", your: "Ross Pennino's" }, 2)).toBe(
       "Nothing prepared waits on Ross Pennino. Assist is working on 2 jobs.");
-  });
-
-  it("a quote that loses money says so, and drafts of different customers never merge", () => {
-    const groups = quoteGroups([quote("a", "A Co", "A", "12.0", false), quote("b", "B Co", "B", "30.0"), quote("c", "A Co", "A", "20.0")]);
-    expect(groups.map((g) => g.quotes.map((q) => q.draft.id))).toEqual([["a", "c"], ["b"]]);
-    const lists = buildMoved({ readyJobs: [], readyItems: [], waitingItems: [], suggestions: [], quotes: groups[0].quotes });
-    expect(lists.ready[0].prepared).toBe("Priced at 12.0% to 20.0% margin; 1 loses money.");
   });
 
   it("words: no ellipsis character, an identifier keeps its case, a bare date is that day", () => {

@@ -15,6 +15,11 @@ failed unit, system and user, with the systemd properties below. From it:
 * ``timer_skipped:<host>:<scope>:<timer>`` (warning): every run seen since the last success
   was skipped, for longer than the row's ``skip_h`` (left out once ``timer_late`` fires:
   that line carries the skips).
+* ``timer_not_scheduled:<host>:<scope>:<timer>`` (high, 12-15): a timer with a row for this
+  host (not ``*``) that is missing, not loaded, not active, or disabled or masked (it would
+  not come back after a reboot): nothing runs it, so nothing would ever be late. A row with
+  ``held`` (``{why, until}``) says it is stopped on purpose until ``until``; past it, it
+  alarms again (pauses expire).
 * ``timer_unlisted:<host>:<scope>:<timer>`` (warning): a timer with no row: it gets one
   (an expected interval, or ``"watch": false`` with why) before it is trusted.
 * ``unit_failed:<host>:<scope>:<unit>`` (high): a failed unit the plx unit check does not
@@ -24,6 +29,15 @@ failed unit, system and user, with the systemd properties below. From it:
   their own) and the table's ``failed_not_watched`` are left out.
 * ``spark_unreachable:<host>`` (high): the Spark probe could not reach the host;
   ``units_unread:<host>`` (warning): it reached it but its units could not be read.
+* ``spark_standby:<host>`` (high, 12-15): ``spark_run --pg standby`` on that Spark would refuse
+  to start (exit 94) and has for ``SPARK_STANDBY_AFTER`` (two health readings, so one stall the
+  standby replays through is not a page): the health timer runs the repo's standby guard on
+  the host, the same code and query every Spark run's start uses, and the detail is the
+  guard's own reason (lag over 600 s, psql's error such as the reader role's connection
+  limit, a broken standby.json). The first readings of a spell are unknown, never ok.
+* ``walarch_prune:<host>`` (warning): the bounded retention of the folder the standby restores
+  WAL from (deploy/spark/walarch_prune.py, applied by the health timer) refused or failed, so
+  the folder may grow again; the detail is its reason.
 * ``standby:<slot>`` (``standby_checks``): each physical replication slot on the box's
   Postgres: lost or within a quarter of ``max_slot_wal_keep_size`` (critical: the standby
   must be re-seeded once the slot is lost), holding back more WAL than the WAL budget's
@@ -77,12 +91,16 @@ def one_off(timer: Mapping[str, str]) -> bool:
     specs = re.findall(r"OnCalendar=([^;}]+?)\s*;", cal)
     return bool(specs) and all(_ONE_MOMENT.match(x.strip()) for x in specs)
 PROBE_SECONDS = 30
-LABELS = (("timer_late:", "Scheduled job late"), ("timer_skipped:", "Scheduled job skipped"),
+LABELS = (("timer_late:", "Scheduled job late"),
+          ("timer_not_scheduled:", "Scheduled job not scheduled"), ("timer_skipped:", "Scheduled job skipped"),
           ("timer_unlisted:", "Scheduled job without an expected interval"),
           ("timer_table", "Expected-interval table"),
           ("unit_failed:", "Failed unit"), ("spark_unreachable:", "Spark unreachable"),
           ("units_unread:", "Units unreadable"), ("standby:", "Standby"),
-          ("standby_missing:", "Standby slot gone"))
+          ("standby_missing:", "Standby slot gone"),
+          ("spark_standby:", "Spark standby unusable"),
+          ("walarch_prune:", "Spark standby WAL retention"))
+SPARK_STANDBY_AFTER = timedelta(minutes=20)
 
 # Every timer, the service it starts and every failed unit, per scope; ``systemctl show``
 # blocks after a ``@scope`` line. Read-only; the same text on the box and on a Spark.
@@ -169,6 +187,9 @@ def load_table(environ: Mapping[str, str] = os.environ) -> dict[str, Any]:
                     if not str(row.get("why") or "").strip():
                         raise ValueError(f"{host}:{scope}:{timer}: not watched without why")
                     continue
+                if "held" in row and _held_until(row) is None:
+                    raise ValueError(f"{host}:{scope}:{timer}: held needs a why and an "
+                                     "until date")
                 for field in ("late_h", "skip_h"):
                     value = row.get(field, row.get("late_h"))
                     if isinstance(value, bool) or not isinstance(value, (int, float)) \
@@ -189,6 +210,73 @@ def _row(table: Mapping[str, Any], host: str, scope: str, timer: str
         if row is not None:
             return row
     return None
+
+
+def _held_until(row: Mapping[str, Any]) -> Optional[datetime]:
+    held = row.get("held")
+    if not isinstance(held, Mapping) or not str(held.get("why") or "").strip():
+        return None
+    text = str(held.get("until") or "").strip()
+    try:
+        if len(text) == 10:
+            return datetime.fromisoformat(text + "T23:59:59+00:00")
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def expected(timer: str, environ: Mapping[str, str] = os.environ) -> bool:
+    """The box's table watches ``timer`` (system scope, not held now): its outcome is
+    expected whatever systemd says. An unreadable table: expected (fails closed)."""
+    try:
+        table = load_table(environ)
+    except (OSError, ValueError):
+        return True
+    row = (((table.get("timers") or {}).get(BOX) or {}).get("system") or {}).get(timer)
+    if not isinstance(row, Mapping) or row.get("watch") is False:
+        return False
+    until = _held_until(row)
+    return until is None or until < datetime.now(timezone.utc)
+
+
+def not_scheduled_checks(host: str, units: Mapping[str, Sequence[Mapping[str, str]]],
+                         table: Mapping[str, Any], now: datetime) -> list[Check]:
+    """``timer_not_scheduled:`` for each watched row of this host whose timer is missing,
+    inactive, disabled or masked (rows under ``*`` describe timers wherever they exist and
+    are never expected everywhere)."""
+    out: list[Check] = []
+    for scope in SCOPES:
+        by_id = {u["Id"]: u for u in units.get(scope) or ()}
+        rows = (((table.get("timers") or {}).get(host) or {}).get(scope) or {})
+        for timer, row in sorted(rows.items()):
+            if not isinstance(row, Mapping) or row.get("watch") is False:
+                continue
+            t = by_id.get(timer)
+            if t is None:
+                why = "is not installed or not loaded (systemd does not list it)"
+            elif t.get("LoadState") != "loaded":
+                why = f"is {t.get('LoadState') or 'not loaded'}"
+            elif t.get("ActiveState") != "active":
+                why = f"is {t.get('ActiveState') or 'inactive'}: nothing starts its service"
+            elif t.get("UnitFileState") in ("disabled", "masked", "masked-runtime"):
+                why = (f"is {t.get('UnitFileState')}: it runs now but not after the next "
+                       "reboot")
+            else:
+                why = ""
+            until = _held_until(row)
+            held = bool(why) and until is not None and now <= until
+            detail = (f"{timer} on {host} ({scope}) {why}" if why else "")
+            if held:
+                detail += f"; held until {row['held']['until']}: {row['held']['why']}"
+            elif why and until is not None:
+                detail += f"; its hold ended {row['held']['until']} ({row['held']['why']})"
+            out.append(_check(f"timer_not_scheduled:{host}:{scope}:{timer}", None, 0,
+                              bool(why) and not held, "",
+                              (detail + f" (expected: {row.get('why', '')})")[:400]
+                              if why else ""))
+            out[-1]["level"] = "high"
+    return out
 
 
 def _not_watched_failed(table: Mapping[str, Any], host: str, scope: str, unit: str) -> bool:
@@ -221,6 +309,19 @@ def _parse(stamp: Any) -> Optional[datetime]:
         return None
 
 
+def _same_activation(service: Mapping[str, str], ended: datetime, left: datetime) -> bool:
+    """The main process's exit belongs to the activation that ended at ``left``: that
+    activation's start (``ConditionTimestamp``, set on every start) is at or before the main
+    process's start, which is at or before its exit, which is at or before the unit going
+    inactive. The time between exit and inactive is the unit's own ``ExecStartPost=`` /
+    ``ExecStopPost=`` commands (plx-search-words-build restarts the search service there,
+    ~30 s), never another run. Missing stamps: not shown to be the same run."""
+    began = _unix(service.get("ConditionTimestamp"))
+    started = _unix(service.get("ExecMainStartTimestamp"))
+    return (began is not None and started is not None
+            and began <= started <= ended <= left)
+
+
 def last_run(service: Mapping[str, str]) -> Optional[tuple[str, datetime, str]]:
     """(outcome, when, why) of the newest finished run: ``success``, ``skipped`` or
     ``failed``; None while it runs or before any run."""
@@ -236,7 +337,8 @@ def last_run(service: Mapping[str, str]) -> Optional[tuple[str, datetime, str]]:
             else "start condition"
         return ("skipped", when, f"skipped by its {kind}") if when else None
     if result == "success" and ended is not None and (left is None or ended >= left
-                                                      - timedelta(seconds=5)):
+                                                      - timedelta(seconds=5)
+                                                      or _same_activation(service, ended, left)):
         status = service.get("ExecMainStatus", "")
         if status == "0":
             return "success", ended, ""
@@ -369,7 +471,7 @@ def timer_checks(host: str, units: Mapping[str, Sequence[Mapping[str, str]]],
         for timer in sorted(i for i in by_id if i.endswith(".timer")):
             t = by_id[timer]
             if t.get("LoadState") != "loaded" or t.get("ActiveState") != "active":
-                continue   # not scheduled (stopped or disabled): nothing to expect
+                continue   # not scheduled: timer_not_scheduled says so when its row expects it
             name = f"{host}:{scope}:{timer}"
             row = _row(table, host, scope, timer)
             if row is None and one_off(t):
@@ -502,6 +604,8 @@ def spark_checks(health: Optional[Mapping[str, Any]], table: Mapping[str, Any],
                           f"({', '.join(found.get('problems') or []) or 'no reason'})"
                           if not reachable else ""))
         out[-1]["level"] = "high"
+        out.append(spark_standby_check(host, found.get("standby"), now))
+        out.append(walarch_check(host, found.get("walarch")))
         units = found.get("units")
         if not reachable:
             out.append(_check(f"units_seen:{host}", None, 0, None, "", "unreachable"))
@@ -516,8 +620,48 @@ def spark_checks(health: Optional[Mapping[str, Any]], table: Mapping[str, Any],
         out.append(_check(f"units_unread:{host}", None, 0, False, "", ""))
         out.append(_check(f"units_seen:{host}", None, 0, False, "", ""))
         out += timer_checks(host, units, table, runs, now)
+        out += not_scheduled_checks(host, units, table, now)
         out += failed_unit_checks(host, units, table, lambda s, u: False)
     return out
+
+
+def spark_standby_check(host: str, found: Any, now: datetime) -> Check:
+    """``spark_standby:<host>`` from the health file's guard reading (see the module doc):
+    not read (unreachable host, an older file): unknown; usable: ok; unusable: unknown until
+    ``SPARK_STANDBY_AFTER`` since the spell's first reading, then high; a spell whose start
+    is unreadable is high at once (fail closed)."""
+    name = f"spark_standby:{host}"
+    if not isinstance(found, Mapping) or found.get("usable") not in (True, False):
+        return _check(name, None, 0, None, "", "the standby was not read this pass")
+    limit = SPARK_STANDBY_AFTER.total_seconds() / 60
+    if found["usable"]:
+        return _check(name, 0, limit, False, "min", "")
+    since = _parse(found.get("since"))
+    minutes = (now - since).total_seconds() / 60 if since else None
+    why = str(found.get("why") or "no reason given")[:400]
+    if minutes is not None and minutes < limit:
+        return _check(name, round(minutes), limit, None, "min",
+                      f"{host}: standby unusable for {minutes:.0f} min: {why}")
+    out = _check(name, None if minutes is None else round(minutes), limit, True, "min",
+                 f"{host}: every spark_run --pg standby there refuses to start (exit 94) "
+                 + (f"for {minutes:.0f} min" if minutes is not None else "(start unknown)")
+                 + f": {why}")
+    out["level"] = "high"
+    return out
+
+
+def walarch_check(host: str, found: Any) -> Check:
+    """``walarch_prune:<host>``: not read: unknown; refused or failed: warning; else ok."""
+    name = f"walarch_prune:{host}"
+    if not isinstance(found, Mapping):
+        return _check(name, None, 0, None, "", "the retention did not run this pass")
+    why = found.get("refused") or found.get("error")
+    if why:
+        out = _check(name, None, 0, True, "", f"{host}: standby WAL folder retention "
+                     f"did not run, the folder may grow: {str(why)[:300]}")
+        out["level"] = "warning"
+        return out
+    return _check(name, found.get("drop"), 0, False, "segments", "")
 
 
 def box_checks(snapshot: Callable[[], str], table: Mapping[str, Any], runs: dict[str, Any],
@@ -532,6 +676,7 @@ def box_checks(snapshot: Callable[[], str], table: Mapping[str, Any], runs: dict
                        f"unit probe unreadable ({type(exc).__name__})")]
     out = [_check(f"units_seen:{BOX}", None, 0, False, "", "")]
     out += timer_checks(BOX, units, table, runs, now, unit_ok=unit_ok, state=state)
+    out += not_scheduled_checks(BOX, units, table, now)
     out += failed_unit_checks(BOX, units, table, lambda s, u: u.startswith("plx-"))
     return out
 
@@ -562,11 +707,11 @@ def covered(key: str, by_name: Mapping[str, Check]) -> Optional[bool]:
     """For ``ops_alarms._covered``: a key of this module absent this pass recovers only when
     its host's units were read; None for a key that is not this module's."""
     if key.startswith(("timer_late:", "timer_skipped:", "timer_unlisted:", "unit_failed:",
-                       "units_unread:")):
+                       "units_unread:", "timer_not_scheduled:")):
         host = key.split(":")[1]
         seen = by_name.get(f"units_seen:{host}") or by_name.get("units_seen:sparks")
         return bool(seen) and seen.get("state") == "ok"
-    if key.startswith("spark_unreachable:"):
+    if key.startswith(("spark_unreachable:", "spark_standby:", "walarch_prune:")):
         return "units_seen:sparks" not in by_name
     if key.startswith(("standby:", "standby_missing:")):
         return (by_name.get("standby") or {}).get("state") == "ok"

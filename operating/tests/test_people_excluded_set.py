@@ -185,7 +185,6 @@ class GateTests(unittest.TestCase):
         self.assertEqual(calls, [MAIL_X])
 
     def test_the_full_readers_key_is_the_sets_and_nothing_else(self):
-        from operating.pg import item_audiences
         self.assertEqual(people_excluded.reader_key(("people-excluded", "tag-1")),
                          "full:tag-1")
         for material in (("people-excluded", ""), ("other", "tag-1"), ["people-excluded",
@@ -196,7 +195,17 @@ class GateTests(unittest.TestCase):
             item_gate_scope = ("host",)
             item_gate = mock.Mock(key_material=lambda actor: ("people-excluded", "tag-1"))
 
-        self.assertEqual(item_audiences.reader_key(Base(), "owner"), "full:tag-1")
+        self.assertEqual(people_excluded.gate_keys(Base(), "owner"), ("full:tag-1",))
+
+        class Staff(Base):   # any other material: no key, the gate decides every handle
+            item_gate = mock.Mock(key_material=lambda actor: ("staff", "fp"))
+
+        class Broken(Base):  # unreadable material: no key (logged), never a guess
+            item_gate = mock.Mock(key_material=mock.Mock(side_effect=RuntimeError("down")))
+
+        self.assertIsNone(people_excluded.gate_keys(Staff(), "ana"))
+        with self.assertLogs("operating.pg.people_excluded", "WARNING"):
+            self.assertIsNone(people_excluded.gate_keys(Broken(), "ana"))
 
 
 class AListOfHandlesIsDecidedInBatchesTest(unittest.TestCase):

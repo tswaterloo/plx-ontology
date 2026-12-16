@@ -348,23 +348,6 @@ _BC_TYPE_ALIASES: dict[str, str] = {
     "SalesInvoiceLine": "SalesInvoice",
 }
 
-_FIELD_URL_KEYS = (
-    "external_url",
-    "original_url",
-    "web_url",
-    "web_link",
-    "webUrl",
-    "webLink",
-    "portal_url",
-    "mc_url",
-    "row.original_url",
-    "row.web_url",
-    "row.web_link",
-    "row.webUrl",
-    "row.webLink",
-    "row.portal_url",
-)
-
 _NUMBER_FIELD_KEYS = (
     "number",
     "no",
@@ -456,16 +439,6 @@ def label_for_external_url(url: str, handle: str = "") -> str:
     if handle.startswith("planner-task://") or host.endswith(("tasks.office.com", "planner.cloud.microsoft")):
         return "Open in Planner"
     return "Open original"
-
-
-def _url_from_fields(fields: Optional[Mapping[str, Any]], handle: str) -> tuple[Optional[str], Optional[str]]:
-    if not isinstance(fields, Mapping):
-        return None, None
-    for key in _FIELD_URL_KEYS:
-        url = _safe_https(fields.get(key))
-        if url:
-            return url, label_for_external_url(url, handle)
-    return None, None
 
 
 def _bc_raw_type_from_handle(handle: Optional[str]) -> Optional[str]:
@@ -905,7 +878,8 @@ def _sp_list_paths(handle: str) -> list[str]:
     return candidates
 
 
-def _sharepoint_list_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
+def _sharepoint_list_url(conn: sqlite3.Connection, handle: str,
+                         roots: Optional[dict[str, Optional[str]]] = None) -> Optional[str]:
     """Captured ``webUrl`` of a ``sharepoint-list://<site>/<list>/<item>@...`` item from
     ``sharepoint-list-capture/capture.db`` (read-only, fail closed on missing)."""
     candidates = _sp_list_paths(handle)
@@ -919,14 +893,57 @@ def _sharepoint_list_url(conn: sqlite3.Connection, handle: str) -> Optional[str]
         "json_extract(payload, '$.row.original_url'))"
     )
     row = conn.execute(
-        f"SELECT {url_expr} FROM versions "
+        f"SELECT {url_expr}, path, json_extract(payload, '$.row.id') FROM versions "
         f"WHERE kind = 'sharepoint_list' AND path IN ({placeholders}) "
         "ORDER BY (superseded_at IS NOT NULL) ASC, capture_id DESC LIMIT 1",
         candidates,
     ).fetchone()
-    if row and row[0]:
-        return _safe_https(row[0])
-    return None
+    if not row or not _safe_https(row[0]):
+        return None
+    return _list_item_page(conn, row[0], row[1], row[2], {} if roots is None else roots)
+
+
+def _list_root(conn: sqlite3.Connection, site_list: str) -> Optional[str]:
+    """The address of a list as its captured items show it: the folder every one of its
+    items sits in or below. Its items' folders are read once; the shortest is the list only
+    when it holds every other one (an item kept in a sub-folder sits deeper). When it does
+    not (12-14: a Tasks list whose items are all in sub-folders, no item at its top), the
+    list's address is not known from the capture and its items get no link. The capture
+    does not read a list's own address; a list whose items all sit in one sub-folder cannot
+    be told from its top here (said in the decision record)."""
+    parents = {str(u).rstrip("/").rpartition("/")[0] for (u,) in conn.execute(
+        "SELECT json_extract(payload, '$.row.webUrl') FROM versions "
+        "WHERE kind = 'sharepoint_list' AND path >= ? AND path < ? AND superseded_at IS NULL",
+        (site_list, site_list + "\uffff")) if isinstance(u, str) and u.endswith("_.000")}
+    root = min(parents, key=len, default=None)
+    if root is None or any(p != root and not p.startswith(root + "/") for p in parents):
+        return None
+    return root
+
+
+def _list_item_page(conn: sqlite3.Connection, web_url: str, path: str, item_id: Any,
+                    roots: dict[str, Optional[str]]) -> Optional[str]:
+    """The page a SharePoint list item opens on. Graph's ``webUrl`` of an item in a list is
+    its hidden ``<id>_.000`` file, which a browser cannot open (12-14 measure: 15,802 of
+    15,811 captured list items); the item opens on its list's display form,
+    ``<list>/DispForm.aspx?ID=<id>`` (SharePoint's own item page). The list's address is the
+    folder its items sit in: the shortest such folder among the list's captured items (an
+    item kept in a sub-folder sits deeper). Any other ``webUrl`` (a library's file) is the
+    item's own page. A ``_.000`` file that is not the item's own id's, or an item whose list
+    address is not found that way, gets no link."""
+    ident = str(item_id or "").strip()
+    parent, _, leaf = web_url.rstrip("/").rpartition("/")
+    if not leaf.endswith("_.000"):
+        return _safe_https(web_url)
+    if not ident or leaf != f"{ident}_.000":
+        return None
+    site_list = path.rsplit("/", 1)[0] + "/"
+    if site_list not in roots:
+        roots[site_list] = _list_root(conn, site_list)   # once per list in a batch
+    root = roots[site_list]
+    if not root or not (parent == root or parent.startswith(root + "/")):
+        return None
+    return _safe_https(f"{root}/DispForm.aspx?ID={quote(ident, safe='')}")
 
 
 def _planner_url(handle: str) -> Optional[str]:
@@ -1178,19 +1195,20 @@ def _portal_url(
         return None, ""
 
 
-_MC_TASK_ID = re.compile(r"^TASK-[0-9]+$", re.IGNORECASE)
+def _mc_spec(config: Optional[Mapping[str, Any]] = None) -> Mapping[str, Any]:
+    if config is None:
+        from operating import alert_playbooks as ap
+        config = ap.load_links()
+    spec = ((config.get("systems") or {}).get("mc") or {}) if isinstance(config, Mapping) else {}
+    return spec if isinstance(spec, Mapping) else {}
 
 
-def _mc_tasks_base(environ: Optional[Mapping[str, str]] = None) -> str:
-    """Mission Control's task page base: ``PLX_MC_WEB_URL`` (https) + ``/tasks/`` when set,
-    else MC's own task URL (``operating.mc_digest.MC_TASKS_URL``, the one definition)."""
+def _mc_base(spec: Mapping[str, Any], environ: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Mission Control's web address: the setting ``base_env`` names (https) when set, else the
+    declared ``base`` (``ontology/source_links.json`` ``systems.mc``)."""
     env = os.environ if environ is None else environ
-    base = _safe_https(env.get("PLX_MC_WEB_URL"))
-    if base:
-        return f"{base.rstrip('/')}/tasks/"
-    from operating.mc_digest import MC_TASKS_URL
-
-    return MC_TASKS_URL
+    base = _safe_https(env.get(str(spec.get("base_env") or ""))) or _safe_https(spec.get("base"))
+    return base.rstrip("/") if base else None
 
 
 def _mc_parts(handle: str) -> list[str]:
@@ -1202,44 +1220,83 @@ def _mc_parts(handle: str) -> list[str]:
     return parts
 
 
-def _mc_captured_task(conn: Optional[sqlite3.Connection], handle: str) -> Optional[str]:
-    """The task an MC approval gate or task event belongs to (its captured ``task_id``),
-    else None."""
+def _mc_captured_row(conn: Optional[sqlite3.Connection], handle: str) -> Mapping[str, Any]:
+    """The captured MC row of ``handle`` (its ``task_id``, an approval's ``gate_scope``), else {}."""
     if conn is None:
-        return None
+        return {}
     scheme = "mc://" if handle.startswith("mc://") else "mission-control://"
     _, path = _split_version(handle, scheme)
     row = conn.execute(
-        "SELECT json_extract(payload, '$.row.task_id') FROM versions "
+        "SELECT json_extract(payload, '$.row') FROM versions "
         "WHERE path = ? ORDER BY (superseded_at IS NOT NULL) ASC, capture_id DESC LIMIT 1",
         (path,),
     ).fetchone()
-    task = str(row[0]).strip() if row and row[0] else ""
-    return task if _MC_TASK_ID.match(task) else None
+    try:
+        got = json.loads(row[0]) if row and isinstance(row[0], str) else {}
+    except ValueError:
+        got = {}
+    return got if isinstance(got, Mapping) else {}
 
 
-def _mc_url(
+def _mc_page(spec: Mapping[str, Any], base: str, collection: str, value: Any
+             ) -> Optional[str]:
+    """The page of an MC record of ``collection`` with id ``value``, when the id is the kind
+    that page opens (MC sends any other id home)."""
+    page = (spec.get("pages") or {}).get(collection)
+    if not isinstance(page, Mapping) or not isinstance(page.get("path"), str):
+        return None
+    ident = str(value or "").strip()
+    pattern = page.get("id")
+    if not ident or not isinstance(pattern, str) or not re.fullmatch(pattern, ident):
+        return None
+    return _safe_https(base + page["path"].replace("{id}", quote(ident, safe="")))
+
+
+def mc_links(
     handle: str,
     *,
     environ: Optional[Mapping[str, str]] = None,
     conn: Optional[sqlite3.Connection] = None,
-) -> Optional[str]:
-    """Mission Control's page for a task (``/tasks/TASK-n``); an approval gate or a task
-    event opens on its task's page (its captured ``task_id``). MC has no page of its own
-    known for a project, a bucket or a knowledge item (links seen in real mail and chat are
-    ``/tasks/TASK-n`` and ``/?screen=...`` only): those get no link (never a guessed route)."""
+    config: Optional[Mapping[str, Any]] = None,
+) -> list[tuple[str, str]]:
+    """``[(url, label), ...]`` where a cited Mission Control record opens, its own page first
+    (``ontology/source_links.json`` ``systems.mc``): a task, a project, a bucket on their
+    pages; an approval gate on the Approvals screen where it is decided, then its task's page
+    and the pull request its captured ``gate_scope`` names; a task event on its task's page.
+    A record MC has no page for, or an id that page would not open, gets none (never a
+    guessed route)."""
+    spec = _mc_spec(config)
+    base = _mc_base(spec, environ)
     parts = _mc_parts(handle)
-    if len(parts) < 2:
-        return None
-    collection, item_id = parts[0].lower(), parts[1]
-    task: Optional[str] = None
-    if collection == "tasks" and _MC_TASK_ID.match(item_id):
-        task = item_id.upper()
-    elif collection in ("approvals", "task_events"):
-        task = _mc_captured_task(conn, handle)
-    if not task:
-        return None
-    return _safe_https(f"{_mc_tasks_base(environ)}{quote(task.upper(), safe='')}")
+    if not base or len(parts) < 2:
+        return []
+    collection, item_id = parts[0].lower(), parts[1].split("~", 1)[0]
+    page = (spec.get("pages") or {}).get(collection)
+    if not isinstance(page, Mapping):
+        return []
+    row = _mc_captured_row(conn, handle) if (page.get("task") or page.get("pr")) else {}
+    out: list[tuple[str, str]] = []
+    own = _mc_page(spec, base, collection, item_id)
+    if own:
+        out.append((own, str(page.get("label") or "Open in Mission Control")))
+    if page.get("task"):
+        task = _mc_page(spec, base, "tasks", row.get("task_id") or
+                        (item_id if collection == "task_events" else None))
+        if task:
+            out.append((task, "Open in Mission Control" if not out else
+                        f"Open in Mission Control: {str(row.get('task_id')).upper()}"))
+    pr_spec = spec.get("pull_request")
+    scope = row.get("gate_scope") if page.get("pr") else None
+    if isinstance(pr_spec, Mapping) and isinstance(scope, Mapping):
+        repo, pr = str(scope.get("repo") or ""), scope.get("pr")
+        if (isinstance(pr, int) and not isinstance(pr, bool) and pr > 0
+                and re.fullmatch(str(pr_spec.get("repo") or "^$"), repo)):
+            url = _safe_https(str(pr_spec.get("url") or "").replace("{repo}", repo)
+                              .replace("{pr}", str(pr)))
+            if url:
+                out.append((url, str(pr_spec.get("label") or "Open pull request")
+                            .replace("{pr}", str(pr))))
+    return list(dict.fromkeys(out))
 
 
 def _mail_mailbox(handle: str) -> str:
@@ -1316,7 +1373,7 @@ def no_link_reason(handle: str, system: str = "", *, reader: Optional[LinkReader
         return ("Outlook has no openable link for this message yet (or it is no longer in the mailbox); "
                 "it opens here.")
     if h.startswith(("mc://", "mission-control://")):
-        return "Mission Control has a page for tasks only; this opens here."
+        return "Mission Control has no page of its own for this kind of record; it opens here."
     if h.startswith("bc://"):
         return "Business Central links are not set up on this server; it opens here."
     if (h.startswith("api://") and not _is_portal_api_handle(h)) or system == "Sage":
@@ -1375,11 +1432,18 @@ def resolve_external_links_batch(
     state_dir: Optional[Path] = None,
     environ: Optional[Mapping[str, str]] = None,
     reader: Optional[LinkReader] = None,
+    also: Optional[dict[str, list[tuple[str, str]]]] = None,
 ) -> dict[str, tuple[str, str]]:
     """Resolve ``{handle: (external_url, external_label)}`` for a batch of handles
     already returned to this reader. Opens each needed capture SQLite store at most once.
     With ``reader``, a message is linked only through the reader's own copy (``LinkReader``):
-    another mailbox's copy gets no link (``no_link_reason`` says why)."""
+    another mailbox's copy gets no link (``no_link_reason`` says why).
+
+    A link is only ever its system's own, worked out from the handle and the capture (the one
+    definition): a URL a row or a tool result happens to carry is never taken for the
+    record's (12-14: Portal search pages shown as "Open in Portal" on Sage and BC records).
+    ``also``, when given, receives the further places a record opens beside its own page
+    (an MC approval's task page and pull request)."""
     resolved: dict[str, tuple[str, str]] = {}
     mail_handles: list[str] = []
     sp_handles: list[str] = []
@@ -1393,18 +1457,6 @@ def resolve_external_links_batch(
     for item in items:
         handle = str(item.get("handle") or "").strip()
         if not handle or handle in resolved or _is_short_ref(handle):
-            continue
-        # a message's or event's stored link is its own mailbox's, a Teams message's opens for
-        # the conversation's members only, a SharePoint item's for whom its permissions name,
-        # Business Central's for its account holders: with a reader each is checked below
-        reader_checked = reader is not None and handle.startswith(READER_CHECKED)
-        # a message's field link is the immutable-id link Outlook cannot open: with a
-        # capture store to read, the link is built from the store's translated REST id
-        mail_from_store = state_dir is not None and handle.startswith("graph-mail://")
-        direct_url, direct_label = ((None, None) if reader_checked or mail_from_store
-                                    else _url_from_fields(item.get("fields"), handle))
-        if direct_url and direct_label:
-            resolved[handle] = (direct_url, direct_label)
             continue
         if handle.startswith("https://"):
             url = _safe_https(handle)
@@ -1473,9 +1525,11 @@ def resolve_external_links_batch(
                     conn.close()
                     if links is not None:
                         links.close()
+        list_roots: dict[str, Optional[str]] = {}   # each list's address, read once a batch
         for handles, store, url_of, acl_of, what in (
                 (sp_handles, "sharepoint-capture", _sharepoint_url, _sharepoint_acl, "file"),
-                (sp_list_handles, "sharepoint-list-capture", _sharepoint_list_url,
+                (sp_list_handles, "sharepoint-list-capture",
+                 lambda conn, h: _sharepoint_list_url(conn, h, list_roots),
                  _sharepoint_list_acl, "list item")):
             if not handles:
                 continue
@@ -1564,11 +1618,15 @@ def resolve_external_links_batch(
         try:
             for h in mc_handles:
                 try:
-                    url = _mc_url(h, environ=environ, conn=mc_conn)
+                    got = mc_links(h, environ=environ, conn=mc_conn)
                 except sqlite3.Error:
-                    url = None
-                if url:
-                    resolved[h] = (url, "Open in Mission Control")
+                    # the record opens here; said in the log, never silently
+                    logging.getLogger(__name__).warning("mc links unread", exc_info=True)
+                    got = []
+                if got:
+                    resolved[h] = got[0]
+                    if also is not None and got[1:]:
+                        also[h] = got[1:]
         finally:
             if mc_conn is not None:
                 mc_conn.close()

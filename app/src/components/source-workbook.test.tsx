@@ -10,6 +10,10 @@ const api = vi.hoisted(() => ({
 }));
 const handle = "graph-mail://box/m1@v1#attachment=sheet";
 vi.mock("@/lib/api", async (orig) => ({ ...(await orig<object>()), ...api }));
+// the editable grid stands in by what it was asked to open (its own tests drive the grid)
+vi.mock("@/components/sheet-editor/sheet-editor", () => ({
+  SheetEditor: ({ handle: h, name }: { handle: string; name: string }) => <div data-testid="sheet-editor" data-handle={h}>{name}</div>,
+}));
 
 import { AnswerContextPanel } from "./answer-context";
 import { AskReader } from "./ask-reader";
@@ -80,10 +84,33 @@ describe("Source workbook", () => {
       expect(await screen.findByText(/Captured cells/)).toBeVisible();
       expect(screen.queryByText("Text from the file")).toBeNull();
       expect(screen.queryByRole("button", { name: "Preview file" })).toBeNull();
+      expect(screen.queryByTestId("edit-sheet-original")).toBeNull();
       expect(api.fileOriginal).not.toHaveBeenCalled();
       expect(api.getWorkbookGrid).not.toHaveBeenCalled();
     },
   );
+
+  it("offers an opened workbook for editing in place, and goes back to the file as it is", async () => {
+    const user = userEvent.setup();
+    openFileCitation();
+    await user.click(await screen.findByRole("button", { name: "Preview file" }));
+    await screen.findByTestId("workbook-grid-table");
+    expect(screen.queryByTestId("sheet-editor")).toBeNull();
+    await user.click(screen.getByTestId("edit-sheet-original"));
+    expect(screen.getByTestId("sheet-editor")).toHaveAttribute("data-handle", handle);
+    expect(screen.queryByTestId("workbook-grid-table")).toBeNull();
+    await user.click(screen.getByTestId("edit-sheet-original"));
+    expect(await screen.findByTestId("workbook-grid-table")).toHaveTextContent("Cartons");
+    expect(screen.queryByTestId("sheet-editor")).toBeNull();
+  });
+
+  it("offers no editing for a workbook kind the grid does not save (csv)", async () => {
+    api.getSource.mockResolvedValue({ ...source, title: "Stock.csv" });
+    openFileCitation();
+    await userEvent.click(await screen.findByRole("button", { name: "Preview file" }));
+    await screen.findByTestId("workbook-grid-table");
+    expect(screen.queryByTestId("edit-sheet-original")).toBeNull();
+  });
 
   it.each(["xlsx", "XLSM", "csv"])("opens an accessible %s with its download, notes and Print view", async (ext) => {
     const title = "Stock." + ext;

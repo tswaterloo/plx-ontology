@@ -28,7 +28,9 @@ import { CiteNumbers, EvidenceDrawer, SourceChips, sourceName } from "./source-c
 import { lateFigure, OpenRing, StatusGlyph, SystemCode } from "./ui/glyphs";
 import { ErrorNotice } from "./ui/notice";
 import { SimpleAnswer, type CanvasArtifact } from "./simple-answer";
-import { isSimple } from "./ask-answer-helpers";
+import { fileArtifact, isSimple } from "./ask-answer-helpers";
+import { MadeCards } from "./answer-context";
+import { progressSteps } from "@/lib/ask-progress";
 export { isSimple };
 import { fastLazy } from "@/lib/fast-lazy";
 import { ShowAll } from "@/components/show-all";
@@ -66,12 +68,19 @@ export interface Turn {
   phase: TurnPhase;
   understanding?: Understanding;
   status?: string;
-  /** The plain-words progress steps so far ("Finding PO 90412", "Reading Business Central receipts"). */
+  /** Every plain-words progress step so far ("Finding PO 90412", "Reading Business Central receipts"). */
   steps?: string[];
+  /** When the run started, by this browser's clock (``thread.runStart``): the server's run clock
+   * once its stream answers, until then the moment it was sent; none on a reopened run until
+   * the reattached stream says. The timer counts from it and never goes back. */
+  startedMs?: number;
   /** The answer's first line, sent once the answer gate accepted it (before the full answer). */
   verdict?: string;
   /** Validated charts streamed early before the final answer payload arrives. */
   charts?: Answer["charts"];
+  /** The files kept so far while the answer still works (each `documents` event: all of
+   * them, each at its latest version): a page shows in the side panel as it lands. */
+  liveDocuments?: Answer["documents"];
   sourcesFound?: number;
   streamed: string;
   answer?: Answer;
@@ -206,39 +215,45 @@ function SaveButton({ question, href }: { question: string; href: string }) {
   );
 }
 
-/** Seconds since mount, ticking while `on`. */
-function useElapsed(on: boolean): number {
-  const [s, setS] = useState(0);
+/** Seconds the run has been going, from its own start (``Turn.startedMs``), ticking each
+ * second and at once when the tab is shown again; null while the start is not known yet (a
+ * reopened run before its stream answers), never a count from this view's mount. */
+function useRunElapsed(startedMs: number | undefined): number | null {
+  const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!on) return;
-    const t0 = Date.now();
-    const id = setInterval(() => setS(Math.round((Date.now() - t0) / 1000)), 1000);
-    return () => clearInterval(id);
-  }, [on]);
-  return s;
+    if (startedMs === undefined) return;
+    const tick = () => setNow(Date.now());
+    tick();
+    const id = setInterval(tick, 1000);
+    const shown = () => {
+      if (document.visibilityState === "visible") tick();
+    };
+    document.addEventListener("visibilitychange", shown);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", shown);
+    };
+  }, [startedMs]);
+  if (startedMs === undefined) return null;
+  return Math.max(0, Math.floor((now - startedMs) / 1000));
 }
 
 const SEARCHED = ["BC", "Portal", "Email", "File"];
 
+/** Done steps shown before the earlier ones fold behind "N earlier steps" (display only: one
+ * click shows every one). */
+const RECENT_STEPS = 6;
+
 /** Live progress trace while an answer runs: crisp spinner icon, elapsed timer, and collapsible step list (zero colored dots). */
 function Progress({ turn }: { turn: Turn }) {
-  const elapsed = useElapsed(true);
-  const understood = (turn.understanding?.entities ?? []).filter((e) => e.resolved && !e.ambiguous).map((e) => recordLabel(e.resolved!.type, e.resolved!.label));
-  // the work's own steps, in plain words, each once; the latest is the one in progress
-  const work = (turn.steps ?? [])
-    .filter((t) => t !== "Reading your question" && t !== "Writing the answer")
-    .map((t) => scrubProgressUuids(readable(t).replace(/…$/, "")));
-  const writing = (turn.phase === "streaming" && !!turn.streamed) || !!turn.verdict;
+  const elapsed = useRunElapsed(turn.startedMs);
+  const [showEarlier, setShowEarlier] = useState(false);
   const found = turn.sourcesFound ? plural(turn.sourcesFound, "source") : null;
-  const steps: { label: string; state: "done" | "active"; tiles?: boolean }[] = [
-    ...(understood.length && !work.length ? [{ label: `Found ${understood.slice(0, 2).join(", ")}`, state: "done" as const }] : []),
-    ...(work.length
-      ? work.map((label, i) => ({ label, state: (i < work.length - 1 || writing ? "done" : "active") as "done" | "active" }))
-      : [{ label: "Searching", state: (writing ? "done" : "active") as "done" | "active", tiles: true }]),
-    ...(writing ? [{ label: "Writing", state: "active" as const }] : []),
-  ];
+  const steps = progressSteps(turn);
   const current = steps[steps.length - 1];
   const priorSteps = steps.slice(0, -1);
+  const earlier = showEarlier ? 0 : Math.max(0, priorSteps.length - RECENT_STEPS);
+  const shownPrior = priorSteps.slice(earlier);
   // a simple Ask turn keeps its words in the answer's place as a draft (``SimpleAnswer``):
   // they are not moved into the steps here
   const thinkingPreview = turn.phase === "thinking" && !isSimple(turn) ? (turn.streamed || "").trim() : "";
@@ -269,9 +284,11 @@ function Progress({ turn }: { turn: Turn }) {
           {found && current.label !== "Writing" && (
             <span className="shrink-0 text-[11.5px] text-muted tabular-nums">{found}</span>
           )}
-          <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-faint" data-testid="progress-elapsed">
-            {elapsed}s
-          </span>
+          {elapsed !== null && (
+            <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-faint" data-testid="progress-elapsed">
+              {elapsed}s
+            </span>
+          )}
         </div>
       </div>
     );
@@ -299,9 +316,11 @@ function Progress({ turn }: { turn: Turn }) {
               {plural(steps.length, "step")}
             </span>
           )}
-          <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-faint" data-testid="progress-elapsed">
-            {elapsed}s
-          </span>
+          {elapsed !== null && (
+            <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-faint" data-testid="progress-elapsed">
+              {elapsed}s
+            </span>
+          )}
           <ChevronRight
             className="size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:rotate-90"
             strokeWidth={2}
@@ -309,10 +328,20 @@ function Progress({ turn }: { turn: Turn }) {
           />
         </summary>
         <div className="space-y-2 border-t border-border/60 px-3.5 py-2.5">
-          {priorSteps.length > 0 && (
-            <ol className="space-y-1.5 border-l border-border pl-3 text-[12.5px] leading-5" data-pending="">
-              {priorSteps.map((s, i) => (
-                <li key={i} className="flex items-center gap-2.5 text-muted">
+          {earlier > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowEarlier(true)}
+              data-testid="progress-earlier"
+              className="text-[12px] font-medium text-muted hover:text-fg cursor-pointer"
+            >
+              {plural(earlier, "earlier step")}
+            </button>
+          )}
+          {shownPrior.length > 0 && (
+            <ol className="space-y-1.5 border-l border-border pl-3 text-[12.5px] leading-5" data-pending="" data-testid="progress-steps">
+              {shownPrior.map((s, i) => (
+                <li key={earlier + i} className="flex items-center gap-2.5 text-muted">
                   <Check className="size-3.5 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
                   <span className="min-w-0 line-clamp-2">{s.label}</span>
                   {s.tiles && (
@@ -898,6 +927,19 @@ type CardProps = {
   priorRecords?: ReadonlySet<string>;
 };
 
+/** The files a run kept before it ended unanswered (stopped, cut off): their cards, each
+ * opening in the side panel as a finished answer's do (12-15: kept but never shown). */
+function EndedFiles({ turn, onOpenArtifact }: { turn: Turn; onOpenArtifact?: (artifact: CanvasArtifact) => void }) {
+  const docs = (turn.liveDocuments ?? []).filter((d) => !!d.download_url);
+  if (turn.phase !== "error" || turn.answer || docs.length === 0 || !onOpenArtifact) return null;
+  return (
+    <div className="mt-3" data-testid="ended-files">
+      <MadeCards answer={{ documents: docs } as unknown as Answer}
+        onOpen={(v) => { if (v.k === "file" && docs[v.i]) onOpenArtifact(fileArtifact(docs[v.i], turn.question)); }} />
+    </div>
+  );
+}
+
 /** The simple Ask's turn shows the answer and its Sources line alone; every other turn the full card. */
 export function AnswerCard(props: CardProps) {
   const { turn, onRetry, onDeeper, onOpenArtifact, activeArtifactId, noteRecord, showNote, hideClarify } = props;
@@ -935,11 +977,12 @@ export function AnswerCard(props: CardProps) {
       />
       {!hideClarify && turn.phase === "done" && turn.answer?.clarify && <div className="mt-3 space-y-2"><p className="text-[15px] font-medium">{turn.answer.clarify.question}</p><ClarifyPart a={turn.answer} onReply={props.onClarify} /></div>}
       {turn.phase === "error" && <ErrorNotice message={turn.error ?? "This answer didn't finish. Try again."} tone={turn.stopped ? "info" : turn.notice ? "notice" : "error"} onRetry={turn.notice === "off" ? undefined : onRetry} retryLabel={turn.retryLabel ?? (turn.notice === "withheld" || turn.stopped ? ASK_AGAIN : undefined)} />}
+      <EndedFiles turn={turn} onOpenArtifact={onOpenArtifact} />
     </>
   );
 }
 
-function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, hideClarify }: CardProps) {
+function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, hideClarify, onOpenArtifact }: CardProps) {
   const a = turn.answer;
   const busy = turn.phase === "thinking" || turn.phase === "streaming";
   const u = turn.understanding;
@@ -1073,6 +1116,7 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
             retryLabel={turn.retryLabel ?? (turn.notice === "withheld" || turn.stopped ? ASK_AGAIN : undefined)}
           />
         )}
+        <EndedFiles turn={turn} onOpenArtifact={onOpenArtifact} />
   
         {a && (
           <>

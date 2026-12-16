@@ -81,8 +81,9 @@ class Refs(unittest.TestCase):
                      f"{{{{sum({A}.supplier)}}}} {{{{1 / 0}}}} {{{{sum({A}.total, USD)}}}}")
         self.assertEqual(got.text, " ".join([r.UNRESOLVED] * 6))
         why = " | ".join(got.bad)
+        # sum of a text column is made from its cells' digits (12-15), and a name is none
         for part in ("was not shown to you", "not a result you got", "no column nope",
-                     "not summed", "division by zero", "no USD sum"):
+                     "sum() takes a number column", "division by zero", "no USD sum"):
             self.assertIn(part, why)
 
     def test_count_of_a_one_row_aggregate_result_is_refused_never_printed_as_1(self):
@@ -632,3 +633,155 @@ class MoneyAsPeopleReadIt(unittest.TestCase):
         self.assertEqual(ask_rerender._key(old), ask_rerender._key((*old, ())))
         self.assertNotEqual(ask_rerender._key(old),
                             ask_rerender._key((*old, (("total", "money"),))))
+
+
+# live 12-14/15 (work log seq 1908; an invoice total asked 12-15): every Sage view's column is
+# text, so a Sage amount the run read printed "(value not in the reads)" as soon as the answer
+# gave it a format (| money, | N) or computed with it (a CAD amount from the USD total), while
+# the same digits printed bare and in the answer's own working
+SAGE = "sql://" + "5" * 20
+SAGE_COLS = ["idinvc", "amtinvctc", "amtduetc", "codecurn", "exchratehc", "fiscyr", "datedue"]
+SAGE_ROWS = [["IN00000362", "150178.560", "150178.560", "USD", "1.3712000", "2026", "20261029"],
+             ["IN00000363", "0.000", "0", "USD", "1.3712000", "2026", "20261201"]]
+
+
+def text_result(rid, cols, rows, total=None):
+    """A result whose columns are all text: profiled without a sum, min or max."""
+    return sql(rid, cols, rows, {"rows": len(rows) if total is None else total, "exact": True,
+                                 "columns": [{"column": c, "nulls": 0, "distinct": len(rows)}
+                                             for c in cols]})
+
+
+SAGE_EV = text_result(SAGE, SAGE_COLS, SAGE_ROWS)
+CCY = "sql://" + "6" * 20
+CCY_EV = text_result(CCY, ["amount", "amount_currency", "note"], [["100.5", "USD", "n/a"]])
+MIX = "sql://" + "7" * 20
+MIX_EV = text_result(MIX, ["idinvc", "amtinvctc", "codecurn"],
+                     [["A1", "100.10", "USD"], ["A2", "200.20", "CAD"], ["A3", "5", "USD"]])
+PART = "sql://" + "8" * 20
+PART_EV = text_result(PART, ["idinvc", "amtinvctc"], [["A1", "1"], ["A2", "2"]], total=40)
+PAIR = "sql://" + "9" * 20
+PAIR_EV = text_result(PAIR, ["amt", "amt_currency"], [["1.5", "USD"], ["2", "CAD"], ["3", "USD"]])
+
+
+class NumbersHeldAsText(unittest.TestCase):
+    def one(self, body):
+        return render("{{" + body + "}}", events=[SAGE_EV, CCY_EV, MIX_EV, PART_EV, PAIR_EV])
+
+    def test_a_formatted_or_computed_sage_amount_prints_the_figure_read(self):
+        for body, want in (
+                (f"{SAGE}#row=0.amtinvctc | money", "150,178.56"),
+                (f"{SAGE}#row=0.amtinvctc | money USD", "150,178.56"),
+                (f"{SAGE}[idinvc=IN00000362].amtduetc|money", "150,178.56"),
+                (f"{SAGE}#row=0.amtinvctc | 2", "150,178.56"),
+                (f"{SAGE}#row=0.amtinvctc * {SAGE}#row=0.exchratehc | money CAD", "205,924.84"),
+                (f"{SAGE}#row=1.amtduetc | money", "0.00"),
+                (f"{SAGE}#row=0.fiscyr | id", "2026"),
+                (f"{SAGE}#row=0.datedue | id", "20261029"),
+                # unformatted it is printed exactly as stored, as before
+                (f"{SAGE}#row=0.amtinvctc", "150178.560"),
+                (f"{SAGE}#row=0.idinvc", "IN00000362")):
+            with self.subTest(body=body):
+                got = self.one(body)
+                self.assertEqual((got.text, got.bad), (want, []))
+
+    def test_sum_min_max_of_a_text_column_are_its_digits_figures(self):
+        for body, want in (
+                (f"sum({SAGE}.amtinvctc) | money", "150,178.56"),
+                (f"max({SAGE}.amtduetc) | money", "150,178.56"),
+                (f"min({SAGE}.amtduetc) | 2", "0.00"),
+                (f"sum({SAGE}[idinvc=IN00000363].amtinvctc) | money", "0.00"),
+                (f"sum({MIX}[codecurn=CAD].amtinvctc) | money", "200.20"),
+                (f"sum({PAIR}.amt, USD) | money", "4.50")):   # its own partner states USD
+            with self.subTest(body=body):
+                got = self.one(body)
+                self.assertEqual((got.text, got.bad), (want, []))
+        for body in (f"sum({SAGE}.idinvc)",              # text that is no number
+                     f"max({SAGE}[fiscyr=2026].idinvc)",
+                     f"min({SAGE}.datedue)",             # yyyymmdd dates: no number figure
+                     f"max({SAGE}.datedue) | id",
+                     f"sum({MIX}.amtinvctc)",            # rows holding USD and CAD codes
+                     f"avg({MIX}.amtinvctc)",
+                     f"sum({MIX}.amtinvctc, USD)",       # no partner says which is USD
+                     f"sum({PAIR}.amt)",                 # its partner: USD and CAD
+                     f"sum({PAIR}.amt, EUR)",
+                     f"sum({PART}.amtinvctc)"):          # 2 of 40 rows shown
+            with self.subTest(body=body):
+                got = self.one(body)
+                self.assertEqual((got.text, len(got.bad)), (r.UNRESOLVED, 1))
+
+    def test_only_a_stated_pairing_says_an_amount_s_currency(self):
+        # its own partner column states USD: a named CAD contradicts it
+        got = self.one(f"{CCY}#row=0.amount | money CAD")
+        self.assertEqual(got.text, r.UNRESOLVED)
+        self.assertIn("in USD, not CAD", got.bad[0])
+        self.assertEqual(self.one(f"{CCY}#row=0.amount | money").text, "100.50")
+        # a column of codes beside it pairs with no amount: the writer's currency stands
+        self.assertEqual(self.one(f"{SAGE}#row=0.amtinvctc | money CAD").bad, [])
+
+    def test_a_table_labels_an_amount_only_with_its_own_partner_currency(self):
+        from operator_api import ask_show
+        rid = "sql://" + "4" * 20
+        ev = text_result(rid, ["amttc", "amthc", "codecurn", "amt", "amt_currency"],
+                         [["100", "137.12", "USD", "5", "CAD"]])
+        got = render(f"T:\n\n{{{{table({rid}; amttc | money, amthc | money, amt | money)}}}}",
+                     events=[ev], blocks=ask_show.Blocks())
+        self.assertEqual(got.bad, [])
+        # the home-currency amount beside a USD document code is never said to be USD
+        self.assertIn("| 100.00 | 137.12 | 5.00 CAD |", got.text)
+
+    def test_a_table_column_formatted_as_money_prints_each_text_amount_to_the_cent(self):
+        from operator_api import ask_show
+        got = render(f"Open:\n\n{{{{table({SAGE}; idinvc, amtduetc | money, codecurn)}}}}",
+                     events=[SAGE_EV], blocks=ask_show.Blocks())
+        self.assertEqual(got.bad, [])
+        self.assertIn("| IN00000362 | 150,178.56 | USD |", got.text)
+        self.assertIn("| IN00000363 | 0.00 | USD |", got.text)
+
+    def test_the_gate_still_blanks_what_no_read_holds(self):
+        for body in (f"{SAGE}#row=0.amtpaid | money",          # no such column
+                     f"{SAGE}#row=7.amtinvctc | money",        # a row never read
+                     f"{SAGE}[idinvc=IN99].amtinvctc | money",  # no row has that key
+                     f"{SAGE}#row=0.idinvc | money",           # text, not a number
+                     f"{SAGE}#row=0.idinvc | 2",
+                     f"{SAGE}#row=0.idinvc * 2",
+                     f"{SAGE}#row=0.amtinvctc | id",           # not a whole number
+                     f"{CCY}#row=0.note | money"):
+            with self.subTest(body=body):
+                got = self.one(body)
+                self.assertEqual(got.text, r.UNRESOLVED)
+                self.assertEqual(len(got.bad), 1)
+
+    def test_an_unresolved_reference_logs_which_and_why_without_the_data(self):
+        cases = ((f"{SAGE}[idinvc=IN00000362].amtpaid | money", "missing_column",
+                  f"{SAGE}[idinvc=…].amtpaid | money"),
+                 (f"{SAGE}#row=7.amtinvctc", "unread_row", None),
+                 (f"{SAGE}[idinvc=IN00000362].idinvc | money", "not_a_number", None),
+                 (f"sum({MIX}.amtinvctc, USD)", "currency", None))
+        for body, kind, shape in cases:
+            with self.subTest(kind=kind):
+                with self.assertLogs("operator_api.ask_refs", "WARNING") as logged:
+                    self.one(body)
+                self.assertEqual(len(logged.records), 1)
+                line = json.loads(logged.records[0].getMessage())
+                self.assertEqual((line["ask_refs"], line["kind"]), ("unresolved", kind))
+                if shape:
+                    self.assertEqual(line["ref"], shape)
+                self.assertNotIn("IN00000362", logged.output[0])
+                self.assertNotIn("150178", logged.output[0])
+        # a stream flush is printed again by the final render: it logs nothing
+        with self.assertNoLogs("operator_api.ask_refs", "WARNING"):
+            render("{{" + SAGE + "#row=7.amtinvctc}}", events=[SAGE_EV], partial=True,
+                   stream=True)
+
+    def test_each_of_many_rows_prints_its_own_partner_currency_once(self):
+        from operator_api import ask_show
+        for n in (1, 10, 60):
+            rows = [[f"I{i}", f"{i}.5", "USD" if i % 2 else "CAD"] for i in range(n)]
+            got = render(f"T:\n\n{{{{table({MIX}; idinvc, amt | money)}}}}",
+                         events=[text_result(MIX, ["idinvc", "amt", "amt_currency"], rows)],
+                         blocks=ask_show.Blocks())
+            printed = [line for line in got.text.splitlines()
+                       if line.startswith("| I") and "Idinvc" not in line]
+            self.assertEqual(printed, [f"| I{i} | {i}.50 {'USD' if i % 2 else 'CAD'} |"
+                                       for i in range(n)])

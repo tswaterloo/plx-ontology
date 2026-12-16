@@ -31,7 +31,24 @@ markings the code reads now (``current_digest``) until the next sync marks it ag
 markings changed; otherwise it merges the mirror's rows with the copy's by key (both read in
 key order, the mirror in short keyset chunks: the WAL rule of ``source_rows``) and writes only
 rows that changed, appeared or went (little WAL: the standby's stream is paid egress). A
-relation whose mirror change counter did not move is not read. Run by
+relation whose mirror change counter did not move is not read. A copy whose cursor
+(``relation_cursors``) stands on the mirror's key log (``key_log``: every key whose copied
+row changed, in commit order) is merged by key instead: only the keys the log names since
+the cursor are read, from the mirror and the copy (``_keys_part``); without a usable cursor,
+or when the log names more than ``KEYS_SHARE`` of its rows, it is merged whole, the reason
+said in the run's line (``_log_window``).
+
+**Absence labels beside the copy.** ``_missing_from_source_since`` and ``_deleted_in_source``
+are kept in a narrow table beside each copy (``raw_store.<table>__absent``: key, run and the
+two labels, only for labelled rows), never in the copy's own wide row; the view reads them by
+a left join, so its columns are as they were. A key scan that labels millions of rows writes
+millions of narrow rows, not millions of whole wide rows again (12-16: 9.3M wide rows
+rewritten for a label were 12.6 GB of the box's WAL in 3 h, ~1.3 KB a row). A copy's
+``_digest`` covers its content only; a row written before the move keeps the digest it was
+written with (its labels then), which is read as unchanged while its labels are
+(``_same_row``). A copy made before the move is moved once by the first sync that reads it
+(``_move_labels``: its labels copied out set-based in key pages, then the view switched and
+the two wide columns dropped, which rewrites nothing). Run by
 ``plx-raw-sources.service`` (timer), at low priority; it waits while the box's I/O or memory
 pressure is high (Postgres outranks it).
 
@@ -294,8 +311,18 @@ def map_lines(system: str, *, names: Optional[set[str]] = None,
 
 SOURCE = "portal_api"   # the ontology source the mirror's relations are marked under
 MIRROR = Path("case-runtime") / "source-mirror.sqlite"
+# the row columns every view shows before the source's own (``_key`` first)
 META = ("_key", "_first_captured", "_missing_from_source_since", "_deleted_in_source")
 INTERNAL = ("_run", "_digest", "_hide")
+# the absence labels: kept in the copy's narrow table beside it (``absent_table``), read by
+# the view; never a column of the wide copy (module doc)
+LABELS = ("_missing_from_source_since", "_deleted_in_source")
+# the wide copy's own columns before the source's (a mirror relation's; a capture group's
+# then ``CAPTURE_META``)
+TABLE_HEAD = ("_key", *INTERNAL, "_first_captured")
+ABSENT_SUFFIX = "__absent"
+# rows one statement of a label move (``_move_labels``) reads of an old copy
+MOVE_PAGE = 50_000
 TABLESPACE_ENV = "PLX_RAW_TABLESPACE"
 TABLESPACE_DEFAULT = "plx_data2"
 # stored rows one mirror statement reads (one short autocommit read: the WAL rule)
@@ -305,7 +332,7 @@ BATCH = 20000
 # the marking algorithm's version: a change re-marks every relation
 MARKS_VERSION = "raw-marks/1"
 # the views' shape (``view_ddl``): a view made by an older shape is made again by the next sync
-VIEW_VERSION = "raw-view/2"
+VIEW_VERSION = "raw-view/3"
 IDENT_MAX = 63
 LOCK_TIMEOUT_MS = 2000
 # the advisory lock key space of a relation's sync (``sync_relation``)
@@ -343,6 +370,28 @@ def pg_names(relation: str) -> tuple[str, str, str]:
     if len(name.encode()) > IDENT_MAX or len(table.encode()) > IDENT_MAX:
         raise SyncError(f"{relation}: its name is longer than Postgres's {IDENT_MAX} bytes")
     return target, name, table
+
+
+def _cut(name: str, size: int) -> str:
+    """``name`` cut to at most ``size`` bytes (never inside a character)."""
+    return name.encode()[:size].decode(errors="ignore")
+
+
+def absent_table(table: str) -> str:
+    """The narrow table of a copy's absence labels (``raw_store.<table>__absent``); a store
+    table too long for the suffix keeps a digest of its whole name, so two names that share
+    their first bytes never share one table."""
+    name = table + ABSENT_SUFFIX
+    if len(name.encode()) <= IDENT_MAX:
+        return name
+    return (_cut(table, 40) + "_" + hashlib.sha256(table.encode()).hexdigest()[:12]
+            + ABSENT_SUFFIX)
+
+
+def next_absent(table: str) -> str:
+    """The absence table a whole copy fills beside its ``__next`` table (transient as it:
+    the backup leaves every ``NEXT_SUFFIX`` table out)."""
+    return _cut(absent_table(table), IDENT_MAX - len(NEXT_SUFFIX)) + NEXT_SUFFIX
 
 
 def q(name: str) -> str:
@@ -451,12 +500,30 @@ def hide_set(hidden: Mapping[str, tuple[bool, tuple[str, ...]]]) -> int:
         separators=(",", ":")).encode()).hexdigest())
 
 
+def _digest_of(record: Mapping[str, Any], missing: Any, deleted: Any) -> int:
+    return _int64(hashlib.sha256("\x1f".join(str(v or "") for v in (
+        record["row_digest"], record["first_seen_at"], missing, deleted)).encode()).hexdigest())
+
+
 def row_digest(record: Mapping[str, Any]) -> int:
-    """What decides whether a copied row changed: the mirror's own row digest and the
-    labels the copy keeps (never the last-seen time, which moves every capture)."""
-    return _int64(hashlib.sha256("\x1f".join(str(record[k] or "") for k in (
-        "row_digest", "first_seen_at", "missing_from_source_since", "deleted_in_source"
-    )).encode()).hexdigest())
+    """What decides whether a copied wide row changed: the mirror's own row digest and when
+    the row was first seen (never its absence labels, kept beside it, nor the last-seen
+    time, which moves every capture). Equal to the digest a row without labels was given
+    before the labels moved (``_same_row``)."""
+    return _digest_of(record, None, None)
+
+
+def _same_row(held: int, record: Mapping[str, Any]) -> bool:
+    """Whether a copy's row of digest ``held`` holds ``record``'s content: its digest now,
+    or the one a row written before the labels moved was given (its labels counted in),
+    while the mirror's labels are still those (one rewrite when they move, none before)."""
+    return held == row_digest(record) or held == _digest_of(
+        record, record["missing_from_source_since"], record["deleted_in_source"])
+
+
+def _labels(record: Mapping[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    """(missing from the source since, deleted in the source) of a mirror row."""
+    return (record["missing_from_source_since"] or None, record["deleted_in_source"] or None)
 
 
 # ---------------------------------------------------------------------------- rows
@@ -531,15 +598,63 @@ class Source:
     store_path: Optional[str] = None
     kind: Optional[str] = None
     units: tuple[str, ...] = ()
+    # the mirror's key log as read after the change counters (``sources``): None for a
+    # capture group or a mirror without the log
+    log: Optional["KeyLog"] = None
 
     @property
     def capture(self) -> bool:
         return self.store_path is not None
 
 
+@dataclass(frozen=True)
+class KeyLog:
+    """The mirror's key log (``key_log``: every key whose copied row changed, in commit
+    order; ``operating.declared_schema.source_mirror._KEY_LOG_DDL``) as one read saw it:
+    the log's ``token``, its head ``seq`` and the ``floor`` it was pruned through, and the
+    ``mark`` of the entry at the head (``log_mark``; None: no entry there)."""
+
+    token: str
+    seq: int
+    floor: int
+    mark: Optional[str] = None
+
+
+def log_mark(conn: sqlite3.Connection, seq: int) -> Optional[str]:
+    """What identifies the log entry at ``seq`` (its seq, relation, key and write time):
+    a cursor keeps its head's, and holds only while the entry is still that one. A mirror
+    restored from a backup or replaced keeps its token, and its next writes reuse the seqs
+    past its own head; the entry a cursor names is then another (or none), never the same.
+    None when no entry is at ``seq``."""
+    row = conn.execute("SELECT relation, key_json, at FROM key_log WHERE seq = ?",
+                       (seq,)).fetchone()
+    if row is None:
+        return None
+    return hashlib.sha256("\x1f".join((str(seq), str(row[0]), str(row[1]), str(row[2])))
+                          .encode()).hexdigest()[:32]
+
+
+def key_log(conn: sqlite3.Connection) -> Optional[KeyLog]:
+    """The mirror's key log now (None: the file has no log, or no token: a file older than
+    the log, or one whose open has not made it yet)."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND "
+                    "name = 'key_log_meta'").fetchone() is None:
+        return None
+    meta = dict(conn.execute("SELECT name, value FROM key_log_meta").fetchall())
+    if not meta.get("token"):
+        return None
+    head = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'key_log'").fetchone()
+    seq = int(head[0]) if head else 0
+    return KeyLog(str(meta["token"]), seq, int(meta.get("pruned_through") or 0),
+                  log_mark(conn, seq) if seq else None)
+
+
 def sources(conn: sqlite3.Connection) -> list[Source]:
-    """Every mirror relation (``relation_state``) with its change counter."""
+    """Every mirror relation (``relation_state``) with its change counter, and the key log's
+    head read after the counters: every change a counter counts is in the log at or below
+    it, so a copy made from rows read later reflects the log up to it."""
     changes = {r[0]: int(r[1]) for r in conn.execute("SELECT relation, n FROM relation_change")}
+    log = key_log(conn)
     out = []
     for r in conn.execute("SELECT relation, columns_json, key_columns_json, "
                           "catalog_entry_json, last_refresh_at, row_count FROM relation_state "
@@ -550,7 +665,7 @@ def sources(conn: sqlite3.Connection) -> list[Source]:
                           tuple(json.loads(r["key_columns_json"])),
                           since if isinstance(since, str) else None,
                           changes.get(r["relation"]), r["last_refresh_at"],
-                          int(r["row_count"])))
+                          int(r["row_count"]), log=log))
     return out
 
 
@@ -637,12 +752,27 @@ def table_ddl(table: str, columns: Sequence[str], tablespace: Optional[str],
               capture: bool = False) -> str:
     cols = ", ".join([f'_key text COLLATE "C" NOT NULL', "_run integer NOT NULL",
                       "_digest bigint NOT NULL", "_hide bigint",
-                      "_first_captured timestamptz", "_missing_from_source_since text",
-                      "_deleted_in_source text"]
+                      "_first_captured timestamptz"]
                      + ([f"{m} text" for m in CAPTURE_META] if capture else [])
                      + [f"{q(c)} text" for c in columns])
     space = f" TABLESPACE {q(tablespace)}" if tablespace else ""
     return f"CREATE TABLE {STORE}.{q(table)} ({cols}){space}"
+
+
+def absent_ddl(table: str, tablespace: Optional[str], keyed: bool = True) -> str:
+    """The narrow table of a copy's absence labels (one row a labelled row of the copy);
+    ``keyed`` False: without its key, added once it is filled (``absent_key_ddl``: one index
+    build, not one index entry a row)."""
+    space = f" TABLESPACE {q(tablespace)}" if tablespace else ""
+    key = (", PRIMARY KEY (_key, _run)" + (f" USING INDEX TABLESPACE {q(tablespace)}"
+                                           if tablespace else "")) if keyed else ""
+    return (f"CREATE TABLE IF NOT EXISTS {STORE}.{q(table)} (_key text COLLATE \"C\" NOT NULL, "
+            f"_run integer NOT NULL, {LABELS[0]} text, {LABELS[1]} text{key}){space}")
+
+
+def absent_key_ddl(table: str, tablespace: Optional[str]) -> str:
+    return (f"ALTER TABLE {STORE}.{q(table)} ADD PRIMARY KEY (_key, _run)"
+            + (f" USING INDEX TABLESPACE {q(tablespace)}" if tablespace else ""))
 
 
 def index_ddl(table: str, source: Source, tablespace: Optional[str], tag: str,
@@ -693,6 +823,19 @@ def join_indexes(relation: str, columns: Sequence[str], masked: Iterable[str]
     return usable, other
 
 
+def _meta(column: str) -> str:
+    """A row column of the view: an absence label from the narrow table beside the copy
+    (``a``), the rest from the copy's own row (``t``)."""
+    return f"a.{q(column)}" if column in LABELS else f"t.{q(column)}"
+
+
+def _absent_join(table: str) -> str:
+    """The view's join of a copy's absence labels: at most one row a copy row (their key),
+    so a read naming no label reads no row of it (the planner leaves the join out)."""
+    return (f" LEFT JOIN {STORE}.{q(absent_table(table))} a ON a._key = t._key "
+            "AND a._run = t._run")
+
+
 def view_ddl(relation: str, columns: Sequence[str], universe: Sequence[str],
              masked: Iterable[str], key_columns: Sequence[str] = ()) -> str:
     if "/" in relation:
@@ -717,10 +860,10 @@ def _capture_view_ddl(relation: str, columns: Sequence[str], universe: Sequence[
                          f"{lit(c)} <> ALL (h.cols) THEN t.{q(c)} END AS {q(c)}")
         else:
             shown.append(f"t.{q(c)}")
-    shown += [f"t.{q(m)}" for m in (*META, *CAPTURE_META)]
+    shown += [_meta(m) for m in (*META, *CAPTURE_META)]
     join = (f" LEFT JOIN {STORE}.hide_sets h ON h.relation = {rel} AND h.set_id = t._hide "
             f"AND h.variant = (SELECT {STORE}.variant(ARRAY[{', '.join(lit(u) for u in universe)}]::text[]))"
-            if hide else "")
+            if hide else "") + _absent_join(table)
     marks = (f" AND ((SELECT {STORE}.whole()) OR t._hide IS NULL OR "
              f"(h.set_id IS NOT NULL AND NOT h.row_hidden))" if hide else "")
     units = (f" AND ((SELECT {STORE}.whole()) OR t._unit = ANY (CAST((SELECT {STORE}.units()) "
@@ -759,10 +902,10 @@ def _mirror_view_ddl(relation: str, columns: Sequence[str], universe: Sequence[s
                          f"(h.cols && ARRAY[{', '.join(lit(k) for k in held_keys)}]::text[]) "
                          f"THEN t._key END AS _key")
         else:
-            shown.append(f"t.{q(m)}")
+            shown.append(_meta(m))
     join = (f" LEFT JOIN {STORE}.hide_sets h ON h.relation = {rel} AND h.set_id = t._hide "
             f"AND h.variant = (SELECT {STORE}.variant(ARRAY[{', '.join(lit(u) for u in universe)}]::text[]))"
-            if hide else "")
+            if hide else "") + _absent_join(table)
     marks = (f" AND ((SELECT {STORE}.whole()) OR t._hide IS NULL OR "
              f"(h.set_id IS NOT NULL AND NOT h.row_hidden))" if hide else "")
     people = (f" AND ((SELECT {STORE}.owner()) OR (SELECT NOT EXISTS (SELECT 1 FROM "
@@ -831,6 +974,8 @@ class Result:
     written: int = 0
     deleted: int = 0
     nul_cells: int = 0
+    labelled: int = 0    # rows whose absence labels were written (set or cleared)
+    moved: int = 0       # labels a copy made before the move held, moved beside it
     seconds: float = 0.0
     error: Optional[str] = None
     note: Optional[str] = None   # what a run said of it (a join no index serves: why)
@@ -849,8 +994,7 @@ def _row_values(source: Source, marks: Marks, rec: sqlite3.Row, extra_cols: set[
     hidden = marks.hide(row)
     nul = 0
     values: list[Any] = [rec["key_json"], int(rec["run_index"]), row_digest(rec),
-                         hide_set(hidden) if hidden else None, _ts(rec["first_seen_at"]),
-                         rec["missing_from_source_since"], rec["deleted_in_source"]]
+                         hide_set(hidden) if hidden else None, _ts(rec["first_seen_at"])]
     if source.capture:
         values += [rec["unit"], rec["citation"]]
     for c in source.columns:
@@ -861,10 +1005,20 @@ def _row_values(source: Source, marks: Marks, rec: sqlite3.Row, extra_cols: set[
 
 
 def _columns_sql(source: Source) -> str:
-    return ", ".join(["_key", "_run", "_digest", "_hide", "_first_captured",
-                      "_missing_from_source_since", "_deleted_in_source",
-                      *(CAPTURE_META if source.capture else ()),
+    return ", ".join([*TABLE_HEAD, *(CAPTURE_META if source.capture else ()),
                       *(q(c) for c in source.columns)])
+
+
+ABSENT_COLUMNS = f"_key, _run, {LABELS[0]}, {LABELS[1]}"
+
+
+def _write_labels(cur: Any, table: str, rows: Sequence[tuple[Any, ...]]) -> None:
+    """COPY (key, run, missing since, deleted) rows into ``table`` (one statement)."""
+    if not rows:
+        return
+    with cur.copy(f"COPY {table} ({ABSENT_COLUMNS}) FROM STDIN") as copy:
+        for row in rows:
+            copy.write_row(row)
 
 
 def _write_hide_sets(pg: Any, relation: str, sets: Mapping[int, Mapping[str, Any]]) -> None:
@@ -898,6 +1052,48 @@ def _install_view(pg: Any, source: Source, marks: Marks, masked: Sequence[str],
 
 def _view_comment(source: Source) -> str:
     return f"{source.relation} as the Portal reporting API serves it ({VIEW_VERSION})"
+
+
+# The key log cursor of every copy: the copy reflects every key the mirror's log (``KeyLog``)
+# holds up to ``log_seq`` of the log ``log_token``. Written with the catalog row, in the
+# transaction that makes the copy so; a copy without one is merged whole. Readable by the
+# store's own role only (as the copies).
+CURSORS = "relation_cursors"
+_CURSORS_MADE: set[str] = set()
+
+
+def _ensure_cursors(pg: Any, dsn: str = "") -> None:
+    """The cursor table, made once when missing: under a lock, as a run's workers start
+    together (two at once raced on its grant: 'tuple concurrently updated')."""
+    if dsn and dsn in _CURSORS_MADE:
+        return
+    have = pg.execute("SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = "
+                      "to_regclass(%s) AND attname = 'log_mark' AND NOT attisdropped)",
+                      (f"{STORE}.{CURSORS}",)).fetchone()[0]
+    if not have:
+        with pg.transaction():
+            pg.execute("SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
+                       (LOCK_SPACE, CURSORS))
+            pg.execute(f"CREATE TABLE IF NOT EXISTS {STORE}.{CURSORS} (relation text "
+                       "PRIMARY KEY, log_token text NOT NULL, log_seq bigint NOT NULL, "
+                       "set_at timestamptz NOT NULL DEFAULT now())")
+            # a cursor kept before the mark holds none: merged whole once (``_log_window``)
+            pg.execute(f"ALTER TABLE {STORE}.{CURSORS} ADD COLUMN IF NOT EXISTS log_mark text")
+            pg.execute(f"REVOKE ALL ON {STORE}.{CURSORS} FROM PUBLIC")
+    if dsn:
+        _CURSORS_MADE.add(dsn)
+
+
+def _set_cursor(pg: Any, relation: str, log: Optional[KeyLog]) -> None:
+    """The copy of ``relation`` now reflects ``log`` up to its head (None: unknown, no
+    cursor). Inside the transaction that made the copy so."""
+    if log is None:
+        pg.execute(f"DELETE FROM {STORE}.{CURSORS} WHERE relation = %s", (relation,))
+        return
+    pg.execute(f"INSERT INTO {STORE}.{CURSORS} (relation, log_token, log_seq, log_mark) "
+               "VALUES (%s, %s, %s, %s) ON CONFLICT (relation) DO UPDATE SET log_token = "
+               "EXCLUDED.log_token, log_seq = EXCLUDED.log_seq, log_mark = "
+               "EXCLUDED.log_mark, set_at = now()", (relation, log.token, log.seq, log.mark))
 
 
 def _catalog(pg: Any, source: Source, marks: Marks, masked: Sequence[str], rows: int,
@@ -991,6 +1187,7 @@ class Part:
     written: int = 0
     deleted: int = 0
     nul_cells: int = 0
+    labelled: int = 0    # rows whose absence labels were written (set or cleared)
     sets: dict = field(default_factory=dict)
     error: Optional[str] = None
 
@@ -1032,18 +1229,27 @@ def _copy_part(pg: Any, mirror: sqlite3.Connection, source: Source, marks: Marks
     the swap), one short transaction per batch of ``CHUNK`` rows; the copy pauses between
     batches only (``_wait``)."""
     extra: set[str] = set()
+    _schema, _name, table = pg_names(source.relation)
+    labels_into = f"{STORE}.{q(next_absent(table))}"
     for batch in _batches(_rows_of(mirror, source, lo, hi)):
         _wait(sum(len(r["row_json"] or "") for r in batch), pg)
+        labelled: list[tuple[Any, ...]] = []
         with pg.transaction():
-            with pg.cursor() as cur, cur.copy(
-                    f"COPY {STORE}.{q(nxt)} ({_columns_sql(source)}) FROM STDIN") as copy:
-                for rec in batch:
-                    values, hidden, nul = _row_values(source, marks, rec, extra)
-                    if hidden:
-                        part.sets.setdefault(values[3], hidden)
-                    copy.write_row(values)
-                    part.rows += 1
-                    part.nul_cells += nul
+            with pg.cursor() as cur:
+                with cur.copy(f"COPY {STORE}.{q(nxt)} ({_columns_sql(source)}) FROM STDIN"
+                              ) as copy:
+                    for rec in batch:
+                        values, hidden, nul = _row_values(source, marks, rec, extra)
+                        if hidden:
+                            part.sets.setdefault(values[3], hidden)
+                        copy.write_row(values)
+                        part.rows += 1
+                        part.nul_cells += nul
+                        got = _labels(rec)
+                        if got != (None, None):
+                            labelled.append((values[0], values[1], *got))
+                _write_labels(cur, labels_into, labelled)
+                part.labelled += len(labelled)
     part.written = part.rows
 
 
@@ -1051,10 +1257,21 @@ def _new_table(pg: Any, source: Source) -> str:
     """A new empty table beside the copy (``<table>__next``), the old one dropped."""
     _schema, _name, table = pg_names(source.relation)
     nxt = table[:55] + NEXT_SUFFIX
+    space = _tablespace(pg)
     with pg.transaction():
         pg.execute(f"DROP TABLE IF EXISTS {STORE}.{q(nxt)}")
-        pg.execute(table_ddl(nxt, source.columns, _tablespace(pg), source.capture))
+        pg.execute(f"DROP TABLE IF EXISTS {STORE}.{q(next_absent(table))}")
+        pg.execute(table_ddl(nxt, source.columns, space, source.capture))
+        # its labels beside it, keyed once filled (``_swap_in``)
+        pg.execute(absent_ddl(next_absent(table), space, keyed=False))
     return nxt
+
+
+def _drop_next(pg: Any, source: Source, nxt: str) -> None:
+    """A failed whole copy's new tables dropped."""
+    _schema, _name, table = pg_names(source.relation)
+    pg.execute(f"DROP TABLE IF EXISTS {STORE}.{q(nxt)}")
+    pg.execute(f"DROP TABLE IF EXISTS {STORE}.{q(next_absent(table))}")
 
 
 def _swap_in(pg: Any, source: Source, marks: Marks, nxt: str, sets: Mapping[int, Any],
@@ -1071,31 +1288,48 @@ def _swap_in(pg: Any, source: Source, marks: Marks, nxt: str, sets: Mapping[int,
     with pg.transaction():
         for ddl in index_ddl(nxt, source, space, tag, masked, link_keys=bool(link_keys)):
             pg.execute(ddl)
+        pg.execute(absent_key_ddl(next_absent(table), space))
 
     def swap(pg: Any) -> None:
         pg.execute(f"DROP VIEW IF EXISTS {q(schema)}.{q(name)}")
         pg.execute(f"DROP TABLE IF EXISTS {STORE}.{q(table)}")
+        pg.execute(f"DROP TABLE IF EXISTS {STORE}.{q(absent_table(table))}")
         pg.execute(f"ALTER TABLE {STORE}.{q(nxt)} RENAME TO {q(table)}")
+        pg.execute(f"ALTER TABLE {STORE}.{q(next_absent(table))} RENAME TO "
+                   f"{q(absent_table(table))}")
         pg.execute(f"DELETE FROM {STORE}.hide_sets WHERE relation = %s", (source.relation,))
         _write_hide_sets(pg, source.relation, sets)
         masked = _masked(pg, source.relation)
         _install_view(pg, source, marks, masked, replace=False)
         _catalog(pg, source, marks, masked, rows, nul)
+        _set_cursor(pg, source.relation, source.log)
     _locked(pg, swap)
     pg.execute(f"ANALYZE {STORE}.{q(table)}")
+    pg.execute(f"ANALYZE {STORE}.{q(absent_table(table))}")
 
 
 DIGEST_PAGE = 20000
 
 
+# a copy row as the merges compare it: its digest and its absence labels (beside it)
+_HELD = (f"t._key, t._run, t._digest, a.{LABELS[0]}, a.{LABELS[1]}")
+
+
+def _held_from(table: str) -> str:
+    return (f"{STORE}.{q(table)} t LEFT JOIN {STORE}.{q(absent_table(table))} a ON "
+            "a._key = t._key AND a._run = t._run")
+
+
 def _pg_digests(dsn: str, table: str, lo: Optional[str] = None, hi: Optional[str] = None,
-                opened: Optional[list] = None) -> Iterator[tuple[str, int, int]]:
-    """The copy's (key, run, digest) of one key range in key order, read on its own
-    autocommit connection a page at a time by keyset (no read spans two pages, so nothing is
-    held open while the merge waits). ``opened`` receives the connection (``_wait``)."""
+                opened: Optional[list] = None
+                ) -> Iterator[tuple[str, int, int, Optional[str], Optional[str]]]:
+    """The copy's (key, run, digest, missing since, deleted) of one key range in key order,
+    read on its own autocommit connection a page at a time by keyset (no read spans two
+    pages, so nothing is held open while the merge waits). ``opened`` receives the
+    connection (``_wait``)."""
     from operating.pg import pool
-    within = (" AND _key >= %(lo)s" if lo is not None else "") + \
-        (" AND _key < %(hi)s" if hi is not None else "")
+    within = (" AND t._key >= %(lo)s" if lo is not None else "") + \
+        (" AND t._key < %(hi)s" if hi is not None else "")
     conn = pool.connect(dsn, attach_keys=False, autocommit=True)
     if opened is not None:
         opened.append(conn)
@@ -1103,13 +1337,13 @@ def _pg_digests(dsn: str, table: str, lo: Optional[str] = None, hi: Optional[str
         after: Optional[tuple[str, int]] = None
         while True:
             page = conn.execute(
-                f"SELECT _key, _run, _digest FROM {STORE}.{q(table)} WHERE true{within}"
-                + (" AND (_key, _run) > (%(k)s, %(r)s)" if after else "")
-                + f" ORDER BY _key, _run LIMIT {DIGEST_PAGE}",
+                f"SELECT {_HELD} FROM {_held_from(table)} WHERE true{within}"
+                + (" AND (t._key, t._run) > (%(k)s, %(r)s)" if after else "")
+                + f" ORDER BY t._key, t._run LIMIT {DIGEST_PAGE}",
                 {"lo": lo, "hi": hi, "k": after[0] if after else None,
                  "r": after[1] if after else None}).fetchall()
             for row in page:
-                yield row[0], int(row[1]), int(row[2])
+                yield row[0], int(row[1]), int(row[2]), row[3], row[4]
             if len(page) < DIGEST_PAGE:
                 return
             after = (page[-1][0], int(page[-1][1]))
@@ -1178,7 +1412,7 @@ class _Admission:
              schema, name, table, list(source.columns), marks.digest)).fetchone()
         if (not row or tuple(row[1]) != source.key_columns or tuple(row[2]) != marks.universe
                 or row[3] is None or row[4] != _view_comment(source)
-                or row[5] != [META[0], *INTERNAL, *META[1:], *source.columns]):
+                or row[5] != [*TABLE_HEAD, *source.columns]):
             raise _Deferred("requires_sync")
         if row[0] is None or source.change is None or source.change <= row[0]:
             raise _Deferred("counter_not_advanced")
@@ -1251,7 +1485,7 @@ def merge_only(dsn: str, state_dir: Path | str, budget_bytes: int,
                     _merge_part(dsn, pg, mirror, source, marks, None, None, part,
                                 admission=admission)
                     result = Result(name, "merge", part.rows, part.written, part.deleted,
-                                    part.nul_cells)
+                                    part.nul_cells, labelled=part.labelled)
                 except _Deferred as exc:
                     result = Result(name, str(exc))
                 except Exception as exc:  # never log source text from a failing COPY
@@ -1278,9 +1512,7 @@ def _merge_part(dsn: str, pg: Any, mirror: sqlite3.Connection, source: Source,
     _schema, _name, table = pg_names(source.relation)
     cols = _columns_sql(source)
     extra: set[str] = set()
-    pg.execute("DROP TABLE IF EXISTS pg_temp.raw_up, pg_temp.raw_del")
-    pg.execute(f"CREATE TEMP TABLE raw_up (LIKE {STORE}.{q(table)})")
-    pg.execute('CREATE TEMP TABLE raw_del (_key text COLLATE "C", _run integer)')
+    _stage_tables(pg, table)
     opened: list = []
     held = _pg_digests(dsn, table, lo, hi, opened)
     nxt = next(held, None)
@@ -1293,27 +1525,19 @@ def _merge_part(dsn: str, pg: Any, mirror: sqlite3.Connection, source: Source,
         else:
             _wait(sum(len(r["row_json"] or "") for r in batch), pg, *opened)
         changed: list[list[Any]] = []
+        relabel: list[tuple[Any, ...]] = []
         for rec in batch:
             key = (rec["key_json"], int(rec["run_index"]))
             while nxt is not None and (nxt[0], nxt[1]) < key:
                 deletes.append((nxt[0], nxt[1]))
                 nxt = next(held, None)
             part.rows += 1
+            had = None
             if nxt is not None and (nxt[0], nxt[1]) == key:
-                same = nxt[2] == row_digest(rec)
-                nxt = next(held, None)
-                if same:
-                    continue
-            values, hidden, nul = _row_values(source, marks, rec, extra)
-            if hidden:
-                part.sets.setdefault(values[3], hidden)
-            part.nul_cells += nul
-            part.written += 1
-            changed.append(values)
-        if changed:   # one autocommit COPY a batch into the session table
-            with pg.cursor() as cur, cur.copy(f"COPY raw_up ({cols}) FROM STDIN") as copy:
-                for values in changed:
-                    copy.write_row(values)
+                had, nxt = nxt, next(held, None)
+            _compare(source, marks, rec, had, part, extra, changed, relabel)
+        # one autocommit COPY a batch into the session tables
+        _stage(pg, cols, changed, relabel)
     while nxt is not None:
         deletes.append((nxt[0], nxt[1]))
         nxt = next(held, None)
@@ -1330,26 +1554,7 @@ def _merge_part(dsn: str, pg: Any, mirror: sqlite3.Connection, source: Source,
             admission.check(pg, source, marks)
             if _mirror_count(mirror, source) != part.rows:
                 raise _Deferred("mirror_changed")
-        if part.written:
-            assign = ", ".join(f"{c} = EXCLUDED.{c}" for c in cols.split(", ")
-                               if c not in ("_key", "_run"))
-            pg.execute(f"INSERT INTO {STORE}.{q(table)} ({cols}) SELECT {cols} FROM raw_up "
-                       f"ON CONFLICT (_key, _run) DO UPDATE SET {assign}")
-        if deletes:
-            pg.execute(f"DELETE FROM {STORE}.{q(table)} t USING raw_del d "
-                       "WHERE t._key = d._key AND t._run = d._run")
-        if part.sets:
-            _write_hide_sets(pg, source.relation, part.sets)
-            # the catalog row read under its lock: another part may have masked more
-            before = pg.execute(f"SELECT masked FROM {STORE}.relations WHERE relation = %s "
-                                "FOR UPDATE", (source.relation,)).fetchone()
-            masked = _masked(pg, source.relation)
-            if before is None or sorted(before[0] or []) != masked:
-                if admission:
-                    raise _Deferred("requires_sync")
-                _install_view(pg, source, marks, masked, replace=False)
-                pg.execute(f"UPDATE {STORE}.relations SET masked = %s WHERE relation = %s",
-                           (masked, source.relation))
+        _apply_staged(pg, source, marks, part, bool(deletes), refuse_view=bool(admission))
         if admission:
             if _mirror_count(mirror, source) != part.rows:
                 raise _Deferred("mirror_changed")
@@ -1358,7 +1563,252 @@ def _merge_part(dsn: str, pg: Any, mirror: sqlite3.Connection, source: Source,
                        "WHERE relation=%s", (part.rows, source.change, source.refreshed_at,
                                              part.nul_cells, source.relation))
     _locked(pg, apply)
-    pg.execute("DROP TABLE IF EXISTS pg_temp.raw_up, pg_temp.raw_del")
+    pg.execute("DROP TABLE IF EXISTS pg_temp.raw_up, pg_temp.raw_del, pg_temp.raw_lab")
+
+
+def _stage_tables(pg: Any, table: str) -> None:
+    """The session tables a merge stages into: changed and new wide rows (``raw_up``), gone
+    keys (``raw_del``), and rows whose absence labels moved, with their labels now (both
+    none: cleared) (``raw_lab``)."""
+    pg.execute("DROP TABLE IF EXISTS pg_temp.raw_up, pg_temp.raw_del, pg_temp.raw_lab")
+    pg.execute(f"CREATE TEMP TABLE raw_up (LIKE {STORE}.{q(table)})")
+    pg.execute('CREATE TEMP TABLE raw_del (_key text COLLATE "C", _run integer)')
+    pg.execute(f'CREATE TEMP TABLE raw_lab (_key text COLLATE "C", _run integer, '
+               f'{LABELS[0]} text, {LABELS[1]} text)')
+
+
+def _compare(source: Source, marks: Marks, rec: Any, had: Optional[Sequence[Any]],
+             part: Part, extra: set[str], changed: list, relabel: list) -> bool:
+    """One mirror row against the copy's (``had``: key, run, digest, labels; None: the copy
+    holds none): its wide row staged when its content moved or it is new, its labels when
+    they moved. Whether the copy held it."""
+    if had is None or not _same_row(int(had[2]), rec):
+        values, hidden, nul = _row_values(source, marks, rec, extra)
+        if hidden:
+            part.sets.setdefault(values[3], hidden)
+        part.nul_cells += nul
+        part.written += 1
+        changed.append(values)
+    labels = _labels(rec)
+    if labels != ((had[3], had[4]) if had is not None else (None, None)):
+        relabel.append((rec["key_json"], int(rec["run_index"]), *labels))
+        part.labelled += 1
+    return had is not None
+
+
+def _stage(pg: Any, cols: str, changed: Sequence[Sequence[Any]],
+           relabel: Sequence[tuple[Any, ...]]) -> None:
+    with pg.cursor() as cur:
+        if changed:
+            with cur.copy(f"COPY raw_up ({cols}) FROM STDIN") as copy:
+                for values in changed:
+                    copy.write_row(values)
+        _write_labels(cur, "raw_lab", relabel)
+
+
+def _apply_staged(pg: Any, source: Source, marks: Marks, part: Part, deletes: bool, *,
+                  refuse_view: bool = False) -> None:
+    """Inside the copy's lock: the staged rows (``raw_up``) upserted, the staged gone keys
+    (``raw_del``) deleted, and the hide sets they name written, with the view that masks a
+    column no row withheld before (``refuse_view``: a pass that may not make it defers)."""
+    _schema, _name, table = pg_names(source.relation)
+    cols = _columns_sql(source)
+    if part.written:
+        assign = ", ".join(f"{c} = EXCLUDED.{c}" for c in cols.split(", ")
+                           if c not in ("_key", "_run"))
+        pg.execute(f"INSERT INTO {STORE}.{q(table)} ({cols}) SELECT {cols} FROM raw_up "
+                   f"ON CONFLICT (_key, _run) DO UPDATE SET {assign}")
+    if deletes:
+        pg.execute(f"DELETE FROM {STORE}.{q(table)} t USING raw_del d "
+                   "WHERE t._key = d._key AND t._run = d._run")
+    absent = f"{STORE}.{q(absent_table(table))}"
+    if deletes:   # a gone row's labels go with it
+        pg.execute(f"DELETE FROM {absent} t USING raw_del d "
+                   "WHERE t._key = d._key AND t._run = d._run")
+    if part.labelled:   # labels moved: cleared ones deleted, changed ones set, new added
+        held = f"t._key = l._key AND t._run = l._run"
+        some = f"(l.{LABELS[0]} IS NOT NULL OR l.{LABELS[1]} IS NOT NULL)"
+        pg.execute(f"DELETE FROM {absent} t USING raw_lab l WHERE {held} AND NOT {some}")
+        pg.execute(f"UPDATE {absent} t SET {LABELS[0]} = l.{LABELS[0]}, {LABELS[1]} = "
+                   f"l.{LABELS[1]} FROM raw_lab l WHERE {held} AND {some}")
+        # a plain insert (one WAL record a row and its key's): no other writer of this key
+        # range holds the relation's sync lock, so no conflict to resolve (ON CONFLICT's
+        # speculative insert wrote a third record a row: 381 B a label against ~1.3 KB)
+        pg.execute(f"INSERT INTO {absent} ({ABSENT_COLUMNS}) SELECT {ABSENT_COLUMNS} FROM "
+                   f"raw_lab l WHERE {some} AND NOT EXISTS (SELECT 1 FROM {absent} t "
+                   f"WHERE {held})")
+    if part.sets:
+        _write_hide_sets(pg, source.relation, part.sets)
+        # the catalog row read under its lock: another part may have masked more
+        before = pg.execute(f"SELECT masked FROM {STORE}.relations WHERE relation = %s "
+                            "FOR UPDATE", (source.relation,)).fetchone()
+        masked = _masked(pg, source.relation)
+        if before is None or sorted(before[0] or []) != masked:
+            if refuse_view:
+                raise _Deferred("requires_sync")
+            _install_view(pg, source, marks, masked, replace=False)
+            pg.execute(f"UPDATE {STORE}.relations SET masked = %s WHERE relation = %s",
+                       (masked, source.relation))
+
+
+# A copy whose log window names more keys than this share of its rows is merged whole: one
+# keyed read a key costs a few random page reads of the mirror and of the copy, where the
+# whole merge reads both in order.
+KEYS_SHARE = 0.1
+# keys one read of the mirror and of the copy names
+KEY_BATCH = 500
+
+
+def _log_window(pg: Any, mirror: sqlite3.Connection, source: Source
+                ) -> tuple[Optional[list[str]], str]:
+    """(the keys of ``source`` its copy's log window names, sorted; why None): None when
+    the copy has no usable cursor (no log, another log, a cursor past the head or below
+    what the log still holds) or the window names more than ``KEYS_SHARE`` of its rows."""
+    log = source.log
+    if log is None or source.capture:
+        return None, "no_key_log"
+    row = pg.execute(f"SELECT log_token, log_seq, log_mark FROM {STORE}.{CURSORS} WHERE "
+                     "relation = %s", (source.relation,)).fetchone()
+    if row is None:
+        return None, "no_cursor"
+    if row[0] != log.token:
+        return None, "other_key_log"
+    since = int(row[1])
+    if since > log.seq:
+        return None, "cursor_past_head"
+    # an entry pruned is no entry to verify the cursor by: the cursor at the floor too
+    if since < log.floor or (since and since == log.floor):
+        return None, "cursor_pruned"
+    if since:
+        # the log entry the cursor stood on, still that one: else the mirror was restored
+        # or replaced under the same token and its later writes reused these seqs
+        if row[2] is None:
+            return None, "cursor_unverified"
+        if log_mark(mirror, since) != row[2]:
+            return None, "cursor_entry_changed"
+    keys = [r[0] for r in mirror.execute(
+        "SELECT DISTINCT key_json FROM key_log WHERE relation = ? AND seq > ? AND seq <= ? "
+        "ORDER BY key_json", (source.relation, since, log.seq))]
+    # read again after the window: a prune that passed the cursor meanwhile took entries
+    floor = mirror.execute("SELECT value FROM key_log_meta WHERE name = 'pruned_through'"
+                           ).fetchone()
+    if floor is not None and since < int(floor[0]):
+        return None, "cursor_pruned"
+    if len(keys) > max(1, int(source.rows * KEYS_SHARE)):
+        return None, f"keys_over_share:{len(keys)}"
+    return keys, f"keys:{len(keys)}"
+
+
+def _keys_part(dsn: str, pg: Any, mirror: sqlite3.Connection, source: Source, marks: Marks,
+               keys: Sequence[str], part: Part) -> None:
+    """Bring the copy up to the mirror for ``keys`` only (the log window: ``_log_window``):
+    each key's mirror rows and copy rows read by key, the rows that changed or appeared and
+    the runs that went staged as a merge stages them, then applied in one short transaction
+    with the catalog's row count, counter and the copy's cursor moved to the log head the
+    window was read to. ``part.rows``: the copy's rows after."""
+    _schema, _name, table = pg_names(source.relation)
+    cols = _columns_sql(source)
+    extra: set[str] = set()
+    _stage_tables(pg, table)
+    deletes: list[tuple[str, int]] = []
+    added = 0
+    select = ("SELECT key_json, run_index, row_digest, first_seen_at, "
+              "missing_from_source_since, deleted_in_source, row_json FROM row_current "
+              "WHERE relation = ? AND key_json IN ({}) ORDER BY key_json, run_index")
+    for at in range(0, len(keys), KEY_BATCH):
+        batch = list(keys[at:at + KEY_BATCH])
+        rows = mirror.execute(select.format(", ".join("?" for _ in batch)),
+                              (source.relation, *batch)).fetchall()
+        held = {(r[0], int(r[1])): r for r in pg.execute(
+            f"SELECT {_HELD} FROM {_held_from(table)} WHERE t._key = ANY(%s)",
+            (batch,)).fetchall()}
+        changed: list[list[Any]] = []
+        relabel: list[tuple[Any, ...]] = []
+        for rec in rows:
+            key = (rec["key_json"], int(rec["run_index"]))
+            added += not _compare(source, marks, rec, held.pop(key, None), part, extra,
+                                  changed, relabel)
+        deletes.extend(sorted(held))   # runs the copy holds that the mirror no longer does
+        _stage(pg, cols, changed, relabel)
+        # the pause between batches: nothing of this pass holds a transaction open here
+        _wait(sum(len(r["row_json"] or "") for r in rows), pg)
+    if deletes:
+        with pg.cursor() as cur, cur.copy("COPY raw_del (_key, _run) FROM STDIN") as copy:
+            for key, run in deletes:
+                copy.write_row((key, run))
+    part.deleted = len(deletes)
+
+    def apply(pg: Any) -> None:
+        before = pg.execute(f"SELECT rows, nul_cells, synced_change FROM {STORE}.relations "
+                            "WHERE relation = %s FOR UPDATE", (source.relation,)).fetchone()
+        if before is None:
+            raise SyncError(f"{source.relation}: the copy has no catalog row")
+        _apply_staged(pg, source, marks, part, bool(deletes))
+        part.rows = int(before[0]) + added - len(deletes)
+        pg.execute(f"UPDATE {STORE}.relations SET rows = %s, synced_change = %s, "
+                   "source_refreshed_at = %s, synced_at = now(), nul_cells = "
+                   "greatest(nul_cells, %s) WHERE relation = %s",
+                   (part.rows, source.change, source.refreshed_at, part.nul_cells,
+                    source.relation))
+        _set_cursor(pg, source.relation, source.log)
+    _locked(pg, apply)
+    pg.execute("DROP TABLE IF EXISTS pg_temp.raw_up, pg_temp.raw_del, pg_temp.raw_lab")
+
+
+def _legacy(pg: Any, table: str) -> bool:
+    """Whether a copy was made before the labels moved (its wide rows still hold them)."""
+    return bool(pg.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass(%s) AND "
+        "attname = %s AND NOT attisdropped)", (f"{STORE}.{q(table)}", LABELS[0])).fetchone()[0])
+
+
+def _move_labels(pg: Any, source: Source, marks: Marks) -> int:
+    """Move the labels of a copy made before they moved (module doc), under the relation's
+    sync lock (no other writer of the copy): its labelled rows' labels copied into the
+    narrow table beside it in key pages of ``MOVE_PAGE`` rows (each one autocommit
+    statement, the copy's pause between them: WAL rate, standby lag, pressure), keyed once
+    filled (one index build), then in one short locked transaction the view made to read
+    them and the two wide columns dropped (the catalog only: no row is rewritten). Readers
+    read the wide columns until that transaction, the narrow table after it. A move cut
+    short leaves the copy as it was (made again whole by the next sync). The labels moved."""
+    _schema, _name, table = pg_names(source.relation)
+    wide = f"{STORE}.{q(table)}"
+    absent = f"{STORE}.{q(absent_table(table))}"
+    space = _tablespace(pg)
+    # nobody reads the narrow table before the switch: one an earlier move left goes
+    pg.execute(f"DROP TABLE IF EXISTS {absent}")
+    pg.execute(absent_ddl(absent_table(table), space, keyed=False))
+    labelled = f"({LABELS[0]} IS NOT NULL OR {LABELS[1]} IS NOT NULL)"
+    moved = 0
+    after: Optional[tuple[str, int]] = None
+    while True:
+        edge = pg.execute(f"SELECT _key, _run FROM {wide}"
+                          + (" WHERE (_key, _run) > (%s, %s)" if after else "")
+                          + f" ORDER BY _key, _run OFFSET {MOVE_PAGE - 1} LIMIT 1",
+                          after or ()).fetchone()
+        within, args = "", []
+        if after is not None:
+            within, args = within + " AND (_key, _run) > (%s, %s)", args + list(after)
+        if edge is not None:
+            within, args = within + " AND (_key, _run) <= (%s, %s)", args + [edge[0], edge[1]]
+        got = pg.execute(f"INSERT INTO {absent} ({ABSENT_COLUMNS}) SELECT {ABSENT_COLUMNS} "
+                         f"FROM {wide} WHERE {labelled}{within}", args).rowcount
+        moved += max(0, got)
+        if edge is None:
+            break
+        after = (edge[0], int(edge[1]))
+        # paced by what it wrote: the narrow rows (key, run and two labels)
+        _wait(max(0, got) * 96, pg)
+    pg.execute(absent_key_ddl(absent_table(table), space))
+    masked = _masked(pg, source.relation)
+
+    def switch(pg: Any) -> None:
+        _install_view(pg, source, marks, masked, replace=False)
+        pg.execute(f"ALTER TABLE {wide} DROP COLUMN {LABELS[0]}, DROP COLUMN {LABELS[1]}")
+    _locked(pg, switch)
+    pg.execute(f"ANALYZE {absent}")
+    LOG.info(json.dumps({"raw_sources_labels_moved": source.relation, "rows": moved}))
+    return moved
 
 
 def _open(dsn: str) -> Any:
@@ -1405,8 +1855,8 @@ def _locked_relation(pg: Any, relation: str) -> bool:
 
 def _finish(pg: Any, source: Source, marks: Marks, mode: str, rows: int, nul: int,
             result: Result) -> None:
-    """After a merge (or nothing to do): the catalog row's counts and counter, and the view
-    made again when an older shape made it."""
+    """After a merge (or nothing to do, or a keyed pass that wrote its own catalog row): the
+    catalog row's counts and counter, and the view made again when an older shape made it."""
     schema, name, _t = pg_names(source.relation)
     if mode == "merge":
         def done(pg: Any) -> None:
@@ -1416,6 +1866,8 @@ def _finish(pg: Any, source: Source, marks: Marks, mode: str, rows: int, nul: in
             # written (the larger is kept until the next whole copy recounts)
             _catalog(pg, source, marks, list(before[0] or []), rows,
                      max(int(before[1] or 0), nul))
+            # every row was read after the log head ``source.log`` was
+            _set_cursor(pg, source.relation, source.log)
         _locked(pg, done)
     said = pg.execute("SELECT obj_description(to_regclass(%s), 'pg_class')",
                       (f"{q(schema)}.{q(name)}",)).fetchone()[0]
@@ -1437,6 +1889,7 @@ def sync_relation(dsn: str, mirror_path: Path, source: Source, state_dirs: Seque
         marks = marks_of(source.relation, source.columns, state_dirs)
         pg = _open(dsn)
         try:
+            _ensure_cursors(pg, dsn)
             if not _locked_relation(pg, source.relation):
                 result.mode = "busy"
                 return result
@@ -1444,8 +1897,19 @@ def sync_relation(dsn: str, mirror_path: Path, source: Source, state_dirs: Seque
                                      else mirror_path)
             try:
                 result.mode = _plan(pg, source, marks, force)
+                if result.mode != "full" and _legacy(pg, pg_names(source.relation)[2]):
+                    result.moved = _move_labels(pg, source, marks)
                 part = Part(source.relation)
-                if result.mode == "full":
+                keys: Optional[list[str]] = None
+                if result.mode == "merge" and not force:
+                    # the keys the log names since the copy's cursor, or why the copy is
+                    # merged whole (said in the run's line)
+                    keys, result.note = _log_window(pg, mirror, source)
+                if keys is not None:
+                    result.mode = "keys"
+                    _keys_part(dsn, pg, mirror, source, marks, keys, part)
+                    _finish(pg, source, marks, "keys", part.rows, part.nul_cells, result)
+                elif result.mode == "full":
                     nxt = _new_table(pg, source)
                     _copy_part(pg, mirror, source, marks, nxt, None, None, part)
                     _swap_in(pg, source, marks, nxt, part.sets, part.rows, part.nul_cells)
@@ -1456,6 +1920,7 @@ def sync_relation(dsn: str, mirror_path: Path, source: Source, state_dirs: Seque
                     _finish(pg, source, marks, "unchanged", 0, 0, result)
                 result.rows, result.written, result.deleted, result.nul_cells = (
                     part.rows, part.written, part.deleted, part.nul_cells)
+                result.labelled += part.labelled
             finally:
                 mirror.close()
         finally:
@@ -1662,11 +2127,15 @@ class _Large:
     started: float
     left: int = 0
     ranges: list = field(default_factory=list)
+    moved: int = 0
 
 
 def _say(got: Result) -> None:
     print(json.dumps({"relation": got.relation, "mode": got.mode, "rows": got.rows,
-                      "written": got.written, "deleted": got.deleted, "seconds": got.seconds,
+                      "written": got.written, "deleted": got.deleted,
+                      "labelled": got.labelled, "seconds": got.seconds,
+                      **({"labels_moved": got.moved} if got.moved else {}),
+                      **({"note": got.note} if got.note else {}),
                       **({"error": got.error} if got.error else {})}), flush=True)
 
 
@@ -1679,13 +2148,14 @@ def _close_large(dsn: str, large: _Large) -> Result:
                     rows=sum(p.rows for p in large.parts),
                     written=sum(p.written for p in large.parts),
                     deleted=sum(p.deleted for p in large.parts),
-                    nul_cells=sum(p.nul_cells for p in large.parts))
+                    nul_cells=sum(p.nul_cells for p in large.parts),
+                    labelled=sum(p.labelled for p in large.parts), moved=large.moved)
     pg = large.pg
     try:
         errors = [p.error for p in large.parts if p.error]
         if errors:
             if large.mode == "full" and large.nxt:
-                pg.execute(f"DROP TABLE IF EXISTS {STORE}.{q(large.nxt)}")
+                _drop_next(pg, source, large.nxt)
             raise SyncError(f"{len(errors)} of {len(large.parts)} parts failed: {errors[0]}")
         if large.mode == "full":
             sets: dict = {}
@@ -1729,6 +2199,9 @@ def sync(dsn: str, state_dir: Path | str, only: Sequence[str] = (), workers: int
         listed = [s for s in listed if s.relation in wanted]
     listed.sort(key=lambda s: -s.rows)
     dirs = (str(state),)
+    from operating.pg import pool
+    with closing(pool.connect(dsn, attach_keys=False, autocommit=True)) as pg:
+        _ensure_cursors(pg, dsn)   # the pool's workers start from this process: made once
     rate = float(os.environ.get(WAL_MB_ENV, WAL_MB_DEFAULT)) if wal_mbps is None else wal_mbps
     # each worker writes its share of the run's WAL rate (and waits on the standby's lag)
     share = (pressure, rate / max(1, workers))
@@ -1755,8 +2228,18 @@ def sync(dsn: str, state_dir: Path | str, only: Sequence[str] = (), workers: int
             _say(results[-1])
             continue
         mode = _plan(pg, source, marks, force)
+        moved = 0
+        if mode != "full" and _legacy(pg, pg_names(source.relation)[2]):
+            try:
+                moved = _move_labels(pg, source, marks)
+            except Exception as exc:  # noqa: BLE001 - said per relation
+                pg.close()
+                results.append(Result(source.relation, mode, error=f"{type(exc).__name__}: "
+                                                                    f"{str(exc)[:400]}"))
+                _say(results[-1])
+                continue
         if mode == "unchanged":
-            got = Result(source.relation, "unchanged")
+            got = Result(source.relation, "unchanged", moved=moved)
             _finish(pg, source, marks, "unchanged", 0, 0, got)
             pg.close()
             results.append(got)
@@ -1764,13 +2247,18 @@ def sync(dsn: str, state_dir: Path | str, only: Sequence[str] = (), workers: int
             continue
         mirror = _connect_mirror(mirror_path)
         try:
+            if mode == "merge" and not force and _log_window(pg, mirror, source)[0] is not None:
+                # a keyed pass reads only the log's keys: one worker, which takes the lock
+                pg.close()
+                whole.append(source)
+                continue
             ranges = key_ranges(mirror, source.relation,
                                 min(MAX_PARTS, max(2, -(-source.rows // part_rows))))
         finally:
             mirror.close()
         nxt = _new_table(pg, source) if mode == "full" else None
         large[source.relation] = _Large(source, marks, mode, pg, nxt, [], started,
-                                        left=len(ranges), ranges=ranges)
+                                        left=len(ranges), ranges=ranges, moved=moved)
     from ontology import parent_watch
     # the workers die with this run (a killed sync leaves no copier behind)
     with cf.ProcessPoolExecutor(max_workers=max(1, workers),
@@ -1987,8 +2475,10 @@ def _retire(dsn: str, present: Optional[set[str]]) -> None:
             def drop(pg: Any, relation=relation, schema=schema, name=name, table=table) -> None:
                 pg.execute(f"DROP VIEW IF EXISTS {q(schema)}.{q(name)}")
                 pg.execute(f"DROP TABLE IF EXISTS {STORE}.{q(table)}")
+                pg.execute(f"DROP TABLE IF EXISTS {STORE}.{q(absent_table(table))}")
                 pg.execute(f"DELETE FROM {STORE}.hide_sets WHERE relation = %s", (relation,))
                 pg.execute(f"DELETE FROM {STORE}.relations WHERE relation = %s", (relation,))
+                pg.execute(f"DELETE FROM {STORE}.{CURSORS} WHERE relation = %s", (relation,))
             _locked(pg, drop)
             print(json.dumps({"relation": relation, "mode": "retired"}), flush=True)
     finally:
@@ -2094,7 +2584,15 @@ def reader_settings(door: Any, relations: Mapping[str, Mapping[str, Any]],
                 "plx.raw_held": json.dumps(sorted(door.held)),
                 "plx.raw_whole": "on" if (door.owner or door.full) else "off",
                 "plx.raw_owner": "on" if door.owner else "off",
-                "plx.raw_units": json.dumps(sorted(units))}
+                "plx.raw_units": json.dumps(sorted(units)),
+                # A guarded view is a security-barrier subquery: no join can look rows up in
+                # it by key, so a nested loop re-reads the whole view once per outer row.
+                # Its filters are opaque to the planner (a withheld cell's CASE, the guard),
+                # which estimates an outer side of 1 row: 12-14 an Ask GL read planned so
+                # re-read 1.24M journal lines per header row (about 2,000): 300 s, 1.6 s as
+                # a hash join (s7d3d standby, as plx_sql_reader). A planner choice only:
+                # every row is still read.
+                "enable_nestloop": "off"}
     return settings, refused
 
 
@@ -2206,11 +2704,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                           "index", "join_unindexed")}), "failed": len(failed),
                       "full": sum(r.mode == "full" for r in results),
                       "merged": sum(r.mode == "merge" for r in results),
+                      "keyed": sum(r.mode == "keys" for r in results),
                       "busy": sum(r.mode == "busy" for r in results),
                       "indexed": sum(r.mode == "index" and not r.error for r in results),
                       "joins_unindexed": sum(r.mode == "join_unindexed" for r in results),
                       "written": sum(r.written for r in results),
-                      "deleted": sum(r.deleted for r in results)}), flush=True)
+                      "deleted": sum(r.deleted for r in results),
+                      "labelled": sum(r.labelled for r in results)}), flush=True)
     return 1 if failed else 0
 
 

@@ -1,0 +1,23 @@
+{
+ "note": "The one place the AWS names live. policies.py, templates.py, build_checklist.py and the tests read these; never write the names in another file.",
+ "region": "us-east-1",
+ "prod_app_account": "479557894611",
+ "workbench_role": "<SERVER_ROLE>",
+ "workbench_role_note": "the role the Workbench server already runs under; filled from instance metadata (IMDSv2 iam/info) or PLX_SERVER_ROLE by --resolve, never committed (instance profile of the same name); it keeps it, and gains only the inline policy plx-record-door-client",
+ "workbench_inline_policy": "plx-record-door-client",
+ "rewrap_role": "plx-door-rewrap",
+ "door_role": "plx-record-door",
+ "restricted_role": "plx-door-restricted",
+ "cutoff_role": "plx-key-cutoff",
+ "pickup_role": "plx-mail-pickup",
+ "crypto_change_permission_set": "PLX-CryptoChange",
+ "door_function": "plx-record-door",
+ "state_table": "plx-door-state",
+ "full_readers": "the owner, Vince, Stephen, Rishi and Ricardo",
+ "full_readers_note": "Mailbox read rights and the Door Full Reader role",
+ "jwks_bucket_prefix": "plx-door-jwks-",
+ "jwks_object": "entra-jwks.json",
+ "cutoff_table": "plx-cutoff-state",
+ "door_function_url": "",
+ "door_function_url_note": "the door's function URL (crypto-door stack output DoorUrl), filled in after it is deployed; empty: the AWS sender refuses every call to a function URL"
+}

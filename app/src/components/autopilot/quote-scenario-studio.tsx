@@ -275,7 +275,7 @@ export function scenarioToDraftModel(
   };
 }
 
-/** Build the formatted POST /api/export/xlsx request payload for side-by-side quote scenarios. */
+/** Build the POST /api/export/xlsx request payload for side-by-side quote scenarios. */
 export function buildQuoteWorkbookRequest(
   scenarios: QuoteScenario[],
   metricsList: QuoteScenarioMetrics[],
@@ -537,7 +537,7 @@ export function QuoteScenarioStudio({
         .replace(/^-|-$/g, "")
         .slice(0, 48);
       triggerBlobDownload(blob, `${slug || "quote"}-scenarios.xlsx`);
-      setStatusMessage("Downloaded formatted quote workbook (.xlsx).");
+      setStatusMessage("Downloaded the quote workbook (.xlsx).");
     } catch (err) {
       setErrorMessage(plainError(err));
     } finally {

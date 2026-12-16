@@ -7,10 +7,7 @@ import { stripPortedContextPrefix } from "./ask-port";
 import type { Attachment } from "./attachments";
 import { ApiError, noticeKind, plainError } from "./errors";
 import { onSessionReset } from "./session-cache";
-import type { Answer, AskActiveRun, AskEvent, AskInterruptedRun, AskRequest, HistoryTurn } from "./types";
-
-/** The progress steps a turn keeps (the latest). */
-export const MAX_STEPS = 8;
+import type { Answer, AskActiveRun, AskEvent, AskInterruptedRun, AskRequest, AskTurnEnded, HistoryTurn } from "./types";
 
 /** Maximum inactive (non-current, non-streaming, non-queued) threads retained in memory. */
 export const MAX_INACTIVE_THREADS = 20;
@@ -38,25 +35,77 @@ function optionalApi<K extends keyof typeof apiClient>(name: K): (typeof apiClie
 /** What a run the person stopped says: a plain notice, never an error (12-09 walk). */
 export const STOPPED_ERROR = "Stopped.";
 
+/** A reopened question whose run an update of the Workbench is still finishing in its previous process. */
+export const RUN_STILL_FINISHING = "This answer is still being finished after a Workbench update. Open this chat again in a minute to see it.";
+
+/** A kept turn that ended before its answer (stopped, cut by a restart, gone quiet, failed) as
+ * it read when it ended: the question kept, how it ended, the steps and files it had by then,
+ * and Ask it again (12-15: a chat stopped before its first answer could not be reopened). */
+export function endedTurn(question: string, ended: AskTurnEnded): Omit<Turn, "id"> {
+  const steps = ended.steps && ended.steps.length > 0 ? { steps: [...ended.steps] } : {};
+  const files = ended.documents && ended.documents.length > 0 ? { liveDocuments: ended.documents } : {};
+  switch (ended.reason) {
+    case "stopped":
+      return { question, phase: "error", streamed: "", error: STOPPED_ERROR, stopped: true, ...steps, ...files };
+    case "restart":
+      return { question, phase: "error", streamed: "", error: RUN_INTERRUPTED_ERROR, retryLabel: "Resend", ...steps, ...files };
+    default:
+      return { question, phase: "error", streamed: "", error: ended.message || "This answer didn't finish. Ask it again.", ...steps, ...files };
+  }
+}
+
+/** Pure: every step of the run once, in the order the work did them (none dropped: the list
+ * shows the earlier ones folded, 12-15). A step numbered by the run (``ordinal``, from 1) goes
+ * in its place, so the steps a reattach is sent again land on themselves instead of being
+ * added twice; an unnumbered one is added unless it repeats the last. */
+export function placeStep(steps: readonly string[], said: string, ordinal?: number | null): string[] {
+  const list = steps as string[];
+  if (!said) return list;
+  if (typeof ordinal === "number" && Number.isInteger(ordinal) && ordinal >= 1) {
+    if (ordinal <= list.length) {
+      if (list[ordinal - 1] === said) return list;
+      // the run says a different step at this number: the run's list is the truth
+      return [...list.slice(0, ordinal - 1), said];
+    }
+    if (list[list.length - 1] === said) return list;
+    return [...list, said];
+  }
+  return list[list.length - 1] !== said ? [...list, said] : list;
+}
+
+/** Pure: when the run started, by this browser's clock. The earliest start known is kept (a
+ * reconnect, reload or re-render never moves it later, so the timer never goes back); the
+ * server's word is the run's own clock less the time its response took to arrive. */
+export function runStart(known: number | undefined, clock: { elapsed_ms: number; received_ms: number }): number | undefined {
+  if (!Number.isFinite(clock?.elapsed_ms) || !Number.isFinite(clock?.received_ms)) return known;
+  const start = clock.received_ms - Math.max(0, clock.elapsed_ms);
+  return known === undefined ? start : Math.min(known, start);
+}
+
 /** Pure: fold one stream event into a turn. */
 export function applyEvent(turn: Turn, ev: AskEvent): Turn {
   switch (ev.event) {
     case "understanding":
       return { ...turn, understanding: ev.data };
+    case "run":
+      return { ...turn, startedMs: runStart(turn.startedMs, ev.data) };
     case "status": {
-      // each plain-words step once, in the order the work did them
       const said = typeof ev.data?.message === "string" ? ev.data.message : "";
-      const steps = turn.steps ?? [];
       // a read after words streamed: those words were the work's own narration, and the
       // work is reading again (not writing) until the next words come
       const reading = turn.phase === "streaming" && (ev.data?.step === "reading" || ev.data?.step === "searching");
-      return { ...turn, phase: reading ? "thinking" : turn.phase, status: said || turn.status, steps: said && steps[steps.length - 1] !== said ? [...steps, said].slice(-MAX_STEPS) : steps };
+      return { ...turn, phase: reading ? "thinking" : turn.phase, status: said || turn.status, steps: placeStep(turn.steps ?? [], said, ev.data?.ordinal) };
     }
     case "verdict":
       return typeof ev.data?.text === "string" && ev.data.text.trim() ? { ...turn, verdict: ev.data.text.trim() } : turn;
     case "charts": {
       const incoming = Array.isArray(ev.data?.charts) ? ev.data.charts : [];
       return incoming.length > 0 ? { ...turn, charts: incoming, simple: true } : turn;
+    }
+    case "documents": {
+      // the files kept so far, the latest version of each (the answer's own list when it ends)
+      const kept = Array.isArray(ev.data?.documents) ? ev.data.documents : [];
+      return kept.length > 0 ? { ...turn, liveDocuments: kept } : turn;
     }
     case "sources":
       return { ...turn, sourcesFound: Array.isArray(ev.data.sources) ? ev.data.sources.length : turn.sourcesFound };
@@ -198,6 +247,9 @@ interface ThreadRecord {
   queue: QueuedFollowUp[];
   ctrl: AbortController | null;
   runSeq: number;
+  /** the app's id of the ask under way (`client_run`): its Stop stops it even when sent
+   * before the ask reached the API */
+  clientRun?: string;
 }
 
 interface ScopeSnapshot {
@@ -365,7 +417,7 @@ class ThreadStore {
     }
     const stopRun = optionalApi("stopAskRun");
     if (stopRun) {
-      void stopRun(cid).catch(() => undefined);
+      void stopRun(cid, rec.clientRun).catch(() => undefined);
     }
   }
 
@@ -604,6 +656,8 @@ class ThreadStore {
       question: shownQuestion,
       phase: "thinking",
       streamed: "",
+      // the timer's start until the server's word (the stream's run clock) arrives
+      startedMs: Date.now(),
       request,
       ...(effectiveSpaceLabel ? { spaceLabel: effectiveSpaceLabel } : {}),
     };
@@ -612,6 +666,9 @@ class ThreadStore {
     this.emit();
 
     const conversation_id = conversationOf(prior) ?? cid;
+    const clientRun = `run-${newConversationId()}`;
+    const live = this.threads.get(cid);
+    if (live) live.clientRun = clientRun;
     // the page's context goes as data beside the question (`ported`), never in its words: the
     // saved question, the chat's title and the progress line stay the person's own
     await this.consume(
@@ -626,6 +683,7 @@ class ThreadStore {
             ...(promptPrefix ? { ported: promptPrefix.slice(0, 8000) } : {}),
             history: historyOf(prior),
             conversation_id,
+            client_run: clientRun,
             ...(objectId ? { object_id: objectId } : {}),
             ...(source ? { source: source.slice(0, 4096) } : {}),
             ...(files.length ? { attachments: files.map((f) => ({ name: f.name, upload: f.upload })) } : {}),
@@ -752,13 +810,14 @@ class ThreadStore {
   }
 
   seed(
-    prior: { question: string; answer: Answer | null; withheld?: string | null; rechecked?: string | null }[],
+    prior: { question: string; answer: Answer | null; withheld?: string | null; rechecked?: string | null; ended?: AskTurnEnded | null }[],
     opts?: { conversationId?: string; activeRun?: AskActiveRun | null; interruptedRun?: AskInterruptedRun | null },
   ): void {
     const restored: Turn[] = prior.map((t) => {
       const parsed = stripPortedContextPrefix(t.question);
       const qText = parsed.cleanQuestion || t.question;
       const badge = parsed.portedBadge ? { spaceLabel: parsed.portedBadge } : {};
+      if (!t.answer && t.ended) return { id: newId(), ...endedTurn(qText, t.ended), ...badge };
       return t.answer
         ? { id: newId(), question: qText, phase: "done", streamed: t.answer.direct_answer, answer: t.answer, ...(t.rechecked ? { rechecked: t.rechecked } : {}), ...badge }
         : { id: newId(), question: qText, phase: "error", streamed: "", error: t.withheld ?? "Ask again to see this answer.", notice: "withheld", ...badge };
@@ -784,7 +843,7 @@ class ThreadStore {
         question: parsedCut.cleanQuestion || cut.question,
         phase: "error",
         streamed: "",
-        error: RUN_INTERRUPTED_ERROR,
+        error: cut.still_running ? RUN_STILL_FINISHING : RUN_INTERRUPTED_ERROR,
         retryLabel: "Resend",
         ...(parsedCut.portedBadge ? { spaceLabel: parsedCut.portedBadge } : {}),
       });
@@ -798,7 +857,8 @@ class ThreadStore {
         question: parsedActive.cleanQuestion || active.question,
         phase: active.streamed ? "streaming" : "thinking",
         status: active.status ?? undefined,
-        steps: active.steps && active.steps.length > 0 ? active.steps.slice(-MAX_STEPS) : undefined,
+        // every step the run has said; its start comes with the reattached stream (run clock)
+        steps: active.steps && active.steps.length > 0 ? [...active.steps] : undefined,
         streamed: active.streamed ?? "",
         simple: !!active.simple,
         ...(parsedActive.portedBadge ? { spaceLabel: parsedActive.portedBadge } : {}),
@@ -969,7 +1029,7 @@ export function useThread(scope = "ask") {
    *  a turn whose source is no longer open to you shows why instead of its answer. */
   const seed = useCallback(
     (
-      prior: { question: string; answer: Answer | null; withheld?: string | null; rechecked?: string | null }[],
+      prior: { question: string; answer: Answer | null; withheld?: string | null; rechecked?: string | null; ended?: AskTurnEnded | null }[],
       opts?: { conversationId?: string; activeRun?: AskActiveRun | null; interruptedRun?: AskInterruptedRun | null },
     ) => store.seed(prior, opts),
     [store],

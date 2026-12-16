@@ -19,11 +19,14 @@ import time
 import unittest
 from pathlib import Path
 
+from tests import caddy_binary
 from tests.test_deploy_warm_switch import caddy_snippets, free_port
 
-CADDY = shutil.which("caddy")
+CADDY = caddy_binary.find()   # the host's, else a pinned build: never skipped for want of one
 BIG = {"rows": [{"id": i, "text": "the same words again " * 4} for i in range(2000)]}
 RELEASE = threading.Event()
+PAGE_CSP = ("default-src 'none'; script-src 'unsafe-inline' "
+            "https://cdn.jsdelivr.net/npm/chart.js@4.4.1/; sandbox allow-scripts")
 
 
 class Api(http.server.BaseHTTPRequestHandler):
@@ -33,6 +36,16 @@ class Api(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/api/instruct/files/f_%s/artifact.html" % ("0b" * 12):
+            # the API's own policy for one page (file_build.artifact_csp)
+            body = b"<p>page</p>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Security-Policy", PAGE_CSP)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/api/gzstream":   # the API's own compressed stream (stream_encoding)
             from operator_api.stream_encoding import gzip_chunks
             self.send_response(200)
@@ -68,7 +81,6 @@ class Api(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-@unittest.skipIf(CADDY is None, "caddy not installed")
 class ApiEncodingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -185,18 +197,44 @@ class ApiEncodingTests(unittest.TestCase):
         self.assertLess(len(body), len(raw) / 5)
         self.assertEqual(json.loads(gzip.decompress(body)), BIG)
 
-    def test_the_report_page_alone_may_be_framed_by_this_site(self):
-        # review 4a84a3811d: the site-wide deferred DENY overwrote the report route's
-        # SAMEORIGIN; each path now gets exactly one frame policy
-        _, got = self.get("/api/instruct/files/f_%s/report.html" % ("0a" * 12), None)
+    def test_the_interactive_page_alone_may_be_framed_by_this_site(self):
+        # review 4a84a3811d: the site-wide deferred DENY overwrote the framed route's
+        # SAMEORIGIN; each path gets exactly one frame policy. The report page is gone
+        # (owner 12-14: no house page): its old path is framed by nobody.
+        _, got = self.get("/api/instruct/files/f_%s/artifact.html" % ("0a" * 12), None)
         got.read()
         self.assertEqual(got.headers.get_all("X-Frame-Options"), ["SAMEORIGIN"])
         self.assertIn("frame-ancestors 'self'", got.getheader("Content-Security-Policy"))
-        for path in ("/api/home", "/api/instruct/files/f_%s/report.html.x" % ("0a" * 12)):
+        for path in ("/api/home", "/api/instruct/files/f_%s/artifact.html.x" % ("0a" * 12),
+                     "/api/instruct/files/f_%s/report.html" % ("0a" * 12),
+                     "/api/shared/items/s_%s/file" % ("0a" * 12)):
             _, got = self.get(path, None)
             got.read()
             self.assertEqual(got.headers.get_all("X-Frame-Options"), ["DENY"], path)
             self.assertIn("frame-ancestors 'none'", got.getheader("Content-Security-Policy"))
+
+    def test_an_interactive_page_keeps_the_apis_own_policy_else_loads_nothing(self):
+        # both page routes the app frames: a made file's and a shared item's
+        # review 12-14: the API frames each page under exactly the pinned library versions it
+        # names; the proxy must not replace that with its own, nor leave a page without one
+        _, got = self.get("/api/instruct/files/f_%s/artifact.html" % ("0b" * 12), None)
+        got.read()
+        self.assertEqual(got.headers.get_all("Content-Security-Policy"), [PAGE_CSP])
+        for path in ("/api/instruct/files/f_%s/artifact.html" % ("0a" * 12),
+                     "/api/shared/items/s_%s/artifact.html" % ("0a" * 12)):
+            _, got = self.get(path, None)
+            got.read()
+            policy = got.headers.get_all("Content-Security-Policy")
+            self.assertEqual(len(policy), 1, (path, policy))
+            self.assertIn("default-src 'none'", policy[0])
+            self.assertNotIn("https://", policy[0])
+            self.assertEqual(got.headers.get_all("X-Frame-Options"), ["SAMEORIGIN"], path)
+        _, got = self.get("/api/instruct/files/f_%s/artifact.html" % ("0a" * 12), None)
+        got.read()
+        policy = got.headers.get_all("Content-Security-Policy")
+        self.assertEqual(len(policy), 1, policy)
+        self.assertIn("default-src 'none'", policy[0])
+        self.assertNotIn("https://", policy[0])
 
     def test_an_event_stream_is_never_compressed_and_its_first_event_arrives_at_once(self):
         RELEASE.clear()

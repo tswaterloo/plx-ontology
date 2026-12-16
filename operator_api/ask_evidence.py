@@ -651,15 +651,9 @@ def _extract_from_mapping(
         mapping.get("row") if isinstance(mapping.get("row"), Mapping) else {},
         mapping.get("fields") if isinstance(mapping.get("fields"), Mapping) else {},
     ):
+        # the ids a record's page is found by; never a URL the row carries (a record's link
+        # is its system's own, ``resolve_external_links_batch``)
         for k in (
-            "external_url",
-            "original_url",
-            "web_url",
-            "web_link",
-            "webUrl",
-            "webLink",
-            "portal_url",
-            "url",
             "number",
             "no",
             "bc_number",
@@ -2003,3 +1997,66 @@ def link_reader_for(backend: Any, reader: Any) -> Optional[Any]:
         return LinkReader(mailboxes=frozenset())
 
 
+
+
+
+def _resolved_for(backend: Any, reader: Any, handles: Sequence[str]) -> dict[str, Any]:
+    """Every handle's link as it opens for ``reader`` now: the one resolver
+    (``resolve_external_links_batch``) with the places a live answer reads (Portal ids, the
+    reader's mailboxes and copies)."""
+    from .simple_ask import _payload_places
+    places = _payload_places(backend, reader)
+    state_dir = places["state_dir"]
+    rows = [{"handle": h, "_fields": {}} for h in dict.fromkeys(handles)]
+    fill_portal_ids(rows, places["portal_ids"])
+    also: dict[str, list[tuple[str, str]]] = {}
+    links = resolve_external_links_batch(
+        [{"handle": r["handle"], "fields": r["_fields"]} for r in rows],
+        state_dir=state_dir, reader=places["link_reader"], also=also)
+    fields = {r["handle"]: r["_fields"] for r in rows}
+    return {"links": links, "also": also, "reader": places["link_reader"], "fields": fields,
+            "copies": mailbox_copies([h for h in fields if h not in links], state_dir=state_dir)}
+
+
+def reader_links(backend: Any, reader: Any, handles: Sequence[str]
+                 ) -> dict[str, list[tuple[str, str]]]:
+    """``{handle: [(url, label), ...]}``: where each record opens in its own system for
+    ``reader`` now, its own page first (``_resolved_for``); a handle with none is left out.
+    A failed read gives {} and is logged (the items open in the app)."""
+    if not handles:
+        return {}
+    try:
+        got = _resolved_for(backend, reader, handles)
+    except Exception:  # noqa: BLE001 - logged; the items open in the app
+        LOG.warning("record links not worked out", exc_info=True)
+        return {}
+    return {h: [got["links"][h], *got["also"].get(h, [])] for h in got["links"]}
+
+
+def relink(backend: Any, reader: Any, evidence_lists: Sequence[list[dict[str, Any]]]) -> None:
+    """Each kept answer's evidence links worked out again for ``reader`` now, in place (one
+    batch for every list): a link is kept with the answer as it was when the answer ran, so
+    a later fix, a setting made since or another reader of a shared answer would otherwise
+    keep a link that no longer opens, or none where one does (12-14 measure: 129 of 477
+    Portal rows in kept answers said "not set up" while their page opened). The same
+    resolver and words as a live answer (``evidence_items``); a source a live answer marked
+    as a live copy (``LIVE_COPY_NO_LINK``) keeps that, and a source this reader may not open
+    (``can_open`` false: a shared answer's row only its owner opens) is left as shown. A
+    failed read leaves the kept links and is logged."""
+    items = [it for lst in evidence_lists for it in lst
+             if isinstance(it, dict) and isinstance(it.get("handle"), str) and it["handle"]
+             and it.get("no_link") != LIVE_COPY_NO_LINK and it.get("can_open") is not False]
+    if not items:
+        return
+    from .source_links import describe_source_link
+    try:
+        got = _resolved_for(backend, reader, [it["handle"] for it in items])
+    except Exception:  # noqa: BLE001 - the kept links stand; logged, never silent
+        LOG.warning("ask evidence: kept links not worked out again", exc_info=True)
+        return
+    for it in items:
+        h = it["handle"]
+        url, label = got["links"].get(h, (None, None))
+        it.update(describe_source_link(h, str(it.get("system") or ""), external_url=url,
+                                       external_label=label, reader=got["reader"],
+                                       fields=got["fields"].get(h), copy=got["copies"].get(h)))

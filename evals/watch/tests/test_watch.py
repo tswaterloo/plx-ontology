@@ -15,7 +15,6 @@ from unittest import mock
 from evals.qbank.core import num, spec
 from evals.watch import census, core, needs
 from evals.watch import judge as jd
-from operating import ops_alarms_watch as alarm
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -30,8 +29,15 @@ def asked(answer: str, sources: list[dict] | None = None, error: str | None = No
             "error": error, "seconds": 12.0, "sources": sources or []}
 
 
+def nightly_reask_walks() -> int:
+    from evals.watch import nightly
+    return nightly.REASK_WALKS
+
+
 class HoldoutCoverageTest(unittest.TestCase):
-    def run_watch(self, selected, answered, *, enabled=True, requested=5, wrong=False, mode=None):
+    def run_watch(self, selected, answered, *, enabled=True, requested=5, wrong=False, mode=None,
+                  releases=("r1", "r1"), reask_fails=False, reask_errors=False, extra_walks=0):
+        """``reask_errors``: the re-ask of the unanswered items fails the same way again."""
         from evals.qbank import runner
         self.jobs = []
         from evals.watch import nightly
@@ -48,6 +54,8 @@ class HoldoutCoverageTest(unittest.TestCase):
 
         def walk(job, out, conc):
             self.jobs.append(dict(job))
+            if out.name == "holdout-walk-reask" and reask_fails:
+                return "walk exit 1 (walk.log)"
             out.mkdir()
             rows = []
             for j, q in enumerate(job["asks"]):
@@ -58,15 +66,18 @@ class HoldoutCoverageTest(unittest.TestCase):
                 value = "999" if wrong and out.name == "holdout-walk" else "1250"
                 rows.append(dict(asked(value, [{"handle": "fixture", "open_url": "/fixture", "status": 200}]),
                                  id=q["id"]))
-            if out.name == "holdout-walk":
+            again = out.name == "holdout-walk-reask" and reask_errors
+            if out.name == "holdout-walk" or again:
                 if mode in ("all_error", "one_error", "no_event"):
-                    for row in (rows if mode == "all_error" else rows[:1]):
+                    for row in (rows if mode == "all_error" or again else rows[:1]):
                         row["error"] = None if mode == "no_event" else "http_503"
                         row["error_kind"] = None if mode == "no_event" else "http_503"
                         row["answer"] = None
                 if mode == "wait_ended":
-                    rows[0].update(answer=None, error="apiRequestContext.post: Timeout private-fixture exceeded.",
+                    for row in (rows if again else rows[:1]):
+                        row.update(answer=None, error="apiRequestContext.post: Timeout private-fixture exceeded.",
                                    error_kind="walk_wait_ended")
+            if out.name == "holdout-walk":
                 if mode == "duplicate_result":
                     rows.append(rows[0])
                 if mode == "unexpected":
@@ -84,16 +95,20 @@ class HoldoutCoverageTest(unittest.TestCase):
                 mock.patch.object(nightly.cz, "static", return_value={}), \
                 mock.patch.object(nightly, "ledger_cost", return_value={}), \
                 mock.patch.object(nightly, "user_ask_seconds", return_value={}), \
+                mock.patch.object(nightly, "serving_release", side_effect=list(releases)), \
+                mock.patch.object(nightly, "REASK_GAP_SECONDS", 0), \
+                mock.patch.object(nightly, "truth_now", side_effect=lambda items, day=None: list(items)), \
                 mock.patch.object(nightly, "walk", side_effect=walk) as walked:
             state = Path(tmp)
             status = nightly.run(state, people_file=None, n=1, pool=1, holdout_k=requested,
                                  needs_n=0, recall_m=0, days=1, only={"ask"}, conc=1)
             expected_walk = enabled and requested and selected and mode != "duplicate_item"
-            self.assertEqual(walked.call_count, 2 if expected_walk else 1)
+            self.assertEqual(walked.call_count, (2 + extra_walks) if expected_walk else 1)
             self.assertFalse(list(state.rglob("holdout-walk")))
+            self.assertFalse(list(state.rglob("holdout-walk-reask")))   # no held-out item kept
             history = json.loads((state / nightly.HOME / "history.jsonl").read_text())
-            check = alarm.quality_check(state, dt.datetime.now(dt.timezone.utc), True)
-            return status, history.get("holdout"), check["state"]
+            down = [k for k, v in status["parts"].items() if v.get("status") not in ("ok", "skipped")]
+            return status, history.get("holdout"), "breach" if down else "ok"
 
     def test_incomplete_holdout_cannot_report_ok(self):
         for selected, answered in ((5, 2), (5, 0), (3, 3), (0, 0)):
@@ -124,7 +139,7 @@ class HoldoutCoverageTest(unittest.TestCase):
     def test_error_missing_and_aborted_have_separate_counts(self):
         for mode, answered, errors in (("all_error", 0, 5), ("one_error", 4, 1),
                                        ("no_event", 4, 1)):
-            status, h, state = self.run_watch(5, 5, mode=mode)
+            status, h, state = self.run_watch(5, 5, mode=mode, reask_errors=True, extra_walks=1)
             self.assertEqual((h["attempted"], h["answered"], h["errors"]), (5, answered, errors))
             self.assertEqual((h["n"], h["ok"], h["attempted_pct"]), (5, answered, answered * 20))
             self.assertEqual((h["pct"], h["correct_pct"], h["sources_open_pct"]), (None, None, None))
@@ -133,6 +148,39 @@ class HoldoutCoverageTest(unittest.TestCase):
         _, h, _ = self.run_watch(5, 2)
         self.assertEqual((h["attempted"], h["aborted"], h["missing"], h["errors"]), (3, 1, 2, 0))
         self.assertEqual((h["ok"], h["attempted_pct"]), (2, 66.7))
+
+    def test_unanswered_asks_are_asked_once_more_and_said(self):
+        # 12-12 to 12-15: deploy restarts cut held-out asks (stream_interrupted, a 502), so the part
+        # was "incomplete" and the unit failed. Every unanswered ask is asked once more, on a release
+        # switch or a restart of the same release alike; the line says so.
+        for releases, switched in ((("r1", "r2"), True), (("r1", "r1"), False)):
+            with self.subTest(releases=releases):
+                status, h, state = self.run_watch(5, 5, mode="one_error", releases=releases, extra_walks=1)
+                self.assertEqual(status["parts"]["holdout"], {"status": "ok"})
+                self.assertEqual((h["answered"], h["errors"], h["pct"]), (5, 0, 100.0))
+                self.assertEqual(h["reask"], {"release_switched": switched, "reasked": 1,
+                                              "first_error_kinds": {"http_503": 1},
+                                              "walks": 1, "reask": "ran"})
+                self.assertEqual(self.jobs[-1]["asks"], self.jobs[-2]["asks"][:1])   # only the cut one
+                self.assertIn("1 unanswered re-asked once (ran; first errors: http_503 1)", status["line"])
+                self.assertEqual("the release switched during the walk" in status["line"], switched)
+        # an answerless row with no error is unanswered too
+        status, h, _ = self.run_watch(5, 5, mode="no_event", extra_walks=1)
+        self.assertEqual((h["errors"], h["reask"]["reasked"], status["parts"]["holdout"]["status"]), (0, 1, "ok"))
+        # asked once only: a re-ask that fails again keeps its error, the part stays incomplete
+        status, h, state = self.run_watch(5, 5, mode="one_error", reask_errors=True, extra_walks=1)
+        self.assertEqual((h["errors"], h["pct"], h["reask"]["reask"], state), (1, None, "ran", "breach"))
+        self.assertEqual(status["parts"]["holdout"]["status"], "failed")
+        self.assertEqual(len(self.jobs), 3)
+        # nothing unanswered: no re-ask walk
+        _, h, _ = self.run_watch(5, 5)
+        self.assertNotIn("reask", h)
+        # an API that does not take the re-ask: the first errors stand, the walks said
+        status, h, state = self.run_watch(5, 5, mode="one_error", releases=("r1", "r2"),
+                                          reask_fails=True, extra_walks=nightly_reask_walks())
+        self.assertEqual((h["errors"], h["pct"], state), (1, None, "breach"))
+        self.assertEqual((h["reask"]["walks"], h["reask"]["reask"]),
+                         (nightly_reask_walks(), "did not run: the API did not take a walk again"))
 
     def test_walk_waits_for_an_ask_as_long_as_the_api_does(self):
         # 12-13: the walk gave up at 420 s on a held-out Ask the API was still answering, so the
@@ -144,15 +192,15 @@ class HoldoutCoverageTest(unittest.TestCase):
             self.assertEqual(job["ask_timeout_s"], ASK_TIMEOUT_SECONDS + 60)
 
     def test_held_out_errors_say_what_ended_them_and_keep_no_item(self):
-        status, h, state = self.run_watch(5, 5, mode="wait_ended")
+        status, h, state = self.run_watch(5, 5, mode="wait_ended", reask_errors=True, extra_walks=1)
         self.assertEqual((h["errors"], h["error_kinds"]), (1, {"walk_wait_ended": 1}))
         self.assertIn("1 errors: walk_wait_ended 1", status["line"])
         self.assertEqual(state, "breach")
         self.assertNotIn("private-fixture", json.dumps(status))
         self.assertNotIn("f:1", json.dumps(h))
-        _, h, _ = self.run_watch(5, 5, mode="no_event")
+        _, h, _ = self.run_watch(5, 5, mode="no_event", reask_errors=True, extra_walks=1)
         self.assertEqual(h["error_kinds"], {})   # an answerless row with no error is counted, never named
-        _, h, _ = self.run_watch(5, 5, mode="all_error")
+        _, h, _ = self.run_watch(5, 5, mode="all_error", reask_errors=True, extra_walks=1)
         self.assertEqual(h["error_kinds"], {"http_503": 5})
 
     def test_walker_refuses_asks_without_a_wait(self):
@@ -229,6 +277,26 @@ class HoldoutCoverageTest(unittest.TestCase):
                     self.assertEqual(json.loads(measured), [drop])
 
 
+class UnitExitTest(unittest.TestCase):
+    """12-16 (owner): a watch that ran and wrote its status is not a failed unit; what failed in
+    it is in the status record. It still exits 2 when it could not run."""
+
+    def test_a_failed_part_is_the_alarms_finding_not_the_units(self):
+        from evals.watch import nightly
+        failed = {"day": "d", "parts": {"ask": {"status": "ok"},
+                                        "holdout": {"status": "failed", "reason": "incomplete holdout"}},
+                  "regressions": [], "line": "held-out incomplete"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(nightly, "run", return_value=failed):
+            self.assertEqual(nightly.main(["run", "--state-dir", tmp]), 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(nightly.main(["run", "--state-dir", str(Path(tmp) / "missing")]), 2)
+            self.assertEqual(nightly.main(["run", "--state-dir", tmp, "--only", "nonsense"]), 2)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(nightly, "run", side_effect=RuntimeError("could not run")):
+            with self.assertRaises(RuntimeError):     # a crash before the status: a failed unit
+                nightly.main(["run", "--state-dir", tmp])
+
+
 class SampleTest(unittest.TestCase):
     def test_rotation_covers_every_item_of_every_role_without_repeats(self):
         bank = [item(i, s) for i, s in enumerate(["purchasing"] * 30 + ["quality"] * 12 + ["sales"] * 6 + ["nowhere"] * 2)]
@@ -295,6 +363,44 @@ class GradeTest(unittest.TestCase):
         rows = [core.grade_ask(item(1), None), core.grade_ask(item(1), asked("1,250", [{"handle": "h", "open_url": "/s", "status": 200}]))]
         s = core.summarize(rows)
         self.assertEqual((s["sampled"], s["answered"], s["unanswered"], s["n"], s["pct"]), (2, 1, 1, 1, 100.0))
+
+
+class TruthAtGradingTest(unittest.TestCase):
+    """12-15: the expected figure is read from the records when the answer is graded, never the
+    bank's frozen one; an item whose truth no longer grades is said, never scored either way."""
+
+    def bank_item(self, frozen: str) -> dict:
+        return {"id": "fam:1", "source": "generated", "family": "fam", "system": "purchasing", "kind": "multi",
+                "question": "q", "params": {"po": "P1"}, "truth_sql": "OLD SQL",
+                "grading": spec("r", numbers=[num(frozen, "total")])}
+
+    def test_grading_reads_the_truth_now_and_unreadable_is_unscored(self):
+        from evals.qbank import bank, db
+        from evals.qbank.core import Family
+        from evals.watch import nightly
+        fam = Family("fam", "purchasing", "PO", "multi", "POOL", "TRUTH NOW", ("q",),
+                     lambda rows, p: spec("r", numbers=[num(rows[0]["total"], "total")]) if rows else None)
+        src = [{"handle": "h", "open_url": "/s", "status": 200}]
+        walked = {"asks": [dict(asked("The total is 1,300.", src), id="fam:1")]}
+        seen = []
+        with mock.patch.object(bank, "families", return_value=[fam]), \
+                mock.patch.object(db, "query", side_effect=lambda sql, p=None: seen.append(sql) or [{"total": 1300}]):
+            items = nightly.truth_now([self.bank_item("1250")], dt.date(2026, 12, 15))
+        self.assertEqual(seen, ["TRUTH NOW"], "the family's current SQL, read at grading")
+        row = nightly.grade_asks(items, walked)[0]
+        self.assertTrue(row["ok"], "graded on today's figure, not the frozen 1250")
+
+        def lost(sql, p=None):
+            raise db.TruthError("connect: OperationalError: no slot")
+        with mock.patch.object(bank, "families", return_value=[fam]), mock.patch.object(db, "query", side_effect=lost):
+            items = nightly.truth_now([self.bank_item("1300")], dt.date(2026, 12, 15))
+        row = nightly.grade_asks(items, walked)[0]
+        self.assertEqual((row["answered"], row["scored"], row["ok"]), (True, False, False))
+        self.assertIn("truth unreadable at grading", row["why"][0])
+        good = core.grade_ask(item(2), asked("1,250", src))
+        s = core.summarize([row, good, core.grade_ask(item(3), None)])
+        self.assertEqual((s["sampled"], s["answered"], s["unscored"], s["unanswered"], s["n"], s["ok"]), (3, 2, 1, 1, 1, 1))
+        self.assertIn("not scored", nightly.line({"ask": s}))
 
 
 class RegressionTest(unittest.TestCase):
@@ -376,30 +482,9 @@ class NeedsTest(unittest.TestCase):
         self.assertEqual((d["turns"], d["failed"], d["unpriced"], d["usd"]), (3, 1, 1, 0.01))
 
 
-class AlarmTest(unittest.TestCase):
-    def test_status_to_alarm(self):
-        now = dt.datetime(2026, 12, 2, 8, tzinfo=dt.timezone.utc)
-        with tempfile.TemporaryDirectory() as d:
-            state = Path(d)
-            self.assertIsNone(alarm.quality_check(state, now, installed=False))
-            self.assertEqual(alarm.quality_check(state, now, installed=True)["state"], "breach")
-            (state / "quality-watch").mkdir()
-            put = lambda v: (state / "quality-watch" / "status.json").write_text(json.dumps(v))
-            put({"checked_at": "2026-12-02T07:00:00Z", "parts": {"ask": {"status": "ok"}}, "regressions": [], "line": "Ask 50/60"})
-            self.assertEqual(alarm.quality_check(state, now, True)["state"], "ok")
-            put({"checked_at": "2026-12-02T07:00:00Z", "parts": {"ask": {"status": "ok"}, "needs": {"status": "failed", "reason": "x"}},
-                 "regressions": [{"metric": "ask.pct", "tonight": 50.0, "baseline": 80.0}], "line": "Ask 30/60"})
-            c = alarm.quality_check(state, now, True)
-            self.assertEqual(c["state"], "breach")
-            self.assertIn("ask.pct 50.0 (was 80.0)", c["detail"])
-            self.assertIn("needs: failed", c["detail"])
-            put({"checked_at": "2026-11-30T07:00:00Z", "parts": {"ask": {"status": "ok"}}, "regressions": []})
-            self.assertIn("h ago", alarm.quality_check(state, now, True)["detail"])
-
-
 class SpeedAlarm(unittest.TestCase):
     """Owner 12-02: speed must not drift unnoticed. A median over 30 s (tonight's watched
-    questions, or people's own asks of the last day from the work log) breaches quality_watch;
+    questions, or people's own asks of the last day from the work log) is a speed regression in the night's record;
     a service session's (walk) asks are left out; an unreadable log is said, never fast."""
 
     def _log(self, d: Path, rows):
@@ -438,16 +523,6 @@ class SpeedAlarm(unittest.TestCase):
         self.assertEqual([(g["metric"], g.get("tonight"), g.get("unmeasured")) for g in got],
                          [("speed.users_24h", 94.1, None), ("speed.other", None, True)])
         self.assertEqual(core.median([1, 2, 3, 10]), 2.5)
-        now = dt.datetime(2026, 12, 2, 9, 0, tzinfo=dt.timezone.utc)
-        with tempfile.TemporaryDirectory() as d:
-            state = Path(d)
-            (state / "quality-watch").mkdir()
-            (state / "quality-watch" / "status.json").write_text(json.dumps({
-                "checked_at": "2026-12-02T07:00:00Z", "parts": {"ask": {"status": "ok"}},
-                "regressions": got, "line": "Ask 13/15"}))
-            c = alarm.quality_check(state, now, True)
-        self.assertEqual(c["state"], "breach")
-        self.assertIn("speed.users_24h 94.1 s (over 30 s)", c["detail"])
 
 
 if __name__ == "__main__":

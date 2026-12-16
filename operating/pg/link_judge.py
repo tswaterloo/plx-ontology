@@ -26,6 +26,10 @@ reason; nothing is dropped.
   judged, one JSON line per judgement in a file (resumable; a key already in the file or
   already judged on the same basis is skipped; ``--seconds`` bounds a run and says what is left);
 * ``apply`` (the box): the file's lines upserted into ``biz.link_judgements``;
+* ``run`` (``plx-link-judge.timer``): ``export`` on the Ask's standby into the run's own file,
+  ``apply`` of it on the primary, and ``<state>/link-judge/status.json`` (watched as an output);
+  every standby read is keyed pages or one short statement, repeated when the standby's replay
+  cancels it (``operating.standby_route``: 12-15 the export was cancelled three times running);
 * ``status``: judgements by kind, verdict, status and model, the candidates not yet judged, and
   each run's measured cost (``total_cost_usd`` of each answered call, summed) in the
   export's output and ``<out>.runs``.
@@ -49,6 +53,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
+from operating import standby_route as sr
 from operating.pg import party_adjudication as pa
 
 log = logging.getLogger(__name__)
@@ -61,6 +66,11 @@ MODEL_ENV, STRONG_ENV = "PLX_LINK_MODEL", "PLX_LINK_STRONG_MODEL"
 BATCH = 10      # candidates per model call (a model window: one candidate is ~300 tokens)
 PARALLEL = 4
 SHOWN = 8       # messages shown per candidate, newest first; the evidence says "shown of n"
+# statement sizes on a standby (each well under its 30 s replay delay; every id and domain is
+# read, in as many statements as it takes)
+IDS_PER_READ = 2000
+DOMAINS_PER_READ = 20
+DOMAIN_RANGE_ROWS = 50000   # messages per domain-count statement (an index range; ~1-3 s cold)
 
 
 # --------------------------------------------------------------------------- candidates
@@ -195,7 +205,12 @@ def _shown(conn: Any, oids: Sequence[str]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     if not oids:
         return out
-    rows = conn.execute(_msg(), {"ids": list(oids)}).fetchall()
+    rows = []
+    ids = list(oids)
+    for i in range(0, len(ids), IDS_PER_READ):
+        part = ids[i:i + IDS_PER_READ]
+        rows += sr.survive(lambda: conn.execute(_msg(), {"ids": part}).fetchall(),
+                           what="link judge: messages shown")
     senders = identity.plain_values([r[2] for r in rows], purpose=FEATURE)
     for (oid, subj, _s, at, said), sender in zip(rows, senders):
         out[oid] = {"subject": subj, "sender": sender, "at": str(at)[:10] if at else None}
@@ -209,12 +224,16 @@ def _texts(conn: Any) -> Iterable[tuple[str, str, Any]]:
     and its own words, quoted history left out: ``message_parties.own_text``)."""
     from operating.crypto import comms
     from operating.pg.message_parties import own_text
-    yield from conn.execute("SELECT t.object_ids[1], t.subject, t.received_at FROM "
-                            f"{comms.relation('emails')} t WHERE t.subject IS NOT NULL")
-    for oid, subj, topic, said, at in conn.execute(
-            "SELECT t.object_ids[1], t.subject, t.chat_topic, t.said, t.created_at FROM "
+    # keyed pages (``standby_route.keyed_pages``): a whole-table read on the standby is
+    # cancelled by its replay (12-15); every row is still read
+    yield from sr.keyed_pages(
+        conn, "SELECT t.object_ids[1] AS k, t.subject, t.received_at FROM "
+        f"{comms.relation('emails')} t WHERE t.subject IS NOT NULL", "k",
+        what="link judge: mail subjects")
+    for oid, subj, topic, said, at in sr.keyed_pages(
+            conn, "SELECT t.object_ids[1] AS k, t.subject, t.chat_topic, t.said, t.created_at FROM "
             f"{comms.relation('teams_messages')} t WHERE t.said IS NOT NULL OR t.subject IS "
-            "NOT NULL OR t.chat_topic IS NOT NULL"):
+            "NOT NULL OR t.chat_topic IS NOT NULL", "k", what="link judge: Teams texts"):
         parts = [p for p in (subj, topic, own_text(said) if said else None) if p]
         if parts:
             yield oid, "\n".join(parts), at
@@ -222,9 +241,9 @@ def _texts(conn: Any) -> Iterable[tuple[str, str, Any]]:
 
 def _newest(conn: Any, oids: Sequence[str]) -> list[str]:
     """The newest ``SHOWN`` of ``oids`` that pass the door."""
-    return [r[0] for r in conn.execute(
+    return [r[0] for r in sr.survive(lambda: conn.execute(
         f"SELECT o FROM ({_msg()}) m ORDER BY at DESC NULLS LAST "
-        f"LIMIT {SHOWN}", {"ids": list(oids)}).fetchall()]
+        f"LIMIT {SHOWN}", {"ids": list(oids)}).fetchall(), what="link judge: newest shown")]
 
 
 def seen_domains(conn: Any, domains: Iterable[str]) -> dict[str, dict[str, Any]]:
@@ -234,23 +253,37 @@ def seen_domains(conn: Any, domains: Iterable[str]) -> dict[str, dict[str, Any]]
     from ontology import mentions
     want = set(domains)
     full: dict[str, str] = {}
-    for (d,) in conn.execute("SELECT DISTINCT unnest(domains) FROM biz.emails"):
-        reg = mentions.registrable_domain(str(d).lower())
-        if reg in want:
-            full[d] = reg
+    counts: dict[str, int] = defaultdict(int)
+    # every message's domains counted ON the standby, one key range at a time
+    # (standby_route.key_ranges: a whole-table statement there is cancelled by its replay,
+    # 12-15, and only each range's distinct domains and counts cross the wire); a wanted
+    # domain's count is each occurrence, as the one SQL count was
+    for after, upto in sr.key_ranges(conn, "SELECT t.object_ids[1] AS k FROM biz.emails t", "k",
+                                     page_rows=DOMAIN_RANGE_ROWS, what="link judge: mail domains"):
+        lo = "" if after is None else "t.object_ids[1] > %(after)s AND "
+        for d, n in sr.survive(lambda: conn.execute(
+                "SELECT d, count(*) FROM biz.emails t, unnest(t.domains) d WHERE "
+                f"{lo}t.object_ids[1] <= %(upto)s GROUP BY 1", {"after": after, "upto": upto}
+                ).fetchall(), what="link judge: mail domains"):
+            if d not in full:
+                reg = mentions.registrable_domain(str(d).lower())
+                full[d] = reg if reg in want else ""
+            if full[d]:
+                counts[full[d]] += n
+    full = {d: reg for d, reg in full.items() if reg}
     if not full:
         return {}
-    counts: dict[str, int] = defaultdict(int)
-    for d, n in conn.execute("SELECT d, count(*) FROM biz.emails t, unnest(t.domains) d "
-                             "WHERE d = ANY(%s) GROUP BY 1", (list(full),)):
-        counts[full[d]] += n
     shown: dict[str, list[str]] = defaultdict(list)
-    for d, oids in conn.execute(
-            "SELECT d, (SELECT array_agg(o ORDER BY at DESC) FROM (SELECT t.object_ids[1] o, "
-            "t.received_at at FROM biz.emails t WHERE t.domains @> ARRAY[d] AND "
-            f"{_door('t')} ORDER BY t.received_at DESC NULLS LAST LIMIT {SHOWN}) s) "
-            "FROM unnest(%s::text[]) d", (list(full),)):
-        shown[full[d]].extend(oids or ())
+    held = sorted(full)
+    for i in range(0, len(held), DOMAINS_PER_READ):
+        part = held[i:i + DOMAINS_PER_READ]
+        for d, oids in sr.survive(lambda: conn.execute(
+                "SELECT d, (SELECT array_agg(o ORDER BY at DESC) FROM (SELECT t.object_ids[1] o, "
+                "t.received_at at FROM biz.emails t WHERE t.domains @> ARRAY[d] AND "
+                f"{_door('t')} ORDER BY t.received_at DESC NULLS LAST LIMIT {SHOWN}) s) "
+                "FROM unnest(%(ds)s::text[]) d", {"ds": part}).fetchall(),
+                what="link judge: newest mail per domain"):
+            shown[full[d]].extend(oids or ())
     return {reg: {"n": counts[reg], "shown_ids": shown[reg][:SHOWN]} for reg in counts}
 
 
@@ -284,7 +317,7 @@ def candidates(conn: Any, kinds: Sequence[str] = KINDS) -> list[dict[str, Any]]:
     """Every candidate of ``kinds`` with its evidence (the messages' subjects attached for the
     model under ``messages.shown``; the stored evidence keeps only their ids)."""
     from operating.pg import message_parties as mp
-    parties, own = mp.load_parties(conn)
+    parties, own = sr.survive(lambda: mp.load_parties(conn), what="link judge: parties")
     by_domain, by_name, staff = keys(parties, own)
     out: list[dict[str, Any]] = []
     if "comm_domain" in kinds:
@@ -437,11 +470,12 @@ def _judged(conn: Any) -> set[tuple[str, str, str]]:
     """(kind, key, basis_sha) of the candidates decided now, a strong model's cannot_tell
     included (an unusable or withheld reply is read again; a database without the table, a
     standby before the migration: none)."""
-    if conn.execute("SELECT to_regclass(%s) IS NULL", (TABLE,)).fetchone()[0]:
+    if sr.survive(lambda: conn.execute("SELECT to_regclass(%s) IS NULL", (TABLE,)).fetchone()[0],
+                  what="link judge: table"):
         return set()
-    return {tuple(r) for r in conn.execute(
+    return {tuple(r) for r in sr.survive(lambda: conn.execute(
         f"SELECT DISTINCT kind, key, basis_sha FROM {TABLE} WHERE status = 'ok' AND "
-        f"read_ver = {READ_VER}")}
+        f"read_ver = {READ_VER}").fetchall(), what="link judge: settled judgements")}
 
 
 def due(cands: Sequence[Mapping[str, Any]], settled: set[tuple]) -> list[Mapping[str, Any]]:
@@ -470,7 +504,10 @@ def export(dsn: str, out: Path, *, kinds: Sequence[str] = KINDS, seconds: float 
         reads = [(m, pa.claude_read(m, prompt=prompt_of, feature=FEATURE, costs=costs))
                  for m in (os.environ.get(MODEL_ENV, "haiku"),
                            os.environ.get(STRONG_ENV, "sonnet"))]
-    with psycopg.connect(dsn) as conn:
+    # autocommit, read-only: each statement its own snapshot, so no transaction holds a
+    # standby's replay back (12-15: the export was cancelled three times in a row)
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("SET default_transaction_read_only = on")
         done |= _judged(conn)
         cands = candidates(conn, kinds)
     todo_all = due(cands, done)
@@ -617,6 +654,38 @@ def alarm_checks(dsn: str | None) -> list[dict[str, Any]]:
                    ", ".join(f"{s} {c}" for s, c in bad) + f"; read again: {run}")]
 
 
+def run(state: Path, *, standby: str | None, primary: str, seconds: float,
+        now: dt.datetime | None = None) -> dict[str, Any]:
+    """The scheduled pass (``plx-link-judge.timer``, 12-16: nothing ran export + apply, so
+    ``links_unjudged`` cleared only by hand): ``export`` on the Ask's standby into this run's
+    own file under ``<state>/link-judge``, then ``apply`` of that file on the primary, then
+    ``<state>/link-judge/status.json`` (``at``, what was judged, stored and left; the
+    ``link_judge`` row of deploy/ops/expected-outputs.json watches ``at``). No standby named is
+    a failure (SystemExit), never an export read of the primary. A run's file is kept (what it
+    applied, for an undo or a re-apply)."""
+    if not standby:
+        raise SystemExit("link judge: no standby named (PLX_ASK_STANDBY_DSN / "
+                         "PLX_WARM_STANDBY_DSN); nothing was read")
+    import psycopg
+    now = now or dt.datetime.now(dt.timezone.utc)
+    home = state / "link-judge"
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out = home / f"run-{now.strftime('%Y%m%dT%H%M%SZ')}.jsonl"
+    exported = export(standby, out, seconds=seconds)
+    applied: dict[str, Any] = {"lines": 0}
+    if out.exists() and out.stat().st_size:
+        with psycopg.connect(primary) as conn:
+            with conn.transaction():
+                applied = apply(conn, out)
+    result = {"at": dt.datetime.now(dt.timezone.utc).isoformat(), "file": out.name,
+              "export": exported, "apply": applied}
+    tmp = home / "status.json.tmp"
+    tmp.write_text(json.dumps(result, default=str))
+    os.chmod(tmp, 0o600)
+    tmp.replace(home / "status.json")
+    return result
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="link_judge", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -626,6 +695,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     e.add_argument("--seconds", type=float, default=3000.0)
     e.add_argument("--limit", type=int)
     e.add_argument("--dsn")
+    r = sub.add_parser("run", help="export on the Ask's standby, apply on the primary, status")
+    r.add_argument("--state-dir", required=True)
+    r.add_argument("--seconds", type=float, default=3000.0)
+    r.add_argument("--dsn", help="the primary (apply); default the configured database")
     for name in ("apply", "status"):
         p = sub.add_parser(name)
         p.add_argument("--dsn")
@@ -634,6 +707,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = ap.parse_args(argv)
     from operating.pg import config
     dsn = args.dsn or config.dsn()
+    if args.cmd == "run":
+        from operating import standby_route
+        logging.basicConfig(level=logging.INFO, format="%(message)s")
+        print(json.dumps(run(Path(args.state_dir), standby=standby_route.ask_standby_dsn(),
+                             primary=dsn, seconds=args.seconds), default=str))
+        return 0
     if args.cmd == "export":
         kinds = [k for k in args.kinds.split(",") if k]
         unknown = [k for k in kinds if k not in KINDS]

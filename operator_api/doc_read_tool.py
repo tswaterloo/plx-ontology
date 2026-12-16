@@ -91,7 +91,9 @@ SPEC = {
         "when the answer needs rows or pages further in. citation / citations: a "
         "sharepoint:// or mail-attachment (graph-mail://...#attachment=...&sha256=...) "
         "citation from plx.sql (sharepoint_files.handle or attachments.handle), "
-        "a citation or short ref from plx.search or plx.open, or a file: citation of the "
+        "a citation or short ref from plx.search or plx.open, a picture pasted into a Teams "
+        "message (its text says [image <n>]: the message's handle followed by #image=<n>, "
+        "e.g. teams-chat://...@...#image=1), or a file: citation of the "
         "person's own file. With no offset or find: the first part and the outline (sheets "
         "with row counts, pages). citations returns documents in order with bounded text "
         "and supports optional find or chars; each ref passes the exact same ACL and "
@@ -480,8 +482,21 @@ def _open(backend: Any, reader: Any, citation: str) -> Any:
         if data is not None:
             return name, data
         return name + CAPTURED_SUFFIX, (text or "").encode("utf-8")
-    return _error("unsupported", "Only sharepoint://, mail-attachment (graph-mail://...#attachment=) "
-                  "and file: citations are read whole here; read other items with plx.open.")
+    if citation.startswith(("teams-chat://", "teams-channel://")) and "#image=" in citation:
+        from integrations import teams_hosted as th
+        try:
+            return backend._pw_teams_picture(reader, citation)
+        except th.NotOpen as why:
+            said = {"message_not_open": "That Teams message is not one this reader can open.",
+                    "not_kept_yet": "That picture has not been captured yet (pictures are "
+                                    "fetched by the Teams capture's next runs).",
+                    }.get(str(why), f"That picture is not kept ({why}).")
+            return _error("not_readable", said)
+        except Exception:  # noqa: BLE001 - not readable here: said, never guessed
+            return _error("not_readable", "That Teams picture can't be read here now.")
+    return _error("unsupported", "Only sharepoint://, mail-attachment (graph-mail://...#attachment=), "
+                  "Teams picture (teams-chat://...#image=<n>) and file: citations are read "
+                  "whole here; read other items with plx.open.")
 
 
 def _archive(citation: str, name: str, members: list[dict[str, Any]]) -> dict[str, Any]:

@@ -1,9 +1,8 @@
 """A reader on a session that cannot make temporary tables (a hot standby; stand-in: every
 transaction read-only and ``PLX_PG_READER_STATELESS``): its gate state is held in session
 settings (``operating.pg.reader_settings``, migration 0049) and it reads the same rows and
-refusals as a reader with temporary tables. The item-audience suite (a staff reader in the
-roster, one outside it, an excluded one) and the people-exclusion parity suite (a full
-reader) run again on such a reader, unchanged. A long key list on such a reader is read from
+refusals as a reader with temporary tables. The people-exclusion parity suite (a full
+reader) runs again on such a reader, unchanged. A long key list on such a reader is read from
 the shared set of its SHA-256 (migration 0050) once one is kept, else bound as an array."""
 
 from __future__ import annotations
@@ -17,11 +16,11 @@ from unittest import mock
 from operating.tests import pg_testdb
 from operating.tests import test_people_excluded_parity as parity
 from operating.tests import test_pg_sqlite_compat as compat
-from operating.tests import test_pg_item_audiences as audiences
 
 SETTINGS = (Path(__file__).resolve().parents[1] / "pg" / "migrations"
             / "0049_reader_session_settings.sql")
 KEY_SETS = SETTINGS.with_name("0050_reader_key_sets.sql")
+GATES = SETTINGS.with_name("0145_item_gate_without_recorded_audiences.sql")
 READ_ONLY = "-c default_transaction_read_only=on"
 
 
@@ -29,6 +28,7 @@ def _settings_migration(dsn: str) -> None:
     import psycopg
     with psycopg.connect(dsn, autocommit=True) as pg:
         pg.execute(SETTINGS.read_text(encoding="utf-8"))
+        pg.execute(GATES.read_text(encoding="utf-8"))   # the stateless gate as served now
 
 
 def standby_reader(dsn: str):
@@ -38,34 +38,6 @@ def standby_reader(dsn: str):
     from operating.pg.sqlite_compat import PgCompatConnection
     with mock.patch.dict(os.environ, {"PLX_PG_READER_STATELESS": "1"}):
         return PgCompatConnection(make_conninfo(dsn, options=READ_ONLY))
-
-
-class StandbyItemAudienceTests(audiences.ItemAudienceTests):
-    """Every item-audience test, on a stateless reader on a read-only session."""
-
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        _settings_migration(cls.dsn)
-
-    def setUp(self):
-        super().setUp()
-        self.pg = standby_reader(self.dsn)
-
-    def test_the_reader_holds_no_temporary_table_and_writes_nothing(self):
-        self.record()
-        read, asked = self.read(self.ana)
-        self.assertTrue(read and asked)
-        self.assertTrue(self.pg.stateless)
-        cur = self.pg._pg.cursor()
-        cur.execute("SELECT count(*) FROM pg_class WHERE relpersistence = 't'")
-        self.assertEqual(cur.fetchone()[0], 0)
-        cur.execute("SHOW transaction_read_only")
-        self.assertEqual(cur.fetchone()[0], "on")
-        # a write is refused on this session: the stand-in is a real read-only one
-        import psycopg
-        with self.assertRaises(psycopg.errors.ReadOnlySqlTransaction):
-            cur.execute("CREATE TEMP TABLE sq_x (a int)")
 
 
 class StandbyFullReaderParityTests(parity.PeopleExcludedParityTests):

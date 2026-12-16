@@ -1,0 +1,41 @@
+# PLX Portal deletions a key scan found, applied on the normal path: one run of
+# `python3 -m operating.pg.mass_removal auto`. Every key scan the Portal capture's absence
+# rotation closed whose removals are not in the served store is planned, verified against the
+# Portal (GET-only Workbench API client, 50 gone + 50 present keys) and applied in batches of
+# 10,000 under the delta's lock, when it removes at most AUTO_MAX_SHARE of its relation's
+# served objects; otherwise it is held for a person with why (mass-removal/auto.json, named
+# by the portal_removals_unapplied alarm). Nothing is deleted: removals are object_removals
+# rows, undone with `mass_removal undo --scan N` (docs/runbooks/portal-mass-removal.md).
+# Started by plx-portal-removals.timer; skipped in a migration window (window_lock).
+[Unit]
+Description=PLX Portal deletions found by key scans applied to the served data (one run)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=@PLX_SECRETS@/plx.env
+# Reads one business system, the Portal, through the GET-only Workbench API client
+# (PLX_WORKBENCH_API_URL / PLX_WORKBENCH_API_KEY); every credential that can send, write or
+# reach another one is dropped (SEC-S-05).
+UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
+Environment=PLX_ONTOLOGY_PG=only
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PGAPPNAME=%N
+ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock" 2>/dev/null || exit 0; exec /data/venv/bin/python3 -m ontology.window_lock check delta'
+ExecCondition=/data/venv/bin/python3 -m operating.disk_budget check 0
+ExecStart=/data/venv/bin/python3 -m operating.pg.mass_removal auto --state /data/plx-state
+# a background job: in plx-bg.slice, whose weights keep the app and Postgres first
+Slice=plx-bg.slice
+Nice=10
+CPUWeight=15
+IOWeight=15
+MemoryHigh=2G
+MemoryMax=3G
+MemorySwapMax=512M
+# a plan of the largest relation reads its served objects for 10 to 30 min; each batch waits at
+# most 15 min for the delta's lock
+TimeoutStartSec=3h
+UMask=0077

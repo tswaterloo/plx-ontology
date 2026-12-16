@@ -138,6 +138,150 @@ class ModelDecides(Fixture):
         # the model's order: its when first, unstated last
         self.assertEqual([n.when for n in nj.order(got)], ["now", nj.UNSTATED])
 
+    def test_a_records_fields_reach_the_model_as_words_never_json(self):
+        """12-14: the model quoted ``requested_by": "vince@...`` from a record event's fields
+        given as JSON, and a person read those fragments. Fields are one ``name: value`` a
+        line, so its quotes are words; nothing of the record is lost."""
+        cand = pp.Candidate(event={"event_type": "job_approval", "object_type": "MCApproval",
+                                   "fields": {"requested_by": "vince@x.com", "status": "pending",
+                                              "gate_scope": '{"pr": 4592}'},
+                                   "records": ["mc://live/approvals/apg_1@v1"]},
+                            owner="o", offered=["do"])
+        line = pp.line_of("E1", cand)
+        self.assertIn("\n  requested_by: vince@x.com\n  status: pending", line)
+        self.assertIn('gate_scope: {"pr": 4592}', line)            # a value stays as written
+        self.assertNotIn('"requested_by"', line)
+        self.assertIn("records: mc://live/approvals/apg_1@v1", line)
+
+    def test_quotes_taken_from_json_are_asked_again_once_through_the_normal_pass(self):
+        """The needs whose quotes came from a record's fields as JSON (and only those) are
+        judged again by the model on request, once: its new decision replaces the kept one,
+        a need it now says needs nothing is dropped, nothing stored is rewritten by a rule."""
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from operating import autopilot as apm
+        from operating import needs_judgement as nj
+        from operating.autopilot_queue import Queue
+        rec = {"event_type": "job_approval", "object_type": "MCApproval", "at": "2026-12-13",
+               "fields": {"requested_by": "vince@x.com", "status": "pending"}}
+        mail = {"event_type": "email", "channel": "mail", "at": "2026-12-13", "text": "Send it."}
+        with tempfile.TemporaryDirectory() as tmp:
+            q = Queue(Path(tmp) / "autopilot.sqlite")
+            with q.conn:
+                for eid, ev, said in (("e1", rec, ['requested_by": "vince@x.com']),
+                                      ("e2", rec, ['status": "pending']),
+                                      ("e3", mail, ["Send it."])):
+                    q.conn.execute("INSERT INTO events (event_id, event_type, object_id, object_type, "
+                                   "seen_at, body) VALUES (?, ?, ?, ?, ?, ?)",
+                                   (eid, ev["event_type"], eid, ev.get("object_type") or "Email",
+                                    "2026-12-13", json.dumps({**ev, "event_id": eid})))
+                    nj.keep(q.conn, "o1", {**ev, "event_id": eid},
+                            {"capability": "do", "evidence": said, "title": "old"}, NOW)
+                    q.set_meta(pp.DECIDED_PREFIX + eid, {"o1": {"capability": "do"}})
+            self.assertEqual(apm.rejudge_pairs(q), {"e1": ["o1"], "e2": ["o1"]})
+            q.set_meta(apm.REJUDGE_REQUEST, {"requested_at": "T1", "pairs": {"e1": ["o1"], "e2": ["o1"]}})
+            asked = []
+
+            class Model:
+                context = "ctx"
+
+                def decide(self, queue, cands, registry, persons, now):
+                    for c in cands:
+                        eid = c.event["event_id"]
+                        asked.append(eid)
+                        work = eid == "e1"
+                        d = {"capability": "do" if work else pp.NONE, "evidence": ["requested_by: vince@x.com"] if work else [], "title": "new"}
+                        queue.set_meta(pp.DECIDED_PREFIX + eid, {c.owner: d})
+                        if work:
+                            nj.keep(queue.conn, c.owner, c.event, d, now)
+                    return pp.Pass()
+
+            run = lambda: apm.rejudge_requested(
+                None, q, people=mock.Mock(unavailable=False), registry={}, gate=None, now=NOW,
+                environ={}, proposer_of=Model)
+            with mock.patch.object(apm, "_people_maps", return_value=({}, {}, {})), \
+                    mock.patch.object(apm, "_roles", return_value={}), \
+                    mock.patch.object(apm.autopilot_offer, "candidates", side_effect=lambda st, queue, evs, *a, **k: [pp.Candidate(event=e, owner="o1", offered=["do"]) for e in evs]), \
+                    mock.patch.object(apm.autopilot_offer, "persons", return_value={}):
+                got = run()
+                self.assertEqual((got["status"], got["pairs"], got["dropped"]), ("complete", 2, 1))
+                self.assertEqual(sorted(asked), ["e1", "e2"])
+                self.assertIsNone(q.meta(apm.REJUDGE_REQUEST))
+                self.assertEqual(run(), {"status": "none"})          # once
+            rows = {e: json.loads(b)["decision"] for e, b in q.conn.execute("SELECT event_id, body FROM needs")}
+            self.assertEqual(sorted(rows), ["e1", "e3"])               # e2: the model said none
+            self.assertEqual(rows["e1"]["evidence"], ["requested_by: vince@x.com"])
+            self.assertEqual(rows["e3"]["title"], "old")               # never asked: untouched
+            q.close()
+
+    def test_a_need_whose_source_moved_is_asked_again_with_what_came_after(self):
+        """12-15 owner: Needs you led with alarms long recovered and approvals long decided.
+        A kept need is put to the model again when its source moved after the judgement (a
+        later event on the same record, conversation or sender in the same mailbox) or its
+        own ``when`` passed; never one whose work is closed; once per move. Asked again, the
+        model reads what came after the event, only what the person may see."""
+        import tempfile
+        from pathlib import Path
+        from operating import autopilot as apm
+        from operating import needs_judgement as nj
+        from operating.autopilot_queue import Queue
+        iso = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ")
+        t0 = NOW - timedelta(hours=30)
+        box, other = "mail:o1-box", "mail:o2-box"
+
+        def mail(eid, at, subject, aud=box, sender="alarms@x.com", conv=None, cleared=True):
+            return {"event_id": eid, "event_type": "message.received", "channel": "mail",
+                    "at": iso(at), "audience": aud, "sender": sender, "subject": subject,
+                    "conversation_id": conv or f"c-{eid}", "cleared": cleared}
+        with tempfile.TemporaryDirectory() as tmp:
+            q = Queue(Path(tmp) / "autopilot.sqlite")
+            evs = [mail("open1", t0, "OPEN critical: restore test failed"),
+                   mail("calm", NOW - timedelta(hours=2), "Lunch order?", sender="ana@x.com"),
+                   mail("done1", t0, "Please sign", sender="ana@x.com"),
+                   mail("old", NOW - timedelta(days=3), "Quote by Friday?", sender="bo@x.com"),
+                   # after: the recovery (same sender, same mailbox), the same sender in
+                   # another person's mailbox, and one the people screen stops
+                   mail("rec1", t0 + timedelta(hours=3), "RECOVERED critical: restore test"),
+                   mail("elsewhere", t0 + timedelta(hours=4), "OPEN: someone else's", aud=other),
+                   mail("barred", t0 + timedelta(hours=5), "private", cleared=False)]
+            with q.conn:
+                for e in evs:
+                    q.conn.execute("INSERT INTO events (event_id, event_type, object_id, object_type, "
+                                   "at, seen_at, body) VALUES (?, ?, ?, 'Email', ?, ?, ?)",
+                                   (e["event_id"], e["event_type"], e["event_id"], e["at"],
+                                    e["at"], json.dumps(e)))
+                when = {"open1": "now", "calm": "today", "done1": "today", "old": "soon"}
+                for e in evs[:4]:
+                    decided = NOW - timedelta(hours=1) if e["event_id"] == "calm" else \
+                        (NOW - timedelta(days=2, hours=23) if e["event_id"] == "old" else t0 + timedelta(hours=1))
+                    nj.keep(q.conn, "o1", e, {"capability": "do", "title": e["subject"],
+                                              "when": when[e["event_id"]]}, decided)
+                q.conn.execute("INSERT INTO items (item_id, event_id, autopilot, owner, title, body, "
+                               "audiences, markings, citations, due_at, created_at, state, "
+                               "done_reason, done_at) VALUES ('i1', 'done1', 'assistant', 'o1', 't', "
+                               "'{}', '[]', '[]', '[]', '', '', 'done', 'owner_replied', ?)", (iso(t0),))
+            # open1: a later mail from its sender in the same mailbox, seen after the judgement;
+            # calm: nothing since and its "today" has not passed; done1: its work is closed;
+            # old: nothing since, "soon" not yet passed (96 h)
+            self.assertEqual(apm.moved_pairs(q, NOW), {"open1": ["o1"]})
+            self.assertEqual(apm.moved_pairs(q, NOW + timedelta(hours=25))["old"], ["o1"])
+            self.assertEqual(apm.request_moved(q, NOW)["status"], "requested")
+            self.assertEqual(q.meta(apm.REJUDGE_REQUEST)["pairs"], {"open1": ["o1"]})
+            self.assertEqual(apm.request_moved(q, NOW), {"status": "pending"})
+            with q.conn:
+                q.conn.execute("DELETE FROM meta WHERE key = ?", (apm.REJUDGE_REQUEST,))
+            self.assertEqual(apm.request_moved(q, NOW), {"status": "none"})   # once per move
+            ctx = apm.since_context(q, None, lambda e, o: {"earlier": ["before"]})
+            got = ctx(evs[0], "o1")
+            self.assertEqual(got["earlier"], ["before"])
+            said = "\n".join(got[apm.SINCE_KEY])
+            self.assertIn("RECOVERED critical: restore test", said)
+            self.assertNotIn("someone else", said)          # another person's mailbox
+            self.assertNotIn("private", said)               # the people screen stops it
+            self.assertEqual(ctx(evs[3], "o1")[apm.SINCE_KEY], ["nothing has come since"])
+            q.close()
+
     def test_screened_events_never_reach_the_model(self):
         pay = self.message(6, "Please confirm your details.", subject="Your pay stub")
         fake = Model(by_words)

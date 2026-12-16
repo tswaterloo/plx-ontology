@@ -26,11 +26,14 @@ what changed since its last run:
 ``--mode all`` does both in one run. The people exclusion is loaded first; without it
 nothing is written (exit 2). Prints one JSON report (counts and timings only). Exit: 0
 done or nothing to do, 2 refused, 1 failed, 3 the embedded share gate failed
-(``--embedded-gate-strict``).
+(``--embedded-gate-strict``), 75 the Spark pass's standby reads were cancelled by its WAL
+replay (``STANDBY_CONFLICT_EXIT``: no verdict, the run passes again).
 
 The report's ``embedded_gate`` (layers and all modes) is the share of each kind's chunks
 with a vector; below 95% for any kind it says ``fail`` (dense search cannot see the rest).
-It is expected to fail until the DI-06 GPU backfill has run.
+It is recorded in ``<state>/search/embedded_gate.json`` (``write_gate_state``: the state
+the alarms watch); the Spark-compute path measures it on the standby
+(``pending_scan``), never with a scan of every chunk on the box.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -654,6 +658,9 @@ def _embed_spark_first(args: argparse.Namespace, state: Path, conn: Any,
     return got
 
 
+# The Spark pass's exit when the standby's WAL replay cancelled its reads (``main``).
+STANDBY_CONFLICT_EXIT = 75
+
 EMBEDDED_MIN_SHARE = 0.95   # of any kind's chunks that must have a vector (audit B #2)
 # Kinds with fewer chunks than this are not judged (a share of three rows says nothing).
 EMBEDDED_MIN_CHUNKS = 50
@@ -680,6 +687,13 @@ def embedded_gate(conn: Any, min_share: float = EMBEDDED_MIN_SHARE) -> dict[str,
         rows = conn.execute(
             "SELECT kind, count(*), count(embedding) FROM search.chunks GROUP BY kind "
             "ORDER BY kind").fetchall()
+    return gate_from_counts(rows, min_share)
+
+
+def gate_from_counts(rows: Any, min_share: float = EMBEDDED_MIN_SHARE) -> dict[str, Any]:
+    """The gate from each kind's (kind, chunks, chunks with a vector): the one definition,
+    whether the counts come from one statement here or the Spark pass's slices
+    (``pending_scan``)."""
     words_only = set(getattr(st, "WORDS_ONLY_KINDS", ()))
     by_kind, failing = {}, []
     for kind, total, embedded in rows:
@@ -694,25 +708,135 @@ def embedded_gate(conn: Any, min_share: float = EMBEDDED_MIN_SHARE) -> dict[str,
     done = sum(v["embedded"] for k, v in by_kind.items() if k not in words_only)
     return {"status": "fail" if failing else "pass", "min_share": min_share,
             "failing": failing, "overall_share": round(done / total, 4) if total else 1.0,
-            "by_kind": by_kind}
+            "pending_chunks": total - done, "by_kind": by_kind}
 
 
 EMBEDDED_GATE_FILE = Path("search") / "embedded_gate.json"
-EMBEDDED_GATE_TTL_S = 3600.0   # the scan reads every chunk row: at most once an hour
+# The gate is measured again at least this often (the Spark pass's sliced scan, or one
+# statement here in the fused mode); a reader treats an older file as stale.
+EMBEDDED_GATE_TTL_S = 3600.0
+GATE_STATE_VERSION = 2
+
+
+# The ETA's rate is measured over the gate's own records of the last ETA_WINDOW_S (at least
+# ETA_MIN_SPAN_S apart): what the backlog actually did, never an assumed throughput.
+ETA_WINDOW_S = 24 * 3600.0
+ETA_MIN_SPAN_S = 3600.0
+
+
+def _span_words(hours: float) -> str:
+    return (f"{round(hours * 60)} min" if hours < 1 else f"{hours:.1f} h" if hours < 48
+            else f"{hours / 24:.1f} days")
+
+
+def gate_eta(gate: dict[str, Any], history: list[dict[str, Any]], at: float
+             ) -> dict[str, Any]:
+    """When each failing kind reaches the bar at the rate its shortfall (vectors still needed
+    for ``min_share`` of its chunks: new chunks raise it, stored vectors lower it) fell over
+    the recorded ``history`` (``[{at, short: {kind: n}}]``, oldest first), and ``line``, the
+    sentence the alarm shows. A kind whose shortfall did not fall has no ETA and the line says
+    so; with no record ``ETA_MIN_SPAN_S`` old there is no rate yet, said too. Never guessed."""
+    min_share = float(gate.get("min_share") or EMBEDDED_MIN_SHARE)
+    by_kind = gate.get("by_kind") or {}
+    short = {k: max(0, math.ceil(min_share * by_kind[k]["chunks"] - 1e-9)
+                    - int(by_kind[k]["embedded"]))
+             for k in gate.get("failing") or () if k in by_kind}
+    if not short:
+        return {"short": {}, "hours": 0.0, "line": "every judged kind is at the bar"}
+    base = next((h for h in history if at - float(h["at"]) >= ETA_MIN_SPAN_S), None)
+    kinds: dict[str, Any] = {}
+    words, hours = [], []
+    for kind, need in sorted(short.items(), key=lambda kv: -kv[1]):
+        then = (base or {}).get("short", {}).get(kind)
+        if base is None or then is None:
+            kinds[kind] = {"short": need, "per_h": None, "hours": None}
+            words.append(f"{kind} {need:,} short")
+            continue
+        span_h = (at - float(base["at"])) / 3600
+        per_h = (int(then) - need) / span_h
+        eta_h = need / per_h if per_h > 0 else None
+        kinds[kind] = {"short": need, "per_h": round(per_h, 1),
+                       "hours": None if eta_h is None else round(eta_h, 1)}
+        words.append(f"{kind} {need:,} short, " + (
+            f"falling {per_h:,.0f}/h: about {_span_words(eta_h)}" if eta_h is not None else
+            f"not falling ({int(then):,} {_span_words(span_h)} ago)"))
+        hours.append(eta_h)
+    if base is None:
+        tail = "no rate yet: the shortfall has not been measured an hour apart"
+        total = None
+    elif all(h is not None for h in hours):
+        total = max(hours)
+        tail = (f"every kind at the {min_share:.0%} bar in about {_span_words(total)} at the "
+                f"rate of the last {_span_words((at - float(base['at'])) / 3600)}")
+    else:
+        total = None
+        tail = "no ETA: a kind's shortfall is not falling"
+    return {"short": short, "by_kind": kinds, "hours": None if total is None else round(total, 1),
+            "line": "vectors short of the bar: " + "; ".join(words) + "; " + tail}
+
+
+def write_gate_state(state: Path, gate: dict[str, Any], *, basis: str,
+                     now: Callable[[], float] = time.time) -> dict[str, Any]:
+    """Record the gate in ``<state>/search/embedded_gate.json``, the machine-readable state
+    the alarms read: ``status`` (pass, fail or unknown), ``checked_at`` (epoch seconds) and
+    ``checked_at_iso``, ``basis`` (where it was measured), ``as_of`` (the standby's last
+    replayed commit, when read there), ``failing``, ``overall_share``, ``pending_chunks``,
+    ``pending_hashes``, ``by_kind``, ``eta`` (``gate_eta``: when each failing kind reaches the
+    bar at its measured rate, and the alarm's line) over ``history``. An unknown gate keeps the last measured one under
+    ``last_known`` and says why in ``error``: never left looking like the old pass/fail."""
+    path = state / EMBEDDED_GATE_FILE
+    at = now()
+    record = dict(gate, version=GATE_STATE_VERSION, basis=basis, checked_at=at,
+                  checked_at_iso=dt.datetime.fromtimestamp(at, dt.timezone.utc).isoformat(
+                      timespec="seconds"))
+    record.pop("cached", None)
+    held = read_gate_state(state)
+    if record.get("status") not in ("pass", "fail"):
+        record["status"] = "unknown"
+        if held is not None:
+            record["last_known"] = held if held.get("status") in ("pass", "fail") \
+                else held.get("last_known")
+            if isinstance(held.get("history"), list):
+                record["history"] = held["history"]
+    else:
+        # the shortfall's own record (ETA_WINDOW_S of it) and the ETA it gives (gate_eta)
+        history = [h for h in (held or {}).get("history") or ()
+                   if isinstance(h, dict) and isinstance(h.get("at"), (int, float))
+                   and isinstance(h.get("short"), dict) and 0 <= at - h["at"] <= ETA_WINDOW_S]
+        record["eta"] = gate_eta(record, history, at)
+        record["history"] = history + [{"at": at, "short": record["eta"]["short"]}]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+    os.chmod(temp, 0o640)
+    os.replace(temp, path)
+    return record
+
+
+def read_gate_state(state: Path) -> dict[str, Any] | None:
+    """The recorded gate (``write_gate_state``), or None when absent or not this shape."""
+    held = load_cursor(state / EMBEDDED_GATE_FILE)
+    if held.get("version") != GATE_STATE_VERSION or not isinstance(held.get("checked_at"),
+                                                                   (int, float)):
+        return None
+    return held
+
+
+def gate_due(state: Path, now: Callable[[], float] = time.time) -> bool:
+    """Whether the recorded gate is missing, unknown or older than ``EMBEDDED_GATE_TTL_S``."""
+    held = read_gate_state(state)
+    return held is None or held.get("status") not in ("pass", "fail") \
+        or not 0 <= now() - held["checked_at"] < EMBEDDED_GATE_TTL_S
 
 
 def _embedded_gate(values: dict[str, str], state: Path | None = None, *, force: bool = False,
                    now: Callable[[], float] = time.time) -> dict[str, Any]:
-    """The gate, from the state's cached result when it is under an hour old (the follow
-    timer runs every minute and the scan reads every chunk row), else computed and cached
-    with its time. ``force`` recomputes. An unreadable share is never cached."""
-    path = state / EMBEDDED_GATE_FILE if state is not None else None
-    if path is not None and not force:
-        held = load_cursor(path)
-        at = held.get("at")
-        if isinstance(at, (int, float)) and isinstance(held.get("gate"), dict) \
-                and 0 <= now() - at < EMBEDDED_GATE_TTL_S:
-            return dict(held["gate"], cached=True, checked_at=at)
+    """The fused mode's gate (one statement over every chunk on this database), from the
+    recorded state when under ``EMBEDDED_GATE_TTL_S`` old, else measured and recorded.
+    ``force`` measures again. An unreadable share is recorded as unknown, never a pass."""
+    if state is not None and not force and not gate_due(state, now):
+        held = read_gate_state(state) or {}
+        return dict(held, cached=True)
     try:
         conn = st.connect(values.get("PLX_PG_DSN") or config.DEFAULT_DSN)
         try:
@@ -720,18 +844,13 @@ def _embedded_gate(values: dict[str, str], state: Path | None = None, *, force: 
         finally:
             conn.close()
     except Exception as exc:  # noqa: BLE001 - an unreadable share is not a pass
-        return {"status": "unknown", "error": type(exc).__name__}
-    gate["checked_at"] = now()
-    if path is not None:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temp = path.with_name(path.name + ".tmp")
-            temp.write_text(json.dumps({"at": gate["checked_at"], "gate": gate}),
-                            encoding="utf-8")
-            os.replace(temp, path)
-        except OSError:
-            pass
-    return gate
+        gate = {"status": "unknown", "error": type(exc).__name__}
+    if state is None:
+        return dict(gate, checked_at=now())
+    try:
+        return write_gate_state(state, gate, basis="primary_statement", now=now)
+    except OSError as exc:
+        return dict(gate, checked_at=now(), state_unwritable=type(exc).__name__)
 
 
 def follow(args: argparse.Namespace) -> dict[str, Any]:
@@ -793,10 +912,18 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--embed-write-mb-per-hour", type=float, default=0.0,
                    help="rolling WAL budget for embedding writes, MiB/hour across runs "
                         "(0: unbounded); measured around each committed batch")
+    p.add_argument("--pending-workers", type=int, default=0,
+                   help="connections reading the standby's pending scan side by side "
+                        "(0: operating.embed.pending_scan.WORKERS)")
+    p.add_argument("--embed-first", default="",
+                   help="comma-separated kinds whose pending hashes are embedded first, "
+                        "newest first, then the rest newest first (a backlog's order, the "
+                        "operator's choice; default: round-robin across kinds)")
     p.add_argument("--embed-here", action="store_true",
                    help="embed on this machine's CPU even when a Spark GPU is fit")
     p.add_argument("--wait-seconds", type=float, default=0.0,
-                   help="wait this long for a run holding the lock (a backfill slice)")
+                   help="wait this long for a run holding the lock (a backfill slice), and "
+                        "(Spark compute) for the standby to replay the last vector apply")
     p.add_argument("--min-free-gb", type=float, default=0.0,
                    help="write nothing heavy while the state disk has less free")
     p.add_argument("--embedded-gate-strict", action="store_true",
@@ -826,6 +953,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.error("--context-dir requires --export-dir")
     if modes == 1 and args.mode != "layers":
         p.error("--prepare-dir, --export-dir and --apply-dir require --mode layers")
+    unknown = [k for k in (x.strip() for x in args.embed_first.split(",")) if k
+               and k not in KINDS]
+    if unknown:   # a misspelt kind would silently order nothing first
+        p.error(f"--embed-first: unknown kind(s) {','.join(unknown)} "
+                f"(known: {','.join(sorted(KINDS))})")
     try:   # a broken window lock never stops the job
         from ontology import window_lock
         held = window_lock.skip_report("search-follow", state_dir=args.state)
@@ -850,10 +982,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     except st.SchemaMissing as missing:
         print(json.dumps({"refused": str(missing)}))
         return 2
+    except Exception as exc:  # noqa: BLE001 - only the standby's replay cancel is told apart
+        from . import follow_transport
+        if args.export_dir is None or not follow_transport._standby_conflict(exc):
+            raise
+        # the Spark pass read the hot standby and its replay cancelled the reads again after
+        # the layer's own retry: no verdict on the code or the data; the run passes again
+        # (deploy/spark/search_follow.sh), said, never a failed unit for a replay
+        print(json.dumps({"not_run": "standby_conflict", "error": str(exc)[:300]}))
+        return STANDBY_CONFLICT_EXIT
     print(json.dumps(report, indent=1, sort_keys=True, default=str))
     if report.get("refused"):
         return 2
-    if report.get("layer_failed") or report.get("bad") or report.get("stale"):
+    if report.get("layer_failed") or report.get("bad") or report.get("stale") \
+            or report.get("embed_failed") or report.get("pending_scan_failed"):
         return 1
     # A failing embedded share is a failed report line (the JSON above says so); it fails
     # the run only on request, so the timer does not flap while DI-06 is pending.

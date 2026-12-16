@@ -32,7 +32,7 @@ from . import numbers_invariants
 from . import purchasing_events as _pe
 from .fx_rate import applied_sql as _rate_applied
 from .measures import test_record_sql as _test_record
-from .numbers_check import MATCH, Api, ApiError, Ctx, Result, Unreadable, excerpt
+from .numbers_check import MATCH, RETIRED, Api, ApiError, Ctx, Result, Unreadable, excerpt
 
 ET = "America/New_York"
 SUBJECTS = 5            # suppliers, customers, invoices per run
@@ -169,39 +169,91 @@ def late_pos_truth(ctx: Ctx) -> dict[str, str]:
     return {po_key(r[0]): str(r[1]) for r in rows}
 
 
-def late_page_items(ctx: Ctx) -> tuple[int, list[Mapping[str, Any]]]:
-    items: list[Mapping[str, Any]] = []
-    offset, total = 0, 0
-    while True:
-        body = ctx.api.get(f"late?offset={offset}&limit=100")
-        total = int(body["total"])
-        items += list(body["items"])
-        if not body.get("more") or not body["items"]:
-            return total, items
-        offset = int(body.get("next_offset") or len(items))
+class OwnerLate:
+    """The owner's pinned late-PO answer as the store holds it: its face, the one reading of
+    it Home's card and the sidebar state (``panel_answers.late_count_of``) and its rows."""
+
+    def __init__(self, got: Mapping[str, Any], count: Any, rows: list[list[Any]]) -> None:
+        self.got, self.count, self.rows = got, count, rows
+
+    def shown(self) -> Any:
+        """What Home's card and the sidebar state: the count, or that there is none and why
+        (a page with no answer shows no number: compared as said, never a 0)."""
+        c = self.count
+        if c.status == "read":
+            return c.total
+        return "Not asked" if c.status == "not_asked" else "No count (the answer cannot be listed)"
+
+    def held(self) -> Any:
+        """The answer the store holds, read apart: its rows, or that there is none."""
+        from operating import panel_store as pa
+        if self.got.get("text") is None or pa.rows_of(self.got) is None:
+            status, _note = pa.status_of(self.got)
+            return "Not asked" if status == "not_asked" else \
+                "No count (the answer cannot be listed)"
+        return len(self.rows)
+
+
+def owner_late(ctx: Ctx) -> OwnerLate:
+    """The owner's late-PO panel read from the tile store, backend-side: the measure session
+    is a service session, shown no per-reader answer (``tiles._not_own``; 12-15 Home and the
+    sidebar answered null, the list "not shown while viewing as someone else"). Whose answer:
+    the owner reader the session holds the claims of (``GET /api/me``: ``owner``,
+    ``principal``). Read once a run."""
+    kept = getattr(ctx, "_owner_late", None)
+    if kept is not None:
+        return kept
+    if ctx.app_data is None:
+        raise Unreadable("no app data folder to read the owner's pinned answer from")
+    me = ctx.api.get("me")
+    if not me.get("owner") or not me.get("principal"):
+        raise Unreadable("the measure session is not the owner reader: whose answer to read "
+                         "is not known")
+    if ctx.face_reader is None:
+        raise Unreadable("no reader of the stored panel answer was given to this run (the "
+                         "nightly entry point, tools/numbers_check_run.py, gives it): the "
+                         "owner's late-PO answer is not read")
+    from operating import panel_store as pa
+    from operating.saved_tiles import TileStore
+    (panel,) = pa.serving("home.late")
+    got = ctx.face_reader(TileStore(ctx.app_data), str(me["principal"]), panel["id"])
+    rows = (pa.rows_of(got) or ([], []))[1] if got.get("text") is not None else []
+    kept = OwnerLate(got, pa.late_count_of(got), rows)
+    ctx._owner_late = kept
+    return kept
 
 
 @check("late_pos", "Late purchase orders: Home, the sidebar and the late list state the model's "
                    "one answer, and every order it lists is a real purchase order")
 def late_pos(ctx: Ctx):
     """Which orders are really late is the model's judgement (its pinned late-PO answer,
-    ``operator_api.panel_answers``), never a date rule here: Home's count, the sidebar's and
-    the list's total are its rows and must state one number, and each order it lists must be
-    a purchase order the database holds (by the number staff and the supplier use), not
-    flagged as a test, and not a number another order also carries."""
+    ``operator_api.panel_answers``), never a date rule here: Home's count and the sidebar's
+    (``late_count_of``) and the list's rows are the owner's pinned answer read from the store
+    (``owner_late``) and must state one number, and each order it lists must be a purchase
+    order the database holds (by the number staff and the supplier use), not flagged as a
+    test, and not a number another order also carries."""
     yield ctx.compare("late_pos.home_total", "Home: late purchase orders (the model's rows)",
-                      "home", "count",
-                      lambda: ctx.api.get("home")["needs_attention"]["late_total"],
-                      lambda: late_page_items(ctx)[0])
+                      "home", "text", lambda: str(owner_late(ctx).shown()),
+                      lambda: str(owner_late(ctx).held()))
     yield ctx.compare("late_pos.sidebar_total", "Sidebar: late purchase orders (the model's rows)",
-                      "sidebar", "count", lambda: ctx.api.get("sidebar")["late_total"],
-                      lambda: late_page_items(ctx)[0])
+                      "sidebar", "text", lambda: str(owner_late(ctx).shown()),
+                      lambda: str(owner_late(ctx).held()))
+
+    def listed_total() -> Any:
+        from operating import panel_store as pa
+        late = owner_late(ctx)
+        status, note = pa.status_of(late.got)
+        if status == "failed":
+            # a list with no answer to list states no total (12-15: 0 = 0 rows read a match)
+            raise Unreadable(f"the late list states no answer (failed): {note or 'no note'}")
+        return str(late.shown())
+    # a count or what the page says in its place ("Not asked"): compared as said
     yield ctx.compare("late_pos.list_total", "Late list: total against its rows", "late",
-                      "count", lambda: late_page_items(ctx)[0],
-                      lambda: len(late_page_items(ctx)[1]))
+                      "text", listed_total, lambda: str(owner_late(ctx).held()))
 
     def listed_numbers() -> set[str]:
-        return {po_key(i["label"]) for i in late_page_items(ctx)[1]}
+        # each row's order is its first cell, as the list shows it (``late_list``)
+        return {po_key(r[0]) for r in owner_late(ctx).rows if r and r[0]}
 
     key = ("upper(regexp_replace(regexp_replace(coalesce(po.supplier_po_number, "
            "po.po_number), '^\\s*PO\\s*', '', 'i'), '\\s+', '', 'g'))")
@@ -623,46 +675,13 @@ check("home_card.margin_combined",
 
 # ---- the Weekly review ----------------------------------------------------------------------
 
-def weekly_figure(body: Mapping[str, Any], label: str) -> Any:
-    for section in body.get("sections") or ():
-        for fig in section.get("figures") or ():
-            if fig.get("label") == label:
-                return fig.get("value")
-    raise Unreadable(f"the weekly review has no figure {label!r}")
-
-
 @check("weekly", "Weekly review headline numbers")
 def weekly(ctx: Ctx):
-    body = ctx.api.get(
-        "brief/weekly",
-        settled=lambda b: isinstance(b, Mapping) and not b.get("reading") and "when" in b,
-    )
-    start = date.fromisoformat(str(body["when"])[:10])
-    end = start + timedelta(days=6)
-    p = {"a": start, "b": end}
-    route = "brief/weekly"
-    yield ctx.compare("weekly.orders_booked", "Weekly review: orders booked", route, "count",
-                      lambda: weekly_figure(body, "Orders booked"),
-                      lambda: ctx.db.q("/* numbers_check:weekly_orders */ SELECT count(DISTINCT handle) "
-                                       f"FROM biz.sales_orders WHERE {ORDER_BOOKED} AND order_date "
-                                       "BETWEEN %(a)s AND %(b)s", p)[0][0])
-    yield ctx.compare("weekly.invoices_issued", "Weekly review: invoices issued", route, "count",
-                      lambda: weekly_figure(body, "Invoices issued"),
-                      lambda: ctx.db.q("/* numbers_check:weekly_invoices */ SELECT count(DISTINCT handle) "
-                                       "FROM biz.sales_invoices WHERE " + OUT_INVOICES + " AND document_kind = 'invoice' AND invoice_date "
-                                       "BETWEEN %(a)s AND %(b)s", p)[0][0])
-    for cur in ("CAD", "USD"):
-        # "Invoiced" is net of tax, as revenue is everywhere (the Home card, the Insights tile
-        # and the Weekly review all sum the invoices' subtotal); the total adds tax on top
-        yield ctx.compare(f"weekly.invoiced_{cur.lower()}", f"Weekly review: invoiced ({cur})",
-                          route, "money", lambda cur=cur: weekly_figure(body, f"Invoiced ({cur})"),
-                          lambda cur=cur: ctx.db.q(
-                              "/* numbers_check:weekly_invoiced */ SELECT coalesce(sum(subtotal), 0) "
-                              "FROM biz.sales_invoices WHERE " + OUT_INVOICES + " AND subtotal_currency = %(c)s "
-                              "AND invoice_date BETWEEN %(a)s AND %(b)s", {**p, "c": cur})[0][0])
-    yield ctx.compare("weekly.late_pos", "Weekly review: late purchase orders", route, "count",
-                      lambda: weekly_figure(body, "Late purchase orders"),
-                      lambda: len(late_pos_truth(ctx)))
+    """Retired, said in the output: since 12-09 the weekly review is the model's own free text
+    (No templates), so it states no fixed figure to compare; reading numbers out
+    of its prose would be guessing."""
+    yield Result("weekly", LABELS.get("weekly", "weekly"), "brief/weekly", "text", RETIRED,
+                 detail="retired: the weekly review is free text (12-09)")
 
 
 # ---- supplier and customer panels --------------------------------------------------------------
@@ -762,25 +781,21 @@ def _last_message_check(ctx: Ctx, id: str, label: str, panel: Callable[[], Mappi
 PO_PLACED = "po.status IS DISTINCT FROM 'draft'"
 
 
-def supplier_page(ctx: Ctx, code: Optional[str], handle: str) -> Mapping[str, Any]:
-    """The supplier's page the way a person opens it by its code. A code two systems' records
-    of the one account share opens a choice of them (``choices``): the person picks one, and
-    any record of the account is its page, so the first choice the account's lineage names is
-    followed; a choice list naming no record of the account is unreadable, never a 0."""
-    if not code:
-        raise Unreadable("the supplier has no code to open its page by")
-    page = object_page(ctx, "Supplier", code)
-    choices = [c for c in page.get("choices") or () if isinstance(c, Mapping)]
-    if not choices or page.get("supplier"):
-        return page
-    ours = {r[0] for r in ctx.db.q(
-        "/* numbers_check:supplier_records */ SELECT unnest(object_ids) FROM biz.lineage "
-        "WHERE view = 'suppliers' AND handle = %s", (handle,))}
-    pick = next((c["object_id"] for c in choices if c.get("object_id") in ours), None)
-    if pick is None:
-        raise Unreadable(f"the code {code} opens a choice of {len(choices)} records, none of "
-                         "them this account's")
-    return object_page(ctx, "Supplier", pick)
+def account_page(ctx: Ctx, view: str, kind: str, handle: str) -> Mapping[str, Any]:
+    """An account's page opened at its own record: the first record its lineage names (the
+    object the row was made from, the id the app links the page by). Any record of a merged
+    account serves the account summary. Not by the code the row shows: a merged account's
+    code joins its copies' codes ("PETR11 / V04400") and opens no page (12-14 live: 4 of the
+    5 busiest suppliers 404), nor through an invoice's customer link (an invoice held only as
+    a Sage receivables document has no invoice page: 12-14, a customer 404). A lineage
+    naming no record is unreadable, never a 0."""
+    ours = [r[0] for r in ctx.db.q(
+        f"/* numbers_check:{view}_records */ SELECT o FROM biz.lineage, "
+        "unnest(object_ids) WITH ORDINALITY AS r(o, n) WHERE view = %s AND handle = %s "
+        "ORDER BY n", (view, handle))]
+    if not ours:
+        raise Unreadable(f"the {view} row's lineage names no record to open its page by")
+    return object_page(ctx, kind, ours[0])
 
 
 @check("supplier", "Supplier panels: POs on record and last message, the five busiest suppliers")
@@ -795,8 +810,8 @@ def suppliers(ctx: Ctx):
     for i, (handle, name, code, n) in enumerate(rows, 1):
         route = f"object/Supplier ({name})"
 
-        def panel(code=code, handle=handle):
-            return supplier_page(ctx, code, handle)
+        def panel(handle=handle):
+            return account_page(ctx, "suppliers", "Supplier", handle)
         yield ctx.compare(f"supplier.{i}.pos", f"Supplier {name}: POs on record", route, "count",
                           lambda panel=panel: panel_pos_on_record(panel()), lambda n=n: n)
         yield _last_message_check(ctx, f"supplier.{i}.last_message",
@@ -804,37 +819,20 @@ def suppliers(ctx: Ctx):
                                   route)
 
 
-def customer_page(ctx: Ctx, invoice: Optional[str], order: Optional[str]) -> Mapping[str, Any]:
-    """The customer's page the way a person reaches it: from the customer link of its latest
-    invoice (else latest order). The customer's own object id is not the business handle."""
-    kind, number = ("SalesInvoice", invoice) if invoice else ("SalesOrder", order)
-    if not number:
-        raise Unreadable("the customer has no invoice or order to reach its page from")
-    links = [r for r in object_page(ctx, kind, number).get("related") or ()
-             if r.get("type") == "Customer"]
-    if not links:
-        raise Unreadable(f"{kind} {number} links to no customer")
-    return object_page(ctx, "Customer", links[0]["object_id"])
-
-
 @check("customer", "Customer panels: orders, open orders and sales this year, the five busiest customers")
 def customers(ctx: Ctx):
     rows = ctx.db.q(
         "/* numbers_check:top_customers */ SELECT c.handle, c.name, count(DISTINCT o.handle) "
-        f"FILTER (WHERE {order_booked('o')}) n, "
-        "(SELECT i.invoice_number FROM biz.sales_invoices i WHERE i.customer_handle = c.handle AND i.document_kind = 'invoice' "
-        "ORDER BY i.invoice_date DESC NULLS LAST, i.handle LIMIT 1), "
-        "(SELECT o2.order_number FROM biz.sales_orders o2 WHERE o2.customer_handle = c.handle "
-        "ORDER BY o2.order_date DESC NULLS LAST, o2.handle LIMIT 1) "
+        f"FILTER (WHERE {order_booked('o')}) n "
         "FROM biz.customers c JOIN biz.sales_orders o ON o.customer_handle = c.handle "
         "GROUP BY c.handle, c.name ORDER BY n DESC, c.handle LIMIT %s", (SUBJECTS,))
     if not rows:
         raise Unreadable("no customer with orders in biz.customers")
-    for i, (handle, name, n, invoice, order) in enumerate(rows, 1):
+    for i, (handle, name, n) in enumerate(rows, 1):
         route = f"object/Customer ({name})"
 
-        def summary(invoice=invoice, order=order) -> Mapping[str, Any]:
-            page = customer_page(ctx, invoice, order)
+        def summary(handle=handle) -> Mapping[str, Any]:
+            page = account_page(ctx, "customers", "Customer", handle)
             if not page.get("customer"):
                 raise Unreadable("the page has no customer summary")
             return page["customer"]
@@ -969,18 +967,32 @@ def page_lines(page: Mapping[str, Any]) -> tuple[Decimal, int]:
     return sum(amounts, Decimal(0)), len(amounts)
 
 
+# a row an invoice record was read into (its lineage names a SalesInvoice object)
+_INVOICE_RECORD = "EXISTS (SELECT 1 FROM unnest(l.object_ids) o WHERE starts_with(o, 'SalesInvoice:'))"
+_HAS_RECORD = ("EXISTS (SELECT 1 FROM biz.lineage l WHERE l.view = 'sales_invoices' "
+               f"AND l.handle = sales_invoices.handle AND {_INVOICE_RECORD})")
+
+
 @check("invoice", "Invoice pages: total, and lines adding up to the header, five invoices")
 def invoices(ctx: Ctx):
     """Five invoices from the database: the three largest of the last 90 days and the two
-    newest, none a test invoice."""
+    newest, none a test invoice, each with an invoice record (a SalesInvoice its lineage
+    names): a row held only as a Sage receivables document has no invoice page (records are
+    Ask capabilities, owner 12-02), so it is counted in a note, not opened."""
     rows = ctx.db.q(
         "/* numbers_check:invoice_subjects */ (SELECT handle, invoice_number, total, total_currency, subtotal "
-        "FROM biz.sales_invoices WHERE " + OUT_INVOICES + f" AND document_kind = 'invoice' AND invoice_date >= (now() AT TIME ZONE '{ET}')::date - 90 "
+        "FROM biz.sales_invoices WHERE " + OUT_INVOICES + f" AND document_kind = 'invoice' AND {_HAS_RECORD} AND invoice_date >= (now() AT TIME ZONE '{ET}')::date - 90 "
         "ORDER BY total DESC NULLS LAST, handle LIMIT 3) UNION (SELECT handle, invoice_number, total, "
-        "total_currency, subtotal FROM biz.sales_invoices WHERE " + OUT_INVOICES + " AND document_kind = 'invoice' ORDER BY invoice_date DESC, "
+        "total_currency, subtotal FROM biz.sales_invoices WHERE " + OUT_INVOICES + f" AND document_kind = 'invoice' AND {_HAS_RECORD} ORDER BY invoice_date DESC, "
         "handle LIMIT 2)")
     if not rows:
         raise Unreadable("no invoice in biz.sales_invoices")
+    only_ar, of = ctx.db.q(
+        "/* numbers_check:invoice_receivables_only */ SELECT count(*) FILTER (WHERE NOT EXISTS "
+        "(SELECT 1 FROM biz.lineage l WHERE l.view = 'sales_invoices' AND l.handle = i.handle "
+        f"AND {_INVOICE_RECORD})), count(*) FROM biz.sales_invoices i")[0]
+    ctx.notes.append(f"{only_ar} of {of} invoice rows are held only as a Sage receivables "
+                     "document (no invoice record or page; Ask reads them)")
     for handle, number, total, currency, subtotal in rows:
         route = f"object/SalesInvoice ({number})"
         yield ctx.compare(
@@ -1000,9 +1012,10 @@ def invoice_lines_reconcile(ctx: Ctx):
     reader = ctx.invoice_reader or inv.read
 
     coverage = ""
+    named = ""
 
     def page():
-        nonlocal coverage
+        nonlocal coverage, named
         total, bad = reader(getattr(ctx.db, "dsn", None))
         if not total:
             raise Unreadable("no invoice readable in biz.sales_invoices")
@@ -1011,12 +1024,19 @@ def invoice_lines_reconcile(ctx: Ctx):
             coverage = f"{total - unknown} of {total} invoices evaluated, {unknown} without a subtotal"
             if unknown == total:
                 raise Unreadable(coverage)
-        return len(bad) - unknown
+        differ = [r for r in bad if r["subtotal"] is not None]
+        if differ:
+            # which invoices and why, so a difference that is gone by morning can still be
+            # looked at (12-15: "page 18, database 0" named none)
+            named = "first: " + "; ".join(
+                f"{r.get('invoice_number') or r.get('handle')} ({inv._why(r)})"
+                for r in differ[:inv.NAMED])
+        return len(differ)
 
     result = ctx.compare("invoice_lines_reconcile", "Invoices whose lines do not add up to the subtotal",
                          "database", "count", page, lambda: 0)
-    if coverage and result.page is not None:
-        result.detail = ". ".join(filter(None, (result.detail, coverage)))
+    if result.page is not None:
+        result.detail = ". ".join(filter(None, (result.detail, coverage, named)))
     yield result
 
 

@@ -411,5 +411,55 @@ class AssistScoreTests(unittest.TestCase):
         self.assertFalse(bob["promotion_eligible"])
 
 
+
+class DecisionsFromTheDeskJournal(unittest.TestCase):
+    """The accept/reject decisions come from the prepared-writes desk's own journal (the one
+    journal; assist.write_journal was never written and is dropped, migration 0145)."""
+
+    def journal(self, n: int, *, now: datetime) -> Path:
+        from operating.card_actions import Journal
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        path = sc.journal_path(tmp)
+        path.parent.mkdir(parents=True)
+        with Journal(path).locked() as j:
+            self.fill(j, n, now)
+        return path
+
+    @staticmethod
+    def fill(j, n: int, now: datetime) -> None:
+        for i in range(n):
+            j.append({"event": "prepared", "id": f"w{i}", "owner": f"p{i % 3}@example.com",
+                      "at": now.isoformat(), "request": {"system": "planner",
+                                                         "operation": "task_create"}})
+            j.append({"event": "confirmed" if i % 2 == 0 else "dismissed", "id": f"w{i}",
+                      "by": f"p{i % 3}@example.com", "at": now.isoformat()})
+        j.append({"event": "outcome", "id": "w0", "at": now.isoformat(), "results": []})
+        # a decision older than the window is left out
+        j.append({"event": "prepared", "id": "old", "owner": "p0@example.com",
+                  "at": (now - timedelta(days=30)).isoformat(), "request": {}})
+        j.append({"event": "dismissed", "id": "old", "at": (now - timedelta(days=30)).isoformat()})
+
+    def test_every_decision_of_the_window_once_with_its_items_person_at_1_10_60(self):
+        now = _ts(0)
+        for n in (1, 10, 60):
+            with self.subTest(n=n):
+                got, why = sc.fetch_decisions_from_journal(self.journal(n, now=now), days=7,
+                                                           now=now)
+                self.assertIsNone(why)
+                self.assertEqual(len(got), n)
+                self.assertEqual(sum(d["event"] == "confirmed" for d in got), (n + 1) // 2)
+                self.assertEqual({d["system"] for d in got}, {"planner"})
+                res = sc.score_matters([], [], decisions=got)
+                self.assertEqual(res["totals"]["accepted_unchanged"] + res["totals"]["rejected"], n)
+
+    def test_no_journal_or_a_broken_chain_is_said_never_an_empty_silence(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.assertEqual(sc.fetch_decisions_from_journal(sc.journal_path(tmp)),
+                         ([], "write_journal_absent"))
+        path = self.journal(2, now=_ts(0))
+        path.write_text(path.read_text().replace('"confirmed"', '"dismissed"', 1))
+        self.assertEqual(sc.fetch_decisions_from_journal(path), ([], "write_journal_unreadable"))
+
 if __name__ == "__main__":
     unittest.main()

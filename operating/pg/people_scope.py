@@ -639,10 +639,14 @@ class Judge:
 
 def _from_ends(gone: Sequence[str], changed: Sequence[str], added: Sequence[str],
                served: Mapping[str, Mapping[str, Any]], new: Mapping[str, tuple]
-               ) -> set[str]:
-    at = 2   # store_ddl.LINK_COLUMNS: from_object
-    return ({served[lid]["from_object"] for lid in [*gone, *changed]}
-            | {new[lid][at] for lid in [*changed, *added]})
+               ) -> "whole_steps.LinkEnds":
+    at = 2   # store_ddl.LINK_COLUMNS: from_object (link_type at 1)
+    ends = whole_steps.LinkEnds()
+    for lid in [*gone, *changed]:
+        ends.add(served[lid]["from_object"], served[lid]["link_type"])
+    for lid in [*changed, *added]:
+        ends.add(new[lid][at], new[lid][1])
+    return ends
 
 
 def _write(cur: Any, new: Mapping[str, tuple], served: Mapping[str, Mapping[str, Any]],
@@ -716,7 +720,7 @@ def recompute(dsn: str, *, work: str | Path | None = None, now: float | None = N
             report["persons_touched"] = len(people_touched)
             report["person_keys_unscoped"] = len(keys)
         marks_start = link_marks.layer_start(j.native)
-        ends: set[str] = set()
+        ends = whole_steps.LinkEnds()
         ordered = sorted(sources)
         for i in range(0, len(ordered), CHUNK):
             part = ordered[i:i + CHUNK]
@@ -788,7 +792,7 @@ def rejudge(dsn: str, objects: Iterable[str], *, work: str | Path | None = None,
         cur.execute("SET LOCAL jit = off")
         d = j.directory()
         marks_start = link_marks.layer_start(j.native)
-        ends: set[str] = set()
+        ends = whole_steps.LinkEnds()
         for i in range(0, len(sources), CHUNK):
             part = sources[i:i + CHUNK]
             served = served_links(j.native, part)

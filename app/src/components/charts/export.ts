@@ -1,7 +1,9 @@
-// Saving a chart: a PNG of what is on screen (drawn from the chart's SVG at twice its size)
-// and the Office/PDF files the server makes from the chart (lib/api chartFile).
+// Saving a chart: a PNG of what is on screen (drawn from the chart's SVG at twice its size),
+// its rows as CSV, the server's plain Excel workbook of its rows (lib/api chartFile), and a
+// Word, PowerPoint or PDF file the model makes around it (lib/api makeFileByModel: owner 12-14,
+// no house layout; it takes a few minutes and says so while it runs).
 
-import { chartFile, exportXlsx } from "@/lib/api";
+import { chartFile, exportXlsx, fetchMadeFile, makeFileByModel } from "@/lib/api";
 import type { Answer, ExportXlsxRequest } from "@/lib/types";
 import { human } from "./scale";
 
@@ -154,12 +156,22 @@ export async function savePng(svg: SVGSVGElement | SVGSVGElement[], title: strin
   if (blob) save(blob, fileName(title, "png"));
 }
 
-/** A chart as a server-made file, saved under its title. */
-export async function saveFile(chart: { title: string }, format: (typeof FILES)[number]["format"]): Promise<void> {
-  save(await chartFile(chart, format), fileName(chart.title, format));
+/** A chart as a file, saved under its title: its rows as a plain workbook, or a Word, PowerPoint
+ * or PDF file the model makes around it (``onRunning`` says it is still being made). */
+export async function saveFile(
+  chart: { title: string },
+  format: (typeof FILES)[number]["format"],
+  onRunning?: (message: string) => void,
+): Promise<void> {
+  if (format === "xlsx") {
+    save(await chartFile(chart, format), fileName(chart.title, format));
+    return;
+  }
+  const made = await makeFileByModel({ kind: format, name: chart.title || "Chart", chart }, onRunning);
+  save(await fetchMadeFile(made.download_url), made.name || fileName(chart.title, format));
 }
 
-/** Any chart, table or answer as a formatted Excel (.xlsx) workbook, saved under its title. */
+/** Any chart, table or answer as a plain Excel (.xlsx) workbook of its rows, saved under its title. */
 export async function saveExcel(req: ExportXlsxRequest, title?: string): Promise<void> {
   const name = title || req.title || "Export";
   save(await exportXlsx({ ...req, title: name }), fileName(name, "xlsx"));

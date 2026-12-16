@@ -5,6 +5,8 @@ import { stripFocusPrefix } from "@/components/answer-format";
 import { ArrowUp, Clock, MessagesSquare, BookOpen, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, SquarePen, X } from "@/lib/icons";
 import { AskWorkspace } from "@/lib/ask-workspace";
 import { AskReader } from "@/components/ask-reader";
+import { chatFiles } from "@/lib/ask-chat-files";
+import { AskSplitPanel, useWideSplit } from "@/components/ask-split-panel";
 import { useRouter, useSearchParams } from "next/navigation";
 import { memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AskBox, type Pin as AskPin } from "@/components/ask-box";
@@ -26,8 +28,8 @@ import {
 } from "@/lib/ask-commands";
 import { isAttachmentOnlyFallback, type Attachment } from "@/lib/attachments";
 import { AttachmentTiles, fromAttachments } from "@/components/attachment-tiles";
-import { TurnSections } from "@/components/turn-sections";
-import { AskQuestionActions } from "@/components/ask-question-actions";
+import { AskQuestionActions, QuestionEditor } from "@/components/ask-question-actions";
+import { forget as forgetTab } from "@/lib/tab-memory";
 import {
   askPortKindLabel,
   clearAskPort,
@@ -37,7 +39,8 @@ import {
   stripPortedContextPrefix,
   type AskPortPayload,
 } from "@/lib/ask-port";
-import { artifactsFromAnswer, isSimple, knownAnswerRecords, type CanvasArtifact } from "@/components/ask-answer-helpers";
+import { artifactsFromAnswer, isSimple, knownAnswerRecords, primaryFileArtifact, type CanvasArtifact } from "@/components/ask-answer-helpers";
+import { autoOpenMemory, madeFileToOpen, notePanelClosed } from "@/lib/ask-auto-open";
 
 const loadAnswerCard = () => import("@/components/answer-card");
 const AnswerCard = fastLazy(() => loadAnswerCard().then((m) => m.AnswerCard));
@@ -66,6 +69,7 @@ import { useDesktopShell } from "@/components/mobile-chrome";
 import { askOptionality, getWorkThread, peekAskChats } from "@/lib/api";
 import { FINAL_ERRORS, plainError } from "@/lib/errors";
 import type { Pick as AnswerPick, Turn } from "@/components/answer-card";
+import { progressSteps } from "@/lib/ask-progress";
 import type { ClarifyReply } from "@/components/clarify-part";
 import type { InstructAsk } from "@/components/instruction-part";
 import type { RunSpaceOptions } from "@/lib/thread";
@@ -321,7 +325,12 @@ function Ask() {
   const [draftQuery, setDraftQuery] = useState("");
   const [activeArtifact, setActiveArtifact] = useState<CanvasArtifact | null>(null);
   const desktop = useDesktopShell();
-  const reading = !!desktop && !!activeArtifact;
+  const wide = useWideSplit();
+  // a made file on a wide window opens beside the conversation (the chat stays usable); a
+  // narrower desktop and the answer's own views (sources, How I got this, tables) keep the
+  // full reader; a phone keeps its sheet
+  const split = !!desktop && !!wide && activeArtifact?.kind === "document";
+  const reading = !!desktop && !!activeArtifact && !split;
   const readerOrigin = useRef<{ element: HTMLElement | null; top: number } | null>(null);
   const openArtifact = useCallback((artifact: CanvasArtifact) => {
     const element = document.activeElement;
@@ -344,12 +353,11 @@ function Ask() {
   }, [desktop, activeArtifact]);
   const [ported, setPorted] = useState<AskPortPayload | null>(null);
   const [portPrefill, setPortPrefill] = useState<{ key: string; text: string } | null>(null);
-  // a question asked earlier, put back in the box to change and send again (its own key, so
-  // the same question edited twice is put back twice)
-  const editSeq = useRef(0);
-  const editQuestion = useCallback((text: string) => {
-    editSeq.current += 1;
-    setPortPrefill({ key: `edit:${editSeq.current}`, text });
+  // a question asked earlier, edited where it stands (its bubble becomes the edit box) and sent
+  // again as a new turn; nothing goes in the composer, so no draft is left behind (12-15)
+  const [editingTurn, setEditingTurn] = useState<string | null>(null);
+  useEffect(() => {
+    forgetTab(LEGACY_DRAFT_KEY);   // the one box-wide draft kept before 12-15
   }, []);
   const handledPortRef = useRef<string | null>(null);
   const activeSpace = spaceById(spaceId);
@@ -568,6 +576,7 @@ function Ask() {
             answer: (x.answer ?? null) as unknown as Answer | null,
             withheld: x.withheld,
             rechecked: x.rechecked,
+            ended: x.ended,
           })),
           { conversationId: resumeId, activeRun: t.resume?.active_run ?? null, interruptedRun: t.resume?.interrupted_run ?? null },
         );
@@ -600,6 +609,7 @@ function Ask() {
           answer: (x.answer ?? null) as unknown as Answer | null,
           withheld: x.withheld,
           rechecked: x.rechecked,
+          ended: x.ended,
         }));
         if (prior.length > 0 || t.resume?.active_run || t.resume?.interrupted_run) {
           seed(prior, { conversationId: savedId, activeRun: t.resume?.active_run ?? null, interruptedRun: t.resume?.interrupted_run ?? null });
@@ -785,38 +795,36 @@ function Ask() {
     return () => obs.disconnect();
   }, [desktop, activeArtifact]);
 
+  // the header's Open: the latest turn's made file when it made one (it wins over the
+  // answer's working tables and charts), else its first table or chart
   const latestArtifact = useMemo(() => {
     for (let i = turns.length - 1; i >= 0; i--) {
       const t = turns[i];
       if (!isSimple(t)) continue;
+      const made = primaryFileArtifact(t.answer, t.question);
+      if (made) return made;
       const list = artifactsFromAnswer(t.answer, t.charts, t.question, t.id);
       if (list.length > 0) return list[0];
     }
     return null;
   }, [turns]);
 
-  const sessionFiles = useMemo<AskDrawerFile[]>(() => {
-    const out: AskDrawerFile[] = [];
-    const seen = new Set<string>();
-    const nowIso = new Date().toISOString();
-    for (let i = turns.length - 1; i >= 0; i--) {
-      const docs = turns[i]?.answer?.documents ?? [];
-      for (const doc of docs) {
-        if (!doc.download_url || seen.has(doc.download_url)) continue;
-        seen.add(doc.download_url);
-        out.push({
-          id: doc.download_url,
-          name: doc.name,
-          kind: doc.kind,
-          size: doc.size,
-          downloadUrl: doc.download_url,
-          date: nowIso,
-          conversationId: liveConversationId ?? null,
-        });
-      }
-    }
-    return out;
-  }, [turns, liveConversationId]);
+  // a file a turn made opens on its own when the turn ends (lib/ask-auto-open)
+  const autoOpen = useRef(autoOpenMemory());
+  const panelWasOpen = useRef(false);
+  useEffect(() => {
+    if (panelWasOpen.current && !activeArtifact) notePanelClosed(autoOpen.current, turns);
+    panelWasOpen.current = !!activeArtifact;
+  }, [activeArtifact, turns]);
+  useEffect(() => {
+    const file = madeFileToOpen(autoOpen.current, turns);
+    if (file) openArtifact(file);
+  }, [turns, openArtifact]);
+
+  const sessionFiles = useMemo<AskDrawerFile[]>(
+    () => chatFiles(turns, liveConversationId ?? null, new Date().toISOString()),
+    [turns, liveConversationId],
+  );
 
   const handleOpenDrawerFile = useCallback((artifact: CanvasArtifact) => {
     openArtifact(artifact);
@@ -853,6 +861,8 @@ function Ask() {
 
   const newChat = useCallback(() => {
     if (rawResumeId) setLeavingFromResumeId(rawResumeId);
+    forgetTab(`${DRAFT_KEY}:new`);   // "New chat" always opens an empty box
+    setEditingTurn(null);
     reset();
     started.current = null;
     handledPortRef.current = null;
@@ -1009,7 +1019,7 @@ function Ask() {
       onSteer={(question, pins, files, opts) => dispatchAsk("steer", question, pins, files, opts)}
       attachable
       deepable
-      draftKey="plx.ask.draft"
+      draftKey={`${DRAFT_KEY}:${current ?? "new"}`}
       busy={busy}
       onStop={stop}
       autoFocus={!q}
@@ -1063,7 +1073,7 @@ function Ask() {
       </Sheet>
       {activeArtifact && !desktop && (
         <Sheet open={!!activeArtifact} onOpenChange={(v) => { if (!v) setActiveArtifact(null); }} title={activeArtifact.title} bodyClassName="p-0">
-          <AskSidePanelContent artifact={activeArtifact} />
+          <AskSidePanelContent artifact={activeArtifact} threadFiles={sessionFiles} onOpenFile={openArtifact} />
         </Sheet>
       )}
       <div className="flex min-h-0 flex-1 overflow-hidden" data-testid="ask-thread-workspace" inert={reading}>
@@ -1279,7 +1289,16 @@ function Ask() {
                           className={showQuestionHeading ? "mb-2" : undefined}
                         />
                       )}
-                      {showQuestionHeading && (
+                      {showQuestionHeading && editingTurn === t.id ? (
+                        <QuestionEditor
+                          text={displayQ}
+                          onCancel={() => setEditingTurn(null)}
+                          onSave={(text) => {
+                            setEditingTurn(null);
+                            dispatchAsk("submit", text, [], []);
+                          }}
+                        />
+                      ) : showQuestionHeading && (
                         <h2
                           className="ask-q break-words"
                           data-testid="user-question"
@@ -1287,11 +1306,9 @@ function Ask() {
                           {displayQ}
                         </h2>
                       )}
-                      {desktop && t.phase === "done" && !t.stopped && isSimple(t) && t.answer &&
-                        !t.answer.clarify && !t.answer.assistant_unavailable && (
-                          <TurnSections key={t.answer.answer_id} onJump={() => { stickToBottomRef.current = false; }} />
-                        )}
-                      {showQuestionHeading && <AskQuestionActions text={displayQ} onEdit={editQuestion} />}
+                      {showQuestionHeading && editingTurn !== t.id && (
+                        <AskQuestionActions text={displayQ} onEdit={busy ? undefined : () => setEditingTurn(t.id)} />
+                      )}
                     </div>
                     <SafeBoundary label="Answer" resetKey={t.id}>
                       <MemoTurnAnswer
@@ -1390,9 +1407,10 @@ function Ask() {
                           {latestTurn.status ||
                             (latestTurn.phase === "streaming" ? "Writing answer..." : "Working on your question...")}
                         </span>
-                        {(latestTurn.steps?.length ?? 0) > 1 && (
-                          <span className="shrink-0 text-[11px] text-muted tabular-nums">
-                            Step {latestTurn.steps!.length}
+                        {/* the same count as the progress list's "N steps" (one definition) */}
+                        {progressSteps(latestTurn).length > 1 && (
+                          <span className="shrink-0 text-[11px] text-muted tabular-nums" data-testid="ask-streaming-step">
+                            Step {progressSteps(latestTurn).length}
                           </span>
                         )}
                       </div>
@@ -1427,18 +1445,34 @@ function Ask() {
             </div>
           )}
         </div>
+        {activeArtifact && split && (
+          <AskSplitPanel title={activeArtifact.title}>
+            <AskSidePanelContent
+              key={activeArtifact.id}
+              artifact={activeArtifact}
+              threadFiles={sessionFiles}
+              onOpenFile={openArtifact}
+              onClose={() => setActiveArtifact(null)}
+            />
+          </AskSplitPanel>
+        )}
       </div>
       {activeArtifact && reading && (
         <AskReader
           title={activeArtifact.kind === "context" && activeArtifact.context ? undefined : activeArtifact.title}
           onReturn={() => setActiveArtifact(null)}
         >
-          <AskSidePanelContent artifact={activeArtifact} />
+          <AskSidePanelContent artifact={activeArtifact} threadFiles={sessionFiles} onOpenFile={openArtifact} />
         </AskReader>
       )}
     </div>
   );
 }
+
+
+/** The composer's unsent question, kept per chat (`<key>:<conversation>`, a new chat `<key>:new`). */
+const DRAFT_KEY = "plx.ask.draft";
+const LEGACY_DRAFT_KEY = "plx.ask.draft";
 
 export default function AskPage() {
   return (

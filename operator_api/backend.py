@@ -64,7 +64,6 @@ import fcntl
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 from urllib.parse import quote, unquote, urlsplit
 
-from . import ask_progress
 from .late_po_rows import unverified_lines_note
 from . import errors
 from .errors import RecordAmbiguous, RecordNotFound, source_refused
@@ -82,6 +81,7 @@ from .doc_fill_api import DocFillMixin
 from .entry_create_api import EntryCreateMixin
 from .doc_style_api import DocStyleMixin
 from .quote_api import QuoteMixin
+from .model_files import ModelFilesMixin
 from .instruct_api import InstructMixin
 from .templates_api import TemplatesMixin
 from .ask_drafts import AskDraftsMixin, draft_models
@@ -245,7 +245,8 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                        WriteIntentsMixin,
                        AutopilotMixin,
                        AutopilotAreaMixin, AutopilotStudioMixin, InstructMixin, DocFillMixin,
-                       PreparedWritesMixin, AssistantToolsMixin, DocStyleMixin, QuoteMixin, EntryCreateMixin,
+                       PreparedWritesMixin, AssistantToolsMixin, DocStyleMixin, QuoteMixin, ModelFilesMixin,
+                       EntryCreateMixin,
                        WatchMixin, RecurringMixin,
                        AskDraftsMixin, CorePageMixin):
     """``objects_for``: the read worker's workspace factory (the owner thread's runtime).
@@ -893,15 +894,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                     step="reading", message="Reading the customer's orders and their margins",
                     elapsed_ms=ms())))
 
-                def told(on: Callable[[str, dict], Any]) -> Callable[[str, dict], Any]:
-                    def call(name: str, arguments: dict) -> Mapping[str, Any]:
-                        if name == "plx.investigate":
-                            progress(("status", m.StatusEvent(
-                                step="checking", message=ask_progress.call_step(name),
-                                elapsed_ms=ms())))
-                        return on(name, arguments)
-                    return call
-                call = told(view._call)
+                call = view._call
                 spread = None
                 if reader is not None and len(self.ask_workers) > 1:
                     def spread(tasks: Sequence[Any], late: Callable[[], bool]) -> list:

@@ -25,8 +25,8 @@ import { GLASS_PRESETS, LiquidGlidePill, useGlass } from "./glass";
 import { prefersReducedMotion } from "@/lib/liquid-glass-optics";
 import { formatPersonName } from "@/lib/format";
 import { Backdrop } from "./backdrop";
-import { ChartBar, ChatCircleText, House, Pulse, Tray, UsersThree } from "@/lib/nav-icons";
-import { isDecision, useMe } from "../_core/data";
+import { ChartBar, ChatCircleText, FileText as FileGlyph, House, Pulse, Tray, UsersThree } from "@/lib/nav-icons";
+import { useMe } from "../_core/data";
 
 export { buildFreshnessNotice } from "./shell-admin-alarm";
 export { isAllowedInViewAs } from "./shell-view-as-gate";
@@ -68,14 +68,16 @@ const C = createContext<Ctx>({ tell: () => {}, openRecord: () => {}, search: () 
 export const useW = () => useContext(C);
 
 type Place = { href: string; label: string; icon: React.ComponentType<{ className?: string; weight?: "duotone" | "fill" | "regular"; strokeWidth?: number }>; tone: string; count?: "home" | "assist"; match?: (path: string, q: URLSearchParams) => boolean };
-/** One flat list of the 6 core destinations: Home, Ask, Assist, Insights, Team, Admin.
- *  Workspaces (/quotes, /quality, /artifacts, /meetings) stay cleanly reachable via Cmd+K, Home cards, and Ask Tools. */
+/** One flat list of the core destinations: Home, Ask, Assist, Insights, Artifacts (the library of
+ *  everything made in Ask and shared), Team, Admin. Workspaces (/quotes, /quality, /meetings) stay
+ *  reachable via Cmd+K, Home cards, and Ask Tools. */
 const GROUPS: { label: string | null; collapsible?: boolean; items: Place[] }[] = [
   { label: null, items: [
     { href: "/", label: "Home", tone: "home", icon: House, count: "home", match: (p) => p === "/" },
     { href: "/ask", label: "Ask", tone: "ask", icon: ChatCircleText },
     { href: "/assist", label: "Assist", tone: "assist", icon: Tray, count: "assist" },
     { href: "/insights", label: "Insights", tone: "insights", icon: ChartBar },
+    { href: "/artifacts", label: "Artifacts", tone: "docs", icon: FileGlyph, match: (p) => p === "/artifacts" || p.startsWith("/shared") },
     { href: "/team", label: "Team", tone: "team", icon: UsersThree },
     { href: "/ops", label: "Admin", tone: "ops", icon: Pulse, match: (p) => p === "/ops" || p === "/data-health" || p === "/feedback" || p === "/notes" },
   ] },
@@ -323,7 +325,7 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
   }, [vaScope]);
   const [keptCounts, setKeptCounts] = useState<{ va: string; home?: number; assist?: number }>({ va: "" });
   const needsDecisions = needs.data?.items
-    ? needs.data.items.filter(isDecision).length
+    ? needs.data.items.length
     : undefined;
   const exactHome = publishedHome.va === vaScope && publishedHome.n !== undefined
     ? publishedHome.n
@@ -573,7 +575,7 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
                     >
                       <p.icon className="nav-ico" weight={active ? "fill" : "duotone"} />
                       {!effectiveRail && <span className="flex-1 truncate">{p.label}</span>}
-                      {n ? (effectiveRail ? <span className="nav-dot absolute top-1.5 right-1.5" aria-hidden /> : <span className="nav-n" data-testid={`nav-count-${p.count}`} title={p.count === "home" ? `${n} decisions waiting` : `${n} in Needs you`}><span className="nav-dot" aria-hidden />{n}</span>) : null}
+                      {n ? (effectiveRail ? <span className="nav-dot absolute top-1.5 right-1.5" aria-hidden /> : <span className="nav-n" data-testid={`nav-count-${p.count}`} title={p.count === "home" ? `${n} open in Needs you on Home` : `${n} ready for you to review in Assist`}><span className="nav-dot" aria-hidden />{n}</span>) : null}
                     </Link>
                   </li>
                 );

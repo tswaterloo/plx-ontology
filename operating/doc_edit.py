@@ -97,7 +97,7 @@ def _words(value: Any, what: str, empty: bool = False) -> str:
 
 def _no_doubt(value: Any) -> Any:
     """A value written into a file without the chat answer's "(unverified)" mark."""
-    from operating.doc_render import without_doubt_marks
+    from operating.card_text import without_doubt_marks
     return without_doubt_marks(value) if isinstance(value, str) else value
 
 

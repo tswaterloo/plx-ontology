@@ -1,4 +1,7 @@
-"""Payment card numbers out of every text the Workbench shows, answers or sends a model.
+"""Payment card numbers out of every text the Workbench shows, answers or sends a model,
+and, on the model's path only, social insurance and bank account numbers (``mask_model``,
+``operating.id_numbers``; security plan 12-14 part D: masked before any text reaches Claude;
+what people see on screen keeps them, unchanged until that effect is measured and approved).
 
 Captured mail, mail images read by OCR and documents can carry a filled card authorisation
 form. The capture keeps the source exactly as it is (capture is never modified); what the
@@ -31,6 +34,7 @@ import threading
 from typing import Any, Optional
 
 from operating.chunking.normalise import _CARD, _CARD_AFTER, _SEP, _issued, _luhn
+from operating.id_numbers import mask_id_numbers
 from operating.vault_token import TOKEN_LENGTH, TOKEN_PREFIX
 from operating.secret_text import _LABEL, _TRIGGER, MASK, _credential, mask_secrets
 
@@ -173,6 +177,16 @@ def mask_served(text: str) -> str:
     return shown
 
 
+# the chat answer's mark of a figure it could not trace to a record (``ask_refs``): it belongs
+# in the answer, never in a file made or edited for the person
+_DOUBT = re.compile(r"[ \t]*\((?:unverified|not verified)\)", re.I)
+
+
+def without_doubt_marks(text: str) -> str:
+    """``text`` without the chat's "(unverified)" marks (a file never carries them)."""
+    return _DOUBT.sub("", text)
+
+
 def _identity() -> Any:
     from operating.crypto import identity
     return identity
@@ -307,15 +321,67 @@ def _key(key: str, cold: Optional[set]) -> str:
     return _people_shown(key, cold)[0] if TOKEN_PREFIX in key else key
 
 
+def mask_model(text: Any) -> Any:
+    """``text`` as a model may be given it: ``mask_served`` (cards, credentials, people's
+    names opened as the reader sees them), then social insurance and bank account numbers
+    (``operating.id_numbers``). Every prompt, agent task, fed input and tool result passes
+    this one; the screens pass ``mask_served``."""
+    return mask_id_numbers(mask_served(text)) if isinstance(text, str) else text
+
+
+def mask_model_in(value: Any) -> Any:
+    """Every string inside a JSON-shaped value through ``mask_model``."""
+    return _ids_in(mask_served_in(value))
+
+
+def _ids_in(value: Any) -> Any:
+    if isinstance(value, str):
+        return mask_id_numbers(value)
+    if isinstance(value, dict):
+        return {k: _ids_in(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_ids_in(v) for v in value]
+    return value
+
+
+def _model_args(values: Any) -> list:
+    return [mask_model(v) if isinstance(v, str) else v for v in values]
+
+
+def run_model(argv: Any, *, runner: Any = None, input: Any = None, **kwargs: Any) -> Any:
+    """THE way a model process (the ``claude`` CLI) is run with ``subprocess.run``'s shape:
+    every argv string and the stdin ``input`` (text or UTF-8 bytes) pass ``mask_model`` here,
+    so no card, social insurance or bank account number or credential reaches the model
+    whatever the caller built. ``runner``: the caller's ``subprocess.run`` stand-in (tests).
+    ``tests/test_model_input.py`` fails a model process started any other way."""
+    import subprocess
+    if isinstance(input, str):
+        kwargs["input"] = mask_model(input)
+    elif isinstance(input, (bytes, bytearray)):
+        kwargs["input"] = mask_model(bytes(input).decode("utf-8", "surrogateescape")
+                                     ).encode("utf-8", "surrogateescape")
+    elif input is not None:
+        kwargs["input"] = input
+    return (runner or subprocess.run)(_model_args(argv), **kwargs)
+
+
+def spawn_model(spawn: Any, argv: Any, *args: Any, **kwargs: Any) -> Any:
+    """A model process started through a spawn callable (``spawn(argv, env, timeout,
+    prompt)`` and the like): the argv strings and every text argument masked
+    (``mask_model``), anything else passed as it is."""
+    return spawn(_model_args(argv), *_model_args(args),
+                 **{k: mask_model(v) if isinstance(v, str) else v for k, v in kwargs.items()})
+
+
 def masked_spawn(spawn: Any) -> Any:
     """An agent session ``Spawn`` (``operating.agent_session``) whose task (in ``argv``)
-    and fed input (the task with the host's first reads) go through ``mask_served``: no
-    card number or credential reaches the model. Its ``stops``/``feeds`` abilities kept."""
+    and fed input (the task with the host's first reads) go through ``mask_model``: no
+    card, social insurance or bank account number or credential reaches the model. Its ``stops``/``feeds`` abilities kept."""
     def masked(argv: list, cwd: str, env: dict, timeout: Any, **options: Any) -> Any:
         feed = options.get("feed")
         if feed is not None:
-            options["feed"] = lambda: mask_served(feed())
-        return spawn([mask_served(arg) for arg in argv], cwd, env, timeout, **options)
+            options["feed"] = lambda: mask_model(feed())
+        return spawn([mask_model(arg) for arg in argv], cwd, env, timeout, **options)
     for ability in ("stops", "feeds"):
         if getattr(spawn, ability, False):
             setattr(masked, ability, True)
@@ -324,10 +390,10 @@ def masked_spawn(spawn: Any) -> Any:
 
 def masked_call(call: Any) -> Any:
     """A one-argument model call (a prompt in, a reply out) whose prompt goes through
-    ``mask_served``; None stays None."""
+    ``mask_model``; None stays None."""
     if call is None:
         return None
-    return lambda prompt, *args, **kwargs: call(mask_served(prompt), *args, **kwargs)
+    return lambda prompt, *args, **kwargs: call(mask_model(prompt), *args, **kwargs)
 
 
 def masked_mcp_line(line: bytes) -> bytes:
@@ -342,7 +408,7 @@ def masked_mcp_line(line: bytes) -> bytes:
     result = message.get("result") if isinstance(message, dict) else None
     if not isinstance(result, dict) or "content" not in result:
         return line
-    masked = mask_served_in(result)
+    masked = mask_model_in(result)
     if masked == result:
         return line
     end = b"\n" if line.endswith(b"\n") else b""
@@ -356,5 +422,7 @@ def has_card_number(text: Any) -> bool:
         and bool(_card_spans(text))
 
 
-__all__ = ["DOT", "has_card_number", "mask_card_numbers", "mask_served", "mask_served_in",
+__all__ = ["DOT", "has_card_number", "mask_card_numbers", "mask_model", "mask_model_in",
+           "run_model", "spawn_model",
+           "mask_served", "mask_served_in",
            "masked_call", "masked_mcp_line", "masked_spawn"]

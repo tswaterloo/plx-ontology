@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import json
 import logging
@@ -17,7 +19,7 @@ from urllib.parse import quote
 from operating import currency_display
 from operating import general_answer
 
-from . import ask_progress, errors, models as m
+from . import errors, models as m
 from .ask_drafts import draft_models
 from .auth import Reader
 from .serving import (
@@ -33,6 +35,25 @@ from .answers import (
 
 from .backend_common import KEPT_LATE_PAGE, MEMORY_DECIDE_SECONDS
 from .backend_run import _keep_found
+
+
+# One request's door mark (``door_mark_pinned``): the reader's door state read once and used
+# for every kept answer the request decides, instead of read again per answer (a listing of
+# 39 made files read it 39 times over, 4.9 s live on 12-14).
+_PINNED_MARK: "contextvars.ContextVar[Optional[tuple[Any, Optional[str]]]]" = \
+    contextvars.ContextVar("plx_pinned_door_mark", default=None)
+
+
+@contextlib.contextmanager
+def door_mark_pinned(reader: Any, mark: Optional[str]) -> Iterator[None]:
+    """Within this block (this thread or task), ``_ask_door_mark`` of this same reader
+    session answers ``mark`` (read by the caller once for the request, None included:
+    unreadable stays unreadable, fail closed). Another reader is read as before."""
+    token = _PINNED_MARK.set((getattr(reader, "session", None), mark))
+    try:
+        yield
+    finally:
+        _PINNED_MARK.reset(token)
 
 
 
@@ -107,9 +128,17 @@ class AskMixin:
             from .memory import Decisions
 
             def ask(reader: Reader, handles: list[str]) -> dict[str, Any]:
+                from .memory import ASK_SOURCE
+                kept = [h for h in handles if h.startswith(ASK_SOURCE)]
+                rest = [h for h in handles if not h.startswith(ASK_SOURCE)]
+                out = {h: self._memory_answer_withheld(reader, h[len(ASK_SOURCE):])
+                       for h in kept}
+                if not rest:
+                    return out
+
                 def job(view: Any) -> dict[str, Any]:
                     with view._request():
-                        return dict(view.access.decide(list(handles)))
+                        return {**out, **dict(view.access.decide(list(rest)))}
                 # Run access decisions on the fast check/access workers instead of the
                 # heavy page read pool so memory decisions never time out behind slow walks.
                 worker = getattr(self, "check_worker", None)
@@ -120,6 +149,18 @@ class AskMixin:
                 return worker.run(reader, job, timeout=MEMORY_DECIDE_SECONDS, priority=-1)
             held = self._memory_decided = Decisions(ask)
         return held
+
+    def _memory_answer_withheld(self, reader: Reader, answer_id: str) -> Optional[dict]:
+        """A kept Ask answer memory cites (``memory.ASK_SOURCE``), decided as reopening that
+        chat turn decides it (``ask_reopen.withheld_own``: withheld on a proven loss of
+        access); not kept or not the reader's: withheld; None: they may still see it."""
+        from . import ask_reopen
+        work = getattr(self, "work_log", None)
+        detail = work.ask_detail(reader.key, answer_id) if work is not None else None
+        if detail is None:
+            return {"reason": "answer_not_kept"}
+        held = ask_reopen.withheld_own(self, reader, detail, budget=ask_reopen.Budget())
+        return {"reason": str(held)} if held else None
 
     def _memory_decide(self, reader: Reader, *, wait: bool = False
                        ) -> Callable[[list[str]], Mapping[str, Any]]:
@@ -202,7 +243,12 @@ class AskMixin:
     def _ask_door_mark(self, reader: Reader) -> Optional[str]:
         """Fail-closed permission door digest for ``reader`` (reader identity, decided door
         access_mark, revocation epoch, hidden-document state, and people-exclusion stamp).
-        Returns None whenever unreadable."""
+        Returns None whenever unreadable. Inside ``door_mark_pinned`` for this reader's
+        session: the request's one reading."""
+        pinned = _PINNED_MARK.get()
+        if pinned is not None and pinned[0] is not None \
+                and pinned[0] is getattr(reader, "session", None):
+            return pinned[1]
         try:
             from . import ask_answer_cache
             mark = ask_answer_cache.resolve_door_mark(

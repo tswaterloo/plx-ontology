@@ -368,12 +368,12 @@ export async function createMeasureWatch(body: InsightWatchCreate): Promise<Insi
 }
 
 /** A chart you were shown as a file (Excel with a live chart over its rows, PowerPoint, Word or PDF). */
-export async function chartFile(chart: unknown, format: "xlsx" | "pptx" | "docx" | "pdf"): Promise<Blob> {
+export async function chartFile(chart: unknown, format: "xlsx"): Promise<Blob> {
   const res = await call("/api/charts/file", { method: "POST", json: { chart, format } });
   return res.blob();
 }
 
-/** Export any chart, table or answer into one formatted Excel (.xlsx) workbook. */
+/** Export any chart, table or answer into one plain Excel (.xlsx) workbook of its rows. */
 export async function exportXlsx(req: ExportXlsxRequest): Promise<Blob> {
   const res = await call("/api/export/xlsx", { method: "POST", json: req });
   return res.blob();

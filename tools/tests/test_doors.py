@@ -648,11 +648,13 @@ class AwsTemplateTest(unittest.TestCase):
         from operating.crypto.classes import DataClass
         params = {"NetworkGuard": "vpce", "OperatorDoorOpen": "true", "BackupOpenedBy": "restore-role"}
         keys = self.keys(params)
-        # every class has its key here except Restricted (K2), whose policy is v3's (named)
+        # every class has its key here except Restricted (K2), whose policy is v3's (named),
+        # and Confidential (the v4 record door's class, keyed in the v4 Crypto account)
         self.assertEqual(sorted(keys), sorted(f"{c.value.capitalize()}Key" for c in DataClass
-                                              if c is not DataClass.RESTRICTED))
+                                              if c not in (DataClass.RESTRICTED,
+                                                           DataClass.CONFIDENTIAL)))
         self.assertEqual([c for c in DataClass if c not in self.gen.TEMPLATE_CLASSES],
-                         [DataClass.RESTRICTED])
+                         [DataClass.RESTRICTED, DataClass.CONFIDENTIAL])
         for name, statements in keys.items():
             admin = [s for s in statements if s["Sid"] == "KeyAdministrationNeverUse"][0]
             self.assertFalse(any(a in ("kms:Decrypt", "kms:Encrypt", "kms:*") or a.startswith(

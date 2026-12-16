@@ -9,8 +9,8 @@ Covers:
    checkpoint during mentions/projection/Postgres apply.
 4. ``operating.proactive_engine`` bounded retry on transient Postgres standby
    ``SerializationFailure`` / ``DeadlockDetected`` errors within a detector's time window.
-5. Systemd unit hardening: ``plx-proactive-inc`` load gate (15.5 / 30 min) and
-   ``plx-quality-watch`` background resource bounds.
+5. Systemd unit hardening: ``plx-proactive-inc`` disk floor (no load gate since 12-16;
+   the quality watch unit was retired 12-15).
 """
 from __future__ import annotations
 
@@ -238,17 +238,13 @@ class ProactiveEngineTransientRetryTests(unittest.TestCase):
 
 
 class SystemdUnitHardeningTests(unittest.TestCase):
-    def test_proactive_inc_load_gate_and_quality_watch_resource_bounds(self) -> None:
+    def test_proactive_inc_load_gate_resource_bounds(self) -> None:
         inc_conf = (
             ROOT / "deploy/systemd/host/plx-proactive-inc.service.d/zzz-box-protect-1129.conf"
         ).read_text(encoding="utf-8")
-        self.assertIn("--max-load 15.5 --run-after 30", inc_conf)
-
-        qw_svc = (ROOT / "deploy/systemd/plx-quality-watch.service").read_text(encoding="utf-8")
-        self.assertIn("Slice=plx-bg.slice", qw_svc)
-        self.assertIn("Nice=19", qw_svc)
-        self.assertIn("IOSchedulingClass=idle", qw_svc)
-        self.assertIn("CPUQuota=150%", qw_svc)
+        # no load gate (12-16, tests/test_no_load_gates.py): the disk floor is its only skip
+        self.assertNotIn("--max-load", inc_conf)
+        self.assertIn("operating.disk_budget check 0", inc_conf)
 
 
 if __name__ == "__main__":

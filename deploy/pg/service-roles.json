@@ -224,7 +224,7 @@
   "plx-mail-links.service": {
    "os_user": "plx-jobs",
    "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
-   "why": "writes its own tables (static scan); no code DDL found"
+   "why": "writes its own tables; mail_layout: SELECT/INSERT/UPDATE on biz.mail_layout_images, biz.mail_layout_attached and biz.mail_layout_state only (made by migration 0139, never by the job; grants in service_roles.sql)"
   },
   "plx-mc-dispatcher.service": {
    "os_user": "plx-jobs",
@@ -301,6 +301,11 @@
    "pg_role": "plx_standby (REPLICATION)",
    "why": "transient retry of the physical restore"
   },
+  "plx-history-pull.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "superuser (build)",
+   "why": "puts each record's History items in biz.page_items (operating/pg/record_history.py pull: page_items.ensure DDL + apply in place), the served store the record pages' follower writes inside plx-business-views"
+  },
   "plx-plan-pull.service": {
    "os_user": "plx-jobs",
    "pg_role": "plx_svc_reader (new: plx_sql_reader + plx_rls_full + pg_monitor, read only)",
@@ -340,11 +345,6 @@
    "os_user": "plx-jobs",
    "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
    "why": "writes its own tables (static scan); no code DDL found"
-  },
-  "plx-quality-watch.service": {
-   "os_user": "plx-ops",
-   "pg_role": "plx_svc_reader (new: plx_sql_reader + plx_rls_full + pg_monitor, read only)",
-   "why": "reads only (static scan)"
   },
   "plx-reply-drafts.service": {
    "os_user": "plx-jobs",

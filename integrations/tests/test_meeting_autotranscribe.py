@@ -242,5 +242,27 @@ class AutotranscribeTest(unittest.TestCase):
         self.assertEqual(quiet["units"], [])
 
 
+class TransportAppTests(unittest.TestCase):
+    """The writes use the same Graph app as the meetings capture's lookups (one Teams grant)."""
+
+    def _prefix(self, environ):
+        seen = {}
+
+        class FakeTransport:
+            def __init__(self, system, env, send=None, bearer=None):
+                seen["prefix"] = env["PLX_ACTIONS_GRAPH_CREDENTIALS"]
+
+        with mock.patch("integrations.write_transports.GraphWriteTransport", FakeTransport):
+            mat._transport(environ)
+        return seen["prefix"]
+
+    def test_it_follows_the_meetings_capture_app(self):
+        self.assertEqual(self._prefix({"PLX_MEETINGS_GRAPH_CREDENTIALS": "MICROSOFT_GRAPH"}),
+                         "MICROSOFT_GRAPH")
+
+    def test_it_defaults_to_the_capture_default(self):
+        self.assertEqual(self._prefix({}), "AZURE")
+
+
 if __name__ == "__main__":
     unittest.main()

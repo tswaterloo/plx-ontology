@@ -2,7 +2,7 @@
 # id (Graph translateExchangeIds, a read; one POST per up to 1000 ids) into the sidecar
 # <PLX_INGEST_STATE>/mail-links/links.sqlite. Capture rows and fingerprints are untouched;
 # a message with no stored translation gets no Outlook link. First run is the whole backfill.
-# Prints counts only.
+# Prints counts only. Then the mail layout pictures (below), from the same capture.
 [Unit]
 Description=PLX Workbench mail link translation (immutable id to REST id, read-only)
 After=network-online.target
@@ -18,6 +18,12 @@ EnvironmentFile=@PLX_SECRETS@/plx.env
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MC_MCP_API_KEY
 ExecStart=/data/venv/bin/python3 -m integrations.mail_links sync --state-dir ${PLX_INGEST_STATE}
+# then which newly captured attachments are pictures of a mail's layout (signature logos,
+# social icons; operating/mail_layout.py): inline pictures whose bytes recur are candidates,
+# the reading model (PLX_READINGS_MODEL, haiku; off: none judged) reads their facts, never a
+# message's text. Reads the capture read-only, writes only biz.mail_layout_images and its
+# mark; record pages, Ask and the file finder leave the model's "layout" pictures out, said why.
+ExecStart=/data/venv/bin/python3 -m operating.mail_layout run --state-dir ${PLX_INGEST_STATE} --seconds 600
 Nice=10
 CPUWeight=20
 MemoryMax=1G

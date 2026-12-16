@@ -343,7 +343,9 @@ def _age(now: datetime, stamp: str | None) -> int | None:
 
 class HostConfig:
     """``plx-host-config/v1``: which sources the host reads and with which audiences.
-    Relative paths resolve against the config file's directory. With ``ingest`` (ingest
+    Relative paths resolve against the config file's directory; ``repo:<path>`` against
+    the running code (its release), and a path into another git checkout is warned about
+    (``<key>:outside_release``; ``ingest_forever.config_path``). With ``ingest`` (ingest
     mode) the source sections are ``capture_sources``' (default
     ``operating.ingest_forever.SOURCES``; tests inject fake capture CLIs), each checked
     against its CLI's fields."""
@@ -379,7 +381,13 @@ class HostConfig:
             value = document.get(key)
             if value is not None and not isinstance(value, str):
                 raise HostError(f"host_config_invalid:{key}")
-            paths[key] = None if value is None else (base / value).resolve()
+            try:
+                paths[key] = (None if value is None
+                              else ingest_forever.config_path(base, value))
+            except ingest_forever.IngestError:
+                raise HostError(f"host_config_invalid:{key}") from None
+            if paths[key] is not None and ingest_forever.outside_release(paths[key]):
+                self.config_warnings.append(f"{key}:outside_release")
         if paths["mirror_audience"] is None:
             raise HostError("host_config_invalid:mirror_audience")
         self.mirror_audience = paths["mirror_audience"]
@@ -454,7 +462,10 @@ class HostConfig:
             entry = dict(entry)
             for key in ("scope", "books"):
                 if key in entry:
-                    entry[key] = (base / entry[key]).resolve()
+                    try:
+                        entry[key] = ingest_forever.config_path(base, entry[key])
+                    except ingest_forever.IngestError:
+                        raise HostError(f"host_config_invalid:{name}") from None
             self.sources[name] = entry
         portal = self.sources.get("portal")
         if portal is not None and (not isinstance(portal.get("relations"), list)
@@ -3062,7 +3073,8 @@ def _listed_files(reader: Any, actor: Actor, root: str, target: Any, deadline: f
             cut.add(cs.TIME_BUDGET)
             break
         cursor = record["cursor"]
-        if cursor is None and this_call >= target.max_folders:
+        if (cursor is None and target.max_folders is not None
+                and this_call >= target.max_folders):
             cut.add("folder_bound")
             break
         # Checkpoint to return to if the listing is broken off by anything the census does

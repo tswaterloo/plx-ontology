@@ -275,6 +275,9 @@ class AgentAsk:
             return False
         if _simple_ask_active():
             return False
+        from .simple_ask import ready_sessions_on
+        if not ready_sessions_on():
+            return False   # a read-ahead process or the deploy's standby: none started ahead
         try:
             key = ticket_claims(session)["entraObjectId"]
         except ReaderRefused:

@@ -5,7 +5,7 @@
 #   apply.sh --install   create the queue database (plx_jobq) and schema, render and install
 #                        plx-jobq-worker.service + plx-jobq-enqueue@.service and the polkit
 #                        rule, start the worker. Timers still start their services directly.
-#   apply.sh --switch    timers/path units of delta, proactive-whole, proactive-inc and
+#   apply.sh --switch    timers of delta, proactive-whole, proactive-inc and
 #                        search-follow queue a job instead (drop-ins from switch/), and
 #                        PLX_JOBQ=1 is written to ~/.config/plx/jobq.env for testslot and
 #                        land.sh callers that source it.
@@ -29,8 +29,7 @@ user=${PLX_USER:-$(id -un)}
 db=${DB:-plx_jobq}
 py=/data/venv/bin/python3
 etc=/etc/systemd/system
-units=(plx-delta.timer plx-proactive-whole.timer plx-proactive-inc.timer plx-proactive-inc.path
-       plx-search-follow.timer plx-search-follow.path)
+units=(plx-delta.timer plx-proactive-whole.timer plx-proactive-inc.timer plx-search-follow.timer)
 envfile=$HOME/.config/plx/jobq.env
 
 render() {  # deploy/systemd/<unit> -> $etc/<unit> with the same placeholders as deploy/render.py

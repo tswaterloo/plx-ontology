@@ -1,17 +1,27 @@
-"""Alerts decided by the model (operating.alert_judge): change detection is plumbing with
-no cut-off, a reader sees only what their door allows in every pass and in what is stored,
-the model's reply is trusted only for ids it was given, every change is judged however many
-there are, and nothing is called when nothing changed. isolated-fixture."""
+"""Alerts decided by the model, record by record (operating.alert_judge): each change is read
+once, each kept record decided once for the people actually involved in it (never everyone
+who may see it), a repeat change to a record updates its open alert whatever handle version
+it comes back with, an open alert is re-read against the record as it stands and closes when
+the model says so, a source the owner turned off is never alerted, a restricted reader is
+never offered or written what their door may not read, and the day's money lasts the day.
+isolated-fixture (a real Postgres, a stand-in model)."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import json
 from pathlib import Path
 import re
 import tempfile
 import unittest
-from dataclasses import dataclass, field
+from unittest import mock
 
 from operating import alert_judge as aj
+from operating import org_raci as o
+
+V1, V2 = "@5a1c29f59e06162d-100", "@5a1c29f59e06162d-200"   # two data versions of a handle
+ACT = "raci-0000000001"
 
 
 @dataclass
@@ -22,322 +32,213 @@ class Door:
     deny_reason: str = ""
 
 
-def change(n, *, kind="changed", cls=1, col=0, ai=True, deltas=None, type_="PurchaseOrder",
-           fields=None, fields_open=None, label=None, system="portal"):
+def matrix(holder_oid: str = "oid-bob") -> o.Matrix:
+    cell = lambda text, *k: o.Cell(text, tuple(o.Holder(x, x, "model", "t") for x in k))  # noqa: E731
+    row = o.Row(ACT, 2, "Purchasing", "PO", "Chase a late PO", "Stated", "", "",
+                {"r": cell("Buyer", holder_oid), "a": cell(""), "c": cell(""), "i": cell("")})
+    return o.Matrix(1, "matrix.csv", "2026-12-15", "2026-12-15T12:00:00", "T", [row])
+
+
+def change(n, *, kind="changed", cls=1, col=0, ai=True, deltas=None, fields=None,
+           system="portal", handle=None):
     fields = {"supplier": "Acme", "total": 100} if fields is None else fields
-    return aj.Change(
-        object_id=f"{type_}:{n}", kind=kind, seq=n, handle=f"h{n}", type=type_, system=system,
-        label=label if label is not None else f"PO{n}", record_date="2026-12-01",
-        access_class=cls, col_class=col, ai_ok=ai, fields=fields,
-        fields_open=fields if fields_open is None else fields_open,
-        deltas={"total": ("100", "101")} if deltas is None and kind == "changed" else
-        (deltas or {}), now={"supplier": "Acme", "total": "101"})
+    return aj.Change(object_id=f"PurchaseOrder:{n}", kind=kind, seq=n,
+                     handle=handle or f"api://po/{n}{V1}", type="PurchaseOrder", system=system,
+                     label=f"PO{n}", record_date="2026-12-01", access_class=cls, col_class=col,
+                     ai_ok=ai, fields=fields, fields_open=fields,
+                     deltas={"total": ("100", "101")} if deltas is None and kind == "changed"
+                     else (deltas or {}), now=dict(fields))
 
 
-class Reply:
-    """A stand-in model: per call, the system prompt and prompt seen, and a reply made by
-    ``answer(system, prompt)`` (JSON text) with a stated cost."""
+class Model:
+    """A stand-in model: the shared pass keeps every line; the deciding pass answers with
+    ``decide(item_id, item_text) -> dict | None`` per item (None: not decided)."""
 
-    def __init__(self, answer, cost="0.01"):
-        self.answer, self.cost, self.seen = answer, cost, []
+    def __init__(self, decide, cost="0.01"):
+        self.decide, self.cost, self.seen = decide, cost, []
 
     def __call__(self, system, prompt):
         self.seen.append((system, prompt))
-        return {"result": self.answer(system, prompt), "total_cost_usd": self.cost}
+        if system in (aj.SHORTLIST_SYSTEM, aj.SHORTLIST_FIRST):
+            ids = re.findall(r"^\[([CG]\d+)\]", prompt, re.M)
+            return {"result": json.dumps({"keep": [{"id": i, "note": "n"} for i in ids]}),
+                    "total_cost_usd": self.cost}
+        items = re.split(r"(?m)^(?=\[[CGR]\d+\])", prompt)
+        out = []
+        for chunk in items:
+            m = re.match(r"\[([CGR]\d+)\]", chunk)
+            if m:
+                d = self.decide(m.group(1), chunk)
+                if d is not None:
+                    out.append({"id": m.group(1), "sure": True, **d})
+        return {"result": json.dumps({"decisions": out}), "total_cost_usd": self.cost}
+
+    def prompts(self):
+        return "\n".join(s + "\n" + p for s, p in self.seen)
 
 
-def keep_all(system, prompt):
-    if system in (aj.SHORTLIST_SYSTEM, aj.SHORTLIST_FIRST):
-        return json.dumps({"keep": [{"id": i, "note": "n"} for i in
-                                    re.findall(r"^\[([CG]\d+)\]", prompt, re.M)]})
-    ids = re.findall(r"^\[([CG]\d+)\]", prompt, re.M)
-    return json.dumps({"alerts": [{"about": [i], "title": "t", "why": "w " + i} for i in ids]})
+def pid(text, name):
+    """The P id an item's text gives ``name`` (people involved) or the directory does."""
+    m = re.search(r"(P\d+)\]? " + re.escape(name), text)
+    return m.group(1) if m else None
 
 
-PERSON = aj.Person("ann@ours.example", "oid-ann", "Ann")
+def alert_for(*names, title="t", why="w"):
+    def decide(_iid, text):
+        ids = [pid(text, n) for n in names]
+        return {"decision": "alert", "people": [i for i in ids if i], "title": title,
+                "why": why, "evidence": [], "when": "today"}
+    return decide
 
 
-def now() -> str:
-    import time
-    from datetime import datetime, timezone
-    time.sleep(0.01)   # each step strictly after the one before
-    return aj._iso(datetime.now(timezone.utc))
-
-
-class ChangesAreFactsNotThresholds(unittest.TestCase):
-    def test_a_tiny_move_and_a_huge_move_are_both_shown_to_the_model(self):
+class ChangesAreFactsAndShownOnce(unittest.TestCase):
+    def test_a_tiny_move_and_a_huge_move_are_both_shown(self):
         tiny = change(1, deltas={"total": ("1000.00", "1000.01")})
         huge = change(2, deltas={"total": ("1000", "9000")})
-        lines = aj.lines_of(aj.visible([tiny, huge], Door()))
-        text = "\n".join(ln.short for ln in lines)
+        text = "\n".join(ln.short for ln in aj.lines_of(aj.shown([tiny, huge]).seen))
         self.assertIn("1000.00 -> 1000.01", text)
         self.assertIn("1000 -> 9000", text)
 
     def test_then_and_now_from_the_value_history(self):
         since = "2026-12-08T10:00:00.000000Z"
-        rows = [  # (oid, prop, value, unit, currency, recorded_at, superseded_at)
-            ("o1", "total", "100", None, "CAD", "2026-12-01T00:00:00Z", "2026-12-08T11:00:00Z"),
-            ("o1", "total", "120", None, "CAD", "2026-12-08T11:00:00Z", "2026-12-08T12:00:00Z"),
-            ("o1", "total", "150", None, "CAD", "2026-12-08T12:00:00Z", None),
-            ("o1", "status", "open", None, None, "2026-12-01T00:00:00Z", None),   # unmoved
-            ("o1", "eta", "2026-12-20", None, None, "2026-12-08T11:00:00Z", None),  # new field
-        ]
+        rows = [("o1", "total", "100", None, "CAD", "2026-12-01T00:00:00Z", "2026-12-08T11:00:00Z"),
+                ("o1", "total", "150", None, "CAD", "2026-12-08T12:00:00Z", None),
+                ("o1", "status", "open", None, None, "2026-12-01T00:00:00Z", None)]
         deltas, now = aj.deltas_of(rows, since)
-        self.assertEqual(deltas["o1"], {"total": ("100 CAD", "150 CAD"),
-                                        "eta": (None, "2026-12-20")})
+        self.assertEqual(deltas["o1"], {"total": ("100 CAD", "150 CAD")})
         self.assertEqual(now["o1"]["status"], "open")
 
-    def test_identical_changes_are_one_group_with_every_record_kept(self):
-        fields = {"supplier": "Acme", "total": 100, "as_of": "2026-12-08"}
-        same = [change(i, fields=fields, deltas={"as_of": ("2026-12-07", "2026-12-08")})
-                for i in range(1, 6)]
-        other = change(9, deltas={"total": ("1", "2")})
-        lines = aj.lines_of(aj.visible([*same, other], Door()))
-        self.assertEqual([ln.id for ln in lines], ["G1", "C1"])
-        self.assertEqual(len(lines[0].seen), 5)
-        self.assertIn("5 PurchaseOrder records", lines[0].short)
-        verdict = aj.parse(json.dumps({"alerts": [{"about": ["G1"], "why": "dates moved"}]}),
-                           lines, [])
-        row = aj.alert_rows(PERSON, verdict)[0]
-        self.assertEqual(sorted(row["sources"]), [f"h{i}" for i in range(1, 6)])
+    def test_a_source_turned_off_and_a_record_never_for_ai_are_counted_never_shown(self):
+        mc = change(1, system="mission_control")
+        no_ai = change(2, ai=False)
+        sh = aj.shown([mc, no_ai, change(3)], frozenset({"mission_control"}))
+        self.assertEqual([s.change.seq for s in sh.seen], [3])
+        self.assertEqual(sh.off, {"mission_control": 1})
+        self.assertEqual(sh.not_for_ai, 1)
+        self.assertEqual(aj.sources_off({aj.SOURCES_OFF_ENV: " mission_control, x "}),
+                         frozenset({"mission_control", "x"}))
+
+    def test_the_record_key_is_the_same_whatever_version(self):
+        self.assertEqual(aj.record_key(f"api://po/1{V1}"), aj.record_key(f"api://po/1{V2}"))
 
 
-class ARestrictedReaderSeesNothingTheyMayNot(unittest.TestCase):
-    def setUp(self):
-        self.secret = change(1, cls=2)                               # a class not held
-        self.no_ai = change(2, ai=False)                             # never for AI
-        self.marked = change(3, col=7, fields={"supplier": "Acme", "cost": 55},
-                             fields_open={"supplier": "Acme"},
-                             deltas={"cost": ("50", "55"), "supplier": ("Old", "Acme")})
-        self.only_marked = change(4, col=7, fields={"cost": 1}, fields_open={},
-                                  deltas={"cost": ("1", "2")})
-        self.plain = change(5)
-        self.all = [self.secret, self.no_ai, self.marked, self.only_marked, self.plain]
+def people(*names):
+    out = {}
+    for i, n in enumerate(names, 1):
+        p = aj.Person(f"{n.lower()}@ours.example", f"oid-{n.lower()}", n, pid=f"P{i}")
+        out[p.email] = p
+    return out
 
-    def test_every_pass_and_every_stored_alert_holds_only_what_the_door_allows(self):
-        call = Reply(keep_all)
-        seen = aj.visible(self.all, Door())
-        kept, g = aj.shortlist(aj.lines_of(seen), call=call, since=None)
-        stored = []
-        aj.judge_person(PERSON, kept, call=call, notes=None, open_now=[], since=None,
-                        write=lambda v: (stored.extend(aj.alert_rows(PERSON, v)), (1, 0))[1])
-        prompts = "\n".join(p for _s, p in call.seen)
-        for hidden in ("PO1", "PO2", "PO4", "cost", "55"):
-            self.assertNotIn(hidden, prompts)
-        self.assertIn("supplier: Old -> Acme", prompts)
-        self.assertEqual({r["handle"] for r in stored}, {"h3", "h5"})
-        for r in stored:
-            self.assertEqual(r["needs"], {1})
-            self.assertEqual(r["col_needs"], set())   # marked cells were not shown
 
-    def test_holding_the_column_class_shows_the_marked_cells_and_the_alert_needs_it(self):
-        seen = aj.visible([self.marked], Door(allowed_col_classes=frozenset({7})))
-        self.assertIn("cost: 50 -> 55", aj.lines_of(seen)[0].short)
-        verdict = aj.parse(json.dumps({"alerts": [{"about": ["C1"], "why": "w"}]}),
-                           aj.lines_of(seen), [])
-        self.assertEqual(aj.alert_rows(PERSON, verdict)[0]["col_needs"], {7})
-
-    def test_a_door_that_cannot_say_what_it_allows_sees_nothing(self):
-        for door in (None, Door(authorized=False), Door(allowed_classes=None),
-                     Door(allowed_col_classes=None)):
-            self.assertEqual(aj.visible(self.all, door), [], door)
+def item(open_=None, cands=("ann@ours.example",)):
+    c = change(1)
+    seen = aj.shown([c]).seen
+    ln = aj.lines_of(seen)[0]
+    return aj.Item(ln.id, aj.record_key(c.handle), "[C1] text", seen, open_,
+                   {e: ["named"] for e in cands}, ln)
 
 
 class TheReplyIsTrustedOnlyForWhatItWasGiven(unittest.TestCase):
     def setUp(self):
-        self.lines = aj.lines_of(aj.visible(
-            [change(1), change(2, deltas={"total": ("5", "6")})], Door()))
-        self.assertEqual([ln.id for ln in self.lines], ["C1", "C2"])
-        self.open = [{"handle": "h9", "topic": "", "why": "old", "since": "2026-12-01",
-                      "subject": "PO9"}]
+        self.people = people("Ann", "Bob", "Cy")
+        self.holders = {ACT: {"bob@ours.example"}}
+        self.m = matrix()
 
-    def test_unknown_ids_and_reasonless_items_are_refused_never_guessed(self):
-        reply = json.dumps({"alerts": [
-            {"about": ["C1"], "why": "real"}, {"about": ["C1", "C99"], "why": "half unknown"},
-            {"about": ["C2"], "why": ""}, {"about": "C2", "why": "not a list"}],
-            "close": [{"alert": "A1", "why": "done"}, {"alert": "A2", "why": "no such"},
-                      {"alert": "A1"}]})
-        v = aj.parse(reply, self.lines, self.open)
-        self.assertEqual([[ln.id for ln in a["lines"]] for a in v.alerts], [["C1"]])
-        self.assertEqual([c["alert"]["handle"] for c in v.close], ["h9"])
-        self.assertEqual(v.refused, 5)
-        kept, refused = aj.parse_shortlist(json.dumps({"keep": [{"id": "C2"}, {"id": "G7"}]}),
-                                           self.lines)
-        self.assertEqual(([ln.id for ln in kept], refused), (["C2"], 1))
+    def parse(self, decisions, items):
+        return aj.parse(json.dumps({"decisions": decisions}), items, self.people, self.holders,
+                        self.m)
 
-    def test_a_reply_that_is_not_the_asked_json_fails_the_person_and_writes_nothing(self):
-        wrote = []
-        got = aj.judge_person(PERSON, self.lines, call=Reply(lambda s, p: "sorry, no"),
-                              notes=None, open_now=[], since=None,
-                              write=lambda v: wrote.append(v) or (0, 0))
-        self.assertEqual(got.status, "failed")
-        self.assertEqual(wrote, [])
+    def test_people_are_only_those_involved_or_holding_the_named_activity(self):
+        it = item()
+        got = self.parse([{"id": "C1", "decision": "alert", "why": "w",
+                           "people": ["P1", "P2", "P3", "P9"], "activity": ACT}], [it])
+        # Ann is involved, Bob holds a role in the activity; Cy is neither; P9 is nobody
+        self.assertEqual(got.decisions[0].people, ["ann@ours.example", "bob@ours.example"])
+        self.assertEqual(got.people_refused, 2)
+        got = self.parse([{"id": "C1", "decision": "alert", "why": "w", "people": ["P2"]}],
+                         [it])   # no activity named: Bob is not involved
+        self.assertEqual((got.decisions, got.refused), ([], 1))
 
-        def broken(system, prompt):
-            raise aj.ModelFailed("timeout")
-        kept, g = aj.shortlist(self.lines, call=broken, since=None)
-        self.assertEqual((kept, g.status), ([], "failed"))
+    def test_unknown_ids_twice_decided_and_impossible_decisions_are_refused(self):
+        it, with_open = item(), item(open_=aj.Open("k", [{"concerns": "ann@ours.example"}]))
+        with_open.id = "C2"
+        got = self.parse([
+            {"id": "C7", "decision": "none"},                          # not given
+            {"id": "C1", "decision": "keep"},                          # nothing open to keep
+            {"id": "C1", "decision": "maybe"},                         # not a decision
+            {"id": "C2", "decision": "none"},                          # an open one: decide it
+            {"id": "C2", "decision": "close"},                         # a close needs a reason
+            {"id": "C1", "decision": "none"},
+            {"id": "C1", "decision": "alert", "why": "w", "people": ["P1"]},   # second
+            {"id": "C2", "decision": "close", "why": "paid"}], [it, with_open])
+        self.assertEqual([(d.item.id, d.decision) for d in got.decisions],
+                         [("C1", "none"), ("C2", "close")])
+        self.assertEqual(got.refused, 6)
+        # an alert the per-person design raised is decided anew, never kept as it is
+        legacy = item(open_=aj.Open("k", [{"concerns": "ann@ours.example", "topic": ""}]))
+        got = self.parse([{"id": "C1", "decision": "keep"}], [legacy])
+        self.assertEqual((got.decisions, got.refused), ([], 1))
+        mine = item(open_=aj.Open("k", [{"concerns": "ann@ours.example", "topic": "k"}]))
+        self.assertEqual([d.decision for d in self.parse([{"id": "C1", "decision": "keep"}],
+                                                         [mine]).decisions], ["keep"])
+        with self.assertRaises(ValueError):
+            aj.parse("not json", [it], self.people, self.holders, self.m)
 
-
-class EveryChangeIsJudgedAndNothingIsCalledForNothing(unittest.TestCase):
-    def test_n_1_10_60_every_line_on_exactly_one_page_and_judged(self):
-        for n in (1, 10, 60):
-            with self.subTest(n=n):
-                changes = [change(i, deltas={"total": (str(i), str(i + 1))}) for i in range(n)]
-                call = Reply(keep_all)
-                lines = aj.lines_of(aj.visible(changes, Door()))
-                kept, g = aj.shortlist(lines, call=call, since=None, page_chars=400)
-                ids = [i for _s, p in call.seen for i in re.findall(r"^\[(C\d+)\]", p, re.M)]
-                self.assertEqual(sorted(ids), sorted(ln.id for ln in lines))   # once each
-                self.assertEqual(g.calls, g.pages)
-                self.assertEqual(len(kept), n)
-                if n > 1:
-                    self.assertIn("every part is read", call.seen[0][1])
-                stored = []
-                out = aj.judge_person(PERSON, kept, call=call, notes=[], open_now=[],
-                                      since=None, page_chars=400,
-                                      write=lambda v: (stored.extend(v.alerts), (0, 0))[1])
-                self.assertEqual(sorted(a["lines"][0].id for a in stored),
-                                 sorted(ln.id for ln in lines))
-                self.assertEqual(out.calls, out.pages)
-
-    def test_no_call_when_nothing_visible_changed_or_nothing_was_kept(self):
-        call = Reply(lambda s, p: json.dumps({"keep": []}))
-        kept, g = aj.shortlist(aj.lines_of(aj.visible([change(1, cls=2)], Door())),
-                               call=call, since=None)
-        self.assertEqual((g.status, call.seen), ("nothing_changed", []))
-        kept, g = aj.shortlist(aj.lines_of(aj.visible([change(1)], Door())), call=call,
-                               since=None)
-        self.assertEqual((g.status, len(call.seen)), ("nothing_kept", 1))
-        out = aj.judge_person(PERSON, kept, call=call, notes=None, open_now=[], since=None)
-        self.assertEqual((out.status, len(call.seen)), ("nothing_kept", 1))
-
-
-class SmallModelFirstStrongWhenUnsure(unittest.TestCase):
-    """Cost (owner 12-09): a small model reads every change first and names what it could
-    not tell; only those lines go to the strong model, whose reading stands. Nothing forces
-    "sure": an unsure reading with no strong model stands and is counted, never silent."""
-
-    def setUp(self):
-        self.lines = aj.lines_of(aj.visible(
-            [change(1), change(2, deltas={"total": ("5", "6")}),
-             change(3, deltas={"total": ("7", "8")})], Door()))
-
-    def first(self, system, prompt):
-        ids = re.findall(r"^\[(C\d+)\]", prompt, re.M)
-        if system == aj.SHORTLIST_FIRST:
-            # C1 kept, C2 plainly not, C3 unsure
-            return json.dumps({"keep": [{"id": "C1", "note": "n"}], "unsure": ["C3"]})
-        self.assertEqual(system, aj.FIRST)
-        return json.dumps({"alerts": [{"about": [i], "title": "t", "why": "small " + i,
-                                       "sure": i == "C1"} for i in ids if i != "C3"],
-                           "unsure": [i for i in ids if i == "C3"]})
-
-    def strong(self, system, prompt):
-        ids = re.findall(r"^\[(C\d+)\]", prompt, re.M)
-        if system == aj.SHORTLIST_SYSTEM:
-            return json.dumps({"keep": [{"id": i, "note": "strong"} for i in ids]})
-        self.assertEqual(system, aj.SYSTEM)
-        return json.dumps({"alerts": [{"about": [i], "title": "t", "why": "strong " + i}
-                                      for i in ids]})
-
-    def test_only_what_the_small_model_was_unsure_of_reaches_the_strong_model(self):
-        small, big = Reply(self.first, "0.001"), Reply(self.strong, "0.05")
-        kept, g = aj.shortlist(self.lines, call=small, since=None, strong=big)
-        self.assertEqual(sorted(ln.id for ln in kept), ["C1", "C3"])
-        self.assertEqual((g.calls, g.strong_calls, g.strong_lines), (2, 1, 1))
-        self.assertEqual(re.findall(r"^\[(C\d+)\]", big.seen[0][1], re.M), ["C3"])
-        stored = []
-        out = aj.judge_person(PERSON, kept, call=small, notes=[], open_now=[], since=None,
-                              write=lambda v: (stored.extend(v.alerts), (0, 0))[1],
-                              strong=big)
-        # C1 the small model was sure of; C3 it could not decide: the strong model's
-        self.assertEqual(sorted((a["lines"][0].id, a["why"]) for a in stored),
-                         [("C1", "small C1"), ("C3", "strong C3")])
-        self.assertEqual(re.findall(r"^\[(C\d+)\]", big.seen[-1][1], re.M), ["C3"])
-        self.assertEqual((out.strong_calls, out.strong_lines, out.alerts), (1, 1, 2))
-        self.assertEqual(str(g.cost_usd + out.cost_usd), "0.102")
-
-    def test_no_strong_model_the_first_reading_stands_and_is_counted(self):
-        small = Reply(self.first)
-        kept, g = aj.shortlist(self.lines, call=small, since=None)
-        self.assertEqual(([ln.id for ln in kept], g.strong_unavailable), (["C1"], 1))
-        out = aj.judge_person(PERSON, self.lines, call=small, notes=[], open_now=[],
-                              since=None, write=lambda v: (0, 0))
-        self.assertEqual((out.alerts, out.strong_unavailable), (2, 2))   # C2 not sure, C3 undecided
+    def test_a_restricted_reader_is_never_offered(self):
+        inv = mock.Mock(not_offered=0, role_holders={"bob@ours.example"})
+        it = aj.Item("C1", "k", "", aj.shown([change(1, cls=2)]).seen)
+        doors = {"ann@ours.example": Door(), "bob@ours.example": Door(frozenset({1, 2}))}
+        aj.finish(it, "[C1] x", {"ann@ours.example": ["named"], "bob@ours.example": ["named"]},
+                  self.people, lambda e, a, c: aj.may_read(doors[e], a, c), inv)
+        self.assertEqual(list(it.candidates), ["bob@ours.example"])
+        self.assertEqual(inv.not_offered, 1)
+        self.assertNotIn("Ann", it.text)
+        self.assertEqual(it.barred, set())
+        # a role holder who may not read it is said, and refused if named
+        doors["bob@ours.example"] = Door()
+        it2 = aj.Item("C1", "k", "", aj.shown([change(1, cls=2)]).seen)
+        aj.finish(it2, "[C1] x", {}, self.people,
+                  lambda e, a, c: aj.may_read(doors.get(e, Door()), a, c), inv)
+        self.assertEqual(it2.barred, {"bob@ours.example"})
+        self.assertIn("may not read this record (never name them): P2 Bob", it2.text)
+        got = self.parse([{"id": "C1", "decision": "alert", "why": "w", "people": ["P2"],
+                           "activity": ACT}], [it2])
+        self.assertEqual((got.decisions, got.refused, got.people_refused), ([], 1, 1))
+        marked = aj.Item("C1", "k", "", aj.shown([change(1, col=7)]).seen)
+        self.assertEqual(marked.access(), ({1}, {7}))
+        self.assertFalse(aj.may_read(Door(), *marked.access()))
+        self.assertTrue(aj.may_read(Door(allowed_col_classes=frozenset({7})), *marked.access()))
+        self.assertFalse(aj.may_read(Door(authorized=False), {1}, set()))
+        self.assertFalse(aj.may_read(Door(allowed_classes=None), {1}, set()))
 
 
-class Notes(unittest.TestCase):
-    class Store:
-        def __init__(self, notes):
-            self.notes = notes
+class SpendLastsTheDay(unittest.TestCase):
+    def test_a_run_may_spend_its_share_of_what_is_left(self):
+        # 2 AM ET: 22 hours left at 15 minutes = 88 runs; $30 left
+        at = datetime(2026, 12, 16, 7, 0, tzinfo=timezone.utc)
+        share, runs = aj.share_of(Decimal("30"), Decimal("0"), at, 15)
+        self.assertEqual(runs, 88)
+        self.assertEqual(share, Decimal("30") / 88)
+        share, runs = aj.share_of(Decimal("30"), Decimal("31"), at, 15)
+        self.assertEqual(share, 0)
+        b = aj.Budget(Decimal("5"), Decimal("30"), share=Decimal("0.5"), runs_left=10)
+        b.check()                       # nothing spent: the first call always goes
+        b.run_spent = Decimal("0.5")
+        with self.assertRaises(aj.CeilingReached):
+            b.check()
+        self.assertIn("share", b.stopped)
 
-        def about(self, oid):
-            return self.notes if oid == "oid-ann" else []
-
-    def test_live_readable_notes_go_in_their_own_words_first_and_none_is_said(self):
-        store = self.Store([
-            {"text": "Buys oils", "source": "activity", "handles": '["h1"]'},
-            {"text": "I also approve POs", "source": "person", "handles": []},
-            {"text": "faded", "source": "activity", "faded_at": "x", "handles": []},
-            {"text": "disputed", "source": "activity", "status": "disputed", "handles": []},
-            {"text": "outranked", "source": "activity", "outranked_by": "c", "handles": []},
-            {"text": "cites a secret", "source": "activity", "handles": ["h2"]}])
-        notes = aj.notes_for(store, PERSON, lambda hs: "h2" not in hs)
-        self.assertEqual([n["text"] for n in notes], ["I also approve POs", "Buys oils"])
-        page = aj.lines_of(aj.visible([change(1)], Door()))
-        self.assertIn("(their own words) I also approve POs",
-                      aj.prompt_of(PERSON, notes, [], page, since=None, page_no=1,
-                                   page_count=1))
-        self.assertIsNone(aj.notes_for(object(), PERSON, lambda hs: True))
-        self.assertIn("none available", aj.prompt_of(PERSON, None, [], page, since=None,
-                                                     page_no=1, page_count=1))
+    def test_the_unit_and_the_default_cadence_agree(self):
+        timer = (Path(__file__).resolve().parents[2] / "deploy/systemd/plx-alert-judge.timer"
+                 ).read_text()
+        self.assertIn(f"OnCalendar=*:7/{aj.DEFAULT_RUN_MINUTES}", timer)
+        unit = (Path(__file__).resolve().parents[2] / "deploy/systemd/plx-alert-judge.service"
+                ).read_text()
+        self.assertIn(f"{aj.SOURCES_OFF_ENV}=mission_control", unit)
 
 
-class NoAlertGap(unittest.TestCase):
-    def test_old_alerts_stay_until_the_judge_runs_for_them_and_home_shows_it(self):
-        me = ["ann@ours.example", "oid-ann"]
-        named = {aj.PEOPLE_ENV: "ann@ours.example"}
-        self.assertEqual(aj.retired_for(me, named), frozenset())          # Home not wired
-        self.assertEqual(aj.retired_for(me, {aj.HOME_ENV: "1"}), frozenset())   # not named
-        self.assertEqual(aj.retired_for(["bob@ours.example"], {**named, aj.HOME_ENV: "1"}),
-                         frozenset())
-        self.assertEqual(aj.retired_for(me, {**named, aj.HOME_ENV: "1", aj.MODEL_ENV: "off"}),
-                         frozenset())
-        self.assertEqual(aj.retired_for(me, {**named, aj.HOME_ENV: "1"}), aj.REPLACES)
-        self.assertEqual(aj.retired_for(["x@ours.example"],
-                                        {aj.PEOPLE_ENV: "all", aj.HOME_ENV: "1"}), aj.REPLACES)
-        self.assertEqual(aj.retired_for([], {aj.PEOPLE_ENV: "all", aj.HOME_ENV: "1"}),
-                         frozenset())
-
-    def test_nothing_is_retired_for_everyone(self):
-        from operating import alert_kinds as ak
-        from operating.pg import alerts as pg_alerts
-        for name in aj.REPLACES:
-            self.assertIsNotNone(ak.entry(name), name)   # every replaced type is a real type
-            self.assertFalse(ak.retired(name), name)     # and still on for everyone else
-        self.assertEqual(getattr(pg_alerts, "RETIRED", frozenset()), frozenset())
-
-
-class CostCeilings(unittest.TestCase):
-    def test_a_ceiling_stops_asking_and_defers_the_rest(self):
-        changes = [change(i, deltas={"total": (str(i), str(i + 1))}) for i in range(30)]
-        lines = aj.lines_of(aj.visible(changes, Door()))
-        call = Reply(keep_all, cost="0.40")
-        budget = aj.Budget(aj.Decimal("1.00"), aj.Decimal("100"))
-        kept, g = aj.shortlist(lines, call=call, since=None, page_chars=300, budget=budget)
-        self.assertEqual((g.status, len(call.seen)), ("deferred", 3))   # 0.40 x3 >= 1.00
-        self.assertIn("run's ceiling", g.reason)
-        day = aj.Budget(aj.Decimal("100"), aj.Decimal("5"), day_spent=aj.Decimal("5"))
-        out = aj.judge_person(PERSON, lines, call=call, notes=None, open_now=[], since=None,
-                              budget=day)
-        self.assertEqual((out.status, out.calls), ("deferred", 0))
-
-
-class OneRunOnPostgres(unittest.TestCase):
-    """The run end to end on a throwaway database: first sight starts at the head, a
-    change is judged into a private alert the door re-checks, a failed model call leaves the
-    person's changes to be judged again, and the retired kinds never come back."""
+class OnPostgres(unittest.TestCase):
+    """The run end to end on a throwaway database."""
 
     @classmethod
     def setUpClass(cls):
@@ -357,200 +258,383 @@ class OneRunOnPostgres(unittest.TestCase):
         c.execute("CREATE SCHEMA biz")
         for stmt in pg_alerts._ddl("biz"):
             c.execute(stmt)
-        for table, cols in pg_alerts._ADDED.items():
-            for col, decl in cols:
-                c.execute(f"ALTER TABLE biz.{table} ADD COLUMN IF NOT EXISTS {col} {decl}")
         c.execute("CREATE TABLE biz.records (rid bigint, record_id text, type text, system "
                   "text, source text, handle text, label text, record_date text, first_seen "
                   "text, changed_at text, access_class integer, col_class integer, ai_ok "
                   "boolean, link_ok boolean, fields jsonb, ver bigint, biz boolean, "
                   "fields_open jsonb)")
         c.execute("CREATE TABLE biz.staff (name text, email text, person_id text, active "
-                  "boolean)")
-        # the people map's record read joins these (its markings)
-        c.execute("CREATE TABLE biz.access_classes (id integer, rec_marks text[])")
-        c.execute("CREATE TABLE biz.col_classes (id integer, marks jsonb)")
-        c.execute("INSERT INTO biz.staff VALUES ('Ann', 'ann@ours.example', 'OID-ANN', true), "
-                  "('Bob', 'bob@ours.example', 'OID-BOB', true)")
+                  "boolean, title text, department text)")
+        c.execute("CREATE TABLE biz.emails (handle text, records text[], thread text, "
+                  "mailbox text, sender text, to_addresses text[], cc_addresses text[], "
+                  "excluded boolean, ai_ok boolean)")
+        sql = (Path(__file__).resolve().parents[1] / "pg/migrations/0111_record_keys.sql")
+        c.execute(sql.read_text())
+        c.execute("INSERT INTO biz.staff VALUES ('Ann', 'ann@ours.example', 'OID-ANN', true, "
+                  "'Buyer', 'Purchasing'), ('Bob', 'bob@ours.example', 'OID-BOB', true, '', ''), "
+                  "('Cy', 'cy@ours.example', 'OID-CY', true, '', ''), "
+                  "('Dee', 'dee@ours.example', 'OID-DEE', true, '', '')")
 
-    def record(self, rid, cls=1, fields=None, type_="PurchaseOrder"):
-        from datetime import date
+    def setUp(self):
+        self.state = Path(tempfile.mkdtemp())
+        self.env = {aj.PEOPLE_ENV: "all", aj.MODEL_ENV: "haiku", aj.STRONG_ENV: "off",
+                    aj.SOURCES_OFF_ENV: "mission_control", aj.DAY_USD_ENV: "1000"}
+        self.doors = {e: Door() for e in ("ann@ours.example", "bob@ours.example",
+                                          "cy@ours.example", "dee@ours.example")}
+        self.patch = mock.patch.object(aj.org_raci, "read",
+                                       lambda conn: (matrix("oid-bob"), ""))
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    def tearDown(self):
+        for t in ("biz.alerts", "biz.records", "biz.emails", "ontology.object_values",
+                  "ontology.change_feed", "ontology.change_cycles", "ontology.change_cursors",
+                  "biz.alert_runs"):
+            self.conn.execute(f"DELETE FROM {t}")
+
+    def record(self, n, *, version=V1, cls=1, fields=None, system="portal", ai=True):
+        self.conn.execute("DELETE FROM biz.records WHERE record_id = %s",
+                          (f"PurchaseOrder:{n}",))
+        f = json.dumps(fields or {"total": 1, "buyer": "ann@ours.example"})
         self.conn.execute(
-            "INSERT INTO biz.records VALUES (%s, %s, %s, 'portal', 'api', %s, %s, "
-            "%s, '', '', %s, 0, true, true, %s, 1, true, %s)",
-            (rid, f"{type_}:{rid}", type_, f"h{rid}", f"PO{rid}", date.today().isoformat(), cls,
-             json.dumps(fields or {"total": 1}), json.dumps(fields or {"total": 1})))
+            "INSERT INTO biz.records VALUES (%s, %s, 'PurchaseOrder', %s, 'api', %s, %s, "
+            "'2026-12-01', '', '', %s, 0, %s, true, %s, 1, true, %s)",
+            (n, f"PurchaseOrder:{n}", system, f"api://po/{n}{version}", f"PO{n}", cls, ai, f, f))
 
-    def cycle(self, ids, kind="c"):
+    def change(self, ids, value, kind="c"):
         from operating.pg import change_feed
+        t = aj._iso(datetime.now(timezone.utc))
+        for n in ids:
+            self.conn.execute("UPDATE ontology.object_values SET superseded_at = %s WHERE "
+                              "object_id = %s AND superseded_at IS NULL",
+                              (t, f"PurchaseOrder:{n}"))
+            self.conn.execute("INSERT INTO ontology.object_values VALUES (%s, 'total', %s, "
+                              "NULL, NULL, %s, NULL)", (f"PurchaseOrder:{n}", value, t))
         with self.conn.transaction(), self.conn.cursor() as cur:
             cyc = change_feed._cycle(cur, "delta:t", "delta", None)
-            for oid in ids:
+            for n in ids:
                 self.conn.execute("INSERT INTO ontology.change_feed (cycle_id, object_id, "
                                   "object_type, kind) VALUES (%s, %s, 'PurchaseOrder', %s)",
-                                  (cyc, oid, kind))
+                                  (cyc, f"PurchaseOrder:{n}", kind))
             self.conn.execute("UPDATE ontology.change_cycles SET first_seq = (SELECT min(seq) "
                               "FROM ontology.change_feed WHERE cycle_id = %s), last_seq = "
                               "(SELECT max(seq) FROM ontology.change_feed WHERE cycle_id = %s) "
                               "WHERE cycle_id = %s", (cyc, cyc, cyc))
+        import time
+        time.sleep(0.01)
 
-    def value(self, rid, prop, value, recorded, superseded=None):
-        self.conn.execute("INSERT INTO ontology.object_values VALUES (%s, %s, %s, NULL, NULL, "
-                          "%s, %s)", (f"PurchaseOrder:{rid}", prop, value, recorded, superseded))
+    def judge_run(self, model, **kw):
+        return aj.run(self.conn, self.state, self.env, call=model,
+                      door_of=lambda p: self.doors[p.email], **kw)
 
-    def test_a_run_end_to_end(self):
-        from operating.pg import alerts as pg_alerts
-        env = {aj.PEOPLE_ENV: "ann@ours.example", aj.MODEL_ENV: "sonnet"}
-        doors = {"ann@ours.example": Door()}
-        state = Path(tempfile.mkdtemp())
-        self.record(1)
-        self.record(2, cls=2)
-        call = Reply(keep_all)
-        first = aj.run(self.conn, state, env, call=call, notebook=None,
-                       door_of=lambda p: doors[p.email])
-        self.assertEqual(first["people"]["ann@ours.example"]["status"], "started")
-        self.assertEqual(call.seen, [])
-        # both records change; ann may read only the first
-        t1 = now()
-        self.value(1, "total", "1", "2000-01-01T00:00:00Z", t1)
-        self.value(1, "total", "2", t1)
-        self.value(2, "total", "5", "2000-01-01T00:00:00Z", t1)
-        self.value(2, "total", "6", t1)
-        self.cycle(["PurchaseOrder:1", "PurchaseOrder:2"])
-        got = aj.run(self.conn, state, env, call=call, notebook=None,
-                     door_of=lambda p: doors[p.email])
-        self.assertFalse(got["failed"], got)
-        self.assertEqual(got["people"]["ann@ours.example"]["opened"], 1)
-        self.assertNotIn("PO2", "\n".join(p for _s, p in call.seen))
-        row = self.conn.execute("SELECT handle, concerns, private, needs, why, state FROM "
-                                "biz.alerts WHERE rule = 'model_alert'").fetchall()
-        self.assertEqual(row, [("h1", "ann@ours.example", True, [1], "t: w C1", "open")])
-        # the one named read: only ann, holding class 1, sees it
-        read = lambda **kw: [r["handle"] for r in pg_alerts.read(self.conn, schema="biz", **kw)]
-        self.assertEqual(read(classes=[1, 2], me=["ann@ours.example"]), ["h1"])
-        self.assertEqual(read(classes=[1, 2], me=["bob@ours.example"]), [])
-        self.assertEqual(read(classes=[2], me=["ann@ours.example"]), [])
-        mine = lambda door, who: [r["handle"] for r in aj.mine(self.conn, door, who)]
-        self.assertEqual(mine(Door(), ["ann@ours.example"]), ["h1"])
-        self.assertEqual(mine(Door(), ["bob@ours.example"]), [])
-        self.assertEqual(mine(Door(allowed_classes=frozenset({2})), ["ann@ours.example"]), [])
-        self.assertEqual(mine(Door(authorized=False), ["ann@ours.example"]), [])
-        runs = self.conn.execute("SELECT status, ok_at IS NOT NULL FROM biz.alert_runs WHERE "
-                                 "rule = 'model_alert'").fetchone()
-        self.assertEqual(runs, ("ok", True))
-        # a failing model: the change is judged again next run, and the run says so
-        t2 = now()
-        self.value(1, "total", "3", t2)
-        self.conn.execute("UPDATE ontology.object_values SET superseded_at = %s WHERE "
-                          "value = '2'", (t2,))
-        self.cycle(["PurchaseOrder:1"])
-        broken = Reply(lambda s, p: "not json")
-        bad = aj.run(self.conn, state, env, call=broken, notebook=None,
-                     door_of=lambda p: doors[p.email])
-        self.assertTrue(bad["failed"])
-        self.assertEqual(self.conn.execute("SELECT status FROM biz.alert_runs WHERE rule = "
-                                           "'model_alert'").fetchone()[0], "failed")
-        # it backs off: the next run within 3 hours asks nothing and says why
-        from datetime import datetime, timedelta, timezone
-        t0 = datetime.now(timezone.utc)
-        waiting = Reply(keep_all)
-        got = aj.run(self.conn, state, env, call=waiting, notebook=None,
-                     door_of=lambda p: doors[p.email], now=t0 + timedelta(hours=1))
-        self.assertEqual(got["people"]["ann@ours.example"]["status"], "backing_off")
-        self.assertEqual(waiting.seen, [])
-        again = Reply(keep_all)
-        aj.run(self.conn, state, env, call=again, notebook=None,
-               door_of=lambda p: doors[p.email], now=t0 + timedelta(hours=4))
-        self.assertTrue(any("2 -> 3" in p for _s, p in again.seen))
-        # nothing changed since and the standing facts are not due: no model call at all
-        idle = Reply(keep_all)
-        aj.run(self.conn, state, env, call=idle, notebook=None,
-               door_of=lambda p: doors[p.email], now=t0 + timedelta(hours=5))
+    def rows(self, state="open"):
+        return self.conn.execute(
+            "SELECT handle, topic, concerns, state FROM biz.alerts WHERE rule = 'model_alert' "
+            "AND state = %s ORDER BY concerns", (state,)).fetchall()
+
+    def start(self):
+        idle = Model(lambda i, t: None)
+        got = self.judge_run(idle)
+        self.assertIn("first run", got["started"])
         self.assertEqual(idle.seen, [])
-        # the reader's own read shows the records each alert rests on
-        cited = aj.mine(self.conn, Door(), ["ann@ours.example"])[0]["cited"]
-        self.assertEqual([c["handle"] for c in cited], ["h1"])
-        self.assertEqual(cited[0]["label"], "PO1")
 
-    def test_their_own_records_of_any_type_are_weighed_paged_and_resumed(self):
-        """No list of kinds: every business record that names the person (the people map's
-        identity forms) as it stands now, whatever its type, that they may read; paged,
-        a ceiling stops it and the next run resumes; a raised one says so next time."""
-        from datetime import datetime, timedelta, timezone
-        env = {aj.PEOPLE_ENV: "bob@ours.example", aj.MODEL_ENV: "sonnet",
-               aj.PAGE_CHARS_ENV: "50", aj.RUN_USD_ENV: "0.015"}
-        state = Path(tempfile.mkdtemp())
-        self.record(30, fields={"buyer": "bob@ours.example", "status": "Pending"})
-        self.record(31, fields={"assignee": "Bob"}, type_="MCTask")
-        self.record(32, fields={"carrier": "bob"}, type_="Shipment")
-        self.record(33, fields={"total": 5})                           # names nobody
-        self.record(34, cls=2, fields={"buyer": "bob@ours.example"})   # not theirs to read
-        self.record(35, fields={"buyer": "ann@ours.example"})          # someone else's
-        t0 = datetime.now(timezone.utc)
-        aj.run(self.conn, state, env, call=Reply(keep_all), notebook=None,
-               door_of=lambda p: Door(), now=t0)                        # started
-        first = Reply(keep_all)
-        got = aj.run(self.conn, state, env, call=first, notebook=None, door_of=lambda p: Door(),
-                     now=t0 + timedelta(minutes=1))
-        own = got["people"]["bob@ours.example"]["own_records"]
-        self.assertEqual((own["status"], own["of"], own["lines_done"]), ("deferred", 3, 2))
-        second = Reply(keep_all)
-        got = aj.run(self.conn, state, env, call=second, notebook=None,
-                     door_of=lambda p: Door(), now=t0 + timedelta(minutes=2))
-        own = got["people"]["bob@ours.example"]["own_records"]
-        self.assertEqual((own["status"], own["from"]), ("judged", 2))
-        seen = "\n".join(p for _s, p in [*first.seen, *second.seen])
-        for shown in ("PO30", "PO31", "PO32", "their record as it stands now", "MCTask",
-                      "Shipment"):
-            self.assertIn(shown, seen)
-        for hidden in ("PO33", "PO34", "PO35"):
-            self.assertNotIn(hidden, seen)
-        self.assertEqual(len(first.seen) + len(second.seen), 3)    # each page once
-        later = Reply(keep_all)
-        aj.run(self.conn, state, env, call=later, notebook=None, door_of=lambda p: Door(),
-               now=t0 + timedelta(hours=3))
-        self.assertEqual(later.seen, [])                         # not due again yet
-        next_week = Reply(keep_all)
-        aj.run(self.conn, state, env, call=next_week, notebook=None, door_of=lambda p: Door(),
-               now=t0 + timedelta(hours=170))
-        self.assertTrue(any("raised for them before, still open" in p
-                            for _s, p in next_week.seen))
-        self.conn.execute("DELETE FROM biz.records WHERE rid BETWEEN 30 AND 35")
+    def test_one_decision_per_record_for_the_people_involved_updated_not_duplicated(self):
+        self.record(1)
+        self.start()
+        # Ann is named on the record; Bob holds the activity; Cy is on a mail thread naming it
+        # at an older version; Dee may read it but is not involved
+        self.conn.execute("INSERT INTO biz.emails VALUES ('m1', %s, 't1', 'oid-x', "
+                          "'cy@ours.example', '{}', '{}', false, true)",
+                          ([f"api://po/1@5a1c29f59e06162d-7"],))
+        self.change([1], "2")
+        m = Model(alert_for("Ann", title="Late", why="PO1 total moved"))
+        got = self.judge_run(m)
+        self.assertEqual(got["status"], "ok", got)
+        prompt = m.seen[-1][1]
+        self.assertRegex(prompt, r"P\d+ Ann: named by PurchaseOrder \"PO1\" as its buyer")
+        self.assertRegex(prompt, r"P\d+ Cy: on a mail thread about it: sent a message on it")
+        self.assertNotRegex(prompt, r"P\d+ Dee:")
+        self.assertIn("[raci-0000000001]", m.seen[-1][0])     # the activities, in the prefix
+        key = aj.record_key(f"api://po/1{V1}")
+        self.assertEqual(self.rows(), [(f"api://po/1{V1}", key, "ann@ours.example", "open")])
+        first = self.conn.execute("SELECT first_seen FROM biz.alerts").fetchone()[0]
+        # the record is reloaded (a new handle version) and changes again: the same alert is
+        # renewed, never a second one
+        self.record(1, version=V2)
+        self.change([1], "3")
+        m2 = Model(alert_for("Ann", why="moved again"))
+        self.judge_run(m2)
+        self.assertIn("An alert on this record is open since", m2.seen[-1][1])
+        self.assertIn("PO1 total moved", m2.seen[-1][1])
+        self.assertEqual(self.rows(), [(f"api://po/1{V2}", key, "ann@ours.example", "open")])
+        row = self.conn.execute("SELECT first_seen, why FROM biz.alerts").fetchone()
+        self.assertEqual(row, (first, "t: moved again"))
+        # it now concerns Bob (by the activity), not Ann: Ann's is closed as superseded
+        self.change([1], "4")
 
-    def test_after_an_outage_the_newest_changes_first_and_the_rest_is_said(self):
-        env = {aj.PEOPLE_ENV: "bob@ours.example", aj.MODEL_ENV: "sonnet",
-               aj.MAX_CHANGES_ENV: "1", aj.STATE_HOURS_ENV: "100000"}
-        state = Path(tempfile.mkdtemp())
-        aj.run(self.conn, state, env, call=Reply(keep_all), notebook=None,
-               door_of=lambda p: Door())
-        self.record(40)
-        self.record(41)
-        t = now()
-        for rid in (40, 41):
-            self.value(rid, "total", "1", "2000-01-01T00:00:00Z", t)
-            self.value(rid, "total", "9", t)
-        self.cycle(["PurchaseOrder:40"])
-        self.cycle(["PurchaseOrder:41"])
-        call = Reply(keep_all)
-        got = aj.run(self.conn, state, env, call=call, notebook=None, door_of=lambda p: Door())
-        prompts = "\n".join(p for _s, p in call.seen)
-        self.assertIn("PO41", prompts)
-        self.assertNotIn("PO40", prompts)
-        self.assertEqual(got["skipped_changes"]["count"], 1)
-        reason = self.conn.execute("SELECT reason FROM biz.alert_runs WHERE rule = "
-                                   "'model_alert'").fetchone()[0]
-        self.assertIn("1 older changes were not judged", reason)
+        def to_bob(_i, text):
+            return {"decision": "alert", "people": [pid(m3.seen[-1][0], "Bob")], "why": "chase",
+                    "activity": ACT}
+        m3 = Model(to_bob)
+        self.judge_run(m3)
+        self.assertEqual(self.rows(), [(f"api://po/1{V2}", key, "bob@ours.example", "open")])
+        closed = self.conn.execute("SELECT why FROM biz.alerts WHERE state = 'resolved'"
+                                   ).fetchone()[0]
+        self.assertIn("superseded by the judgement of", closed)
+        self.assertIn("which concerns Bob", closed)
+        # the one named read: Bob only
+        self.assertEqual([r["concerns"] for r in aj.mine(self.conn, Door(), ["bob@ours.example"])],
+                         ["bob@ours.example"])
+        self.assertEqual(aj.mine(self.conn, Door(), ["ann@ours.example"]), [])
+        self.assertEqual(aj.mine(self.conn, Door(authorized=False), ["bob@ours.example"]), [])
+        # and the model closes it when a change shows it is dealt with
+        self.change([1], "5")
+        self.judge_run(Model(lambda i, t: {"decision": "close", "why": "received"}))
+        self.assertEqual(self.rows(), [])
 
-    def test_off_or_nobody_named_judges_nobody_and_says_so(self):
-        state = Path(tempfile.mkdtemp())
-        for env in ({aj.MODEL_ENV: "off", aj.PEOPLE_ENV: "ann@ours.example"},
-                    {aj.PEOPLE_ENV: ""}, {aj.PEOPLE_ENV: "nobody@ours.example"}):
-            call = Reply(keep_all)
-            got = aj.run(self.conn, state, env, call=call, notebook=None,
-                         door_of=lambda p: Door())
-            self.assertTrue(got["said"], env)
-            self.assertEqual(call.seen, [])
+    def test_mail_naming_an_excluded_person_or_not_for_ai_never_makes_anyone_involved(self):
+        self.record(1, fields={"total": 1})            # names nobody
+        self.start()
+        h = [f"api://po/1{V2}"]
+        # t1: the message naming the record is clean, another on its thread names an
+        # excluded person; t2: the message naming it is excluded; t3: unmarked (NULL)
+        for row in (("a", h, "t1", "cy@ours.example", False, True),
+                    ("b", [], "t1", "dee@ours.example", True, True),
+                    ("c", h, "t2", "dee@ours.example", True, True),
+                    ("d", h, "t3", "bob@ours.example", None, True),
+                    ("e", h, "t3", "ann@ours.example", False, None)):
+            self.conn.execute("INSERT INTO biz.emails VALUES (%s, %s, %s, 'oid-x', %s, '{}', "
+                              "'{}', %s, %s)", row)
+        self.change([1], "2")
+
+        def decide(_i, text):
+            return {"decision": "alert", "people": [p for p in (
+                pid(m.seen[-1][0], n) for n in ("Cy", "Dee", "Bob", "Ann")) if p],
+                "why": "w", "evidence": ["Dee", "Cy"]}
+        m = Model(decide)
+        got = self.judge_run(m)
+        item_text = m.seen[-1][1]
+        self.assertIn("People involved: none found", item_text)
+        for name in ("Cy", "Dee", "Bob", "Ann"):
+            self.assertNotRegex(item_text, rf"P\d+ {name}:")
+        self.assertEqual(got["threads_barred"], 1)       # t1; t2 and t3 were never matched
+        self.assertEqual(self.rows(), [])                 # nobody involved: nothing written
+        self.assertEqual(got["records"]["refused"], 1)
+
+    def test_a_chosen_person_whose_door_may_not_read_it_is_never_written(self):
+        self.record(1, cls=2)
+        self.start()
+        self.change([1], "2")
+        self.doors["ann@ours.example"] = Door(frozenset({1}))     # not class 2
+        self.doors["bob@ours.example"] = Door(frozenset({1, 2}))
+        m = Model(lambda i, t: {"decision": "alert", "people": [pid(m.seen[-1][0], "Ann"),
+                                                                 pid(m.seen[-1][0], "Bob")],
+                                "why": "w", "activity": ACT})
+        got = self.judge_run(m)
+        # Ann is named on it but may not read it: never offered as involved, refused when named
+        self.assertNotRegex(m.seen[-1][1], r"P\d+ Ann:")
+        self.assertEqual(got["not_offered"], 1)
+        self.assertEqual([r[2] for r in self.rows()], ["bob@ours.example"])
+        self.assertEqual(got["records"]["people_refused"], 1)
+
+    def test_each_change_is_read_once_n_1_10_60_one_decision_each(self):
+        for n in (1, 10, 60):
+            with self.subTest(n=n):
+                self.tearDown()
+                self.state = Path(tempfile.mkdtemp())
+                ids = list(range(100, 100 + n))
+                for i in ids:
+                    self.record(i, fields={"total": i, "buyer": "ann@ours.example"})
+                self.start()
+                for i in ids:   # each moves differently: no group
+                    self.change([i], str(i * 7))
+                env = dict(self.env)
+                self.env[aj.PAGE_CHARS_ENV] = "2000"        # many pages
+                m = Model(alert_for("Ann"))
+                got = self.judge_run(m)
+                self.env = env
+                self.assertEqual(got["records"]["decided"], {"alert": n}, got)
+                self.assertEqual(len(self.rows()), n)
+                self.assertEqual(len({r[1] for r in self.rows()}), n)
+                again = Model(alert_for("Ann"))
+                self.judge_run(again)
+                self.assertEqual(again.seen, [])            # nothing new: no call at all
+
+    def test_open_alerts_are_reread_against_the_record_as_it_stands(self):
+        self.record(1)
+        self.start()
+        self.change([1], "2")
+        self.judge_run(Model(alert_for("Ann")))
+        self.conn.execute("UPDATE biz.alerts SET last_seen = now() - interval '2 days'")
+        self.record(1, version=V2, fields={"total": 1, "buyer": "ann@ours.example",
+                                           "status": "Received"})
+        seen = []
+
+        def decide(iid, text):
+            seen.append(text)
+            return {"decision": "close", "why": "it was received"}
+        got = self.judge_run(Model(decide))
+        self.assertIn("The record as it stands now:", seen[0])
+        self.assertIn("status=Received", seen[0])
+        self.assertEqual(got["review"]["written"], {"closed": 1})
+        self.assertEqual(self.rows(), [])
+
+    def test_the_cleanup_rereads_every_per_person_row_as_one_record(self):
+        """The 12-15 rows: one record raised for four people at two handle versions (topic
+        ''), one on a record that is gone, one from Mission Control."""
+        self.record(1)
+        self.record(9, system="mission_control")
+        legacy = [(f"api://po/1{V1}", "ann@ours.example", "2026-12-10"),
+                  (f"api://po/1{V2}", "bob@ours.example", "2026-12-11"),
+                  (f"api://po/1{V1}", "cy@ours.example", "2026-12-12"),
+                  (f"api://po/1{V2}", "dee@ours.example", "2026-12-12"),
+                  (f"api://gone/5{V1}", "ann@ours.example", "2026-12-09"),
+                  (f"api://po/9{V1}", "bob@ours.example", "2026-12-09")]
+        for h, who, at in legacy:
+            self.conn.execute(
+                "INSERT INTO biz.alerts (rule, kind, record_table, handle, topic, concerns, "
+                "private, why, since, first_seen, last_seen, state, access_class, needs, ai_ok) "
+                "VALUES ('model_alert', 'model_alert', 'records', %s, '', %s, true, %s, %s, "
+                "%s, %s, 'open', 1, '{1}', true)", (h, who, f"old {who}", at, at, at))
+        seen = []
+
+        def decide(iid, text):
+            seen.append(text)
+            if "no longer in the business records" in text:
+                return {"decision": "close", "why": "nothing left to act on"}
+            return {"decision": "alert", "people": [pid(text, "Ann")], "why": "still late"}
+        read_only = aj.review(self.conn, self.state, self.env, everything=True, write=False,
+                              call=Model(decide), door_of=lambda p: self.doors[p.email])
+        self.assertEqual(len(self.rows()), 6)                # nothing written
+        self.assertEqual(len(read_only["decisions"]), 3)
+        seen.clear()
+        got = aj.review(self.conn, self.state, self.env, everything=True, write=True,
+                        call=Model(decide), door_of=lambda p: self.doors[p.email])
+        self.assertEqual(len(seen), 2)                       # one item per record, MC not asked
+        po1 = next(t for t in seen if "PO1" in t)
+        self.assertIn("raised separately for each of 4 people by the earlier per-person", po1)
+        self.assertNotIn("Dee", po1)          # the old audience is not offered as involved
+        for who in ("old ann", "old bob", "old cy", "old dee"):
+            self.assertIn(who, po1)
+        self.assertEqual(got["sources_off"], {"mission_control": 1})
+        self.assertEqual(got["gone"], 1)
+        key = aj.record_key(f"api://po/1{V1}")
+        self.assertEqual(self.rows(), [(f"api://po/1{V1}", key, "ann@ours.example", "open")])
+        first = self.conn.execute("SELECT first_seen::date::text FROM biz.alerts WHERE state = "
+                                  "'open'").fetchone()[0]
+        self.assertEqual(first, "2026-12-10")                # Ann's own earliest is kept
+        whys = [r[0] for r in self.conn.execute("SELECT why FROM biz.alerts WHERE state = "
+                                                 "'resolved' ORDER BY why").fetchall()]
+        self.assertEqual(len(whys), 6)
+        self.assertTrue(any("not alerted" in w for w in whys))
+        self.assertTrue(any("nothing left to act on" in w for w in whys))
+        # Ann's own old row too: her one row now is keyed by the record
+        self.assertEqual(sum("superseded" in w for w in whys), 4)
+
+    def test_the_timer_leaves_per_person_alerts_for_the_cleanup(self):
+        self.record(1)
+        self.start()
+        self.conn.execute(
+            "INSERT INTO biz.alerts (rule, kind, record_table, handle, topic, concerns, private, "
+            "why, since, first_seen, last_seen, state, access_class, needs, ai_ok) VALUES "
+            "('model_alert', 'model_alert', 'records', %s, '', 'ann@ours.example', true, 'old', "
+            "'2026-12-01', '2026-12-01', '2026-12-01', 'open', 1, '{1}', true)",
+            (f"api://po/1{V1}",))
+        m = Model(lambda i, t: {"decision": "close", "why": "x"})
+        got = self.judge_run(m)
+        self.assertEqual(m.seen, [])
+        self.assertIn("wait for the clean-up", got["review"]["reason"])
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_mission_control_changes_are_not_judged(self):
+        self.record(1, system="mission_control")
+        self.start()
+        self.change([1], "2")
+        m = Model(alert_for("Ann"))
+        got = self.judge_run(m)
+        self.assertEqual(got["sources_off"], {"mission_control": 1})
+        self.assertNotIn("PO1", m.prompts())
+        self.assertEqual(self.rows(), [])
+
+    def test_a_share_stops_asking_and_the_next_run_does_not_pay_again(self):
+        for i in (1, 2):
+            self.record(i, fields={"total": i, "buyer": "ann@ours.example"})
+        self.start()
+        for i in (1, 2):
+            self.change([i], str(i * 10))
+        self.env[aj.PAGE_CHARS_ENV] = "300"                # one item per page
+        self.env[aj.RUN_USD_ENV] = "0.015"                 # two calls a run
+        m = Model(alert_for("Ann"))
+        got = self.judge_run(m)
+        self.assertEqual(got["status"], "deferred", got)
+        self.assertIn("ceiling", got.get("records", {}).get("reason", "") + str(got))
+        pos = self.conn.execute("SELECT position FROM ontology.change_cursors WHERE consumer = "
+                                "'alert_judge'").fetchone()[0]
+        m2 = Model(alert_for("Ann"))
+        got2 = self.judge_run(m2)
+        self.assertEqual(got2["status"], "ok", got2)
+        self.assertGreater(self.conn.execute("SELECT position FROM ontology.change_cursors "
+                                             "WHERE consumer = 'alert_judge'").fetchone()[0], pos)
+        shared = [p for s, p in m2.seen if s in (aj.SHORTLIST_SYSTEM, aj.SHORTLIST_FIRST)]
+        self.assertEqual(shared, [])                       # the shared reading is not re-paid
+        self.assertEqual(len(self.rows()), 2)
+        decided = sum(p.count("[C") for s, p in m.seen + m2.seen
+                      if s not in (aj.SHORTLIST_SYSTEM, aj.SHORTLIST_FIRST))
+        self.assertEqual(decided, 2)                       # each record decided once
+
+    def test_a_failing_model_backs_off_and_moves_nothing(self):
+        self.record(1)
+        self.change([1], "1")
+        self.start()
+        self.change([1], "2")
+        broken = lambda s, p: {"result": "not json", "total_cost_usd": "0.01"}  # noqa: E731
+        got = self.judge_run(broken)
+        self.assertTrue(got["failed"])
+        self.assertEqual(self.conn.execute("SELECT status FROM biz.alert_runs").fetchone()[0],
+                         "failed")
+        waiting = Model(alert_for("Ann"))
+        got = self.judge_run(waiting, now=datetime.now(timezone.utc) + timedelta(hours=1))
+        self.assertEqual(got["status"], "backing_off")
+        self.assertEqual(waiting.seen, [])
+        later = Model(alert_for("Ann"))
+        self.judge_run(later, now=datetime.now(timezone.utc) + timedelta(hours=4))
+        self.assertIn("1 -> 2", later.prompts())
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_off_or_nobody_named_judges_nothing_and_says_so(self):
+        self.env[aj.MODEL_ENV] = "off"
+        got = self.judge_run(Model(alert_for("Ann")))
+        self.assertIn("off", got["said"])
+        self.env[aj.MODEL_ENV] = "haiku"
+        self.env[aj.PEOPLE_ENV] = "nobody@else.example"
+        got = self.judge_run(Model(alert_for("Ann")))
+        self.assertIn("nobody", got["said"])
+        self.assertEqual(got["unknown_people"], ["nobody@else.example"])
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CommandLine(unittest.TestCase):
+    def test_read_only_writes_no_ledger_line_and_a_held_lock_skips_the_run(self):
+        from operating import model_ledger
+        from operator_api import alert_judge_cli as cli
+        state = Path(tempfile.mkdtemp())
+        seen = {}
+
+        def measure(conn, *a, **kw):
+            seen["ledger"] = __import__("os").environ.get(model_ledger.LEDGER_ENV)
+            return {}
+        with mock.patch.dict("os.environ", {model_ledger.LEDGER_ENV: str(state / "l")}), \
+                mock.patch("psycopg.connect"), mock.patch.object(aj, "measure", measure):
+            self.assertEqual(cli.main(["measure", "--state-dir", str(state)]), 0)
+        self.assertIsNone(seen["ledger"])
+        with aj.run_lock(state, wait=False) as held, \
+                mock.patch.object(aj, "run") as run, mock.patch("psycopg.connect") as conn:
+            self.assertTrue(held)
+            self.assertEqual(cli.main(["run", "--state-dir", str(state)]), 0)
+            run.assert_not_called()
+            conn.assert_not_called()
+        with aj.run_lock(state, wait=False) as again:
+            self.assertTrue(again)                         # released after use

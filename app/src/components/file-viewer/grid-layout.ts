@@ -3,6 +3,7 @@
 // from its Excel style. Pure functions, so the grid component only draws.
 import type { CSSProperties } from "react";
 import type { GridAnchor, GridSheet, GridStyle } from "@/lib/api";
+import { officeFontFamily } from "@/lib/office-fonts";
 
 export type Cell = { text: string; style: number; kind: string; formula?: string };
 
@@ -79,8 +80,6 @@ export function isCovered(l: SheetLayout, r: number, c: number) {
   return l.covered.has(key(r, c));
 }
 
-const FONT_FALLBACK = "Calibri, Carlito, 'Segoe UI', Arial, sans-serif";
-
 function align(style: GridStyle, kind: string): CSSProperties["textAlign"] {
   switch (style.ha) {
     case "center":
@@ -105,7 +104,7 @@ export function cellStyle(style: GridStyle, kind: string, font: { name?: string;
   const pt = style.sz ?? font.size ?? 11;
   const deco = [style.u ? "underline" : "", style.s ? "line-through" : ""].filter(Boolean).join(" ");
   return {
-    fontFamily: style.f ? `'${style.f}', ${FONT_FALLBACK}` : font.name ? `'${font.name}', ${FONT_FALLBACK}` : FONT_FALLBACK,
+    fontFamily: officeFontFamily(style.f ?? font.name),
     fontSize: `${(pt * 4 * zoom) / 3}px`,
     fontWeight: style.b ? 700 : 400,
     fontStyle: style.i ? "italic" : undefined,

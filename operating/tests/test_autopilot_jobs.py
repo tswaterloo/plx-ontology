@@ -564,6 +564,56 @@ class ApprovalJobSettles(unittest.TestCase):
                 q.close()
 
 
+class ApprovalSettlesFromTheCapture(unittest.TestCase):
+    """12-15: 10 approval needs stayed on Home after MC decided them: the projection never
+    received the gate or its decision, while the MC capture (which the approval events are
+    made from) held it. The capture's current row decides; the projection is read when the
+    capture does not hold the gate; a gate pending in both stays open."""
+
+    def test_capture_decision_closes_when_the_projection_lacks_or_lags_it(self):
+        import contextlib
+        import sqlite3
+        from unittest import mock
+        from operating import autopilot_engine as ae
+        from operating.autopilot_fast import MC_KIND
+        with tempfile.TemporaryDirectory() as tmp:
+            cap = Path(tmp) / "capture.sqlite"
+            with contextlib.closing(sqlite3.connect(cap)) as c, c:
+                c.execute("CREATE TABLE versions (kind TEXT, path TEXT, unit TEXT, payload TEXT, "
+                          "superseded_at TEXT)")
+                for gid, st in (("g_missing", "approved"), ("g_lags", "rejected"),
+                                ("g_pending", "pending")):
+                    c.execute("INSERT INTO versions VALUES (?, ?, 'u', ?, NULL)",
+                              (MC_KIND, f"live/approvals/{gid}", json.dumps({"row": {"status": st}})))
+                c.execute("INSERT INTO versions VALUES (?, 'live/approvals/g_lags', 'u', ?, 'x')",
+                          (MC_KIND, json.dumps({"row": {"status": "pending"}})))
+
+            class Reader:
+                def connect(self):
+                    return contextlib.closing(sqlite3.connect(f"file:{cap}?mode=ro", uri=True))
+            st = type("St", (), {})()
+            st.autopilot_mc = Reader()
+            q = ap.Queue(Path(tmp) / "queue" / ap.QUEUE_FILE)
+            try:
+                oid = lambda g: f'MCApproval:mission_control.approvals:{{"id":"{g}","scope":"live"}}'  # noqa: E731
+                with q.conn:
+                    for g in ("g_missing", "g_lags", "g_pending", "g_projected_only"):
+                        item = job_item(g, OWNER[1], [])
+                        item["body"]["happened"] = {"event_type": "approval.requested",
+                                                    "object_id": oid(g)}
+                        q.add_item(item)
+                projected = {oid("g_lags"): {"status": {"value": "pending"}},
+                             oid("g_pending"): {"status": {"value": "pending"}},
+                             oid("g_projected_only"): {"status": {"value": "approved"}}}
+                read = lambda _st, ids, _props: {i: projected[i] for i in ids if i in projected}  # noqa: E731
+                with mock.patch.object(ae, "_read", read):
+                    done = ae.settle(st, q, {}, None, now=datetime.now(timezone.utc))
+                self.assertEqual(dict(done), {"approval_decided": 3})
+                self.assertEqual({i["item_id"] for i in q.items()}, {"g_pending"})
+            finally:
+                q.close()
+
+
 class JobReview(unittest.TestCase):
     """The person reviews a proposed change: it is prepared through the desk as them (one
     prepared change per job, never a second), confirmed on ``/api/prepared``; another

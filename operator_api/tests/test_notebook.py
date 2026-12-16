@@ -133,6 +133,43 @@ class Notebook(unittest.TestCase):
             later.observe("plx.notes", {"content": [{"type": "text", "text": json.dumps(got)}]})
             self.assertEqual(later.tainted, tainted, query)
 
+    def test_a_bad_page_offset_is_said_never_read_as_the_first_page(self):
+        ana = reader("staff:ana")
+        self.backend.notebook_store.add(text="Sage PO 001 keeps only the outstanding amount",
+                                        source="ask", author="staff:ana")
+        for bad in (-1, 99, "3", 1.5, True):
+            with self.subTest(offset=bad):
+                page = self.notes_tool(ana).call({"action": "read", "query": "outstanding",
+                                                  "offset": bad})
+                self.assertEqual((page["error"], page["notes"]), ("bad_offset", []), page)
+                self.assertIn("whole number from 0 to 1", page["said"])
+        first = self.notes_tool(ana).call({"action": "read", "query": "outstanding"})
+        self.assertEqual((first["offset"], first["count"]), (0, 1))
+
+    def test_a_large_read_is_paged_by_reference_and_every_note_is_reached(self):
+        # owner 12-14: what a read returns stays out of the session by reference, never cut:
+        # a page at a time with where the next starts; all N notes reached, none twice
+        from operating import ontology_tools_sql_rows as rows
+        ana = reader("staff:ana")
+        for n in (1, 10, 60):
+            with self.subTest(notes=n), mock.patch.object(rows, "MAX_BYTES", 2500):
+                self.backend.notebook_store = nb.NotebookStore(Path(self.tmp.name) / f"nb{n}")
+                self.addCleanup(self.backend.notebook_store.close)
+                made = {self.backend.notebook_store.add(
+                    text=f"Sage PO {i:03d} keeps only the outstanding amount " + "x" * 300,
+                    source="ask", author="staff:ana")["id"] for i in range(n)}
+                got, offset, pages = [], 0, 0
+                while True:
+                    page = self.notes_tool(ana).call({"action": "read", "query": "outstanding",
+                                      "offset": offset})
+                    got += [x["id"] for x in page["notes"] if x["id"] in made]
+                    pages += 1
+                    if "next" not in page:
+                        break
+                    offset = page["next"]["offset"]
+                self.assertEqual(sorted(got), sorted(made))
+                self.assertGreater(pages, 1 if n >= 10 else 0)
+
     def test_a_session_adds_a_candidate_only_with_evidence_from_its_own_reads(self):
         ana = reader("staff:ana")
         tool = self.notes_tool(ana)
@@ -602,24 +639,33 @@ class PeopleNotes(unittest.TestCase):
         self.oids[key_of(principal)] = oid
         return c
 
+    def about(self, principal, oid, about=None):
+        """``notebook.about_person`` as the reader of ``principal`` (the read the alert
+        suggestions and tile suggestions make; the HTTP route no screen called left 12-15)."""
+        self.oids[key_of(principal)] = oid
+        return nb.about_person(self.backend, reader(key_of(principal)), about or oid)
+
     def test_each_reader_sees_what_their_access_opens_and_the_rest_is_counted(self):
-        ana = self.client("staff:ana", self.ANA)
-        mine = ana.get("/api/people/notes").json()
+        mine = self.about("staff:ana", self.ANA)
         self.assertEqual([n["text"] for n in mine["notes"]], ["Ana raises the purchase orders."])
         self.assertEqual(mine["hidden"], 1)    # the finance one: counted, not shown
         self.assertEqual([q["question"] for q in mine["questions"]], ["Which of my POs are late?"])
         self.assertNotIn("chased", json.dumps(mine))
         self.assertTrue(mine["notes"][0]["can_check"])
-        other = self.client("staff:zed", self.OTHER)
-        theirs = other.get(f"/api/people/notes?about={self.ANA}").json()
+        theirs = self.about("staff:zed", self.OTHER, self.ANA)
         self.assertEqual((theirs["notes"], theirs["questions"], theirs["hidden"]), ([], [], 2))
+        other = self.client("staff:zed", self.OTHER)
         self.assertNotIn("purchase orders", json.dumps(other.get("/api/notebook").json()))
         with mock.patch.object(fb, "owner_open", lambda session: True):
-            whole = other.get(f"/api/people/notes?about={self.ANA}").json()
+            whole = self.about("staff:zed", self.OTHER, self.ANA)
         self.assertEqual(len(whole["notes"]), 2)
         self.assertFalse(whole["notes"][0]["can_check"])   # the owner reads; Ana judges
+        # the routes no screen called are gone (12-15): nothing is served or written there
+        self.assertEqual(other.get(f"/api/people/notes?about={self.ANA}").status_code, 404)
+        self.assertEqual(other.post("/api/people/notes/correct",
+                                    json={"text": "x"}).status_code, 404)
 
-    def test_the_person_corrects_in_their_words_and_their_manager_confirms(self):
+    def test_the_persons_word_outranks_and_their_manager_confirms(self):
         ana = self.client("staff:ana", self.ANA)
         boss = self.client("staff:boss", self.BOSS)
         zed = self.client("staff:zed", self.OTHER)
@@ -634,14 +680,6 @@ class PeopleNotes(unittest.TestCase):
         got = ana.post(f"/api/notebook/{nid}/check",
                        json={"holds": False, "said": "I approve POs; Bo raises them."}).json()
         self.assertEqual((got["status"], got["outranked"]), ("disputed", True))
-        notes = ana.get("/api/people/notes").json()["notes"]
+        notes = self.about("staff:ana", self.ANA)["notes"]
         self.assertEqual(notes[0]["text"], "I approve POs; Bo raises them.")   # heaviest first
         self.assertEqual(notes[0]["source"], "person")
-        # a free correction; one naming another person's note is refused
-        made = ana.post("/api/people/notes/correct", json={"text": "I also run receiving."})
-        self.assertEqual(made.status_code, 200)
-        other_note = self.store.add(text="Bo signs cheques.", source="activity",
-                                    author="people-map", markings=[], about=self.BOSS)
-        self.assertEqual(ana.post("/api/people/notes/correct", json={
-            "text": "no", "replaces": [other_note["id"]]}).status_code, 404)
-        self.assertEqual(self.store.get(other_note["id"])["status"], "candidate")

@@ -88,6 +88,20 @@ class BudgetRatchet(unittest.TestCase):
             self.assertTrue(name in names or entry["what"].startswith("host-only"),
                             f"{name}: no such unit in deploy/ (or say host-only)")
 
+    def test_a_measured_budget_holds_every_run_it_measured(self):
+        # 12-15: the restore test's 12.5 GB/day budget sat under its own measured runs (a
+        # 10.9 GB dump); a budget set from measured runs is at least the largest of them
+        measured = {n: e["measured"] for n, e in REGISTRY["paths"].items() if "measured" in e}
+        self.assertIn("plx-restore-test.service", measured)
+        self.assertIn("plx-doc-style.service", measured)
+        for name, runs in measured.items():
+            self.assertTrue(runs, name)
+            for run in runs:
+                self.assertIsInstance(run.get("gb"), (int, float), name)
+                self.assertTrue(run.get("run") and run.get("how"), name)
+            self.assertGreaterEqual(REGISTRY["paths"][name]["budget_gb_day"],
+                                    max(r["gb"] for r in runs), name)
+
     def test_the_relay_to_the_box_postgres_is_gone(self):
         for p in tracked_units():
             self.assertNotIn("plx-spark-pg", p.name)
@@ -110,7 +124,7 @@ class Meter(unittest.TestCase):
              16: "plx-spark-cred-sync.service", 17: "plx-portal-replica-tunnel.service",
              18: "plx-restore-test.service", 19: "plx-new-nightly.service",
              20: "plx-standby-read-tunnel.service", 21: "user:tmux-spawn-y.scope",
-             22: "user:tmux-spawn-z.scope"}
+             22: "user:tmux-spawn-z.scope", 23: "plx-ask-standby-tunnel.service"}
 
     def charges(self, rate_by_pid, minutes=12, start=1000.0):
         """One sample a minute; each pid's socket grows by its rate (bytes/s)."""
@@ -208,9 +222,10 @@ class Meter(unittest.TestCase):
     def test_alarm_and_kill_switch(self):
         # 3 MB/s of WAL ($23/day, kill:false) keeps the box over the kill line; beside it an
         # unlisted plx- service, a listed job over budget, a small session ssh (0.2 MB/s),
-        # a session ssh streaming 2 MB/s, a spark_test push at 2 MB/s and a runaway read tunnel
+        # a session ssh streaming 2 MB/s, a spark_test push at 2 MB/s, a runaway read tunnel
+        # (its own 2 MB/s) and the Ask's standby tunnel a little over its 1 GB/day (12-15 05:55)
         charges, cur = self.charges({11: 3e6, 12: 5e5, 13: 2e5, 14: 1e5, 15: 1e4, 16: 50, 17: 1e5,
-                                     18: 2e5, 19: 1e5, 20: 1e5, 21: 2e6, 22: 2e6})
+                                     18: 2e5, 19: 1e5, 20: 2e6, 21: 2e6, 22: 2e6, 23: 1.5e4})
         lineage = {22: "ssh -F cfg s7d3d git-receive-pack | git push | bash deploy/spark/spark_test.sh abc"}
         status = meter.decide(charges, cur["t"], REGISTRY, cur, lambda pid: lineage.get(pid, "ssh x"))
         self.assertTrue(status["alarm"])
@@ -226,7 +241,10 @@ class Meter(unittest.TestCase):
         self.assertIn("user:tmux-spawn-y.scope", stop)          # its own 2 MB/s for 5 min: ended
         self.assertNotIn("user:tmux-spawn-z.scope", stop)       # a spark_test push: logged only
         self.assertEqual([e["pid"] for e in status["exempt"]], [22])
-        self.assertIn("plx-standby-read-tunnel.service", stop)  # a kill:true read path over budget
+        self.assertIn("plx-standby-read-tunnel.service", stop)  # a kill:true path, its own runaway
+        # a kill:true path over its budget but small is never stopped for the box's pace: named
+        self.assertNotIn("plx-ask-standby-tunnel.service", stop)
+        self.assertIn("plx-ask-standby-tunnel.service", " ".join(status["over_budget"]))
         flagged = " ".join(status["over_budget"])
         for unit in ("plx-new-tunnel.service", "plx-new-nightly.service", "plx-search-follow.service"):
             self.assertIn(unit, flagged)
@@ -276,6 +294,27 @@ class Meter(unittest.TestCase):
         # an unlisted sender at the same rate keeps the pace rule
         unlisted, cur = self.charges({19: 3e6})
         self.assertTrue(meter.decide(unlisted, cur["t"], REGISTRY, cur)["alarm"])
+
+    def test_a_daily_burst_job_is_held_to_its_measured_day(self):
+        # 12-15: doc-style ships ~0.5 GB in one burst a day; read as an hour's pace it was
+        # "12.2 GB/day over its budget 0.5". Its largest measured run, sent in minutes, is
+        # inside its day and outside the box pace; twice that in a day alarms, said
+        entry = REGISTRY["paths"]["plx-doc-style.service"]
+        self.assertTrue(meter.judged_by_day(entry))
+        run_gb = max(r["gb"] for r in entry["measured"])
+        self.UNITS[24] = "plx-doc-style.service"
+        try:
+            charges, cur = self.charges({24: run_gb * 1e9 / 600}, minutes=10)
+        finally:
+            del self.UNITS[24]
+        day = {"plx-doc-style.service": int(run_gb * 1e9)}
+        status = meter.decide(charges, cur["t"], REGISTRY, cur, day=day)
+        self.assertFalse(status["alarm"])
+        self.assertNotIn("plx-doc-style", " ".join(status["over_budget"]))
+        twice = meter.decide(charges, cur["t"], REGISTRY, cur,
+                             day={"plx-doc-style.service": int(2 * run_gb * 1e9)})
+        self.assertTrue(twice["alarm"])
+        self.assertIn("plx-doc-style.service", " ".join(twice["over_budget"]))
 
     def test_the_day_is_the_hourly_tally_of_the_last_24_hours(self):
         held = {}

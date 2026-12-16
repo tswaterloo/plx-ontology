@@ -10,7 +10,15 @@ record of the same purchase order (``record_pages.members``), because record pag
 record today. ``build`` diff-applies in one transaction: rows gone are deleted, new ones inserted, a
 changed time or ``via`` updated; nothing else is written.
 
-  python3 -m operating.pg.record_comms build [--schema S] [--dsn DSN]
+It stays current as a follower of the business views (``follow``, called by
+``business_views.refresh`` like the record pages): after the first deliberate ``build`` (a
+heavy write: run by hand, ``--dry-run`` first), every refresh in which a view it reads was
+rebuilt applies the difference; its ``state`` row (``record_comms``) keeps what it was built
+from. Until then readers get an empty index (12-15: 0 rows, the build never ran: the
+record pages' linked mail and files were blank and nothing said why).
+
+  python3 -m operating.pg.record_comms build [--dry-run] [--schema S] [--dsn DSN]
+  python3 -m operating.pg.record_comms undo [--schema S] [--dsn DSN]   # empty it again
 """
 from __future__ import annotations
 
@@ -48,27 +56,65 @@ def ensure(pg: Any, schema: str | None = None) -> None:
         sql_views._grant(pg, sql_views.PERSON_READERS, f"SELECT ON {person}.record_comms_hidden")
 
 
-def build(dsn: str, schema: str | None = None) -> dict[str, Any]:
+STATE = TABLE   # its row in ``<biz>.state``
+# what the index is built from: the views it joins (their build stamps in ``<biz>.state``)
+SOURCES = tuple(v for v, _ in VIEWS) + ("purchase_orders", "purchase_order_lines")
+
+
+def _stamps(pg: Any, s: str) -> dict[str, str]:
+    return {v: b for v, b in pg.execute(f"SELECT view, built_at FROM {s}.state WHERE view = "
+                                        "ANY(%s)", (list(SOURCES),))}
+
+
+def follow(dsn: str, schema: str | None = None) -> dict[str, Any]:
+    """After the business views' refresh: apply the difference when a view it reads was
+    rebuilt since its last build. Nothing before a first deliberate ``build``."""
+    import psycopg
+    s = schema or bv.SCHEMA
+    with psycopg.connect(dsn, autocommit=True) as pg:
+        held = pg.execute(f"SELECT notes FROM {s}.state WHERE view = %s", (STATE,)).fetchone()
+        if held is None or (held[0] or {}).get("from") == _stamps(pg, s):
+            return {}
+    return {"record_comms": build(dsn, schema)}
+
+
+def build(dsn: str, schema: str | None = None, *, dry_run: bool = False) -> dict[str, Any]:
     """Stage every (page key, message) pair and make the table equal it, in place. Returns the
     counts per view and the handles of ``records`` that matched no record (listed by prefix:
-    ``unmatched``, never dropped silently)."""
+    ``unmatched``, never dropped silently). ``dry_run``: everything staged and counted, then
+    rolled back (nothing written)."""
     import psycopg
     with psycopg.connect(dsn, autocommit=True) as pg:
-        return apply(pg, schema)
+        return apply(pg, schema, dry_run=dry_run)
 
 
-def apply(pg: Any, schema: str | None = None) -> dict[str, Any]:
+def undo(dsn: str, schema: str | None = None) -> dict[str, Any]:
+    """Empty the index again and forget its build (readers then get no linked messages, as
+    before the first build; ``follow`` does nothing until the next deliberate ``build``)."""
+    import psycopg
+    s = schema or bv.SCHEMA
+    with psycopg.connect(dsn) as pg:
+        n = pg.execute(f"SELECT count(*) FROM {s}.{TABLE}").fetchone()[0]
+        pg.execute(f"TRUNCATE {s}.{TABLE}")
+        pg.execute(f"DELETE FROM {s}.state WHERE view = %s", (STATE,))
+        pg.commit()
+    return {"emptied": int(n)}
+
+
+def apply(pg: Any, schema: str | None = None, *, dry_run: bool = False) -> dict[str, Any]:
     """``build`` on the caller's autocommit connection (its statement count is the same for any
-    number of messages: every step is set-based)."""
-    from operating.pg import record_pages
+    number of messages: every step is set-based). ``dry_run``: staged into temporary tables
+    and compared, the counts of what a build would insert, update and delete; nothing of the
+    table or its state is written."""
+    from operating.pg import page_items, record_pages
     s = schema or bv.SCHEMA
     started = time.monotonic()
     for needed in ("records", "purchase_orders", "lineage"):
         if pg.execute("SELECT to_regclass(%s)", (f"{s}.{needed}",)).fetchone()[0] is None:
             raise RuntimeError(f"{s}.{needed} is not built: no record comms")
-    from operating.pg import page_items
     with page_items.room(pg, 0.5, "record_comms.build"):   # the WAL budget and the one disk budget
-        ensure(pg, s)
+        if not dry_run:
+            ensure(pg, s)
         pg.execute("SET statement_timeout = '900s'")
         with pg.transaction():
             record_pages.members(pg, s)
@@ -95,33 +141,56 @@ def apply(pg: Any, schema: str | None = None) -> dict[str, Any]:
                     "INSERT INTO rc_unmatched SELECT DISTINCT %s, h FROM (SELECT unnest(records) "
                     f"h FROM {s}.{view} WHERE records <> '{{}}') x WHERE NOT EXISTS (SELECT 1 "
                     f"FROM {s}.records r WHERE r.handle = x.h)", (view,))
-            gone = pg.execute(
-                f"DELETE FROM {s}.{TABLE} t WHERE NOT EXISTS (SELECT 1 FROM rc_stage st WHERE "
-                "st.record_id = t.record_id AND st.comm_view = t.comm_view AND "
-                "st.comm_handle = t.comm_handle)").rowcount
-            made = pg.execute(
-                f"INSERT INTO {s}.{TABLE} AS t SELECT * FROM rc_stage ON CONFLICT (record_id, "
-                "comm_view, comm_handle) DO UPDATE SET at = EXCLUDED.at, via = EXCLUDED.via WHERE "
-                "(t.at, t.via) IS DISTINCT FROM (EXCLUDED.at, EXCLUDED.via) RETURNING (xmax = 0)"
-            ).fetchall()
             per_view = dict(pg.execute("SELECT comm_view, count(*) FROM rc_stage GROUP BY 1"
                                        ).fetchall())
             lost = pg.execute("SELECT comm_view, split_part(via, '/', 3), count(*) FROM "
                               "rc_unmatched GROUP BY 1, 2 ORDER BY 3 DESC").fetchall()
-        inserted = sum(1 for x in made if x[0])
-        return {"rows": per_view, "inserted": inserted, "updated": len(made) - inserted,
-                "deleted": gone, "unmatched": [list(x) for x in lost],
-                "seconds": round(time.monotonic() - started, 1)}
+            gone_sql = (f"FROM {s}.{TABLE} t WHERE NOT EXISTS (SELECT 1 FROM rc_stage st WHERE "
+                        "st.record_id = t.record_id AND st.comm_view = t.comm_view AND "
+                        "st.comm_handle = t.comm_handle)")
+            if dry_run:
+                inserted, updated = pg.execute(
+                    "SELECT count(*) FILTER (WHERE t.record_id IS NULL), count(*) FILTER "
+                    "(WHERE t.record_id IS NOT NULL AND (t.at, t.via) IS DISTINCT FROM "
+                    f"(st.at, st.via)) FROM rc_stage st LEFT JOIN {s}.{TABLE} t USING "
+                    "(record_id, comm_view, comm_handle)").fetchone()
+                gone = pg.execute("SELECT count(*) " + gone_sql).fetchone()[0]
+            else:
+                gone = pg.execute("DELETE " + gone_sql).rowcount
+                made = pg.execute(
+                    f"INSERT INTO {s}.{TABLE} AS t SELECT * FROM rc_stage ON CONFLICT (record_id, "
+                    "comm_view, comm_handle) DO UPDATE SET at = EXCLUDED.at, via = EXCLUDED.via "
+                    "WHERE (t.at, t.via) IS DISTINCT FROM (EXCLUDED.at, EXCLUDED.via) RETURNING "
+                    "(xmax = 0)").fetchall()
+                inserted = sum(1 for x in made if x[0])
+                updated = len(made) - inserted
+            report = {"rows": per_view, "inserted": int(inserted), "updated": int(updated),
+                      "deleted": int(gone), "unmatched": [list(x) for x in lost],
+                      "seconds": round(time.monotonic() - started, 1),
+                      **({"dry_run": True} if dry_run else {})}
+            if not dry_run:   # what it was built from (``follow``)
+                pg.execute(
+                    f"INSERT INTO {s}.state (view, built_at, rows, seconds, notes) VALUES (%s, "
+                    "%s, %s, %s, %s) ON CONFLICT (view) DO UPDATE SET built_at = "
+                    "EXCLUDED.built_at, rows = EXCLUDED.rows, seconds = EXCLUDED.seconds, "
+                    "notes = EXCLUDED.notes",
+                    (STATE, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                     sum(per_view.values()), report["seconds"],
+                     json.dumps({"from": _stamps(pg, s)})))
+        return report
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python3 -m operating.pg.record_comms")
-    ap.add_argument("command", choices=("build",))
+    ap.add_argument("command", choices=("build", "undo"))
+    ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--schema")
     ap.add_argument("--dsn")
     args = ap.parse_args(argv)
     from operating.pg import config
-    print(json.dumps(build(args.dsn or config.dsn(), args.schema)))
+    dsn = args.dsn or config.dsn()
+    print(json.dumps(undo(dsn, args.schema) if args.command == "undo"
+                     else build(dsn, args.schema, dry_run=args.dry_run)))
     return 0
 
 

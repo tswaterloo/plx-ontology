@@ -5,7 +5,7 @@ import { Ellipsis, FileSpreadsheet, FileText, Layers, Loader2, MessageSquare, Pa
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fastLazy } from "@/lib/fast-lazy";
-import { getAskChats, getSharedAskChats, getWorkThread, peekAskChats, prefetchWorkThread, updateAskChat, type AskSharedChatItem } from "@/lib/api";
+import { getAskChats, getSharedAskChats, peekAskChats, prefetchWorkThread, updateAskChat, type AskSharedChatItem } from "@/lib/api";
 import type { CanvasArtifact } from "@/components/ask-answer-helpers";
 import { compactAge, sentenceChatTitle as cleanChatTitle } from "@/lib/chat-format";
 import { cn } from "@/lib/cn";
@@ -16,7 +16,7 @@ import { hoverPrefetchProps } from "@/lib/prefetch";
 import { onSessionReset } from "@/lib/session-cache";
 import { useAskRunning } from "@/lib/thread";
 import { openHref } from "@/lib/api-links";
-import type { Answer, AskChat, AskChats } from "@/lib/types";
+import type { AskChat, AskChats } from "@/lib/types";
 
 const AskShareDialog = fastLazy(() =>
   import("@/components/ask-share-dialog").then((m) => m.AskShareDialog),
@@ -99,30 +99,21 @@ export interface AskDrawerFile {
   kind: string;   // the file's own kind (any file the Ask can build)
   size: number;
   downloadUrl: string;
+  /** an interactive page's own frame route (it opens as the page, not as a download) */
+  artifactUrl?: string | null;
   date: string;
   conversationId?: string | null;
 }
 
-const DELIVERABLE_CHAT_RE =
-  /\b(?:xlsx|docx|pptx|pdf|excel|spreadsheet|workbook|word\s+doc(?:ument)?|powerpoint|slide\s*deck|deck|presentation|report|brief|memo|proposal|audit|export|sheet|template|summary\s+doc)\b/i;
-const TEST_CHAT_RE = /\b(?:smoke\s*test|e2e\s*test|playwright|vitest|dummy\s*test)\b/i;
-
-function isDeliverableChat(chat: AskChat): boolean {
-  const raw = chat.title || "";
-  if (TEST_CHAT_RE.test(raw)) return false;
-  return DELIVERABLE_CHAT_RE.test(raw);
-}
-
-function fileExtKind(name: string): "xlsx" | "pdf" | "docx" {
-  const lower = name.toLowerCase();
-  if (lower.endsWith(".xlsx") || lower.endsWith(".csv") || /\b(?:xlsx|excel|spreadsheet|workbook|sheet)\b/i.test(lower)) {
-    return "xlsx";
-  }
-  if (lower.endsWith(".pdf") || /\bpdf\b/i.test(lower)) return "pdf";
+// the icon of a made file, by its own kind (never guessed from a chat's title words)
+function fileExtKind(kind: string): "xlsx" | "pdf" | "docx" {
+  const k = (kind || "").toLowerCase();
+  if (k === "xlsx" || k === "xls" || k === "csv") return "xlsx";
+  if (k === "pdf") return "pdf";
   return "docx";
 }
 
-function toDocumentArtifact(file: AskDrawerFile): CanvasArtifact {
+export function toDocumentArtifact(file: AskDrawerFile): CanvasArtifact {
   const sizeKb = file.size > 0 ? Math.max(1, Math.round(file.size / 1024)) : 0;
   return {
     id: `doc:${file.id}`,
@@ -136,6 +127,7 @@ function toDocumentArtifact(file: AskDrawerFile): CanvasArtifact {
         kind: file.kind,
         size: file.size,
         download_url: file.downloadUrl,
+        ...(file.artifactUrl ? { artifact_url: file.artifactUrl } : {}),
       },
     ],
   };
@@ -179,7 +171,6 @@ export function AskChatList({
   const [openingFileId, setOpeningFileId] = useState<string | null>(null);
   const [sessionFilesVersion, setSessionFilesVersion] = useState(0);
   const mountedRef = useRef(true);
-  const openFileReqRef = useRef(0);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -463,15 +454,14 @@ export function AskChatList({
     if (added) setSessionFilesVersion((v) => v + 1);
   }, [sessionFiles]);
 
-  type FileRowEntry =
-    | { source: "doc"; id: string; name: string; ext: "xlsx" | "pdf" | "docx"; date: string; file: AskDrawerFile }
-    | { source: "chat"; id: string; name: string; ext: "xlsx" | "pdf" | "docx"; date: string; chat: AskChat };
+  // the files made in this browser's chats (their own records); everything made is listed in
+  // the Artifacts Library: no chat is guessed to be a file from its title's words (12-14)
+  type FileRowEntry = { source: "doc"; id: string; name: string; ext: "xlsx" | "pdf" | "docx"; date: string; file: AskDrawerFile };
 
   const fileEntries = useMemo<FileRowEntry[]>(() => {
     void sessionFilesVersion;
     const out: FileRowEntry[] = [];
     const seenUrls = new Set<string>();
-    const seenChatIds = new Set<string>();
 
     const allSessionDocs: AskDrawerFile[] = [];
     for (const sf of sessionFiles ?? []) {
@@ -488,103 +478,32 @@ export function AskChatList({
     }
     allSessionDocs.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
     for (const sf of allSessionDocs) {
-      if (sf.conversationId) seenChatIds.add(sf.conversationId);
       out.push({
         source: "doc",
         id: sf.id || sf.downloadUrl,
         name: sf.name,
-        ext: fileExtKind(sf.name),
+        ext: fileExtKind(sf.kind),
         date: sf.date,
         file: sf,
-      });
-    }
-
-    const deliverableChats = [...chats].filter(isDeliverableChat).sort(newestFirst);
-    for (const chat of deliverableChats) {
-      if (seenChatIds.has(chat.conversation_id)) continue;
-      seenChatIds.add(chat.conversation_id);
-      const label = cleanChatTitle(chat.title, chat.named);
-      out.push({
-        source: "chat",
-        id: `chat:${chat.conversation_id}`,
-        name: label,
-        ext: fileExtKind(chat.title),
-        date: chat.last_at,
-        chat,
       });
     }
 
     const needle = q.trim().toLowerCase();
     if (!needle) return out;
     return out.filter((item) => item.name.toLowerCase().includes(needle));
-  }, [chats, q, sessionFiles, sessionFilesVersion]);
+  }, [q, sessionFiles, sessionFilesVersion]);
 
   const handleOpenDrawerFile = useCallback(
-    async (entry: FileRowEntry) => {
-      const reqId = ++openFileReqRef.current;
-      if (entry.source === "doc") {
-        setOpeningFileId(null);
-        if (onOpenFile) {
-          onOpenFile(toDocumentArtifact(entry.file));
-          return;
-        }
-        const href = safeHref(entry.file.downloadUrl);
-        if (href && typeof window !== "undefined") {
-          openHref(href);
-        }
+    (entry: FileRowEntry) => {
+      setOpeningFileId(null);
+      if (onOpenFile) {
+        onOpenFile(toDocumentArtifact(entry.file));
         return;
       }
-
-      const convId = entry.chat.conversation_id;
-      setOpeningFileId(entry.id);
-      try {
-        const thread = await getWorkThread(`ask:${convId}`);
-        if (!mountedRef.current || openFileReqRef.current !== reqId) return;
-        const turns = thread.resume?.turns ?? [];
-        for (let i = turns.length - 1; i >= 0; i--) {
-          const ans = turns[i]?.answer as unknown as Answer | null | undefined;
-          const docs = ans?.documents ?? [];
-          if (docs.length > 0) {
-            const doc = docs[docs.length - 1];
-            const found: AskDrawerFile = {
-              id: doc.download_url,
-              name: doc.name,
-              kind: doc.kind,
-              size: doc.size,
-              downloadUrl: doc.download_url,
-              date: entry.chat.last_at,
-              conversationId: convId,
-            };
-            SESSION_FILES.set(found.downloadUrl, found);
-            setSessionFilesVersion((v) => v + 1);
-            if (onOpenFile) {
-              onOpenFile(toDocumentArtifact(found));
-            } else {
-              const href = safeHref(found.downloadUrl);
-              if (href && typeof window !== "undefined") openHref(href);
-            }
-            return;
-          }
-        }
-        if (onOpenChat) {
-          onOpenChat(convId);
-        } else if (typeof window !== "undefined") {
-          window.location.assign(`/ask?c=${encodeURIComponent(convId)}`);
-        }
-      } catch {
-        if (!mountedRef.current || openFileReqRef.current !== reqId) return;
-        if (onOpenChat) {
-          onOpenChat(convId);
-        } else if (typeof window !== "undefined") {
-          window.location.assign(`/ask?c=${encodeURIComponent(convId)}`);
-        }
-      } finally {
-        if (mountedRef.current && openFileReqRef.current === reqId) {
-          setOpeningFileId((cur) => (cur === entry.id ? null : cur));
-        }
-      }
+      const href = safeHref(entry.file.downloadUrl);
+      if (href && typeof window !== "undefined") openHref(href);
     },
-    [onOpenChat, onOpenFile],
+    [onOpenFile],
   );
 
   const heading = "px-2.5 pb-1 text-[11px] font-semibold tracking-[0.02em] text-faint";

@@ -97,7 +97,8 @@ class _FakePG:
         if "SELECT person_id, name, department FROM biz.staff WHERE lower(email) = %s" in s:
             email = params[0]
             return _FakeCursor([(f"pid-{email}", email.split("@")[0].title(), "Ops")])
-        if "FROM assist.matter_items m LEFT JOIN assist.matter_places" in s:
+        if "FROM assist.matter_items m WHERE m.owner_person = %s" in s:
+            assert "matter_places" not in s   # the stale placements are never read
             rows = [
                 (
                     "m-good-1", "conversation", "Reply to supplier about ETA",

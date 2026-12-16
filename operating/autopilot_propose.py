@@ -240,6 +240,35 @@ def _norm(text: Any) -> str:
     return " ".join(str(text or "").split()).casefold()
 
 
+def _in_words(v: Any) -> str:
+    """A fact as people read it: a record's fields one ``name: value`` per line, a list of
+    plain values comma-separated. Never the record serialized as JSON: the model quotes its
+    evidence from this listing and a person reads those quotes (12-14: a Needs you sheet showed
+    ``requested_by": "vince@...`` fragments of the JSON the model was given). Anything nested
+    deeper stays as written."""
+    if isinstance(v, Mapping):
+        return "".join(f"\n  {k}: {_in_words(x) if not isinstance(x, Mapping) else json.dumps(x, sort_keys=True, default=str, ensure_ascii=False)}"
+                       for k, x in sorted(v.items()) if x not in (None, "", [], {}))
+    if isinstance(v, (list, tuple)):
+        if all(isinstance(x, (str, int, float)) and not isinstance(x, bool) for x in v):
+            return ", ".join(str(x) for x in v)
+        return json.dumps(list(v), sort_keys=True, default=str, ensure_ascii=False)
+    return str(v)
+
+
+def quoted_from_json(event: Mapping[str, Any], evidence: Sequence[Any]) -> list[str]:
+    """The quotes of a kept decision the model took from the JSON form of the event's facts
+    (how the listing gave a record's fields before 12-14): each one is in the facts as JSON
+    and is not in them as they are listed now (``line_of``). These are the decisions worth
+    asking again (``autopilot.rejudge_requested``), since a person reads those quotes."""
+    old = _norm("\n".join(f"{k}: {json.dumps(v, sort_keys=True, default=str, ensure_ascii=False)}"
+                           for k in FACTS for v in (event.get(k),)
+                           if isinstance(v, (dict, list)) and v))
+    now = _norm(line_of("", Candidate(event=event, owner="", offered=[]), head=""))
+    return [str(q) for q in evidence or ()
+            if _norm(q) and _norm(q) in old and _norm(q) not in now]
+
+
 def line_of(key: str, cand: Candidate, extra: Optional[Mapping[str, Any]] = None, *,
             head: Optional[str] = None) -> str:
     """One event's listing for the model. ``extra``: what both reads get beside a
@@ -252,9 +281,8 @@ def line_of(key: str, cand: Candidate, extra: Optional[Mapping[str, Any]] = None
         v = e.get(k)
         if v in (None, "", [], {}):
             continue
-        if isinstance(v, (dict, list)):
-            v = json.dumps(v, sort_keys=True, default=str, ensure_ascii=False)
-        parts.append(f"{k}: {v}")
+        said = _in_words(v)
+        parts.append(f"{k}:{said}" if said.startswith("\n") else f"{k}: {said}")
     if e.get("triage"):
         parts.append(f"a cheaper model's first reading: {e.get('triage')}"
                      + (f" ({e.get('triage_work')})" if e.get("triage_work") else ""))
@@ -271,8 +299,7 @@ def line_of(key: str, cand: Candidate, extra: Optional[Mapping[str, Any]] = None
         if k == "full_text" or v in (None, "", [], {}):
             continue
         body = "\n".join(str(x) for x in v) if isinstance(v, list) else \
-            json.dumps(v, sort_keys=True, default=str, ensure_ascii=False) \
-            if isinstance(v, dict) else str(v)
+            _in_words(v).lstrip("\n") if isinstance(v, dict) else str(v)
         parts.append(f"{k} (read beside the message):\n{body}")
     return "\n".join(parts)
 

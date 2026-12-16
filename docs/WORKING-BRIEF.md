@@ -19,9 +19,11 @@ The old dev loop (routines) was removed.
   (`docs/no-builds.md`, `docs/pg-cutover.md`). Migrations: `operating/pg/migrations/`, numbers claimed before use.
 - Every service runs from one sealed release, `deploy/release/plx-release` (`docs/release.md`); each landing is
   deployed as a new release, with rollback if the API is unhealthy. `deploy/` is the only source of host config.
-- Host background work and hand-run jobs share one Postgres job queue (`operating/jobq/`): jobs declare cores,
-  memory and disk; hand-run ones (tests, evals, scripts) form the workspaces pool in `plx-workspaces.slice`
-  (`tools/job.py`, `tools/testslot.py`; `deploy/jobq/apply.sh --workspaces` turns it on).
+- Host timers start their services directly (slices, weights, the disk floor; no load gates). The Postgres job queue
+  (`operating/jobq/`, worker installed) serves hand-run jobs only: they declare cores, memory and disk and
+  form the workspaces pool in `plx-workspaces.slice` (`tools/job.py`, `tools/testslot.py`;
+  `deploy/jobq/apply.sh --workspaces` turns it on). Its `--switch` for timers is not applied (decision 12-15).
+  Its event queue is live (autopilot fast wake-ups).
 - The product is one Next app (`app/`) plus an Electron desktop shell (`desktop/`, unsigned builds; signing waits
   on credentials). Answers, alerts, per-role autopilots (per-person opt-in), assist and create mode, document
   templates and form filling are in; autopilots run in Draft until each passes its test on fresh days.

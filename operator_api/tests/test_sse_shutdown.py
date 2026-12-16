@@ -216,6 +216,132 @@ class RouteAndServerShutdownTests(unittest.TestCase):
         self.assertEqual((err["code"], err["reason"]), ("stream_interrupted", "restart"))
         self.assertTrue(err["run_id"])
 
+    def test_an_ask_under_way_at_a_stop_runs_to_its_answer_within_the_drain(self):
+        """12-15 3:35 PM ET: a deploy's stop cut two answers under way (180 s grace, then
+        "restart"). The stopping API now lets an answer run to its end within the drain
+        (``PLX_API_DRAIN_SECONDS``): its reader gets the answer, no error, and the server
+        exits once it is sent."""
+        import json
+        import os
+        from unittest import mock
+        from operator_api import models as m
+
+        finish = threading.Event()
+
+        class Long(_Backend):
+            def ask(self, reader, request):
+                yield "status", m.StatusEvent(step="reading", message="Reading", elapsed_ms=1)
+                finish.wait(10)
+                yield "answer", m.AnswerPayload(
+                    answer_id="ans_drain", question=request.question, outcome="answered",
+                    direct_answer="Done after the stop.", hidden=m.Hidden(count=0),
+                    freshness=m.Freshness(), conversation_id=request.conversation_id or "x",
+                    latency_ms=5)
+
+        app = create_app(Long(), DevAuth(fixture_identity("plx", ["staff:demo"]),
+                                         mode="mock"), secure_cookie=False)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        with mock.patch.dict(os.environ, {"PLX_API_DRAIN_SECONDS": "30"}):
+            from operator_api import server as srv
+            server = _make_server(uvicorn.Config(app, host="127.0.0.1", port=port,
+                                                 log_level="error", access_log=False,
+                                                 timeout_graceful_shutdown=srv.drain_seconds()))
+            thread = threading.Thread(target=server.run, daemon=True)
+            thread.start()
+            deadline = time.monotonic() + 5.0
+            while not server.started and time.monotonic() < deadline:
+                time.sleep(0.02)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            conn.request("POST", "/api/auth/dev-login", body="{}",
+                         headers={"Content-Type": "application/json"})
+            login = conn.getresponse()
+            login.read()
+            cookie = login.getheader("set-cookie").split(";", 1)[0]
+            conn.request("POST", "/api/ask", body=json.dumps({"question": "q"}),
+                         headers={"Content-Type": "application/json", "Cookie": cookie})
+            resp = conn.getresponse()
+            self.assertEqual(resp.readline().decode().strip(), "event: status")
+            server.should_exit = True          # the deploy's SIGTERM
+            time.sleep(2.0)                    # past the old cut's share of this drain
+            self.assertTrue(thread.is_alive())
+            # the port no longer takes a connection: the other API takes the next request
+            with self.assertRaises(OSError):
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            finish.set()
+            body = resp.read().decode()
+            thread.join(5.0)
+        self.assertFalse(thread.is_alive())
+        names = [b.split("\n", 1)[0] for b in body.split("\n\n") if b.startswith("event:")]
+        self.assertEqual(names[-1], "event: answer", body)
+        self.assertNotIn("event: error", names)
+        self.assertEqual(app.state.ask_runs.live(), [])
+
+    def test_a_rollbacks_cut_ends_the_drain_at_once_and_says_the_answer_was_cut(self):
+        """12-16 review: a rollback must not wait on a drain. The drain-cut signal on a
+        stopping API ends it at once: the answer under way ends "restart" (said to its reader)
+        and the server exits; sent to an API still serving it changes nothing until its stop."""
+        import json
+        import os
+        from unittest import mock
+        from operator_api import models as m, server as srv
+
+        class Endless(_Backend):
+            def ask(self, reader, request):
+                yield "status", m.StatusEvent(step="reading", message="Reading", elapsed_ms=1)
+                from operator_api import ask_runs
+                cancel = ask_runs.current_cancel()
+                while cancel is not None and not cancel.wait(0.05):
+                    pass
+
+        app = create_app(Endless(), DevAuth(fixture_identity("plx", ["staff:demo"]),
+                                            mode="mock"), secure_cookie=False)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        with mock.patch.dict(os.environ, {"PLX_API_DRAIN_SECONDS": "600"}):
+            server = _make_server(uvicorn.Config(app, host="127.0.0.1", port=port,
+                                                 log_level="error", access_log=False,
+                                                 timeout_graceful_shutdown=srv.drain_seconds()))
+            drain = srv.Drain(app.state.ask_runs, srv.drain_seconds())
+            thread = threading.Thread(target=server.run, daemon=True)
+            thread.start()
+            deadline = time.monotonic() + 5.0
+            while not server.started and time.monotonic() < deadline:
+                time.sleep(0.02)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            conn.request("POST", "/api/auth/dev-login", body="{}",
+                         headers={"Content-Type": "application/json"})
+            login = conn.getresponse()
+            login.read()
+            cookie = login.getheader("set-cookie").split(";", 1)[0]
+            conn.request("POST", "/api/ask", body=json.dumps({"question": "q"}),
+                         headers={"Content-Type": "application/json", "Cookie": cookie})
+            resp = conn.getresponse()
+            self.assertEqual(resp.readline().decode().strip(), "event: status")
+            # the rollback's signal reaches the serving API first: it keeps serving
+            srv.cut_drain(server, drain)
+            time.sleep(0.5)
+            self.assertTrue(drain.urgent)
+            self.assertFalse(drain.was_cut)
+            self.assertEqual(len(app.state.ask_runs.live()), 1)
+            server.should_exit = True          # the stop
+            t0 = time.monotonic()
+            srv.cut_drain(server, drain)        # as the SIGTERM handler does once urgent
+            body = resp.read().decode()
+            thread.join(10.0)
+            took = time.monotonic() - t0
+        self.assertFalse(thread.is_alive())
+        self.assertLess(took, 10.0)            # never the 600 s drain
+        self.assertTrue(drain.done())
+        frames = [b for b in body.split("\n\n") if b.startswith("event: error")]
+        self.assertEqual(len(frames), 1, body)
+        err = json.loads(frames[0].split("data: ", 1)[1])
+        self.assertEqual((err["code"], err["reason"]), ("stream_interrupted", "restart"))
+
 
 if __name__ == "__main__":
     unittest.main()

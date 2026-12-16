@@ -30,7 +30,7 @@ from operating.crypto import app_seal, coverage
 
 # tables the backfill knows: their sealed columns are app_seal.COLUMNS'
 TABLES = ("assist.readings", "assist.matters", "assist.actions", "assist.precedents",
-          "assist.write_journal", "assist.po_closures")
+          "assist.po_closures")
 
 # a reading's scope: its message copies' audiences (one definition of the scope in SQL:
 # app_seal.copy_source_sql; the Python writer's is app_seal.copy_source)

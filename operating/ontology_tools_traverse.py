@@ -148,7 +148,7 @@ L8's ``register`` does.
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 import datetime as dt
 from functools import cached_property, lru_cache
@@ -701,12 +701,10 @@ class TraverseTools:
                 cache[handle] = 1 if self.base._item_allowed(actor, handle) else 0
             return cache[handle]
 
-        # The reader's audience key under this gate (``operating.pg.item_audiences``): on
-        # Postgres the gate is answered from the decisions recorded for it where they hold
-        # (``ontology.sq_item_gate``), else called as before. None: always called.
-        from operating.pg.item_audiences import reader_key
-        key = reader_key(self.base, actor)
-        check.item_keys = None if key is None else (key,)  # type: ignore[attr-defined]
+        # A full reader's or the owner's key (``people_excluded.gate_keys``): on Postgres
+        # ``sq_item_gate`` decides their covered handles by the set; else the gate is called.
+        from operating.pg.people_excluded import gate_keys
+        check.item_keys = gate_keys(self.base, actor)  # type: ignore[attr-defined]
         return check
 
     # ------------------------------------------------------------------ scope
@@ -4659,7 +4657,7 @@ def _kept_identity(marker: str) -> dict[str, Any] | None:
 
 
 def catch_up_pg_facts(dsn: str, layers: str | Path | None = None, *,
-                      log: Any = None) -> bool:
+                      log: Any = None, why: dict[str, Any] | None = None) -> bool:
     """Keep the facts of the data version Postgres holds now, updated from the facts kept
     for an earlier version of the same database, generation and fact code: only the
     objects the delta layers applied since replaced are read (their versions, the links
@@ -4670,8 +4668,9 @@ def catch_up_pg_facts(dsn: str, layers: str | Path | None = None, *,
     layer whose record is short is read from its file in ``layers`` (the delta folder)
     when it is still there. Nothing is kept for any other change since (a load, a
     migration, any load state written that is no layer's), a record that is short with
-    no file, or a failed read: the version is then read in full. Seconds a layer where a
-    full read is minutes, so a data change never makes a host scan the store."""
+    no file, or a failed read: the version is then read in full (``why["catch_up"]`` says
+    which). Facts another writer kept meanwhile for this very version are kept (12-14: a fold
+    kept them beside the delta's attempt, which then read them in full for hours)."""
     from operating import ontology_tools
     from operating.pg.ontology_reader import PgStoreReader
     folder = Path(layers) if layers is not None else None
@@ -4680,23 +4679,23 @@ def catch_up_pg_facts(dsn: str, layers: str | Path | None = None, *,
         reader = PgStoreReader.open(dsn, only=False,
                                     statement_timeout_ms=FACTS_STATEMENT_TIMEOUT_MS,
                                     temp_limit=_facts_temp_limit())
-    except Exception:  # noqa: BLE001 - nothing kept: the version is read in full
-        return False
+    except Exception as exc:  # noqa: BLE001 - nothing kept: the version is read in full
+        return _refused(why, f"open:{type(exc).__name__}")
     try:
         with _one_snapshot(reader.conn):
             with reader.conn._lock, reader.conn._pg.cursor() as cur:
                 now_kept = _pg_identity(cur)
                 if now_kept is None:
-                    return False
+                    return _refused(why, "no_identity")
                 marker, identity = now_kept
                 earlier = _kept_identity(marker)
                 if earlier is None or {k: v for k, v in earlier.items()
                                        if k != "data_version"} \
                         != {k: v for k, v in identity.items() if k != "data_version"}:
-                    return False
+                    return _refused(why, "none_kept_for_this_store_and_code")
                 before, now = int(earlier["data_version"]), int(identity["data_version"])
-                if before >= now:
-                    return False
+                if before >= now:   # this version kept meanwhile; a later one: a restore
+                    return before == now or _refused(why, "kept_for_a_later_version")
                 cur.execute("SELECT name, value FROM ontology.load_state WHERE (extract(epoch "
                             "FROM updated_at) * 1000)::bigint > %s ORDER BY updated_at, name",
                             (before,))
@@ -4704,11 +4703,11 @@ def catch_up_pg_facts(dsn: str, layers: str | Path | None = None, *,
                 names = [row[0] for row in rows]
                 if any(name != "delta_layers" and not name.startswith("delta:")
                        for name in names):
-                    return False   # a load or a migration since: read in full
+                    return _refused(why, "load_or_migration_since")
                 applied = [name.split(":", 1)[1] for name in names
                            if name.startswith("delta:")]
                 if not applied:
-                    return False
+                    return _refused(why, "no_layer_since")
                 counts = {name.split(":", 1)[1]: (json.loads(value) if isinstance(
                     value, str) else value or {}).get("owned") for name, value in rows
                     if name.startswith("delta:")}
@@ -4719,11 +4718,11 @@ def catch_up_pg_facts(dsn: str, layers: str | Path | None = None, *,
                             and (folder / layer).is_file():
                         found = _file_owned(folder / layer)
                     if found is None:
-                        return False
+                        return _refused(why, f"owned_unknown:{layer}")
                     owned |= found
                 old = _load_facts(marker, earlier)
                 if not old:
-                    return False
+                    return _refused(why, "kept_facts_unreadable")
                 families = _span_families(old)
                 spans = _layer_spans(cur, families, sorted(owned),
                                      _not_known_chunks(old, families))
@@ -4731,7 +4730,7 @@ def catch_up_pg_facts(dsn: str, layers: str | Path | None = None, *,
                 reader, ontology_tools.ReadPolicy("facts", {})))
             merged = _merged_facts(old, _owned_facts(tools, sorted(owned), families, spans))
         if merged is None:
-            return False
+            return _refused(why, "facts_not_mergeable")
         _save_facts(marker, identity, merged)
         _LOADED.clear()
         if log is not None:
@@ -4739,11 +4738,17 @@ def catch_up_pg_facts(dsn: str, layers: str | Path | None = None, *,
                   f"layer(s), {len(owned)} objects, {time.monotonic() - started:.1f}s",
                   file=log, flush=True)
         return True
-    except Exception:  # noqa: BLE001 - nothing kept: the version is read in full
-        return False
+    except Exception as exc:  # noqa: BLE001 - nothing kept: the version is read in full
+        return _refused(why, f"read_failed:{type(exc).__name__}: {str(exc)[:200]}")
     finally:
         reader.close()
         _trim_heap()
+
+
+def _refused(why: dict[str, Any] | None, reason: str) -> bool:   # never refused in silence
+    if why is not None:
+        why["catch_up"] = reason
+    return False
 
 
 def _recorded_owned(cur: Any, layer: str, count: Any) -> set[str] | None:
@@ -4823,11 +4828,9 @@ def _delta_folder(store: Any) -> Path | None:
 
 @contextmanager
 def _one_snapshot(conn: Any) -> Iterator[None]:
-    """Every statement on the Postgres connection ``conn`` reads one snapshot (a repeatable
-    read transaction): the facts and the data version they are kept under are of one
-    version, however many layers are applied meanwhile (a whole read takes longer than
-    the follower's cycle, so read statement by statement it never kept a version). A
-    SQLite connection reads as before."""
+    """Every statement on the Postgres connection ``conn`` reads one snapshot (repeatable
+    read): the facts and the data version they are kept under are of one version, however
+    many layers are applied meanwhile. A SQLite connection reads as before."""
     pg = getattr(conn, "_pg", None)
     if pg is None:
         yield
@@ -4842,16 +4845,16 @@ def _one_snapshot(conn: Any) -> Iterator[None]:
 
 
 @contextmanager
-def _marker_lock(marker: str | None) -> Iterator[None]:
+def _marker_lock(marker: str | None, wait: bool = True) -> Iterator[None]:
     """One process at a time reads or folds a database's facts (an exclusive lock on a
-    file beside its marker); none without a marker."""
+    file beside its marker; ``wait`` False: BlockingIOError while another holds it)."""
     if marker is None:
         yield
         return
     import fcntl
     fd = os.open(f"{marker}.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
     finally:
         os.close(fd)
@@ -4885,7 +4888,8 @@ def _fact_value(tools: "TraverseTools", key: Any) -> Any:
 def prime_pg_facts(dsn: str, cell_families: Sequence[str] | None = None, *,
                    text_store: str | Path | None = None,
                    attempts: int = PG_PRIME_ATTEMPTS, log: Any = None,
-                   layers: str | Path | None = None) -> bool:
+                   layers: str | Path | None = None, whole: bool = True,
+                   why: dict[str, Any] | None = None) -> bool:
     """Keep the facts of the data version the Postgres ontology at ``dsn`` holds now: the
     delta follower's, after each cycle, so a host never reads them on a request. Already
     kept: nothing to do; kept for an earlier version with only delta layers since: those
@@ -4896,12 +4900,11 @@ def prime_pg_facts(dsn: str, cell_families: Sequence[str] | None = None, *,
     ``text_store``: the served SQLite generation, whose word index a host reads (and so
     its value-cell spans) until Postgres has its own.
 
-    True when they are kept (or already were); raises :class:`FactsNotKept` with the
-    reason otherwise (no word index, a failed read, a file that would not keep): never
-    False in silence. ``log``: a stream each step is reported on. ``attempts``: kept for
-    callers; one snapshot means the version cannot move under a read."""
+    True when kept (or already were); else :class:`FactsNotKept` with the reason, never
+    False in silence, except ``whole`` False (``keep_pg_facts``: ``why`` says why).
+    ``log``: each step reported. ``attempts``: kept for callers (one snapshot)."""
     return keep_pg_facts(dsn, cell_families, text_store=text_store, layers=layers,
-                         only=False, log=log, loud=True)
+                         only=False, log=log, loud=True, whole=whole, why=why)
 
 
 # Below this many workers (``PLX_FACTS_WORKERS``, default the CPUs / 2) the full read runs
@@ -4917,10 +4920,9 @@ FACTS_ROWS_PER_PART = 1_000_000
 def keep_pg_facts(dsn: str, cell_families: Sequence[str] | None = None, *,
                   text_store: str | Path | None = None, layers: str | Path | None = None,
                   only: bool = False, log: Any = None, loud: bool = False,
-                  whole: bool = True) -> bool:
-    """``prime_pg_facts``' work; ``loud``: raise :class:`FactsNotKept` instead of
-    returning False when nothing could be kept. ``whole`` False: kept already or folded
-    over the layers since (``catch_up_pg_facts``) only, never read in full."""
+                  whole: bool = True, why: dict[str, Any] | None = None) -> bool:
+    """``prime_pg_facts``' work; ``loud``: raise :class:`FactsNotKept`, not False. ``whole``
+    False: kept or folded only (``catch_up_pg_facts``), never read in full, never waited."""
     from operating import ontology_tools_evidence
     from operating.pg.ontology_reader import PgStoreReader
     families = tuple(ontology_tools_evidence.STORE_DOCUMENT_FAMILIES
@@ -4942,12 +4944,18 @@ def keep_pg_facts(dsn: str, cell_families: Sequence[str] | None = None, *,
         if loud:
             raise FactsNotKept("the store's identity (data version) cannot be read")
         return False
-    with _marker_lock(kept[0]):
+    try:   # a fold only (``whole`` False) never waits on another process's read
+        lock = _marker_lock(kept[0], wait=whole)
+        lock.__enter__()
+    except BlockingIOError:
+        return _refused(why, "busy: another process reads or folds them")
+    with ExitStack() as held:
+        held.push(lock)
         kept = _store_identity_of(dsn)
         if kept is not None and _read_facts(*kept) is not None \
                 and set(_fact_keys(families)) <= set(_read_facts(*kept)):
             return True   # kept meanwhile (another process, or a fold)
-        if catch_up_pg_facts(dsn, layers, log=log):
+        if catch_up_pg_facts(dsn, layers, log=log, why=why):
             return True
         if not whole:
             return False

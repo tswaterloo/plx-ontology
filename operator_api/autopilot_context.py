@@ -663,6 +663,10 @@ class _SessionDocBackend:
         from .prepared_area import DocumentEditMixin
         return DocumentEditMixin._pw_mail_attachment(self, reader, citation)  # type: ignore[arg-type]
 
+    def _pw_teams_picture(self, reader: Any, citation: str) -> Any:
+        from integrations import teams_hosted as th
+        return th.read(self._state, citation, lambda handle: self._host_opens(reader, handle))
+
     def _instruct_guard(self) -> Any:
         try:
             from integrations import people_exclusion as pe

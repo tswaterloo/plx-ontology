@@ -17,12 +17,15 @@
 Description=PLX off-box copy of the backups to a Spark, deduplicated (restic)
 After=plx-capture-backup.service plx-backup.service network-online.target
 Wants=network-online.target
+# never against an unmounted /data2 (it holds the capture backup)
+RequiresMountsFor=/data2
 
 [Service]
 Type=oneshot
 User=@PLX_USER@
 Group=@PLX_GROUP@
-Environment=PLX_CAPTURE_BACKUP_DIR=/var/backups/plx-capture
+# the capture backup lives on /data2, the box's 1 TB EBS volume (durable, unlike /data)
+Environment=PLX_CAPTURE_BACKUP_DIR=/data2/backups/plx-capture
 Environment=PLX_BACKUP_DIR=/data/backups
 Environment=PLX_OFFBOX_SSH_CONFIG=/data/plx-state/ts-petra/ssh_config
 Environment=PLX_OFFBOX_HOSTS=sb4ec

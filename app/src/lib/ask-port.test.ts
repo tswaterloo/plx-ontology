@@ -232,7 +232,8 @@ describe("ask-port bridge", () => {
       backHref: "/record/po_101",
     });
     expect(recordInput.context).toEqual({ kind: "record", object_type: "PO", object_id: "po_101" });
-    expect(recordInput.suggestedPrompts?.length).toBeGreaterThanOrEqual(3);
+    // 12-15 owner: no templated follow-up chips; none unless the caller has real ones
+    expect(recordInput.suggestedPrompts).toBeUndefined();
 
     const tileInput = insightTilePortPayload(
       { id: "tile_1", title: "Open PO Value", kind: "metric", question: "Total open POs?" },
@@ -292,5 +293,17 @@ describe("ask-port bridge", () => {
       email_drafts: [{ to: ["support@mmp.example"], cc: [], subject: "PO 5680 not received", body: "Did it ship?\n\nThanks." }],
     });
     expect(md).toBe("Chase PO5680 first.\n\n> **To:** support@mmp.example\n> **Subject:** PO 5680 not received\n>\n> Did it ship?\n>\n> Thanks.");
+  });
+});
+
+describe("ported items carry no templated follow-ups (12-15 owner: canned chips look AI-made)", () => {
+  it("an Assist item, a record, a document, a tile, a meeting and a follow-up suggest nothing of their own", () => {
+    const made = [
+      assistItemPortPayload({ id: "it1", title: "Reply to Croda", draft: "Hi" }),
+      recordPortPayload({ type: "PO", objectId: "po_1", label: "PO-1" }),
+      documentPortPayload({ title: "Price list" }),
+      insightTilePortPayload({ id: "t1", title: "Open PO Value", kind: "metric", question: "Total open POs?" }),
+    ];
+    for (const p of made) expect(p.suggestedPrompts ?? []).toEqual([]);
   });
 });

@@ -195,8 +195,9 @@ def estate_drive(**kwargs) -> EstateDrive:
     return drive
 
 
-def estate_scope(*targets, exclude=({"site": "HR"}, {"library": "Site Assets"}), **kwargs):
-    return CaptureScope(list(targets), discover={"max_depth": 4, "max_folders": 50,
+def estate_scope(*targets, exclude=({"site": "HR"}, {"library": "Site Assets"}),
+                 max_folders=50, **kwargs):
+    return CaptureScope(list(targets), discover={"max_depth": 4, "max_folders": max_folders,
                                                  "exclude": list(exclude)}, **kwargs)
 
 
@@ -800,25 +801,68 @@ class EstateDiscoveryTests(EstateCase):
         self.assertEqual(sum(sum(c.values()) for c in cs.budget_cut_causes(run).values()),
                          len(cut))
 
-    def test_a_refresh_is_never_sliced_and_a_budget_without_room_defers(self):
-        # Decision 28e628682928: a due refresh of a complete root runs on the run's
-        # budget, not a slice; roots the budget does not reach are deferred, unvisited.
+    def test_refreshes_run_one_at_a_time_in_one_share_and_the_rest_follow_their_feeds(self):
+        # Decision 2026-12-15-sharepoint-follow-until-refresh: a refresh no longer runs on
+        # the whole budget; the refreshes share one share (one after another), so at most
+        # one library at a time has an open refresh, the others follow their feeds until
+        # their turn (rehearsal 12-15: slicing each refresh on its own left 30-60 of them
+        # open at once, and an open refresh follows only where it listed again).
         self.capture().run(estate_scope())
         self.store._clock.now += dt.timedelta(hours=25)
         mark = len(self.drive.calls)
 
-        def tick():   # thirty seconds per folder listing: past any 20 s slice at once
+        def tick():   # thirty seconds per folder listing
             return 30 * sum(1 for _m, u in self.drive.calls[mark:]
                             if u.split("?")[0].endswith("/children"))
 
         run = self.capture(budget_seconds=110, monotonic=tick).run(estate_scope())
         roots = self.roots(run)
-        refreshed = [d for d, r in roots.items() if r["full_walk_reason"] == "walk_due"]
-        # The first refresh lists four folders (120 s), more than any slice would allow.
-        first = refreshed[0]
-        self.assertEqual(roots[first]["counts"]["folders_listed"], 4)
-        self.assertNotIn("walk_slices", roots[first])
-        self.assertTrue(all(r.get("deferred") for d, r in roots.items() if d != first))
+        due = (ts.DRIVE, ts.SITE_DRIVE, PERSONAL_DRIVE)
+        open_ = [d for d in due if (self.store.walk_position(d, "/") or {}).get("refresh")]
+        self.assertLessEqual(len(open_), 1, roots)
+        for d in due:   # each followed its feed; a refresh not reached waits, complete
+            self.assertEqual(roots[d]["status"], "complete", d)
+            self.assertTrue(roots[d].get("followed") or roots[d]["round"] == "incremental"
+                            or d in open_, roots[d])
+        run = self.capture().run(estate_scope())
+        roots = self.roots(run)
+        for d in due:
+            self.assertEqual((roots[d]["status"], roots[d]["walk_position"]),
+                             ("complete", None), d)
+            self.assertIsNone(self.store.walk_position(d, "/"), d)
+            self.assertLess(self.store.full_walk_age(d, "/")["age_hours"], 1, d)
+
+    def test_a_due_root_that_cannot_follow_walks_on_its_own_not_with_the_refreshes(self):
+        # Live 12-01..16: 19 libraries past their daily refresh met one change their feed
+        # could not settle (or had no feed position left) and waited 10-15 days in the
+        # one-at-a-time refreshes' share behind the open walks, their copies frozen. Such a
+        # root is behind, unlike a due root that follows its feed: it walks on its own.
+        self.capture().run(estate_scope())
+        self.store._clock.now += dt.timedelta(hours=25)
+        self.drive.folder("01LATE", "Late", parent="01LOTS")   # the feed cannot settle it
+        self.drive.file("01LATEF", "late.txt", "01LATE", b"late", mime="text/plain")
+        self.store.expire_walk(PERSONAL_DRIVE, "/")   # its feed position is gone (410)
+        capture = self.capture(budget_seconds=600, monotonic=lambda: 0.0)
+        lanes, units = [], []
+        sliced = capture._sliced_walk
+
+        def recording(roots_left, reader, drive_id, root, **walk):
+            (lanes if walk.get("why") == "walk_due" else units).append(drive_id)
+            return sliced(roots_left, reader, drive_id, root, **walk)
+
+        capture._sliced_walk = recording
+        roots = self.roots(capture.run(estate_scope()))
+        self.assertEqual(roots[ts.DRIVE]["full_walk_reason"], "structural_change")
+        self.assertEqual(roots[PERSONAL_DRIVE]["full_walk_reason"], "no_cursor")
+        self.assertLessEqual({ts.DRIVE, PERSONAL_DRIVE}, set(units))
+        self.assertNotIn(ts.DRIVE, lanes)
+        self.assertNotIn(PERSONAL_DRIVE, lanes)
+        self.assertEqual(self.store.current(ts.DRIVE, "01LATEF")["path"],
+                         ts.QUALITY_FOLDER + "/Lots/Late/late.txt")
+        for d in (ts.DRIVE, PERSONAL_DRIVE):
+            self.assertEqual((roots[d]["status"], roots[d]["cursor"]),
+                             ("complete", "drive_delta"), d)
+            self.assertLess(self.store.full_walk_age(d, "/")["age_hours"], 1, d)
 
     def test_transient_429_during_walk_pauses_at_folder_without_poisoning_walk_position(self):
         # Live 2026-10-28..12-01: a single 429 on a folder listing whose Retry-After
@@ -865,40 +909,192 @@ class EstateDiscoveryTests(EstateCase):
         finally:
             self.drive = inner
 
-    def test_new_daily_refresh_does_not_starve_never_completed_walk_reserve(self):
-        # Live 2026-10-28..12-01: unsliced daily walk_due refreshes of already-complete
-        # drives ran in Pass 1 and consumed the entire 50% reserve, starving never-completed
-        # large drives (QCQA, VincePersonal) to a single tiny Pass 1 slice per cycle.
+    def test_a_due_root_keeps_following_its_feed_while_a_long_first_walk_runs(self):
+        # Live 2026-12-01..15: 224 of 225 complete libraries were past their daily
+        # refresh; a root waiting for its refresh followed no feed, and the refreshes
+        # waited behind five never-finished first walks that spent every run's budget, so
+        # new SharePoint versions fell from about 10,000 a day to 28. A due root follows
+        # its feed until its refresh starts; the walks then share what is left.
         self.capture().run(estate_scope())
-        # Advance clock past full_walk_hours so existing complete drives are walk_due.
         self.store._clock.now += dt.timedelta(hours=25)
-        # Add a large never-completed drive (7 folders total, 10 s per listing = 70 s).
         large = "b!personal-Drive_99"
         mine = personal_drive()
-        for n in range(5):
+        for n in range(12):
             mine.folder(f"01LRG{n}", f"Large {n}")
             mine.file(f"01LRGF{n}", f"lrg {n}.txt", f"01LRG{n}", b"large %d" % n,
                       mime="text/plain", acl=(OWNER,))
         self.drive.personal[large] = mine
         self.drive.libraries = {**LIBRARIES, PERSONAL_SITE: [*LIBRARIES[PERSONAL_SITE],
                                                              (large, "Documents")]}
+        # A new file in a complete library, listed by its change feed.
+        self.drive.file("01NEWF", "new release.txt", "01LOTS", b"release three",
+                        mime="text/plain")
         mark = len(self.drive.calls)
 
-        def tick():   # 10 s per folder listing
+        def tick():   # 10 s per folder listing: the large walk alone needs 130 s
             return 10 * sum(1 for _m, u in self.drive.calls[mark:]
                             if u.split("?")[0].endswith("/children"))
 
-        # 90 s budget: Pass 1 gives large a 45 s slice (reserve = 45 s); Pass 2 reserve
-        # resumes and completes large (70 s total) BEFORE starting any brand-new daily
-        # refresh; the daily refreshes run only with whatever budget remains (or defer).
         run = self.capture(budget_seconds=90, monotonic=tick).run(estate_scope())
         roots = self.roots(run)
-        self.assertEqual((roots[large]["status"], roots[large]["reason"], roots[large]["cursor"]),
-                         ("complete", None, "drive_delta"))
-        self.assertGreaterEqual(roots[large].get("walk_slices", 1), 2)
-        self.assertIsNotNone(self.store.walked_at(large, "/"))
-        # Already-complete drives stayed complete (deferred if budget was spent).
+        self.assertIsNotNone(self.store.current(ts.DRIVE, "01NEWF"))   # its feed followed
+        self.assertEqual(roots[ts.DRIVE]["counts"]["feed_changes"], 1)
         self.assertEqual(roots[ts.DRIVE]["status"], "complete")
+        self.assertTrue(roots[ts.DRIVE].get("followed")
+                        or roots[ts.DRIVE].get("walk_deferred") == "walk_due",
+                        roots[ts.DRIVE])
+        # Both kinds of walk had a share: the first walk moved on, a refresh started.
+        self.assertGreater(roots[large]["counts"]["folders_listed"], 0)
+        self.assertTrue([d for d in (ts.DRIVE, ts.SITE_DRIVE, PERSONAL_DRIVE)
+                         if roots[d]["counts"]["folders_listed"]], roots)
+        # Unbudgeted, every walk ends: the first walk completes, the refreshes end.
+        run = self.capture().run(estate_scope())
+        roots = self.roots(run)
+        for d in (ts.DRIVE, ts.SITE_DRIVE, PERSONAL_DRIVE, large):
+            self.assertEqual((roots[d]["status"], roots[d]["walk_position"]),
+                             ("complete", None), d)
+        self.assertIsNotNone(self.store.walked_at(large, "/"))
+
+    def test_an_open_refresh_still_captures_new_files_under_folders_it_listed_again(self):
+        # Rehearsal 12-15 over the live estate's shape: with every refresh sliced, a large
+        # library's open refresh followed no feed for hours (its new files waited up to 15 h).
+        # Its feed is applied under the folders the refresh listed again; the rest waits for
+        # the refresh, and the feed position stays the one read before it (replayed after).
+        # A deletion and a move under a folder it listed again wait for the refresh's end.
+        for iid in ("01QDEL", "01QMOV"):
+            self.drive.file(iid, f"{iid}.txt", "01QUALITY", iid.encode(), mime="text/plain")
+        self.capture().run(estate_scope())
+        self.store._clock.now += dt.timedelta(hours=25)
+
+        def listed(since):   # one second per quality-library folder listing
+            return lambda: sum(1 for _m, u in self.drive.calls[since:]
+                               if f"/drives/{ts.DRIVE}/" in unquote(u)
+                               and u.split("?")[0].endswith("/children"))
+
+        self.capture(budget_seconds=2, monotonic=listed(len(self.drive.calls))).run(
+            estate_scope())
+        held = self.store.walk_position(ts.DRIVE, "/")
+        self.assertTrue(held["refresh"])
+        # it followed its feed before its refresh started: the position read then
+        before = self.store.position(ts.DRIVE, "/")["read_at"]
+        self.assertGreaterEqual(before, held["started_at"][:10])
+        relisted = set(self.store.walked_folders(ts.DRIVE, "/"))
+        self.assertIn("01QUALITY", relisted)
+        self.assertNotIn("01LOTS", relisted)
+        self.drive.file("01NEWQ", "new q.txt", "01QUALITY", b"new q", mime="text/plain")
+        self.drive.file("01NEWL", "new l.txt", "01LOTS", b"new l", mime="text/plain")
+        self.drive.delete("01QDEL")
+        self.drive.move("01QMOV", "01LOTS")
+        moved_from = self.store.current(ts.DRIVE, "01QMOV")["path"]
+        run = self.capture(budget_seconds=1, monotonic=listed(len(self.drive.calls))).run(
+            estate_scope())
+        root = self.roots(run)[ts.DRIVE]
+        self.assertIsNotNone(self.store.current(ts.DRIVE, "01NEWQ"))   # during the refresh
+        self.assertIsNone(self.store.current(ts.DRIVE, "01NEWL"))      # its refresh reads it
+        # the deletion and the move wait for the refresh (it reconciles them at its end)
+        self.assertIsNotNone(self.store.current(ts.DRIVE, "01QDEL"))
+        self.assertEqual(self.store.current(ts.DRIVE, "01QMOV")["path"], moved_from)
+        self.assertEqual((root["status"], root["cursor"]), ("complete", "walk_position"))
+        self.assertTrue(self.store.walk_position(ts.DRIVE, "/")["refresh"])
+        self.assertEqual(self.store.position(ts.DRIVE, "/")["read_at"], before)
+        run = self.capture().run(estate_scope())
+        root = self.roots(run)[ts.DRIVE]
+        self.assertEqual((root["status"], root["walk_position"]), ("complete", None))
+        self.assertIsNotNone(self.store.current(ts.DRIVE, "01NEWL"))
+        self.assertIsNotNone(self.store.current(ts.DRIVE, "01NEWQ"))
+        self.assertIsNone(self.store.current(ts.DRIVE, "01QDEL"))       # gone at the end
+        self.assertEqual(root["counts"]["absent_after_resync"], 1)
+        moved = self.store.current(ts.DRIVE, "01QMOV")
+        self.assertNotEqual(moved["path"], moved_from)
+        self.assertIn("/Lots/", moved["path"])
+        # the refresh ends at the position read before it began: what changed since is
+        # replayed by the next follow (the entries applied already pass by their eTags)
+        self.assertEqual(self.store.position(ts.DRIVE, "/")["read_at"], before)
+        self.drive.file("01NEWA", "new a.txt", "01AOS", b"new a", mime="text/plain")
+        run = self.capture().run(estate_scope())
+        root = self.roots(run)[ts.DRIVE]
+        self.assertEqual((root["round"], root["counts"]["feed_changes"]), ("incremental", 1))
+        self.assertIsNotNone(self.store.current(ts.DRIVE, "01NEWA"))
+
+    def test_a_long_feed_backlog_gets_its_slice_and_catches_up_across_runs(self):
+        # A library with a long feed backlog cut by the run's deadline
+        # kept its old position, stood first every run and could starve the follows after
+        # it and the walks. Each follow has a slice; what it applied passes by its eTag.
+        self.capture().run(estate_scope())
+        backlog = [f"01BL{n}" for n in range(8)]
+        for iid in backlog:
+            self.drive.file(iid, f"{iid}.txt", "01AOS", iid.encode(), mime="text/plain")
+        self.drive.personal[PERSONAL_DRIVE].file("01MINE2", "later.txt", "01NOTES",
+                                                 b"later", mime="text/plain", acl=(OWNER,))
+
+        def reads(since):   # one second per item permission read
+            return lambda: sum(1 for _m, u in self.drive.calls[since:]
+                               if u.split("?")[0].endswith("/permissions"))
+
+        def run_once():
+            mark = len(self.drive.calls)
+            run = self.capture(budget_seconds=6, monotonic=reads(mark)).run(estate_scope())
+            got = {iid for iid in backlog for _m, u in self.drive.calls[mark:]
+                   if u.split("?")[0].endswith(f"/items/{iid}/permissions")}
+            return run, got
+
+        run, got = run_once()
+        roots = self.roots(run)
+        self.assertTrue(roots[ts.DRIVE].get("deferred"))   # its slice cut it
+        caught = [iid for iid in backlog if self.store.current(ts.DRIVE, iid) is not None]
+        self.assertTrue(0 < len(caught) < len(backlog), caught)
+        self.assertIsNotNone(self.store.current(PERSONAL_DRIVE, "01MINE2"))   # not starved
+        read = [got]
+        for _ in range(len(backlog)):
+            if all(self.store.current(ts.DRIVE, iid) is not None for iid in backlog):
+                break
+            read.append(run_once()[1])
+        for iid in backlog:   # every entry captured, read in one run only
+            self.assertIsNotNone(self.store.current(ts.DRIVE, iid), iid)
+            self.assertEqual(sum(iid in got for got in read), 1, iid)
+
+    def test_a_follow_killed_mid_run_follows_again_instead_of_walking_whole(self):
+        # 12-10 and 12-14: two runs ended by child_timeout / SIGKILL. A root killed in its
+        # follow was left in_progress and walked whole next run.
+        self.capture().run(estate_scope())
+        self.store.save_root(ts.DRIVE, "/", status="in_progress", reason=cs.FOLLOW_OPEN)
+        self.drive.file("01AFTER", "after.txt", "01AOS", b"after", mime="text/plain")
+        root = self.roots(self.capture().run(estate_scope()))[ts.DRIVE]
+        self.assertEqual((root["round"], root["status"], root["counts"]["folders_listed"]),
+                         ("incremental", "complete", 0))
+        self.assertIsNotNone(self.store.current(ts.DRIVE, "01AFTER"))
+        # a walk killed the same way (no follow mark) still walks
+        self.store.save_root(ts.DRIVE, "/", status="in_progress", reason=None)
+        root = self.roots(self.capture().run(estate_scope()))[ts.DRIVE]
+        self.assertEqual((root["round"], root["full_walk_reason"]),
+                         ("full", "incomplete_before"))
+
+    def test_a_library_over_the_old_folder_bound_is_walked_to_its_end(self):
+        # Live 2026-12-09..15: VincePersonal holds over 5,781 folders; the estate's folder
+        # bound (5000) ended every walk of it folder_bound, and the next run walked it
+        # again from the start, never completing. The estate has no folder bound: a walk
+        # resumes across runs, the time budget alone bounds a run.
+        shipped = CaptureScope.from_file(Path(cs.__file__).with_name(
+            "sharepoint_estate_scope.json"))
+        self.assertIsNone(shipped.discover.max_folders)
+        for bad in (0, 5001, True, "100"):
+            with self.assertRaises(cs.CaptureError):
+                estate_scope(max_folders=bad)
+        bounded = self.capture().run(estate_scope(max_folders=2))   # the old behaviour
+        self.assertEqual(self.roots(bounded)[ts.DRIVE]["reason"], "folder_bound")
+        mark = len(self.drive.calls)
+
+        def tick():   # ten seconds per folder listing
+            return 10 * sum(1 for _m, u in self.drive.calls[mark:]
+                            if u.split("?")[0].endswith("/children"))
+
+        run = self.capture(budget_seconds=25, monotonic=tick).run(estate_scope(max_folders=None))
+        self.assertEqual(self.roots(run)[ts.DRIVE]["cursor"], "walk_position")
+        run = self.capture().run(estate_scope(max_folders=None))
+        root = self.roots(run)[ts.DRIVE]
+        self.assertEqual((root["status"], root["reason"], root["full_walk_reason"]),
+                         ("complete", None, "resumed"))
+        self.assertIsNotNone(self.store.walked_at(ts.DRIVE, "/"))
 
     def test_opening_repair_respects_slice_share_not_full_run_deadline(self):
         # Live 2026-11..12 (QCQA): opening _repair computed share against _deadline (7200 s)
@@ -1024,7 +1220,9 @@ class EstateStoreTests(EstateCase):
         self.assertTrue(old_blob.exists())
         self.store._clock.now += dt.timedelta(hours=25)
         packet = self.store.current(ts.DRIVE, "01FILEA")
-        self.drive.change("01FILEA", b"%PDF-1.7 packet two")   # superseded by the walk
+        # superseded by the walk: a change the feed does not list (the due root follows
+        # its feed before its refresh starts, which would supersede a listed one first)
+        ts.FakeDrive.change(self.drive, "01FILEA", b"%PDF-1.7 packet two")
         run = capture.run(estate_scope())   # the due full walk lists everything
         root = self.roots(run)[ts.DRIVE]
         self.assertEqual((root["round"], root["status"], root["counts"]["contents_pruned"]),

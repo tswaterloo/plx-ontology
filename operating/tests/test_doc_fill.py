@@ -17,6 +17,7 @@ import zipfile
 
 from operating import doc_fill as df
 from operating import instruct_files as files
+from operating import plain_files
 from operating.typed_graph import runtime as rt
 from operating.typed_graph.models import MODELS
 
@@ -49,7 +50,7 @@ def _row(*cells):
 def docx(body):
     xml = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {W_NS}>'
            f"<w:body>{body}</w:body></w:document>")
-    return files._zip({"[Content_Types].xml": "<Types/>", "word/document.xml": xml})
+    return plain_files._zip({"[Content_Types].xml": "<Types/>", "word/document.xml": xml})
 
 
 def pdf_form():
@@ -256,7 +257,7 @@ class Fill(unittest.TestCase):
 
     def test_an_unknown_file_or_terms_file_fills_nothing(self):
         for data, code in ((b"", "empty"), (b"hello", "not_a_form"),
-                           (files._zip({"a.xml": "<a/>"}), "not_a_form"),
+                           (plain_files._zip({"a.xml": "<a/>"}), "not_a_form"),
                            (b"%PDF-1.4 broken", "not_a_form"),
                            (docx(_p("Just a letter.")), "no_fields"),
                            (b"%PDF-" + b"0" * (df.MAX_BYTES), "too_large")):
@@ -283,15 +284,16 @@ class Fill(unittest.TestCase):
         self.assertEqual(got["Lot #"], "filled")
         data = files.make("xlsx", "PO Number:|\nLot #:|")
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            # the form's own tab (a made workbook opens on its Read Me)
+            # the form's own tab
             part = next(n for n in z.namelist() if n.startswith("xl/worksheets/sheet")
                         and "PO Number" in z.read(n).decode())
             xml = z.read(part).decode()
         import re
-        cells = re.findall(r'<c r="B\d+"[^>]*?(?:/>|>.*?</c>)', xml)
-        self.assertTrue(cells, "fixture shape")
-        ref = re.search(r'r="(B\d+)"', cells[0]).group(1)
-        patched = xml.replace(cells[0], '<c r="' + ref + '"><f>1+1</f></c>')
+        # the blank beside "PO Number:" holds a formula (a plain workbook writes no empty cell)
+        label = re.search(r'<c r="A(\d+)"[^>]*>(?:(?!</c>).)*PO Number(?:(?!</c>).)*</c>', xml)
+        self.assertTrue(label, "fixture shape")
+        patched = xml.replace(label.group(0), label.group(0) + f'<c r="B{label.group(1)}">'
+                              "<f>1+1</f></c>")
         out = io.BytesIO()
         with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(out, "w") as dst:
             for info in src.infolist():

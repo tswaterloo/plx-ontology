@@ -188,8 +188,10 @@ function Sheet({ data, index, sheet: first, zoom, filter, reading: readerMode }:
                         top,
                         left: frozenCol ? ROW_HEAD + l.lefts[c] : undefined,
                         // text running over the empty cells beside it sits above them (a frozen
-                        // pane's cells are opaque and stacked: the runner goes one higher)
-                        zIndex: frozenRow && frozenCol ? 19 : frozenRow || frozenCol ? (runs ? 16 : 15) : undefined,
+                        // pane's cells are opaque and stacked: the runner goes one higher, the
+                        // frozen corner's too: 12-15 an A1 title under frozen panes showed
+                        // "10 mo", B1 painted over it at the same level)
+                        zIndex: frozenRow && frozenCol ? (runs ? 20 : 19) : frozenRow || frozenCol ? (runs ? 16 : 15) : undefined,
                         backgroundColor: css.backgroundColor ?? (frozenRow || frozenCol ? "#fff" : undefined),
                         maxWidth: runs ? undefined : w,
                       }}
@@ -221,7 +223,7 @@ function Sheet({ data, index, sheet: first, zoom, filter, reading: readerMode }:
           const at = placed(l, ch.at, zoom);
           return (
             <div key={i} className="absolute" style={{ left: ROW_HEAD + at.left, top: head + at.top }}>
-              <SheetChart title={ch.title} kind={ch.kind} series={ch.series} width={Math.max(160, at.width)} height={Math.max(120, at.height)} />
+              <SheetChart title={ch.title} kind={ch.kind} series={ch.series} width={Math.max(160, at.width)} height={Math.max(120, at.height)} dress={ch} />
             </div>
           );
         })}

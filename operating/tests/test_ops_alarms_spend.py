@@ -110,6 +110,38 @@ class Spend(unittest.TestCase):
         self.write(lines)
         self.assertEqual(sp.spend_checks(self.state, NOW, self.env)[0]["state"], "ok")
 
+    def test_a_service_logins_asks_are_its_own_job_never_the_apis(self):
+        # 12-15: the quality watch's Ask bank ($14 in an hour, 23 sessions) was metered as
+        # plx-api (usually $0.43/h) and alarmed as a plx-api spike. A session run for a
+        # service login is metered as <unit>/<service>; the unit's own hour stays its own.
+        from operating.agent_environment import TELEMETRY, agent_environment
+
+        def source_of(for_service):
+            env = agent_environment({TELEMETRY: "1", "OTEL_RESOURCE_ATTRIBUTES":
+                                     "plx.source=plx-api,plx.host=box"},
+                                    for_service=for_service, require=False)
+            attrs = dict(p.split("=", 1) for p in env["OTEL_RESOURCE_ATTRIBUTES"].split(","))
+            return attrs["plx.source"], attrs.get("plx.via")
+        self.assertEqual(source_of(None), ("plx-api", None))
+        walk, via = source_of("ops_walk")
+        self.assertEqual((walk, via), ("plx-api/ops_walk", "plx-api"))
+        night = [line("plx-api", NOW - timedelta(hours=h, minutes=-30), 0.43) for h in range(1, 25)]
+        lines = night + [line(walk, NOW - timedelta(hours=24, minutes=-30), 14.0),   # last night
+                         line(walk, NOW - timedelta(hours=1, minutes=-30), 14.0)]    # tonight
+        self.write(lines)
+        found = sp.spend_checks(self.state, NOW, self.env)[0]
+        self.assertEqual(found["state"], "ok", found["detail"])
+        by = {j["source"]: j["usd"] for j in sp.read(self.state, NOW, hours=2)["jobs"]}
+        self.assertEqual((by["plx-api"], by[walk]), (0.86, 14.0))
+        # the same calls metered as the unit's own: the spike the owner saw
+        merged = self.root / "merged"
+        merged.mkdir()
+        same = [ln.replace(f'"{walk}"', '"plx-api"') for ln in lines]
+        (merged / f"usage-{NOW:%Y%m%d}.jsonl").write_text("".join(same))
+        hot = sp.spend_checks(self.root / "state3", NOW, {sp.USAGE_DIR_ENV: str(merged)})[0]
+        self.assertEqual(hot["state"], "breach")
+        self.assertIn("plx-api $14.43", hot["detail"])
+
     def test_a_new_job_over_the_floor_breaches_on_the_floor_alone(self):
         self.write([line("plx-new-thing", NOW - timedelta(hours=1), 12.0)])
         found = sp.spend_checks(self.state, NOW, self.env)[0]

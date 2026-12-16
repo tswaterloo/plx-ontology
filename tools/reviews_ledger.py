@@ -2,7 +2,12 @@
 One JSON line per review, appended under a lock, never rewritten:
 
     {"sha": <40 hex>, "verdict": "PASS"|"FAIL"|"CHANGES_REQUIRED", "reviewer": ..., "at": ...,
-     "of": <40 hex>, "basis": "test-only"|"merge-only", "note": ...}
+     "of": <40 hex>, "basis": "test-only"|"merge-only", "note": ..., "fixes": [<alarm key>...]}
+
+``fixes`` (12-16, only on a PASS): the open alarms the reviewer confirmed this commit is the fix
+for. The release gate (``operating.release_gate``) lets such a change land while one of those
+alarms holds landings after a release; every other change stays held. An equivalence line without
+its own ``fixes`` carries the reviewed commit's (``reviewed_fixes``).
 
 ``Sha`` carries the PASS of the
 reviewed commit ``of`` because every commit between them that is not on origin/main is a merge
@@ -15,9 +20,14 @@ beside this file, read from origin/main by the lander) also needs that newest PA
 human-recorded (``--human``: a named person approved it).
 
     python3 -m tools.reviews_ledger add <sha> <verdict> <reviewer> [--of <reviewed>] [--human] [--note T]
+                                       [--fixes <alarm key>[,<alarm key>...]]
     python3 -m tools.reviews_ledger check <sha> [--base <main sha>]   exit 0 pass, 1 needs review
     python3 -m tools.reviews_ledger release <held-file> <queue-file>
                                        move every held queue line that now passes to the queue
+    python3 -m tools.reviews_ledger gate-pick --state-dir DIR --queue <queue-file>
+                                       while the release gate holds, the queued changes whose
+                                       PASS was reviewed as the fix for a blocking alarm
+                                       (operating.release_gate.pick), one queue line each
 
 ``--ledger`` (default $REVIEWS_LEDGER or /data/scratch/reviews-ledger.jsonl) and ``--repo`` (the
 git repository commits are resolved in; default the current directory) apply to each command.
@@ -99,6 +109,23 @@ def verdict(entries: Sequence[dict], sha: str, _seen: frozenset = frozenset()) -
     return True, f"{last.get('basis', '?')} of {of[:10]} ({why})"
 
 
+def reviewed_fixes(entries: Sequence[dict], sha: str) -> frozenset[str]:
+    """The alarm keys the newest PASS of the full id ``sha`` was reviewed as the fix for
+    (``fixes``); an equivalence PASS without its own carries its reviewed commit's. Empty
+    when ``sha`` does not pass (a withdrawn PASS withdraws its fixes too)."""
+    if not verdict(entries, sha)[0]:
+        return frozenset()
+    seen: set[str] = set()
+    while sha and sha not in seen:
+        seen.add(sha)
+        last = [e for e in entries if e["sha"] == sha][-1]
+        got = last.get("fixes")
+        if isinstance(got, list) and got:
+            return frozenset(k for k in got if isinstance(k, str) and k)
+        sha = last.get("of") or ""
+    return frozenset()
+
+
 def equivalence(repo: Path, reviewed: str, sha: str) -> str:
     """'merge-only' or 'test-only' when ``sha`` differs from ``reviewed`` only by merges that
     resolved nothing by hand and commits that change test files only (commits already on
@@ -141,7 +168,7 @@ def _locked_append(ledger: Path, line: str) -> None:
 
 def add(ledger: Path, repo: Path, sha: str, verdict_: str, reviewer: str,
         of: Optional[str] = None, note: str = "", at: Optional[str] = None,
-        human: bool = False) -> dict:
+        human: bool = False, fixes: Sequence[str] = ()) -> dict:
     v = verdict_.strip().upper()
     if v not in VERDICTS:
         raise LedgerError(f"verdict {verdict_!r} is not one of {', '.join(VERDICTS)}")
@@ -157,6 +184,14 @@ def add(ledger: Path, repo: Path, sha: str, verdict_: str, reviewer: str,
         if not ok:
             raise LedgerError(f"{entry['of'][:10]} has no PASS to carry ({why})")
         entry["basis"] = equivalence(repo, entry["of"], entry["sha"])
+    keys = sorted({k.strip() for k in fixes if k and k.strip()})
+    if keys:
+        if v != "PASS":
+            raise LedgerError("--fixes is what a PASS was reviewed as the fix for")
+        bad = [k for k in keys if any(c.isspace() for c in k) or "|" in k or len(k) > 200]
+        if bad:
+            raise LedgerError(f"--fixes takes alarm keys (no spaces, no '|'): {bad[0][:60]!r}")
+        entry["fixes"] = keys
     if human:
         entry["human"] = True
     if note:
@@ -223,6 +258,21 @@ def release(ledger: Path, repo: Path, held: Path, queue: Path) -> list[str]:
     return moved
 
 
+def gate_pick(ledger: Path, repo: Path, state: Path, queue: Path) -> list[tuple[str, list[str]]]:
+    """The queue lines the holding release gate lets through (``operating.release_gate.pick``
+    over its live verdict), each with the blocking alarm keys its reviewed ``fixes`` meet.
+    A damaged ledger raises (nothing picked); an unknown commit is no fix."""
+    from operating import release_gate
+    verdict = release_gate.check(state)
+    try:
+        lines = [x for x in queue.read_text().splitlines() if x.strip()]
+    except FileNotFoundError:
+        return []
+    entries = read(ledger)
+    return release_gate.pick(verdict, lines,
+                             lambda sha: reviewed_fixes(entries, resolve(repo, sha)))
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="python3 -m tools.reviews_ledger",
                                  description=__doc__.split("\n\n")[0])
@@ -238,6 +288,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     a.add_argument("--at", help="when the review was given (ISO 8601; default now)")
     a.add_argument("--human", action="store_true", help="a named person gave this verdict "
                    "(needed for a change to a security path)")
+    a.add_argument("--fixes", default="", help="comma-separated alarm keys this PASS was "
+                   "reviewed as the fix for (the release gate lets it land past them)")
     c = sub.add_parser("check")
     c.add_argument("sha")
     c.add_argument("--base", help="origin/main before the merge: also require a human PASS "
@@ -245,11 +297,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     r = sub.add_parser("release")
     r.add_argument("held", type=Path)
     r.add_argument("queue", type=Path)
+    g = sub.add_parser("gate-pick")
+    g.add_argument("--state-dir", type=Path, required=True)
+    g.add_argument("--queue", type=Path, required=True)
     args = ap.parse_args(argv)
+    if args.cmd == "gate-pick":   # one queue line per change let through, nothing else on stdout
+        for line, met in gate_pick(args.ledger, args.repo, args.state_dir, args.queue):
+            print(line)
+            print(f"release gate: {line.split('|')[0]} is the reviewed fix for "
+                  f"{', '.join(met)}", file=sys.stderr)
+        return 0
     try:
         if args.cmd == "add":
             entry = add(args.ledger, args.repo, args.sha, args.verdict, args.reviewer,
-                        of=args.of, note=args.note, at=args.at, human=args.human)
+                        of=args.of, note=args.note, at=args.at, human=args.human,
+                        fixes=args.fixes.split(","))
             print(json.dumps(entry, sort_keys=True))
             return 0
         if args.cmd == "check":

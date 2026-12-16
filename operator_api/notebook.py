@@ -35,6 +35,12 @@ is kept like any other, and secret-looking strings are cleaned
 again on every read.
 A viewing-as or canary session reads and writes nothing in anyone's name: it only reads.
 
+**Sealed at rest** (security plan v4, record door; ``PLX_RECORD_SEAL``, off by default): with it
+on, a note's text and its kept versions are written sealed under the company-notes label
+(``record_door.policy.company_label``: the door opens them for a signed-in staff role); every
+read opens a list's texts in one door call (``_notes``). The markings and citation rules above
+are applied after opening, as before. A text not opened reads as ``""`` with ``not_opened``.
+
     python3 -m operator_api.notebook seed --state-dir DIR --file SEED.json
     python3 -m operator_api.notebook list --state-dir DIR
 
@@ -91,6 +97,44 @@ def _days(since: str, now: str) -> float:
         return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
     return (parse(now) - parse(since)).total_seconds() / 86400.0
 
+
+
+SEAL_TABLE = "notebook.note"
+
+
+def _is_sealed(value: Any) -> bool:
+    from operating.record_door import sealed
+    return sealed.is_sealed(value)
+
+
+def _sealed_text(row_key: str, column: str, text: Any) -> Any:
+    """A note's text as stored (sealed when ``PLX_RECORD_SEAL`` is on)."""
+    from operating.record_door.context import seal_value
+    from operating.record_door.policy import company_label
+    return seal_value(SEAL_TABLE, column, row_key, company_label("notebook"), text)
+
+
+def _opened(rows: list[dict[str, Any]], where: Any) -> list[dict[str, Any]]:
+    """``rows`` with their sealed ``text`` opened (one door call for all); ``where(row)`` is
+    (row key, column). A text not opened: ``""`` and ``not_opened`` (why)."""
+    if not any(_is_sealed(r.get("text")) for r in rows):
+        return rows
+    from operating.record_door.context import NotOpened, open_values
+    from operating.record_door.policy import company_label
+    out = [dict(r) for r in rows]
+    by_column: dict[str, list[int]] = {}
+    for i, r in enumerate(out):
+        by_column.setdefault(where(r)[1], []).append(i)
+    for column, idx in by_column.items():
+        got = open_values(SEAL_TABLE, column, [(where(out[i])[0], company_label("notebook"),
+                                                out[i].get("text")) for i in idx],
+                          purpose="notebook")
+        for i, value in zip(idx, got):
+            if isinstance(value, NotOpened):
+                out[i]["text"], out[i]["not_opened"] = "", value.why
+            else:
+                out[i]["text"] = value
+    return out
 
 class NoteRefused(ValueError):
     """A note or check that is not kept, with the reason the caller is told."""
@@ -160,7 +204,8 @@ class NotebookStore:
             raise ValueError("notebook_note_id_invalid")
         nid = nid or NOTE_PREFIX + secrets.token_hex(6)
         now = _now()
-        row = {"id": nid, "at": at or now, "text": text, "status": status, "source": source,
+        row = {"id": nid, "at": at or now, "text": _sealed_text(nid, "text", text),
+               "status": status, "source": source,
                "author": author, "author_name": author_name, "run": run,
                "evidence": json.dumps(list(evidence), ensure_ascii=False, default=str),
                "handles": json.dumps(sorted(set(handles))),
@@ -260,9 +305,9 @@ class NotebookStore:
     def about(self, about: str) -> list[dict[str, Any]]:
         """Every note about one person (faded and outranked ones too), newest first."""
         with self._lock:
-            return [self._note(r) for r in self._conn.execute(
+            return self._notes(self._conn.execute(
                 "SELECT * FROM note WHERE about = ? ORDER BY at DESC, id",
-                (about.lower(),)).fetchall()]
+                (about.lower(),)).fetchall())
 
     def revise(self, nid: str, *, text: str, evidence: Sequence[Mapping[str, Any]],
                handles: Sequence[str], markings: Optional[Sequence[str]],
@@ -279,7 +324,7 @@ class NotebookStore:
                 "UPDATE note SET text = ?, evidence = ?, handles = ?, markings = ?, status = ?, "
                 "confirmed_by = ?, confirmed_at = ?, supported_at = ?, faded_at = NULL, "
                 "updated_at = ? WHERE id = ?",
-                (text, json.dumps(list(evidence), ensure_ascii=False, default=str),
+                (_sealed_text(nid, "text", text), json.dumps(list(evidence), ensure_ascii=False, default=str),
                  json.dumps(sorted(set(handles))),
                  None if markings is None else json.dumps(sorted(set(markings))), status,
                  note["confirmed_by"] if status == note["status"] else None,
@@ -409,7 +454,8 @@ class NotebookStore:
             self._conn.execute(
                 "INSERT INTO note_version (note_id, at, text, evidence, by, by_name, why) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (nid, now, note["text"], json.dumps(list(evidence), ensure_ascii=False,
+                (nid, now, _sealed_text(f"{nid}|{now}", "version", note["text"]),
+                 json.dumps(list(evidence), ensure_ascii=False,
                                                     default=str), by, by_name,
                  "retired: " + why))
             self._state(nid, retired_at=now, retired_by=by_name or by, retired_why=why)
@@ -438,14 +484,15 @@ class NotebookStore:
             self._conn.execute(
                 "INSERT INTO note_version (note_id, at, text, evidence, by, by_name, why) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (nid, now, note["text"], json.dumps(note.get("evidence") or [],
+                (nid, now, _sealed_text(f"{nid}|{now}", "version", note["text"]),
+                 json.dumps(note.get("evidence") or [],
                                                     ensure_ascii=False, default=str),
                  by, by_name, why))
             self._conn.execute(
                 "UPDATE note SET text = ?, evidence = ?, handles = ?, markings = ?, "
                 "status = 'candidate', confirmed_by = NULL, confirmed_at = NULL, "
                 "updated_at = ? WHERE id = ?",
-                (text, json.dumps(list(evidence), ensure_ascii=False, default=str),
+                (_sealed_text(nid, "text", text), json.dumps(list(evidence), ensure_ascii=False, default=str),
                  json.dumps(sorted(set(note.get("handles") or ()) | set(handles))),
                  None if merged is None else json.dumps(merged), now, nid))
             self._conn.execute("DELETE FROM note_state WHERE note_id = ?", (nid,))
@@ -493,10 +540,11 @@ class NotebookStore:
 
     def versions(self, nid: str) -> list[dict[str, Any]]:
         with self._lock:
-            return [{**dict(r), "evidence": json.loads(r["evidence"] or "[]")}
+            rows = [{**dict(r), "evidence": json.loads(r["evidence"] or "[]")}
                     for r in self._conn.execute(
                         "SELECT at, text, evidence, by, by_name, why FROM note_version "
                         "WHERE note_id = ? ORDER BY at, rowid", (nid,)).fetchall()]
+        return _opened(rows, lambda r: (f"{nid}|{r['at']}", "version"))
 
     def set_questions(self, about: str, questions: Sequence[Mapping[str, Any]]) -> None:
         """The questions a person's notes suggest, replacing the ones before (an id is the
@@ -572,7 +620,7 @@ class NotebookStore:
                                  "confirmed|candidate|unconfirmed are needed")
             if "markings" not in e:
                 raise ValueError(f"seed entry {key}: markings must be stated ([] for none)")
-            fields = {"text": text, "status": status,
+            fields = {"text": text, "status": status,   # sealed below, once its id is known
                       "evidence": json.dumps(list(e.get("evidence") or []), ensure_ascii=False),
                       "handles": json.dumps(sorted(set(e.get("handles") or []))),
                       "markings": None if e["markings"] is None
@@ -583,6 +631,7 @@ class NotebookStore:
                 held = self._conn.execute("SELECT id FROM note WHERE seed_key = ?",
                                           (key,)).fetchone()
                 if held is not None:
+                    fields["text"] = _sealed_text(held["id"], "text", text)
                     self._conn.execute(
                         f"UPDATE note SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
                         [*fields.values(), held["id"]])
@@ -600,9 +649,9 @@ class NotebookStore:
         """Every seeded note whose key starts with ``prefix`` (retired ones too), oldest
         first: what one loader wrote (``operator_api.org_document``)."""
         with self._lock:
-            return [self._note(r) for r in self._conn.execute(
+            return self._notes(self._conn.execute(
                 "SELECT * FROM note WHERE substr(seed_key, 1, ?) = ? ORDER BY at, id",
-                (len(prefix), prefix)).fetchall()]
+                (len(prefix), prefix)).fetchall())
 
     def restate(self, nid: str, *, evidence: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         """A newer version of a seeded note's source says the same words: its evidence is
@@ -615,8 +664,15 @@ class NotebookStore:
 
     # -- reads --
 
-    def _note(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _notes(self, rows: Sequence[Any]) -> list[dict[str, Any]]:
+        """Several notes, their sealed texts opened in one door call."""
+        opened = _opened([dict(r) for r in rows], lambda r: (r["id"], "text"))
+        return [self._note(r) for r in opened]
+
+    def _note(self, row: Any) -> dict[str, Any]:
         out = dict(row)
+        if _is_sealed(out.get("text")):
+            out = _opened([out], lambda r: (r["id"], "text"))[0]
         for name in ("evidence", "handles"):
             out[name] = json.loads(out.get(name) or "[]")
         out["markings"] = None if out["markings"] is None else json.loads(out["markings"])
@@ -644,8 +700,8 @@ class NotebookStore:
 
     def all(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [self._note(r) for r in
-                    self._conn.execute("SELECT * FROM note ORDER BY at DESC, id").fetchall()]
+            return self._notes(
+                self._conn.execute("SELECT * FROM note ORDER BY at DESC, id").fetchall())
 
 
 _STORES: dict[int, NotebookStore] = {}
@@ -739,6 +795,8 @@ class Reading:
             can_check = (not read_only and note.get("author") != key
                          and note["status"] != "confirmed")
         out = {"id": note["id"], "text": fb.clean(note["text"], self.guard, 10 ** 9) or "",
+               # a sealed text the door did not open says why, never reads as an empty note
+               **({"not_opened": note["not_opened"]} if note.get("not_opened") else {}),
                "status": note["status"], "source": note["source"], "at": note["at"],
                "by": note.get("author_name") or fb.COLLEAGUE,
                "confirmed_by": note.get("confirmed_by"),
@@ -877,16 +935,28 @@ def matching(notes: Sequence[Mapping[str, Any]], query: Optional[str],
     return [n for _, _, n in sorted(scored, key=lambda t: (t[0], t[1]))]
 
 
+def org_note(note: Mapping[str, Any]) -> bool:
+    """A note the company's org documents put here (the org chart, the access workbook:
+    ``org_document``), read by the Ask through ``plx.who`` (``who_tool``)."""
+    return str(note.get("seed_key") or "").startswith(ORG_DOCUMENT_PREFIX)
+
+
+ORG_DOCUMENT_PREFIX = "orgdoc:"   # the org documents' seed keys (``org_document.PREFIX`` is this)
+
+
 def readable(backend: Any, reader: Any, query: Optional[str] = None,
-             recheck: Optional[dict[str, Any]] = None, *, ask_read: bool = False
-             ) -> list[dict[str, Any]]:
+             recheck: Optional[dict[str, Any]] = None, *, ask_read: bool = False,
+             org: Optional[bool] = None) -> list[dict[str, Any]]:
     """The notes ``reader`` may read that match ``query``, as they read them, heaviest first
     (contradicted and retired ones last, never dropped). ``recheck`` (a dict): the matched
     notes whose stored check last ran longer ago than the read window are re-run first
     (``notebook_recheck.on_read``: only for a full reader's own session) and what happened is
-    set in it."""
+    set in it. ``org``: True only the org documents' notes (``org_note``), False all but
+    them, None every note."""
     store = store_for(backend)
     notes = store.all()
+    if org is not None:
+        notes = [n for n in notes if org_note(n) == org]
     reading = Reading(backend, reader, notes)
     matched = matching([n for n in notes if reading.may_read(n)], query, store)
     if recheck is not None:
@@ -1154,8 +1224,15 @@ def tool(backend: Any, reader: Any) -> Any:
             if action == "read":
                 rechecked: dict[str, Any] = {}
                 notes = readable(backend, reader, args.get("query"), recheck=rechecked,
-                                 ask_read=True)
-                out = {"what_these_are": WHAT_THESE_ARE, "notes": notes, "count": len(notes)}
+                                 ask_read=True, org=False)
+                out = {"what_these_are": WHAT_THESE_ARE, **_page(notes, args.get("offset"))}
+                # the org chart and access workbook are read with plx.who (owner 12-15: a
+                # revenue question was handed 5 role cards, a capacity chart 45): counted here
+                org_n = len(readable(backend, reader, args.get("query"), org=True))
+                if org_n:
+                    out["org_documents"] = (f"{org_n} notes from the company's org chart and "
+                                            "access workbook match too; plx.who reads them "
+                                            "with the RACI matrix")
                 if rechecked:
                     out["recheck"] = rechecked
                 return out
@@ -1297,6 +1374,7 @@ SPEC = {
             "related": {"type": "object",
                         "additionalProperties": {"type": "string", "enum": list(RELATIONS)}},
             "query": {"type": "string"}, "text": {"type": "string"},
+            "offset": {"type": "integer", "minimum": 0},
             "id": {"type": "string"}, "holds": {"type": "boolean"},
             "said": {"type": "string"},
             "evidence": {"type": "array", "items": {"type": "string"}}}},
@@ -1306,6 +1384,36 @@ SPEC = {
 
 _SOURCE_TABLE = re.compile(r'\b(portal|filemaker|sage|bc|mission_control)\.(?:"([^"]+)"|(\w+))')
 _CAPTURE_READ = re.compile(r"\b(?:from|join)\s+([a-z_]+)\b", re.IGNORECASE)
+
+
+def _page(notes: list[dict[str, Any]], offset: Any) -> dict[str, Any]:
+    """The matched notes from ``offset`` as one page of the session (the same page size as a
+    plx.sql result's, ``ontology_tools_sql_rows.MAX_BYTES``: context by reference, owner
+    12-14), with ``count`` (all of them) and where the next page starts; every note is
+    reachable, none dropped (a note larger than a page is shown alone)."""
+    from operating.ontology_tools_sql_rows import MAX_BYTES
+    if offset is None:
+        start = 0
+    elif isinstance(offset, int) and not isinstance(offset, bool) and 0 <= offset <= len(notes):
+        start = offset
+    else:   # never read as the first page: said, with the offsets this read has
+        return {"notes": [], "count": len(notes), "error": "bad_offset",
+                "said": f"offset {offset!r} is not a page of this read: it is a whole number "
+                        f"from 0 to {len(notes)} (the next page's offset a read gave)"}
+    shown, size = [], 0
+    for note in notes[start:]:
+        n = len(json.dumps(note, default=str))
+        if shown and size + n > MAX_BYTES:
+            break
+        shown.append(note)
+        size += n
+    out: dict[str, Any] = {"notes": shown, "count": len(notes), "offset": start}
+    if start + len(shown) < len(notes):
+        out["next"] = {"action": "read", "offset": start + len(shown),
+                       "said": f"notes {start + len(shown) + 1} to {len(notes)} of this read "
+                               "are not shown here: read them with this offset (the query "
+                               "the same)"}
+    return out
 
 
 def read_from(evidence: Sequence[Any]) -> list[str]:

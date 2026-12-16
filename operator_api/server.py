@@ -17,9 +17,12 @@ standby's unix socket (``--unix-socket``, in a directory only the API's own user
 no stray listener can take its place) when 8780 takes no connection. An API started while
 ``<PLX_API_HOLD_DIR>/hold-<name>`` exists (``HOLD_DIR``; the deploy writes it; ``name``: the
 port, or the socket's directory) opens its port only once warm (``hold_until_ready``), and
-on SIGTERM it stops accepting, lets the requests under way end (``GRACE_SECONDS``) and exits,
-so the other one takes the next request. The standby socket is for the real backend only:
-the mock and the fixed dev identities are refused on it.
+on SIGTERM it stops accepting, so the other one takes the next request, and drains: the
+requests under way and every Ask answer under way run to their end, at most
+``drain_seconds()`` (``PLX_API_DRAIN_SECONDS``, set beside the units' ``TimeoutStopSec``), then
+it exits. A reader the switch sends to the other API reads the answer there
+(``ask_runs.RemoteRun``). The standby socket is for the real backend only: the mock and the
+fixed dev identities are refused on it.
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ import logging
 import os
 from pathlib import Path
 import signal
+import threading
 import time
 from typing import Optional
 import sys
@@ -36,21 +40,121 @@ from typing import Any
 
 
 HOLD_DIR = "/run/plx-api"     # hold-<name> here: open that port or socket only once warm
-HOLD_MAX_AGE_SECONDS = 900    # an older hold file is a deploy's leftover: not obeyed
+HOLD_MAX_AGE_SECONDS = 900    # past the drain, an older hold file is a deploy's leftover
 HOLD_MAX_SECONDS = 180        # held longer (the deploy gives up at 240 s): open it anyway
 # (the first pass is cut at ``warm_process.FIRST_PASS_SECONDS``, 25 s: this is the backstop)
-GRACE_SECONDS = 180           # SIGTERM: the longest the requests under way may still run
-# (an Ask answer streams on its request for up to minutes: p90 ~70 s; 60 s cut the long ones
-# at every deploy, while the other API already took the new requests)
-# SIGTERM: the Ask runs still under way this long after it are ended "restart", said to
-# their readers (``ask_runs.AskRunRegistry.closing``), before uvicorn cuts their streams at
-# ``GRACE_SECONDS`` (12-09: a stream cut there closed with no answer and no error)
+GRACE_SECONDS = 180           # the drain when PLX_API_DRAIN_SECONDS is not set (a unit
+# installed before 12-15, whose TimeoutStopSec=210 leaves room for no more)
+# SIGTERM: how long the requests and Ask answers under way may still run (``drain_seconds``).
+# The units set it (deploy/systemd: plx-api.service, plx-api@.service, zz-stop.conf) with
+# TimeoutStopSec = it + DRAIN_STOP_MARGIN_SECONDS, one place. 1800 s: Ask answers have no run
+# limit; it is every read's own ceiling (operating.runaway.RUNAWAY_SECONDS), and of the 1,018
+# Asks kept 11-15..12-15 1,016 took less (p90 255 s, p99 793 s; 7 over 1,200 s). A stop
+# waits only as long as something is still running.
+DRAIN_ENV = "PLX_API_DRAIN_SECONDS"
+DRAIN_STOP_MARGIN_SECONDS = 30   # the worker joins (20 s) and the exit, inside TimeoutStopSec
+DRAIN_SAY_SECONDS = 60           # while draining, a line this often
+# the Ask runs still under way this long before the drain ends are ended "restart", said to
+# their readers (``ask_runs.AskRunRegistry.closing``), before uvicorn cuts their streams
+# (12-09: a stream cut there closed with no answer and no error)
 ASK_CUT_MARGIN_SECONDS = 15
 HOLD_POLL_SECONDS = 0.5
 HOLD_SAY_SECONDS = 60         # while held, a line this often
 # once warm and before the held port opens, the kept pages' checks and the insights' copies get
 # at most this long each (they go on in the background past it): the deploy's minute holds them
 AFTER_WARM_SECONDS = 8.0
+
+
+def drain_seconds(environ: Any = os.environ) -> float:
+    """How long a stopping API lets its requests and Ask answers under way run: ``DRAIN_ENV``
+    when a positive number of seconds, else ``GRACE_SECONDS`` (an unreadable value is
+    logged and the default used)."""
+    raw = str(environ.get(DRAIN_ENV, "") or "").strip()
+    if not raw:
+        return float(GRACE_SECONDS)
+    try:
+        got = float(raw)
+    except ValueError:
+        got = -1.0
+    if got > 0 and got != float("inf"):
+        return got
+    logging.getLogger("operator_api").warning(
+        '{"api_drain_setting_unreadable": %s, "used": %s}', repr(raw[:40]), GRACE_SECONDS)
+    return float(GRACE_SECONDS)
+
+
+class Drain:
+    """After the API stopped serving (its uvicorn returned), whether the process may end: when
+    every Ask run here has sent its answer or error (an answer is kept in the work log before
+    it is sent), or once ``seconds`` passed since (the runs left then end "restart", said:
+    ``AskRunRegistry.interrupt_all``). Never silent while it waits."""
+
+    def __init__(self, runs: Any, seconds: float, clock: Any = time.monotonic) -> None:
+        self.runs = runs
+        self.seconds = float(seconds)
+        self.clock = clock
+        self.since: Optional[float] = None
+        self.said: Optional[float] = None
+        self.was_cut = False
+        # a rollback asked for the cut before the stop (``cut_drain`` on a serving API)
+        self.urgent = False
+
+    def cut(self) -> None:
+        """A rollback (``DRAIN_CUT_SIGNAL``): the drain ends now. The Ask runs still under way
+        end "restart", said to their readers and kept as interrupted; a rollback beats an
+        answer on the release it takes off."""
+        self.was_cut = True
+        ended = self.runs.interrupt_all() if self.runs is not None else []
+        logging.getLogger("operator_api").warning(
+            '{"api_drain_cut": %d}', len(ended or []))
+
+    def done(self) -> bool:
+        if self.was_cut:
+            return True
+        log = logging.getLogger("operator_api")
+        now = self.clock()
+        live = ([r for r in self.runs.live() if not r.said_end()]
+                if self.runs is not None else [])
+        if self.since is None:
+            self.since = now
+            if live:
+                self.said = now
+                log.info('{"api_draining": %d, "at_most_s": %d}', len(live), self.seconds)
+        if not live:
+            if self.said is not None:
+                log.info('{"api_drained_after_s": %.1f}', now - self.since)
+            return True
+        if now - self.since >= self.seconds:
+            self.runs.interrupt_all()
+            return True
+        if self.said is not None and now - self.said >= DRAIN_SAY_SECONDS:
+            self.said = now
+            log.info('{"api_draining": %d, "left_s": %d}', len(live),
+                     self.seconds - (now - self.since))
+        return False
+
+
+# plx-release sends this to a stopping API when it rolls back or a switch failed: the drain
+# ends now (``cut_drain``) rather than hold the rollback for up to ``drain_seconds()``
+DRAIN_CUT_SIGNAL = signal.SIGUSR1
+
+
+def cut_drain(server: Any, drain: Drain) -> None:
+    """A rollback's ``DRAIN_CUT_SIGNAL``. An API stopping ends its drain at once: the runs under
+    way end "restart" (said), uvicorn stops waiting for the streams still open and the owner
+    loop lets the process end. An API still serving keeps serving and drains nothing at its
+    stop (the rollback's restart comes next: the order of the two never matters). Runs on a
+    thread of its own (from a signal handler: the registry's locks may be held by the
+    interrupted thread)."""
+    drain.urgent = True
+    if not server.should_exit:
+        logging.getLogger("operator_api").warning('{"api_drain_cut_at_stop": true}')
+        return
+
+    def run() -> None:
+        drain.cut()
+        server.force_exit = True
+    threading.Thread(target=run, name="plx-drain-cut", daemon=True).start()
 
 
 def hold_name(port: int, unix_socket: Optional[str]) -> str:
@@ -67,7 +171,8 @@ def held(name: str, now: Optional[float] = None) -> bool:
         age = (time.time() if now is None else now) - path.stat().st_mtime
     except OSError:
         return False
-    return age <= HOLD_MAX_AGE_SECONDS
+    # the deploy writes it before the stop it waits on: the old API's drain comes first
+    return age <= HOLD_MAX_AGE_SECONDS + drain_seconds()
 
 
 def hold_until_ready(backend: Any, stop: Any = None, poll: float = HOLD_POLL_SECONDS,
@@ -159,14 +264,14 @@ def _stopping(app: Any) -> None:
         center.shutdown()
     runs = getattr(state, "ask_runs", None)
     if runs is not None:
-        runs.closing(GRACE_SECONDS - ASK_CUT_MARGIN_SECONDS)
+        runs.closing(drain_seconds() - ASK_CUT_MARGIN_SECONDS)
 
 
 def _make_server(config: Any) -> Any:
     """A uvicorn Server that signals ``app.state.event_center`` to close long-lived SSE
-    streams as soon as shutdown starts (before uvicorn waits ``GRACE_SECONDS`` for
+    streams as soon as shutdown starts (before uvicorn waits ``drain_seconds()`` for
     in-flight requests like streaming Ask answers to drain), and the Ask runs still under
-    way just before that grace ends are said cut by the restart (``_stopping``)."""
+    way just before that drain ends are said cut by the restart (``_stopping``)."""
     import uvicorn
 
     class _Server(uvicorn.Server):
@@ -203,6 +308,12 @@ def main(argv: list[str] | None = None, *, ready: Any = None, fixtures: Any = No
         return 0
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format="%(asctime)s %(name)s %(message)s")
+    if args.unix_socket:
+        # the deploy's standby serves readers only for the minute of a switch: it reads
+        # pages ahead and answers what it is sent, but makes no Ask session ready ahead
+        # (each a Claude Code process and a tool host; 12-15: 7 idle ones while it warmed)
+        from .simple_ask import ready_sessions_off
+        ready_sessions_off("the deploy's standby (--unix-socket)")
     if args.latency_log:
         handler = logging.FileHandler(args.latency_log)
         handler.setFormatter(logging.Formatter("%(message)s"))
@@ -221,7 +332,7 @@ def main(argv: list[str] | None = None, *, ready: Any = None, fixtures: Any = No
         config = uvicorn.Config(app, **where, log_level="warning",
                                 access_log=False, proxy_headers=mode == "entra",
                                 forwarded_allow_ips="127.0.0.1",
-                                timeout_graceful_shutdown=GRACE_SECONDS)
+                                timeout_graceful_shutdown=drain_seconds())
         server = _make_server(config)
         from .feedback import start_nightly   # yesterday's feedback digest, once a night
         start_nightly(app.state.feedback)
@@ -264,21 +375,30 @@ def main(argv: list[str] | None = None, *, ready: Any = None, fixtures: Any = No
         if owner_loop is None:
             server.run()
             return 0
+        # once it serves no more, the Ask runs whose readers left (or were sent to the other
+        # API) still run here to their end: the workspace calls they make run on this loop
+        drain = Drain(getattr(app.state, "ask_runs", None), drain_seconds())
         if threading.current_thread() is threading.main_thread():
             # uvicorn on its own thread sets no signal handler: SIGTERM (systemctl stop)
             # closes long-lived SSE streams at once, closes the port and lets real
-            # in-flight requests (e.g. streaming Ask answers) drain, then returns
+            # in-flight requests (e.g. streaming Ask answers) drain, then returns; after a
+            # rollback's DRAIN_CUT_SIGNAL it drains nothing
             def _on_sigterm(*_: Any) -> None:
                 _stopping(app)
                 server.should_exit = True
+                if drain.urgent:
+                    cut_drain(server, drain)
             signal.signal(signal.SIGTERM, _on_sigterm)
+            signal.signal(DRAIN_CUT_SIGNAL, lambda *_: cut_drain(server, drain))
         from .zombie_reaper import ZombieReaper, backend_protected_pids
         reaper = ZombieReaper(protected=lambda: backend_protected_pids(backend))
         reaper.start()
         thread = threading.Thread(target=server.run, name="uvicorn", daemon=True)
         thread.start()
+        logging.getLogger("operator_api").info(
+            '{"api_stop_drain_s": %d}', drain.seconds)
         try:
-            owner_loop(lambda: not thread.is_alive())
+            owner_loop(lambda: not thread.is_alive() and drain.done())
         except KeyboardInterrupt:
             pass
         finally:

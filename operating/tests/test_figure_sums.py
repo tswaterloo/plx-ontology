@@ -1,12 +1,11 @@
 """No sum across currencies or units, model-free (``operating.figure_sums``): rows holding more
 than one currency or unit are split or refused with the reason, never printed as one number;
-one currency and unit passes unchanged. The Ask's references and the report model's totals
-read the rule from this one place."""
+one currency and unit passes unchanged. The Ask's references read the rule from this one
+place."""
 import unittest
 from decimal import Decimal as D
 
 from operating import figure_sums as fs
-from operating import report_model as rm
 
 
 class Rule(unittest.TestCase):
@@ -90,22 +89,6 @@ class EveryRendererGoesThroughIt(unittest.TestCase):
         self.assertEqual((got.text, got.bad), ("1 CAD + 7 with no currency recorded", []))
 
         self.assertEqual(render([["a", "1", "CAD"], ["a", "2", "CAD"]], ("sum", "")).text, "3")
-
-    def test_the_report_totals_split_by_the_same_rule(self):
-        columns = [{"name": "Amount", "type": "money"}, {"name": "Currency", "type": "text"}]
-        rows = [["10", "CAD"], ["5", "USD"]]
-        sums, why = rm._money_totals(columns, rows, [0], {0: 1})
-        self.assertEqual(sums, {})
-        # the reader gets every number, never one total across currencies
-        self.assertEqual(why, ["Amount is not totalled: its rows are in more than one currency; "
-                               "by currency: 10.00 CAD + 5.00 USD."])
-        # a cell that is no number adds nothing: no "0.00" part for its currency
-        sums, why = rm._money_totals(columns, [["10", "CAD"], ["5", "USD"], ["n/a", "EUR"]], [0], {0: 1})
-        self.assertEqual(why, ["Amount is not totalled: its rows are in more than one currency; "
-                               "by currency: 10.00 CAD + 5.00 USD."])
-        sums, why = rm._money_totals([dict(columns[0]), columns[1]], [["10", "CAD"], ["5", "CAD"]],
-                                     [0], {0: 1})
-        self.assertEqual((sums, why), ({0: "15"}, []))
 
 
 if __name__ == "__main__":

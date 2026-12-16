@@ -86,27 +86,6 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
-    "/api/adoption": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Adoption Summary
-         * @description Per-person Workbench adoption log (pages opened, questions asked, answers used or
-         *     saved — counts, kinds and times only; never question or answer content). Owner only.
-         */
-        get: operations["adoption_summary_api_adoption_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/alert-kinds": {
         parameters: {
             query?: never;
@@ -300,6 +279,237 @@ export type paths = {
          *     never drops an in-flight answer; only an explicit Stop request cancels it.
          */
         post: operations["ask_api_ask_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ask-docs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Doc Open
+         * @description Open a document from an answer, a file Ask made for you, or an original you may
+         *     open; the same one again opens the same document with your edits.
+         */
+        post: operations["doc_open_api_ask_docs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ask-docs/as-markdown": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Doc As Markdown
+         * @description Document content as Markdown (what Ask reads when it rewrites a part).
+         */
+        post: operations["doc_as_markdown_api_ask_docs_as_markdown_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ask-docs/markdown": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Doc Markdown
+         * @description Markdown (an Ask answer) as document content.
+         */
+        post: operations["doc_markdown_api_ask_docs_markdown_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ask-docs/{doc_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Doc Get
+         * @description One of your documents with its comments and versions.
+         */
+        get: operations["doc_get_api_ask_docs__doc_id__get"];
+        /**
+         * Doc Save
+         * @description Save the document's content (from revision ``rev``).
+         */
+        put: operations["doc_save_api_ask_docs__doc_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ask-docs/{doc_id}/comments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Comment New
+         * @description A comment on the part of the document its mark covers.
+         */
+        post: operations["comment_new_api_ask_docs__doc_id__comments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ask-docs/{doc_id}/comments/{cid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Comment Delete
+         * @description Take one of your own comments off (its thread with it).
+         */
+        delete: operations["comment_delete_api_ask_docs__doc_id__comments__cid__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Comment Set
+         * @description Resolve a comment, or open it again.
+         */
+        patch: operations["comment_set_api_ask_docs__doc_id__comments__cid__patch"];
+        trace?: never;
+    };
+    "/api/ask-docs/{doc_id}/comments/{cid}/replies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Comment Reply
+         * @description A reply under a comment.
+         */
+        post: operations["comment_reply_api_ask_docs__doc_id__comments__cid__replies_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ask-docs/{doc_id}/export.{fmt}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Doc Export
+         * @description The document as a Word file (suggestions as tracked changes, comments as Word
+         *     comments), a PDF, or Markdown.
+         */
+        get: operations["doc_export_api_ask_docs__doc_id__export__fmt__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ask-docs/{doc_id}/file": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Doc File
+         * @description Save the document as a Word file among your Ask files (a file Ask made: saved
+         *     back under its own name; its earlier bytes stay as they were).
+         */
+        post: operations["doc_file_api_ask_docs__doc_id__file_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ask-docs/{doc_id}/versions/{n}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Doc Version
+         * @description One version's content, as it was.
+         */
+        get: operations["doc_version_api_ask_docs__doc_id__versions__n__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ask-docs/{doc_id}/versions/{n}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Doc Restore
+         * @description Make version ``n`` the document again (the current one stays in the history).
+         */
+        post: operations["doc_restore_api_ask_docs__doc_id__versions__n__restore_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -524,7 +734,8 @@ export type paths = {
         put?: never;
         /**
          * Ask Run Stop
-         * @description Explicitly stop an in-flight Ask run for one of your conversations.
+         * @description Explicitly stop an in-flight Ask run for one of your conversations. ``client_run``:
+         *     the app's id of the ask it stops: one not under way yet stops as it starts.
          */
         post: operations["ask_run_stop_api_ask_runs__conversation_id__stop_post"];
         delete?: never;
@@ -1627,7 +1838,7 @@ export type paths = {
         post?: never;
         /**
          * Brand Kit Delete Logo
-         * @description Remove the uploaded company logo while keeping company text and accent color.
+         * @description Remove the uploaded company logo, keeping the company's name.
          */
         delete: operations["brand_kit_delete_logo_api_brand_kit_logo_delete"];
         options?: never;
@@ -1845,9 +2056,8 @@ export type paths = {
         put?: never;
         /**
          * Chart File
-         * @description A chart you were shown as a file for you: Excel (its rows and a live chart over
-         *     them), PowerPoint, Word or PDF, with where its numbers come from. Nothing is read,
-         *     kept or sent.
+         * @description A chart you were shown as a plain Excel workbook: its rows, typed, and what it
+         *     is drawn from. Nothing is read, kept or sent.
          */
         post: operations["chart_file_api_charts_file_post"];
         delete?: never;
@@ -1894,47 +2104,6 @@ export type paths = {
          */
         get: operations["data_health_export_api_data_health_export_get"];
         put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/digests": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Digests List
-         * @description The digests on offer (morning briefing; decisions, customer feedback and waiting
-         *     requests): all off until you switch one on; each report is yours alone.
-         */
-        get: operations["digests_list_api_digests_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/digests/{digest_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        /**
-         * Digests Set
-         * @description Switch one of your digests on (at an hour, US Eastern) or off. It runs as you.
-         */
-        put: operations["digests_set_api_digests__digest_id__put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -2082,9 +2251,10 @@ export type paths = {
         put?: never;
         /**
          * Export Xlsx
-         * @description Export any chart, table or answer as a formatted Excel (.xlsx) workbook with
-         *     typed values, live native charts and a Sources sheet of full SQL statements. Nothing
-         *     is kept or sent.
+         * @description Export any chart, table or answer as a plain Excel (.xlsx) workbook: a sheet per
+         *     table and chart (its header and typed rows, nothing styled), the answer's words, and
+         *     a Sources sheet of each one's rows, as-of and whole statement. Nothing is kept or
+         *     sent.
          */
         post: operations["export_xlsx_api_export_xlsx_post"];
         delete?: never;
@@ -2335,6 +2505,73 @@ export type paths = {
         get: operations["file_pages_image_api_files_pages__page__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/files/sheet": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Sheet Open
+         * @description A workbook your access opens, ready to edit in the grid: its newest version you
+         *     saved (or the file itself), every cell's value, formula and format, the sheets'
+         *     layout and charts. Not one you may open reads as not found.
+         */
+        get: operations["sheet_open_api_files_sheet_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/files/sheet/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sheet Restore
+         * @description Make an earlier version of the workbook the newest again (a new version; none is
+         *     removed).
+         */
+        post: operations["sheet_restore_api_files_sheet_restore_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/files/sheet/save": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sheet Save
+         * @description Save the grid's edits: a new version of the workbook kept for you only (the
+         *     version you edited is kept too). Refused when another save came first (409), the edit
+         *     is not one Excel would keep (422) or it changes nothing (422 ``unchanged``), with
+         *     nothing written. The body is read only
+         *     once you are signed in (``SAVE_BODY_MAX``, a memory bound, said when hit).
+         */
+        post: operations["sheet_save_api_files_sheet_save_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2755,6 +2992,28 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/instruct/files/{file_id}/artifact-view": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Instruct File Artifact View
+         * @description A one-time view of an interactive page the Ask built for you, for the frame the
+         *     app shows it in (``artifact_views``: a frame carries no sign-in header): the page's
+         *     URL with the view, good once and for a minute.
+         */
+        get: operations["instruct_file_artifact_view_api_instruct_files__file_id__artifact_view_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/instruct/files/{file_id}/artifact.html": {
         parameters: {
             query?: never;
@@ -2765,73 +3024,12 @@ export type paths = {
         /**
          * Instruct File Artifact
          * @description An interactive page the Ask built for you (``plx.build_file``), read through the
-         *     file's own door, under its own policy (``file_build.ARTIFACT_CSP``: its own scripts
-         *     run, nothing is fetched, no parent, its own origin).
+         *     file's own door, under its own policy (``file_build.artifact_csp``: its own scripts
+         *     run, nothing is fetched, no parent, its own origin). ``view``: a one-time view from
+         *     ``artifact-view`` (the frame's own request carries no sign-in: the page as its door
+         *     opened it for the reader at the view's mint); without one, the request's sign-in.
          */
         get: operations["instruct_file_artifact_api_instruct_files__file_id__artifact_html_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/instruct/files/{file_id}/report": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Instruct File Report
-         * @description A document made for you as a report page: its key figures, tables, charts and
-         *     sources, from the same model as the file (printable as PDF from the page).
-         */
-        get: operations["instruct_file_report_api_instruct_files__file_id__report_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/instruct/files/{file_id}/report.html": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Instruct File Report Page
-         * @description A page the model designed (filled and checked when made, ``report_page``), read
-         *     through the file's own door, under its own content policy (``report_pages.CSP``).
-         */
-        get: operations["instruct_file_report_page_api_instruct_files__file_id__report_html_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/instruct/files/{file_id}/report.{fmt}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Instruct File Report As
-         * @description The designed page as a file of any kind: the A4 PDF of the page, the deck of its
-         *     slides, the Word file, or the workbook with every table whole.
-         */
-        get: operations["instruct_file_report_as_api_instruct_files__file_id__report__fmt__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3016,6 +3214,31 @@ export type paths = {
         get: operations["late_list_api_late_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/layouts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Layouts
+         * @description The layouts kept for the documents you make: yours and the company's defaults.
+         */
+        get: operations["layouts_api_layouts_get"];
+        put?: never;
+        /**
+         * Layouts Keep
+         * @description Keep a document as the layout to follow for a kind of document (yours, or the
+         *     company's default by the owner, confirmed), or clear it. Nothing else changes.
+         */
+        post: operations["layouts_keep_api_layouts_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3242,6 +3465,48 @@ export type paths = {
          *     memory log keeps that it was done. Another person's reads as not found.
          */
         post: operations["memory_done_api_memory__item_id__done_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/model-files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Model Files Start
+         * @description Have the model make a file for you (a chart as Word, PowerPoint or PDF, a brief's
+         *     attachment, an answer to save): it runs in the background; follow
+         *     ``GET /api/model-files/{job_id}``. Nothing is sent or written.
+         */
+        post: operations["model_files_start_api_model_files_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/model-files/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Model Files State
+         * @description Where a file the model makes for you is: made (its link), running or not made.
+         */
+        get: operations["model_files_state_api_model_files__job_id__get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3484,49 +3749,6 @@ export type paths = {
          *     works it out from the data in the background and its answer is pinned for you.
          */
         post: operations["panel_ask_api_panels__panel__ask_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/people/notes": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Person Notes
-         * @description What the Workbench has noted about a person from what they do (``me``: you), as
-         *     you may read it: the notebook's rules decide each note (the owner reads all), and
-         *     how many you may not read is said. Their suggested questions come with them.
-         */
-        get: operations["person_notes_api_people_notes_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/people/notes/correct": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Person Correct
-         * @description Correct what the Workbench noted about you, in your own words: kept as your word,
-         *     it outranks every note it replaces (only notes about you).
-         */
-        post: operations["person_correct_api_people_notes_correct_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3803,7 +4025,8 @@ export type paths = {
         };
         /**
          * Projects People
-         * @description The staff directory, to pass a project to one person.
+         * @description The staff directory, to pass a project to one person, each with where the
+         *     company's RACI matrix has them doing and deciding (``who_tool.person_summary``).
          */
         get: operations["projects_people_api_projects_people_get"];
         put?: never;
@@ -4022,91 +4245,6 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
-    "/api/quotes": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Quotes List
-         * @description Your draft quotes, newest first.
-         */
-        get: operations["quotes_list_api_quotes_get"];
-        put?: never;
-        /**
-         * Quotes Start
-         * @description Start a draft quote: every cost read now as you may read it.
-         */
-        post: operations["quotes_start_api_quotes_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/quotes/{draft_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Quotes Get
-         * @description One of your draft quotes with its figures now.
-         */
-        get: operations["quotes_get_api_quotes__draft_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/quotes/{draft_id}/changes": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Quotes Change
-         * @description Change a draft quote; the answer says what moved and the margin before and after.
-         */
-        post: operations["quotes_change_api_quotes__draft_id__changes_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/quotes/{draft_id}/finish": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Quotes Finish
-         * @description Make the customer's document, prepare the email and the BC quote for your confirm,
-         *     and list the Sage lines. Nothing is sent or written.
-         */
-        post: operations["quotes_finish_api_quotes__draft_id__finish_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/record-pack/{object_type}/{object_id}": {
         parameters: {
             query?: never;
@@ -4216,6 +4354,465 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/shared/items": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shared List
+         * @description The gallery: what you made (``mine``; ``thread``: made in that chat of yours), or
+         *     what is shared with you (``shared``), newest first, every one.
+         */
+        get: operations["shared_list_api_shared_items_get"];
+        put?: never;
+        /**
+         * Shared Create
+         * @description Make a shared item of something Ask made for you (you own it; nobody else sees it
+         *     until you share it).
+         */
+        post: operations["shared_create_api_shared_items_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/items/{item_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shared Get
+         * @description One item as you may see it: your role, who has it, why its content is withheld.
+         */
+        get: operations["shared_get_api_shared_items__item_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Shared Delete
+         * @description Delete it for everyone (its owner).
+         */
+        delete: operations["shared_delete_api_shared_items__item_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Shared Patch
+         * @description Rename it, or set what anyone with the link may do (its owner).
+         */
+        patch: operations["shared_patch_api_shared_items__item_id__patch"];
+        trace?: never;
+    };
+    "/api/shared/items/{item_id}/access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Shared Grant
+         * @description Share it with a colleague as viewer, commenter or editor (its owner). They see
+         *     what came from data only as their own access allows.
+         */
+        post: operations["shared_grant_api_shared_items__item_id__access_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/items/{item_id}/access/{person_key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Shared Revoke
+         * @description Stop sharing it with a colleague (its owner); their open copy closes now.
+         */
+        delete: operations["shared_revoke_api_shared_items__item_id__access__person_key__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/items/{item_id}/artifact-view": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shared Artifact View
+         * @description A one-time view of a shared interactive page, for the frame the app shows it in
+         *     (a frame carries no sign-in header): the page's URL with the view, good once and for
+         *     a minute.
+         */
+        get: operations["shared_artifact_view_api_shared_items__item_id__artifact_view_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/items/{item_id}/artifact.html": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shared Artifact
+         * @description A shared interactive page, under the Ask's own page policy for it
+         *     (``file_build.artifact_csp``: its scripts run, only the pinned library versions it
+         *     names load, nothing else is fetched, no parent). ``view``: a one-time view from
+         *     ``artifact-view``; without one, the request's sign-in.
+         */
+        get: operations["shared_artifact_api_shared_items__item_id__artifact_html_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/items/{item_id}/comments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shared Comments
+         * @description Every comment on the item, oldest first.
+         */
+        get: operations["shared_comments_api_shared_items__item_id__comments_get"];
+        put?: never;
+        /**
+         * Shared Comment Add
+         * @description Comment (a commenter or editor); each colleague @-mentioned who can open the item
+         *     gets a notice in the app; one who cannot is listed in ``not_shared`` (no notice).
+         */
+        post: operations["shared_comment_add_api_shared_items__item_id__comments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/items/{item_id}/comments/{comment_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Shared Comment Delete
+         * @description Delete your own comment (or any, as the item's owner).
+         */
+        delete: operations["shared_comment_delete_api_shared_items__item_id__comments__comment_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Shared Comment Edit
+         * @description Edit your comment, or resolve or reopen a thread (a commenter or editor).
+         */
+        patch: operations["shared_comment_edit_api_shared_items__item_id__comments__comment_id__patch"];
+        trace?: never;
+    };
+    "/api/shared/items/{item_id}/figures": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Shared Figure Add
+         * @description Put a figure of one of your answers in the item (an editor): kept here, each
+         *     person sees it as their own access allows.
+         */
+        post: operations["shared_figure_add_api_shared_items__item_id__figures_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/items/{item_id}/figures/{figure_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shared Figure
+         * @description One figure decided for you now: shown, or withheld with the reason.
+         */
+        get: operations["shared_figure_api_shared_items__item_id__figures__figure_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/items/{item_id}/file": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shared File
+         * @description The file as it was shared (a page or a file item), when its source is open to you.
+         */
+        get: operations["shared_file_api_shared_items__item_id__file_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/items/{item_id}/thumb": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shared Item Thumb
+         * @description A shared page or file as a thumbnail, when its source is open to you.
+         */
+        get: operations["shared_item_thumb_api_shared_items__item_id__thumb_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/items/{item_id}/updates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Shared Update
+         * @description Add one Yjs update without the socket (an editor): stored, then relayed to everyone
+         *     in the item as any other. Past the bound for one change, or the item's: refused, said
+         *     why; one that changes nothing is not stored.
+         */
+        post: operations["shared_update_api_shared_items__item_id__updates_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/items/{item_id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shared Versions
+         * @description Versions newest first, a page at a time (``next``: ask with ``before`` for the
+         *     next; every version is on some page): each editing session and each named one.
+         *     Anyone who may view the item may read every version of it.
+         */
+        get: operations["shared_versions_api_shared_items__item_id__versions_get"];
+        put?: never;
+        /**
+         * Shared Version Name
+         * @description Name the item as it is now (an editor).
+         */
+        post: operations["shared_version_name_api_shared_items__item_id__versions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/items/{item_id}/versions/{seq}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shared Version State
+         * @description The item at version ``seq``: its updates, each a 4-byte length and its bytes,
+         *     streamed a page at a time.
+         */
+        get: operations["shared_version_state_api_shared_items__item_id__versions__seq__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/made": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shared Made
+         * @description Every file you made in any Ask chat that is kept for you to open, newest first,
+         *     shared or not: each from the answer that made it (your own kept answers only), its
+         *     shared item when you shared it, under your own name for it when you renamed it here;
+         *     the ones you removed from your library are counted in ``removed`` and listed only
+         *     with ``?removed=true`` (each ``removed: true``, to be put back).
+         *     Every one: nothing cut. A file the store does not open for you (``instruct_file``'s
+         *     own rule) is never a card: it is counted in ``not_kept`` with the reason.
+         *
+         *     Whether a source it was made from is closed to you now (withheld only on a proven
+         *     loss, as your own reopened answer is) is decided per answer and takes seconds, so
+         *     this listing does not wait for it: an answer decided for you in the last minute is
+         *     given (``withheld``), any other is ``decided: false`` and the file's own thumbnail
+         *     read decides it before anything of it is shown.
+         */
+        get: operations["shared_made_api_shared_made_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/made/{file_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Shared Made Mark
+         * @description Rename one of your made files in your library, or remove it from (or bring it
+         *     back to) your library. Only a file made by one of your own kept answers and kept for
+         *     you; the file and its chat are not changed.
+         */
+        patch: operations["shared_made_mark_api_shared_made__file_id__patch"];
+        trace?: never;
+    };
+    "/api/shared/made/{file_id}/thumb": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shared Made Thumb
+         * @description A file you made, as a thumbnail: its first screen or first page (``thumbs``),
+         *     through the file's own door (yours only). 202 while it is drawn. Every answer of
+         *     yours that made it is decided for you first (the library's decision for a card it
+         *     listed undecided): ``{"status": "withheld"}`` when one is withheld, no picture.
+         *     ``answer``: the answer the library named it under, decided first; every other answer
+         *     that made the same bytes is decided too, and any other value is ignored.
+         */
+        get: operations["shared_made_thumb_api_shared_made__file_id__thumb_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/notifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shared Notices
+         * @description Your notices (shared with you, @-mentioned), newest first; one on an item you can
+         *     no longer open is left out.
+         */
+        get: operations["shared_notices_api_shared_notifications_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/notifications/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Shared Notices Read
+         * @description Mark your notices read (``ids``; none named: all).
+         */
+        post: operations["shared_notices_read_api_shared_notifications_read_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sidebar": {
         parameters: {
             query?: never;
@@ -4251,30 +4848,6 @@ export type paths = {
          *     ``lines``: a cited calculation's records one per line, not one per document.
          */
         get: operations["source_api_source_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/source/conversation": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Source Conversation
-         * @description The conversation a cited email or Teams message sits in, as this reader may read
-         *     it (``source_viewer.conversation``): the email's every message in order, or the Teams
-         *     chat around the message (``cursor`` pages earlier or later). A source the reader
-         *     cannot open is not found, as on ``/api/source``; a message they may not read is
-         *     never listed.
-         */
-        get: operations["source_conversation_api_source_conversation_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4389,6 +4962,50 @@ export type paths = {
         get: operations["team_view_api_team_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/team/who-does-what": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Who Does What
+         * @description The company's RACI matrix by area: who does, decides, is asked and is told for each
+         *     activity (the people each role cell names and how), its status and source, the edits
+         *     people made, and what the matrix leaves open (questions for its author).
+         */
+        get: operations["who_does_what_api_team_who_does_what_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/team/who-does-what/edits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Who Does What Edit
+         * @description Keep one edit under your name with its source: a row's R, A, C, I, status or
+         *     notes, or who holds a role cell. Nothing is overwritten: every edit is kept. Full
+         *     readers and the people ``PLX_RACI_EDITORS`` names edit; anyone else 403.
+         */
+        post: operations["who_does_what_edit_api_team_who_does_what_edits_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4566,26 +5183,6 @@ export type paths = {
          *     placeholder. Nothing is saved.
          */
         post: operations["templates_propose_api_templates_propose_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/templates/repo": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Templates Repo
-         * @description Versioned structured blueprints pinned in the repository.
-         */
-        get: operations["templates_repo_api_templates_repo_get"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -5621,99 +6218,6 @@ export type components = {
             /** Rows */
             rows?: components["schemas"]["ActionLogRow"][];
         };
-        /** AdoptionDay */
-        AdoptionDay: {
-            /** Active People */
-            active_people: number;
-            /** Answers Saved */
-            answers_saved: number;
-            /** Answers Used */
-            answers_used: number;
-            /** Day */
-            day: string;
-            /** Page Opens */
-            page_opens: number;
-            /** Questions Asked */
-            questions_asked: number;
-        };
-        /**
-         * AdoptionPerson
-         * @description One person's Workbench usage counts and times (never question or answer content).
-         */
-        AdoptionPerson: {
-            /** Active Days */
-            active_days: number;
-            /** Answers Saved */
-            answers_saved: number;
-            /** Answers Used */
-            answers_used: number;
-            /** First Seen At */
-            first_seen_at: string;
-            /** Last Seen At */
-            last_seen_at: string;
-            /** Name */
-            name: string;
-            /** Page Opens */
-            page_opens: number;
-            /** Pages */
-            pages?: {
-                [key: string]: number;
-            };
-            /** Questions Asked */
-            questions_asked: number;
-            /** Questions Today */
-            questions_today: number;
-            /** Reader Key */
-            reader_key: string;
-        };
-        /**
-         * AdoptionSummary
-         * @description Per-person and per-day Workbench adoption log (counts, kinds and times only; owner only).
-         */
-        AdoptionSummary: {
-            /** Anyone Queried Today */
-            anyone_queried_today: boolean;
-            /** By Day */
-            by_day?: components["schemas"]["AdoptionDay"][];
-            /** Days */
-            days: number;
-            /** People */
-            people?: components["schemas"]["AdoptionPerson"][];
-            /** People Active Today */
-            people_active_today: number;
-            /** Questions Today */
-            questions_today: number;
-            /** Since Day */
-            since_day: string;
-            /** Today */
-            today: string;
-            totals: components["schemas"]["AdoptionTotals"];
-            /** Until Day */
-            until_day: string;
-        };
-        /** AdoptionTotals */
-        AdoptionTotals: {
-            /**
-             * Answers Saved
-             * @default 0
-             */
-            answers_saved: number;
-            /**
-             * Answers Used
-             * @default 0
-             */
-            answers_used: number;
-            /**
-             * Page Opens
-             * @default 0
-             */
-            page_opens: number;
-            /**
-             * Questions Asked
-             * @default 0
-             */
-            questions_asked: number;
-        };
         /** AgentLease */
         AgentLease: {
             /** At */
@@ -6543,6 +7047,18 @@ export type components = {
              */
             writes: 0;
         };
+        /**
+         * ArtifactView
+         * @description A one-time view of an interactive page, for the frame the app shows it in (a frame
+         *     carries no sign-in header; ``operator_api.artifact_views``).
+         */
+        ArtifactView: {
+            /**
+             * Url
+             * @description The page's own route with the view: framed once, within a minute of being made.
+             */
+            url: string;
+        };
         /** AsOfLinks */
         AsOfLinks: {
             /** Count */
@@ -6928,6 +7444,11 @@ export type components = {
             name: string;
             /** Size */
             size: number;
+            /**
+             * Versions
+             * @description The file's earlier versions, oldest first (a page fixed or edited again is this file's next version, never a second file): each still kept and shown on request; this entry is the latest.
+             */
+            versions?: components["schemas"]["AskDocumentVersion"][];
         };
         /**
          * AskDocumentChange
@@ -6947,6 +7468,21 @@ export type components = {
             before: string;
             /** Field */
             field: string;
+        };
+        /**
+         * AskDocumentVersion
+         * @description An earlier version of a file the Ask made: its own download link (and, for a page,
+         *     its own frame), kept as it was.
+         */
+        AskDocumentVersion: {
+            /** Artifact Url */
+            artifact_url?: string | null;
+            /** Download Url */
+            download_url: string;
+            /** Name */
+            name?: string | null;
+            /** Size */
+            size?: number | null;
         };
         /**
          * AskDraft
@@ -7063,6 +7599,12 @@ export type components = {
             question: string;
             /** Started At */
             started_at: string;
+            /**
+             * Still Running
+             * @description True while the Workbench's previous process (an update under way) is still finishing it: its answer is kept when it lands.
+             * @default false
+             */
+            still_running: boolean;
         };
         /**
          * AskObserved
@@ -7243,6 +7785,11 @@ export type components = {
             attachments?: components["schemas"]["AskAttachment"][];
             /** @description An answer to the question an earlier answer asked back: continues that question. */
             clarified?: components["schemas"]["ClarifyReply"] | null;
+            /**
+             * Client Run
+             * @description The app's own id for this ask, so a Stop sent before the run is under way still stops it when it starts (POST .../stop?client_run=).
+             */
+            client_run?: string | null;
             /** @description The page the box was opened on (a meeting, an autopilot item, a page); an email or file goes in ``source``, a record in ``object_id``. */
             context?: components["schemas"]["InstructContext"] | null;
             /** Conversation Id */
@@ -7392,6 +7939,31 @@ export type components = {
         AskThreadShares: {
             /** Shares */
             shares?: components["schemas"]["AskThreadShare"][];
+        };
+        /**
+         * AskTurnEnded
+         * @description How a turn ended before its answer: the person stopped it (``stopped``: Stop, or a
+         *     follow-up sent over it), a restart of the Workbench cut it (``restart``), it went
+         *     silent (``stalled``) or it failed (``error``, with what the person was told).
+         */
+        AskTurnEnded: {
+            /**
+             * Documents
+             * @description The files it had made by then.
+             */
+            documents?: components["schemas"]["AskDocument"][];
+            /** Message */
+            message?: string | null;
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "stopped" | "restart" | "stalled" | "error";
+            /**
+             * Steps
+             * @description The steps it had said by then, in order.
+             */
+            steps?: string[];
         };
         /**
          * AskUpload
@@ -10061,25 +10633,10 @@ export type components = {
         /** BrandKitPayload */
         BrandKitPayload: {
             /**
-             * Accent Color
-             * @default #0f172a
-             */
-            accent_color: string;
-            /**
              * Company Name
              * @default
              */
             company_name: string;
-            /**
-             * Footer Text
-             * @default
-             */
-            footer_text: string;
-            /**
-             * Header Text
-             * @default
-             */
-            header_text: string;
             /** Logo Data Url */
             logo_data_url?: string | null;
             /** Logo Filename */
@@ -10087,11 +10644,6 @@ export type components = {
         };
         /** BrandKitResponse */
         BrandKitResponse: {
-            /**
-             * Accent Color
-             * @default #0f172a
-             */
-            accent_color: string;
             /**
              * Can Edit
              * @default false
@@ -10102,16 +10654,6 @@ export type components = {
              * @default
              */
             company_name: string;
-            /**
-             * Footer Text
-             * @default
-             */
-            footer_text: string;
-            /**
-             * Header Text
-             * @default
-             */
-            header_text: string;
             /** Logo Data Url */
             logo_data_url?: string | null;
             /** Logo Filename */
@@ -10917,15 +11459,15 @@ export type components = {
         };
         /**
          * ChartFile
-         * @description A chart you were shown, to download as a file.
+         * @description A chart you were shown, to download as a plain Excel workbook of its rows.
          */
         ChartFile: {
             chart: components["schemas"]["AskChart"];
             /**
              * Format
-             * @enum {string}
+             * @constant
              */
-            format: "xlsx" | "pptx" | "docx" | "pdf";
+            format: "xlsx";
         };
         /**
          * ChartSpec
@@ -11181,6 +11723,26 @@ export type components = {
             /** Text */
             text?: string | null;
         };
+        /** CommentNew */
+        CommentNew: {
+            /** Body */
+            body: string;
+            /**
+             * Id
+             * @description The id the comment mark in the content carries.
+             */
+            id: string;
+            /**
+             * Quote
+             * @default
+             */
+            quote: string;
+        };
+        /** CommentSet */
+        CommentSet: {
+            /** Resolved */
+            resolved: boolean;
+        };
         /** Conflict */
         Conflict: {
             /** Field */
@@ -11200,56 +11762,12 @@ export type components = {
             /** Why */
             why: string;
         };
-        /**
-         * ConversationMessage
-         * @description One message of a conversation as the reader may read it (``/api/source/conversation``):
-         *     its header and the text the records hold of it (``preview``: an email's opening lines; a
-         *     Teams message's text); an email's full body opens from ``/api/source`` by its handle.
-         */
-        ConversationMessage: {
-            /**
-             * At
-             * @default
-             */
-            at: string;
-            /**
-             * Attachments
-             * @default 0
-             */
-            attachments: number;
-            /** Cc */
-            cc?: string[];
-            /**
-             * Cited
-             * @default false
-             */
-            cited: boolean;
-            /** Handle */
-            handle: string;
-            /** Kind */
-            kind?: string | null;
-            /**
-             * Mailbox
-             * @default
-             */
-            mailbox: string;
-            /**
-             * Preview
-             * @default
-             */
-            preview: string;
-            /**
-             * Sender
-             * @default
-             */
-            sender: string;
-            /**
-             * Subject
-             * @default
-             */
-            subject: string;
-            /** To */
-            to?: string[];
+        /** ContentIn */
+        ContentIn: {
+            /** Content */
+            content: {
+                [key: string]: unknown;
+            };
         };
         /**
          * CopyCheck
@@ -11680,44 +12198,6 @@ export type components = {
             ok: boolean;
         };
         /**
-         * Digest
-         * @description One digest on offer: off until you switch it on; its latest report is yours alone.
-         */
-        Digest: {
-            /** Hour */
-            hour: number;
-            /** Id */
-            id: string;
-            /** Last Result */
-            last_result?: string | null;
-            /** Last Run */
-            last_run?: number | null;
-            /** Next Run */
-            next_run?: number | null;
-            /** On */
-            on: boolean;
-            /** Report */
-            report?: string | null;
-            /** Report At */
-            report_at?: number | null;
-            /** Title */
-            title: string;
-            /** When */
-            when: string;
-        };
-        /** DigestSet */
-        DigestSet: {
-            /** Hour */
-            hour?: number | null;
-            /** On */
-            on: boolean;
-        };
-        /** Digests */
-        Digests: {
-            /** Digests */
-            digests?: components["schemas"]["Digest"][];
-        };
-        /**
          * DocFigure
          * @description One figure of a document row, as the sheet or the records state it: ``value`` an
          *     exact decimal string (never a float), ``unit`` its unit or currency when stated.
@@ -11796,6 +12276,29 @@ export type components = {
              */
             withheld: number;
         };
+        /** DocOpen */
+        DocOpen: {
+            /** Answer Id */
+            answer_id?: string | null;
+            /** Conversation Id */
+            conversation_id?: string | null;
+            /** File Id */
+            file_id?: string | null;
+            /**
+             * Markdown
+             * @description An answer's text (Markdown).
+             */
+            markdown?: string | null;
+            /** Source */
+            source?: string | null;
+            /** Title */
+            title?: string | null;
+        };
+        /** DocRestore */
+        DocRestore: {
+            /** Rev */
+            rev: number;
+        };
         /**
          * DocRow
          * @description One row of a document list (``operating.business_documents``), read as this reader:
@@ -11830,6 +12333,34 @@ export type components = {
             title: string;
             /** Tone */
             tone?: ("bad" | "warn" | "good") | null;
+        };
+        /** DocSave */
+        DocSave: {
+            /** Content */
+            content: {
+                [key: string]: unknown;
+            };
+            /**
+             * Label
+             * @description A named version (an Ask rewrite, a restore).
+             */
+            label?: string | null;
+            /** Mode */
+            mode?: ("edit" | "suggest") | null;
+            /** Rev */
+            rev: number;
+            /** Title */
+            title?: string | null;
+        };
+        /**
+         * DocumentsEvent
+         * @description The files the answer made so far, sent each time one is kept while it still works
+         *     (a page shown as it lands, before the answer's words): the answer's own ``documents``
+         *     as they stand, each file once at its latest version (``AskDocument.versions``).
+         */
+        DocumentsEvent: {
+            /** Documents */
+            documents?: components["schemas"]["AskDocument"][];
         };
         /**
          * DocumentsPending
@@ -11938,6 +12469,41 @@ export type components = {
             source: components["schemas"]["Source"];
         };
         /**
+         * EditableWorkbook
+         * @description A workbook opened for editing (``operating.xlsx_edit.editable``) at its newest
+         *     version for this reader (``head``), with every version.
+         */
+        EditableWorkbook: {
+            /** Download Url */
+            download_url?: string | null;
+            /** Editable */
+            editable: boolean;
+            /** Handle */
+            handle: string;
+            /** Head */
+            head: string;
+            /** Kind */
+            kind: string;
+            /** Name */
+            name: string;
+            /**
+             * Sheets
+             * @default []
+             */
+            sheets: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Versions
+             * @default []
+             */
+            versions: {
+                [key: string]: unknown;
+            }[];
+        } & {
+            [key: string]: unknown;
+        };
+        /**
          * EmailDraftPrepared
          * @description A prepared brief/answer email card ready for /api/actions/preview and confirm.
          */
@@ -11980,6 +12546,11 @@ export type components = {
              * @default false
              */
             attach_file: boolean;
+            /**
+             * Attachment File Id
+             * @description A file of yours to attach (one the model made for this brief, ``POST /api/model-files``): a Word, PowerPoint or PDF attachment is made that way, then attached here.
+             */
+            attachment_file_id?: string | null;
             /**
              * Body
              * @description The email's own body as drafted (an answer's ```email block): sent as written in place of the summary; with no ``to`` the card proposes no recipient.
@@ -12480,7 +13051,7 @@ export type components = {
         };
         /**
          * ExportTable
-         * @description One table to include as a formatted worksheet in an Excel export.
+         * @description One table to include as a sheet of a plain Excel export (its header and rows).
          */
         ExportTable: {
             /** As Of */
@@ -12505,7 +13076,7 @@ export type components = {
         };
         /**
          * ExportXlsxRequest
-         * @description Export any chart, table or answer into one formatted Excel workbook.
+         * @description Export any chart, table or answer into one plain Excel workbook.
          */
         ExportXlsxRequest: {
             /** Charts */
@@ -13676,6 +14247,8 @@ export type components = {
              * @description The when, as Home's group heading.
              */
             when_label?: string | null;
+            /** @description The company RACI activity the model matched this item to: who does it, who decides, who is asked and who should know (operating.org_raci). */
+            who?: components["schemas"]["WhoActivity"] | null;
         };
         /**
          * HomeNeedLink
@@ -14095,6 +14668,11 @@ export type components = {
              * @description Its definition in plain words (a saved one: the question it answers).
              */
             about: string;
+            /**
+             * Asked
+             * @description A tile: the person's own question, its answer kept from when they last asked (never asked again ahead of them), so its figure is as of that answer until they ask again.
+             */
+            asked?: boolean;
             chart?: components["schemas"]["ChartSpec"] | null;
             /**
              * Fixed Dates
@@ -14258,6 +14836,11 @@ export type components = {
             about: string;
             /** As Of */
             as_of?: string | null;
+            /**
+             * Asked
+             * @description A tile: the person's own question, its answer kept from when they last asked (never asked again ahead of them), so its figure is as of that answer until they ask again.
+             */
+            asked?: boolean;
             chart?: components["schemas"]["ChartSpec"] | null;
             /** @description The 'checked' line of a measure tile: do its rows add up to the measure's own total. */
             checked?: components["schemas"]["InsightChecked"] | null;
@@ -14696,67 +15279,6 @@ export type components = {
              * @default null
              */
             open_url: string | null;
-        };
-        /**
-         * InstructReport
-         * @description A made document as a report page (``report_model``): the same tables, charts, key
-         *     figures and sources as the file, from one model.
-         */
-        InstructReport: {
-            /** As Of */
-            as_of?: string | null;
-            /** Charts */
-            charts?: {
-                [key: string]: unknown;
-            }[];
-            /** Deck Url */
-            deck_url?: string | null;
-            /** Download Url */
-            download_url: string;
-            /** Figures */
-            figures?: components["schemas"]["ReportFigure"][];
-            /** File Id */
-            file_id: string;
-            /** Kind */
-            kind: string;
-            /** Name */
-            name: string;
-            /** Next Steps */
-            next_steps?: string[];
-            /** Notes */
-            notes?: components["schemas"]["ReportNote"][];
-            /**
-             * Page Url
-             * @description Where the designed report page is (``report.html``: no script, its own content policy), when the file was made from a layout; ``pdf_url`` and ``workbook_url`` are its PDF and its workbook with every table whole.
-             */
-            page_url?: string | null;
-            /** Pdf Url */
-            pdf_url?: string | null;
-            /** Sections */
-            sections?: components["schemas"]["ReportSection"][];
-            /** Sources */
-            sources?: components["schemas"]["ReportSource"][];
-            /**
-             * Subtitle
-             * @default
-             */
-            subtitle: string;
-            /** Summary */
-            summary?: string[];
-            /**
-             * Title
-             * @default
-             */
-            title: string;
-            /**
-             * Version
-             * @default 1
-             */
-            version: number;
-            /** Word Url */
-            word_url?: string | null;
-            /** Workbook Url */
-            workbook_url?: string | null;
         };
         /** InstructStep */
         InstructStep: {
@@ -15263,6 +15785,35 @@ export type components = {
             supplier?: string | null;
         };
         /**
+         * LayoutChoiceBody
+         * @description A layout to keep (``file``) for a kind of document, or ``clear`` to drop it; the
+         *     company's default needs ``confirm`` (the owner's second step in the app).
+         */
+        LayoutChoiceBody: {
+            /**
+             * Clear
+             * @default false
+             */
+            clear: boolean;
+            /**
+             * Confirm
+             * @default false
+             */
+            confirm: boolean;
+            /**
+             * File
+             * @default
+             */
+            file: string;
+            /** Kind */
+            kind: string;
+            /**
+             * Scope
+             * @default me
+             */
+            scope: string;
+        };
+        /**
          * LearnedTemplate
          * @description A kind of document learned from the reader's own sent documents.
          */
@@ -15623,6 +16174,93 @@ export type components = {
             ok: boolean;
         };
         /**
+         * MadeFile
+         * @description A file the person made in an Ask chat: their own, shared or not.
+         */
+        MadeFile: {
+            /** Answer Id */
+            answer_id?: string | null;
+            /** Artifact Url */
+            artifact_url?: string | null;
+            /** At */
+            at?: string | null;
+            /** Chat Title */
+            chat_title?: string | null;
+            /** Conversation Id */
+            conversation_id?: string | null;
+            /**
+             * Decided
+             * @default true
+             */
+            decided: boolean;
+            /** File Id */
+            file_id: string;
+            /** Kind */
+            kind: string;
+            /** Made Name */
+            made_name?: string | null;
+            /** Name */
+            name?: string | null;
+            /**
+             * Removed
+             * @default false
+             */
+            removed: boolean;
+            /** Shared Item */
+            shared_item?: string | null;
+            /** Size */
+            size?: number | null;
+            /** Withheld */
+            withheld?: string | null;
+        };
+        /** MadeFiles */
+        MadeFiles: {
+            /** Items */
+            items: components["schemas"]["MadeFile"][];
+            /**
+             * Not Kept
+             * @default 0
+             */
+            not_kept: number;
+            /** Not Kept Reason */
+            not_kept_reason?: string | null;
+            /**
+             * Removed
+             * @default 0
+             */
+            removed: number;
+            /** Total */
+            total: number;
+        };
+        /** MadeMark */
+        MadeMark: {
+            /** File Id */
+            file_id: string;
+            /** Made Name */
+            made_name: string;
+            /** Name */
+            name: string;
+            /** Removed */
+            removed: boolean;
+        };
+        /**
+         * MadePatch
+         * @description A made file in the person's own library: a name of theirs (``""``: the name it was
+         *     made with again), or removed from / brought back to the library. The file and the chat
+         *     that made it are not changed.
+         */
+        MadePatch: {
+            /** Name */
+            name?: string | null;
+            /** Removed */
+            removed?: boolean | null;
+        };
+        /** MarkdownIn */
+        MarkdownIn: {
+            /** Markdown */
+            markdown: string;
+        };
+        /**
          * MaterialCost
          * @description A sheet's raw-material cost per kg of the product: each line's share times its raw
          *     material's last PO price per kg, summed (exact Decimal, one currency). Never filled in:
@@ -15715,6 +16353,11 @@ export type components = {
              * @description How the identity was proven (entra_access_token, configured_employee, fixture).
              */
             proof: string;
+            /**
+             * Raci Editor
+             * @description May edit the company's RACI matrix on the Team page (full readers and PLX_RACI_EDITORS).
+             */
+            raci_editor?: boolean;
             /**
              * Roles
              * @description The reader's own work roles from the team snapshot (purchasing, customer_service, quality, rnd, ...): the app's per-role defaults. Empty when unknown.
@@ -16260,6 +16903,33 @@ export type components = {
             /** Mine */
             mine: number;
         };
+        /**
+         * ModelFileBody
+         * @description What the model makes a file from: words, a chart, or a chat of the reader's.
+         */
+        ModelFileBody: {
+            /** Chart */
+            chart?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Chat
+             * @default
+             */
+            chat: string;
+            /** Kind */
+            kind: string;
+            /**
+             * Name
+             * @default
+             */
+            name: string;
+            /**
+             * Text
+             * @default
+             */
+            text: string;
+        };
         /** Money */
         Money: {
             /**
@@ -16693,6 +17363,8 @@ export type components = {
             faded: boolean;
             /** Id */
             id: string;
+            /** Not Opened */
+            not_opened?: string | null;
             /**
              * Outranked
              * @default false
@@ -17055,27 +17727,6 @@ export type components = {
             sources?: components["schemas"]["Source"][];
         };
         /**
-         * PersonAlertPick
-         * @description An alert type the model picked from a person's notes as theirs, with its reason.
-         */
-        PersonAlertPick: {
-            /** Event Type */
-            event_type: string;
-            /** Why */
-            why?: string | null;
-        };
-        /**
-         * PersonCorrectionRequest
-         * @description A person's correction of what was noted about them, in their words, and the notes of
-         *     theirs it replaces.
-         */
-        PersonCorrectionRequest: {
-            /** Replaces */
-            replaces?: string[];
-            /** Text */
-            text: string;
-        };
-        /**
          * PersonKnows
          * @description Who knows what (``plx.aggregate`` mode ``who_knows``): what one person of ours
          *     corresponds about most, counted over the messages the reader may read, and the open
@@ -17101,42 +17752,6 @@ export type components = {
              * @description Open threads waiting on this person's reply; omitted when unknown.
              */
             waiting_on_them?: number | null;
-        };
-        /**
-         * PersonNotes
-         * @description What the Workbench noted about one person from what they do, as this reader may read
-         *     it; ``hidden``: notes about them this reader may not read (counted, not shown).
-         */
-        PersonNotes: {
-            /** About */
-            about: string;
-            /**
-             * Alerts
-             * @description The alert types the model picked from these notes as this person's, each with its reason (only those whose every note this reader may read).
-             */
-            alerts?: components["schemas"]["PersonAlertPick"][];
-            /**
-             * Hidden
-             * @default 0
-             */
-            hidden: number;
-            /** Name */
-            name?: string | null;
-            /** Notes */
-            notes: components["schemas"]["NotebookNote"][];
-            /** Questions */
-            questions?: components["schemas"]["PersonQuestion"][];
-            /** Read Through */
-            read_through?: string | null;
-        };
-        /** PersonQuestion */
-        PersonQuestion: {
-            /** Id */
-            id: string;
-            /** Question */
-            question: string;
-            /** Why */
-            why?: string | null;
         };
         /** PlaybookAddress */
         PlaybookAddress: {
@@ -18286,6 +18901,11 @@ export type components = {
             email: string;
             /** Name */
             name: string;
+            /**
+             * Raci
+             * @description Where the company's RACI matrix has them doing (R) and deciding (A), by area, to pick who should own shared work (operating.org_raci); none when it names them nowhere.
+             */
+            raci?: string | null;
         };
         /** ProjectPersonLoad */
         ProjectPersonLoad: {
@@ -18939,48 +19559,6 @@ export type components = {
              */
             views: string[];
         };
-        /** QuoteChangeBody */
-        QuoteChangeBody: {
-            /** Changes */
-            changes: {
-                [key: string]: unknown;
-            }[];
-        };
-        /** QuoteFinishBody */
-        QuoteFinishBody: {
-            /**
-             * Bc Customer
-             * @default
-             */
-            bc_customer: string;
-            /**
-             * File Id
-             * @default
-             */
-            file_id: string;
-            /** To */
-            to?: string[];
-        };
-        /** QuoteStartBody */
-        QuoteStartBody: {
-            /** Currency */
-            currency?: string | null;
-            /** Customer */
-            customer: string;
-            /** Options */
-            options?: string[];
-            /** Product */
-            product: string;
-            /** Quantity */
-            quantity?: number | null;
-            /**
-             * Text
-             * @default
-             */
-            text: string;
-            /** Tiers */
-            tiers?: number[];
-        };
         /** RecentQuestion */
         RecentQuestion: {
             /** Answer Id */
@@ -19532,6 +20110,11 @@ export type components = {
             /** @description A question only you can answer, with each answer's reply. */
             your_call?: components["schemas"]["ReplyQuestion"] | null;
         };
+        /** ReplyNew */
+        ReplyNew: {
+            /** Body */
+            body: string;
+        };
         /** ReplyQuestion */
         ReplyQuestion: {
             /** Ask */
@@ -19580,199 +20163,6 @@ export type components = {
              * @constant
              */
             writes: 0;
-        };
-        /** RepoTemplateEntry */
-        RepoTemplateEntry: {
-            /**
-             * Ask Prompt
-             * @default
-             */
-            ask_prompt: string;
-            /**
-             * Body Preview
-             * @default
-             */
-            body_preview: string;
-            /** Currency Policy */
-            currency_policy?: {
-                [key: string]: unknown;
-            } | null;
-            /**
-             * Description
-             * @default
-             */
-            description: string;
-            /**
-             * Doc Type
-             * @default other
-             */
-            doc_type: string;
-            /**
-             * Output Format
-             * @default xlsx
-             */
-            output_format: string;
-            /** Placeholders */
-            placeholders?: string[];
-            /** Repo Id */
-            repo_id: string;
-            /** Required Fields */
-            required_fields?: string[];
-            /**
-             * Source
-             * @default repo
-             */
-            source: string;
-            /** Standard Terms */
-            standard_terms?: string[];
-            /** Tabs */
-            tabs?: components["schemas"]["RepoTemplateTab"][];
-            /** Tags */
-            tags?: string[];
-            /** Template Id */
-            template_id: string;
-            /** Title */
-            title: string;
-            /**
-             * Version
-             * @default 1.0.0
-             */
-            version: string;
-        };
-        /** RepoTemplateListResponse */
-        RepoTemplateListResponse: {
-            /** Templates */
-            templates?: components["schemas"]["RepoTemplateEntry"][];
-        };
-        /** RepoTemplateTab */
-        RepoTemplateTab: {
-            /** Name */
-            name: string;
-            /**
-             * Purpose
-             * @default
-             */
-            purpose: string;
-        };
-        /**
-         * ReportColumn
-         * @description One column of a report table: its name and type (``report_model.TYPES``).
-         */
-        ReportColumn: {
-            /** Currency */
-            currency?: string | null;
-            /** Name */
-            name: string;
-            /** Symbol */
-            symbol?: string | null;
-            /** Total */
-            total?: boolean | null;
-            /**
-             * Type
-             * @enum {string}
-             */
-            type: "text" | "id" | "integer" | "number" | "money" | "percent" | "date" | "link";
-        };
-        /** ReportFigure */
-        ReportFigure: {
-            /**
-             * Basis
-             * @description Where the file's own tables hold the figure; None: as the answer states it.
-             */
-            basis?: string | null;
-            /** Currency */
-            currency?: string | null;
-            /** Label */
-            label: string;
-            /** Note */
-            note?: string | null;
-            /**
-             * Of
-             * @description Where its writer said the file's tables hold it: {table, column, how}.
-             */
-            of?: {
-                [key: string]: string;
-            } | null;
-            /**
-             * Type
-             * @default text
-             */
-            type: string;
-            /** Value */
-            value?: unknown;
-        };
-        /** ReportNote */
-        ReportNote: {
-            /**
-             * Heading
-             * @default false
-             */
-            heading: boolean;
-            /** Text */
-            text: string;
-        };
-        /**
-         * ReportSection
-         * @description One table of a report: every row, typed by its columns (a number as its exact
-         *     decimal text, a date as ISO, a link as {text, url}); totals by column index.
-         */
-        ReportSection: {
-            /** Columns */
-            columns?: components["schemas"]["ReportColumn"][];
-            /**
-             * Name
-             * @default
-             */
-            name: string;
-            /**
-             * Note
-             * @default
-             */
-            note: string;
-            /** Rows */
-            rows?: unknown[][];
-            /**
-             * Title
-             * @default
-             */
-            title: string;
-            /** Totals */
-            totals?: {
-                [key: string]: string;
-            };
-            /**
-             * Totals Note
-             * @default
-             */
-            totals_note: string;
-        };
-        /** ReportSource */
-        ReportSource: {
-            /**
-             * As Of
-             * @default
-             */
-            as_of: string;
-            /**
-             * Item
-             * @default
-             */
-            item: string;
-            /**
-             * Measure
-             * @default
-             */
-            measure: string;
-            /**
-             * Records
-             * @default
-             */
-            records: string;
-            /**
-             * Statement
-             * @default
-             */
-            statement: string;
         };
         /**
          * RoutineHealthSummary
@@ -20397,6 +20787,17 @@ export type components = {
              */
             window_days: number;
         };
+        /** SharedAccess */
+        SharedAccess: {
+            /** Email */
+            email?: string | null;
+            /** Key */
+            key: string;
+            /** Name */
+            name: string;
+            /** Role */
+            role: string;
+        };
         /**
          * SharedByInfo
          * @description Who shared this Ask thread with you.
@@ -20408,6 +20809,282 @@ export type components = {
             note?: string | null;
             /** Shared At */
             shared_at: string;
+        };
+        /** SharedComment */
+        SharedComment: {
+            /** Anchor */
+            anchor?: string | null;
+            /** Author Name */
+            author_name: string;
+            /** Body */
+            body: string;
+            /** Created At */
+            created_at: string;
+            /** Edited At */
+            edited_at?: string | null;
+            /** Id */
+            id: string;
+            /** Mentions */
+            mentions: string[];
+            /** Mine */
+            mine: boolean;
+            /** Parent Id */
+            parent_id?: string | null;
+            /** Resolved At */
+            resolved_at?: string | null;
+        };
+        /** SharedCommentIn */
+        SharedCommentIn: {
+            /** Anchor */
+            anchor?: string | null;
+            /** Body */
+            body: string;
+            /**
+             * Mentions
+             * @default []
+             */
+            mentions: string[];
+            /** Parent Id */
+            parent_id?: string | null;
+        };
+        /** SharedCommentPatch */
+        SharedCommentPatch: {
+            /** Body */
+            body?: string | null;
+            /** Resolved */
+            resolved?: boolean | null;
+        };
+        /** SharedComments */
+        SharedComments: {
+            /** Comments */
+            comments: components["schemas"]["SharedComment"][];
+            /**
+             * Not Shared
+             * @default []
+             */
+            not_shared: string[];
+        };
+        /** SharedCreate */
+        SharedCreate: {
+            /** Answer Id */
+            answer_id?: string | null;
+            /** File Id */
+            file_id?: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "doc" | "sheet" | "page" | "file";
+            /** Seed */
+            seed?: string | null;
+            /** Title */
+            title: string;
+        };
+        /** SharedFigureIn */
+        SharedFigureIn: {
+            /** Answer Id */
+            answer_id: string;
+            /** Part */
+            part: string;
+        };
+        /** SharedFigureOut */
+        SharedFigureOut: {
+            /** Figure */
+            figure?: {
+                [key: string]: unknown;
+            } | null;
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "shown" | "withheld";
+        };
+        /** SharedFigureRef */
+        SharedFigureRef: {
+            /** Figure Id */
+            figure_id: string;
+        };
+        /** SharedGrant */
+        SharedGrant: {
+            /** Person */
+            person: string;
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "view" | "comment" | "edit";
+        };
+        /**
+         * SharedItemOut
+         * @description An item as the person may see it. Withheld from them: its id, role, url, the title
+         *     "Withheld item" and why, nothing else (no kind, owner, times or access list).
+         */
+        SharedItemOut: {
+            /**
+             * Access
+             * @default []
+             */
+            access: components["schemas"]["SharedAccess"][];
+            /** Answer Id */
+            answer_id?: string | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Edited At */
+            edited_at?: string | null;
+            /** File Id */
+            file_id?: string | null;
+            /** File Name */
+            file_name?: string | null;
+            /** File Url */
+            file_url?: string | null;
+            /** Id */
+            id: string;
+            /** Kind */
+            kind?: string | null;
+            /** Link Access */
+            link_access?: string | null;
+            /** Owner Name */
+            owner_name?: string | null;
+            /** Page Url */
+            page_url?: string | null;
+            /** Role */
+            role: string;
+            /**
+             * Seq
+             * @default 0
+             */
+            seq: number;
+            /** Thread */
+            thread?: string | null;
+            /** Title */
+            title: string;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Url */
+            url: string;
+            /** Withheld */
+            withheld?: string | null;
+        };
+        /** SharedItemsOut */
+        SharedItemsOut: {
+            /** Items */
+            items: components["schemas"]["SharedItemOut"][];
+            /** Total */
+            total: number;
+        };
+        /** SharedNotice */
+        SharedNotice: {
+            /** Actor Name */
+            actor_name: string;
+            /** Comment Id */
+            comment_id?: string | null;
+            /** Created At */
+            created_at: string;
+            /** Id */
+            id: string;
+            /** Item Id */
+            item_id: string;
+            /** Item Title */
+            item_title: string;
+            /** Kind */
+            kind: string;
+            /** Read */
+            read: boolean;
+            /** Snippet */
+            snippet: string;
+        };
+        /** SharedNotices */
+        SharedNotices: {
+            /** Notices */
+            notices: components["schemas"]["SharedNotice"][];
+            /** Unread */
+            unread: number;
+        };
+        /** SharedPatch */
+        SharedPatch: {
+            /** Link Access */
+            link_access?: ("off" | "view" | "comment" | "edit") | null;
+            /** Title */
+            title?: string | null;
+        };
+        /** SharedReadIn */
+        SharedReadIn: {
+            /** Ids */
+            ids?: string[] | null;
+        };
+        /** SharedSeq */
+        SharedSeq: {
+            /** Seq */
+            seq: number;
+        };
+        /** SharedUpdateIn */
+        SharedUpdateIn: {
+            /** Update */
+            update: string;
+        };
+        /** SharedVersion */
+        SharedVersion: {
+            /** At */
+            at: string;
+            /** Authors */
+            authors: string[];
+            /** Label */
+            label?: string | null;
+            /** Seq */
+            seq: number;
+            /** Updates */
+            updates: number;
+        };
+        /** SharedVersionIn */
+        SharedVersionIn: {
+            /** Label */
+            label: string;
+        };
+        /** SharedVersions */
+        SharedVersions: {
+            /** Next */
+            next?: number | null;
+            /** Versions */
+            versions: components["schemas"]["SharedVersion"][];
+        };
+        /**
+         * SheetRestore
+         * @description An earlier version made the newest again.
+         */
+        SheetRestore: {
+            /** Base */
+            base: string;
+            /** Handle */
+            handle: string;
+            /** Version */
+            version: string;
+        };
+        /**
+         * SheetSaved
+         * @description A save's result: the newest version's handle and download, what the person is told
+         *     about the save, and every version.
+         */
+        SheetSaved: {
+            /** Download Url */
+            download_url: string;
+            /** File Id */
+            file_id: string;
+            /** Handle */
+            handle: string;
+            /**
+             * Notes
+             * @default []
+             */
+            notes: string[];
+            /**
+             * Versions
+             * @default []
+             */
+            versions: {
+                [key: string]: unknown;
+            }[];
         };
         /**
          * Sidebar
@@ -20500,39 +21177,6 @@ export type components = {
              * @enum {string}
              */
             system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
-        };
-        /**
-         * SourceConversation
-         * @description The conversation a cited email or Teams message sits in (``source_viewer``): an
-         *     email's every message in order, one per message; a Teams chat around the message,
-         *     ``earlier``/``later`` the cursors of the next pages (None: none left that side).
-         *     ``complete`` False with ``note``: the rest could not be listed (said, never empty).
-         */
-        SourceConversation: {
-            /** Chat Type */
-            chat_type?: string | null;
-            /**
-             * Complete
-             * @default true
-             */
-            complete: boolean;
-            /** Earlier */
-            earlier?: string | null;
-            /** Handle */
-            handle: string;
-            /**
-             * Kind
-             * @enum {string}
-             */
-            kind: "email" | "teams";
-            /** Later */
-            later?: string | null;
-            /** Messages */
-            messages?: components["schemas"]["ConversationMessage"][];
-            /** Note */
-            note?: string | null;
-            /** Title */
-            title?: string | null;
         };
         /**
          * SourceQuery
@@ -20851,10 +21495,17 @@ export type components = {
              */
             kinds: ("cache" | "hidden" | "database" | "log" | "temp")[];
         };
-        /** StatementEdit */
+        /**
+         * StatementEdit
+         * @description An answer's statement read now, with the filters you changed (none: read as it is;
+         *     12-15 the chart's "How this was worked out" sends none on open and was refused 422).
+         */
         StatementEdit: {
-            /** Edits */
-            edits: components["schemas"]["FilterEdit"][];
+            /**
+             * Edits
+             * @description Changed filters, each by its place in the statement's own list; empty reads it as it is.
+             */
+            edits?: components["schemas"]["FilterEdit"][];
             /**
              * Sql
              * @description The statement an answer showed (its source's query).
@@ -20893,6 +21544,11 @@ export type components = {
             elapsed_ms: number;
             /** Message */
             message: string;
+            /**
+             * Ordinal
+             * @description This step's number in its run, from 1 (the same words said again keep their number): a reader sent the steps again on reattach places each once. Set by the run (``ask_runs.AskRun.emit``).
+             */
+            ordinal?: number | null;
             /**
              * Step
              * @enum {string}
@@ -21555,6 +22211,8 @@ export type components = {
              * @enum {string}
              */
             doc_type: "quote" | "order_confirmation" | "supplier_email" | "customer_email" | "po_note" | "form" | "phrasing" | "price_list" | "proposal" | "spec_sheet" | "coa" | "letter" | "other";
+            /** @description A file template: the person's own .docx/.xlsx/.pptx kept whole (formatting kept); ``body`` is its words. */
+            file?: components["schemas"]["TemplateFile"] | null;
             /** Id */
             id: number;
             /** Last Used At */
@@ -21592,6 +22250,19 @@ export type components = {
         TemplateDeleted: {
             /** Deleted */
             deleted: boolean;
+        };
+        /**
+         * TemplateFile
+         * @description The kept file of a file template.
+         */
+        TemplateFile: {
+            /** File Id */
+            file_id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "docx" | "xlsx" | "pptx";
         };
         /** TemplateFillField */
         TemplateFillField: {
@@ -22929,6 +23600,256 @@ export type components = {
             unread: number;
         };
         /**
+         * WhoActivity
+         * @description The company's RACI activity an item is about (``operating.org_raci``): who does it,
+         *     decides it, is asked and is told, with the matrix's status and source.
+         */
+        WhoActivity: {
+            /** Action */
+            action: string;
+            /** Area */
+            area: string;
+            /** As Of */
+            as_of: string;
+            /** Document */
+            document: string;
+            /** Key */
+            key: string;
+            /**
+             * Line
+             * @description One line: 'R: IQC Technician (name); A: ...; per the company's RACI matrix, Stated'.
+             */
+            line: string;
+            /** Roles */
+            roles?: components["schemas"]["WhoRole"][];
+            /** Screen */
+            screen: string;
+            /**
+             * Source
+             * @description Where the matrix's author took the row from.
+             * @default
+             */
+            source: string;
+            /**
+             * Status
+             * @description The matrix's own status: Stated, Confirmed, Proposed, Open (or blank).
+             */
+            status: string;
+            /** Version */
+            version: number;
+        };
+        /** WhoArea */
+        WhoArea: {
+            /** Area */
+            area: string;
+            /** Rows */
+            rows?: components["schemas"]["WhoRow"][];
+        };
+        /** WhoCell */
+        WhoCell: {
+            /** Edited */
+            edited?: {
+                [key: string]: unknown;
+            } | null;
+            /** People */
+            people?: components["schemas"]["WhoHolder"][];
+            /** Text */
+            text: string;
+            /** Unknown */
+            unknown?: string | null;
+            /**
+             * Unsettled
+             * @description The matrix itself leaves it open (an Open row, a cell marked ?): never matched to anyone.
+             * @default false
+             */
+            unsettled: boolean;
+        };
+        /**
+         * WhoDoesWhat
+         * @description The Team page's "Who does what": the company's RACI matrix by area with the people in
+         *     each role, its status and source, the edits people made and the open questions.
+         */
+        WhoDoesWhat: {
+            /** Areas */
+            areas?: components["schemas"]["WhoArea"][];
+            /** As Of */
+            as_of?: string | null;
+            /**
+             * Can Edit
+             * @description Whether this reader may edit the matrix (full readers and the named editors).
+             * @default false
+             */
+            can_edit: boolean;
+            /** Document */
+            document?: string | null;
+            /**
+             * Edits
+             * @default 0
+             */
+            edits: number;
+            /** Loaded At */
+            loaded_at?: string | null;
+            /** Loaded By */
+            loaded_by?: string | null;
+            /** Meaning */
+            meaning?: {
+                [key: string]: string;
+            };
+            /** Questions */
+            questions?: components["schemas"]["WhoQuestion"][];
+            /** Said */
+            said?: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "ready" | "not_loaded" | "unavailable";
+            /** Version */
+            version?: number | null;
+        };
+        /** WhoEdit */
+        WhoEdit: {
+            /** After */
+            after?: unknown;
+            /**
+             * Applied
+             * @default true
+             */
+            applied: boolean;
+            /** At */
+            at: string;
+            /** Author */
+            author: string;
+            /** Before */
+            before?: string | null;
+            /** Field */
+            field?: string | null;
+            /** Id */
+            id: number;
+            /** Overtaken */
+            overtaken?: string | null;
+            /** Source */
+            source: string;
+        };
+        /** WhoEditDone */
+        WhoEditDone: {
+            /** Edit */
+            edit: number;
+            /** Ok */
+            ok: boolean;
+        };
+        /**
+         * WhoEditRequest
+         * @description One edit: a row's R, A, C, I, status or notes (``row_key``, ``field``, ``value``), or who
+         *     holds a role cell (``cell``, ``people``: directory ids, empty for nobody); ``source`` says
+         *     where it comes from.
+         */
+        WhoEditRequest: {
+            /** Cell */
+            cell?: string | null;
+            /** Field */
+            field?: ("r" | "a" | "c" | "i" | "status" | "notes") | null;
+            /** People */
+            people?: string[] | null;
+            /** Row Key */
+            row_key?: string | null;
+            /** Source */
+            source: string;
+            /** Value */
+            value?: string | null;
+        };
+        /**
+         * WhoHolder
+         * @description A person a role cell names, and how: matched by the model (``model``, ``carried`` from
+         *     an earlier version) with its why, or set by a person (``person``: who, from what source).
+         */
+        WhoHolder: {
+            /**
+             * Basis
+             * @enum {string}
+             */
+            basis: "model" | "carried" | "person";
+            /**
+             * By
+             * @default
+             */
+            by: string;
+            /** Key */
+            key?: string | null;
+            /** Name */
+            name: string;
+            /** Why */
+            why: string;
+        };
+        /**
+         * WhoQuestion
+         * @description What the matrix leaves open, to ask its author (an Open row, a "?", R or A not stated).
+         */
+        WhoQuestion: {
+            /** Action */
+            action: string;
+            /** Area */
+            area: string;
+            /** Key */
+            key: string;
+            /** Notes */
+            notes: string;
+            /** Screen */
+            screen: string;
+            /** Status */
+            status: string;
+            /** Why */
+            why: string;
+        };
+        /**
+         * WhoRole
+         * @description One RACI letter of an activity: the role cell as the matrix writes it and who holds it.
+         */
+        WhoRole: {
+            /**
+             * Letter
+             * @enum {string}
+             */
+            letter: "R" | "A" | "C" | "I";
+            /**
+             * People
+             * @description The people the cell names (matched by the model to the org chart, or set by a person).
+             */
+            people?: string[];
+            /** Role */
+            role: string;
+            /**
+             * Unknown
+             * @description Why nobody is named: the matrix leaves it Open or marks it ?, or no one holds it.
+             */
+            unknown?: string | null;
+        };
+        /** WhoRow */
+        WhoRow: {
+            A: components["schemas"]["WhoCell"];
+            C: components["schemas"]["WhoCell"];
+            I: components["schemas"]["WhoCell"];
+            R: components["schemas"]["WhoCell"];
+            /** Action */
+            action: string;
+            /** Area */
+            area: string;
+            /** Edits */
+            edits?: components["schemas"]["WhoEdit"][];
+            /** Key */
+            key: string;
+            /** Notes */
+            notes: string;
+            /** Row No */
+            row_no: number;
+            /** Screen */
+            screen: string;
+            /** Source */
+            source: string;
+            /** Status */
+            status: string;
+        };
+        /**
          * WorkGroup
          * @description Items grouped by what the person must do (Decide, Reply, Follow up, Heads up).
          */
@@ -23165,6 +24086,8 @@ export type components = {
             } | null;
             /** At */
             at: string;
+            /** @description Set when the turn ended before its answer: how (``answer`` is null). */
+            ended?: components["schemas"]["AskTurnEnded"] | null;
             /** Question */
             question: string;
             /**
@@ -23725,58 +24648,6 @@ export interface operations {
             };
         };
     };
-    adoption_summary_api_adoption_get: {
-        parameters: {
-            query?: {
-                /** @description Number of business days ending today (1 = today). */
-                days?: number;
-                /** @description Include the owner's own activity in the totals. */
-                include_owner?: boolean;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AdoptionSummary"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     alert_kinds_registry_api_alert_kinds_get: {
         parameters: {
             query?: never;
@@ -24134,6 +25005,688 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
+            };
+        };
+    };
+    doc_open_api_ask_docs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DocOpen"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description not yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description changed since */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description refused */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    doc_as_markdown_api_ask_docs_as_markdown_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ContentIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description not yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description changed since */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description refused */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    doc_markdown_api_ask_docs_markdown_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarkdownIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description not yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description changed since */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description refused */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    doc_get_api_ask_docs__doc_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                doc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description not yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description changed since */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description refused */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    doc_save_api_ask_docs__doc_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                doc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DocSave"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description not yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description changed since */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description refused */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    comment_new_api_ask_docs__doc_id__comments_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                doc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CommentNew"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description not yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description changed since */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description refused */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    comment_delete_api_ask_docs__doc_id__comments__cid__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cid: string;
+                doc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description not yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description changed since */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description refused */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    comment_set_api_ask_docs__doc_id__comments__cid__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cid: string;
+                doc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CommentSet"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description not yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description changed since */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description refused */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    comment_reply_api_ask_docs__doc_id__comments__cid__replies_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cid: string;
+                doc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReplyNew"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description not yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description changed since */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description refused */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    doc_export_api_ask_docs__doc_id__export__fmt__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                fmt: string;
+                doc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description not yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description changed since */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description refused */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    doc_file_api_ask_docs__doc_id__file_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                doc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description not yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description changed since */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description refused */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    doc_version_api_ask_docs__doc_id__versions__n__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                n: number;
+                doc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description not yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description changed since */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description refused */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    doc_restore_api_ask_docs__doc_id__versions__n__restore_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                n: number;
+                doc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DocRestore"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description not yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description changed since */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description refused */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -24616,7 +26169,9 @@ export interface operations {
     };
     ask_run_stop_api_ask_runs__conversation_id__stop_post: {
         parameters: {
-            query?: never;
+            query?: {
+                client_run?: string | null;
+            };
             header?: never;
             path: {
                 conversation_id: string;
@@ -28173,7 +29728,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                    "application/pdf": unknown;
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": unknown;
                 };
             };
@@ -28333,88 +29887,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    digests_list_api_digests_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Digests"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    digests_set_api_digests__digest_id__put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                digest_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DigestSet"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Digests"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Unprocessable Entity */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -29448,6 +30920,103 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    sheet_open_api_files_sheet_get: {
+        parameters: {
+            query: {
+                handle: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EditableWorkbook"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sheet_restore_api_files_sheet_restore_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SheetRestore"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SheetSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sheet_save_api_files_sheet_save_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Base */
+                    base: string;
+                    /** Edit */
+                    edit: {
+                        [key: string]: unknown;
+                    };
+                    /** Handle */
+                    handle: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SheetSaved"];
                 };
             };
         };
@@ -30725,108 +32294,59 @@ export interface operations {
             };
         };
     };
+    instruct_file_artifact_view_api_instruct_files__file_id__artifact_view_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtifactView"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     instruct_file_artifact_api_instruct_files__file_id__artifact_html_get: {
         parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                file_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/html": string;
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/html": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/html": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    instruct_file_report_api_instruct_files__file_id__report_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                file_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InstructReport"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    instruct_file_report_page_api_instruct_files__file_id__report_html_get: {
-        parameters: {
             query?: {
-                theme?: string;
+                view?: string | null;
             };
             header?: never;
             path: {
@@ -30863,55 +32383,12 @@ export interface operations {
                     "text/html": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description The view expired or was used */
+            410: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    instruct_file_report_as_api_instruct_files__file_id__report__fmt__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                file_id: string;
-                fmt: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -30920,15 +32397,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Service Unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -31374,6 +32842,63 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    layouts_api_layouts_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    layouts_keep_api_layouts_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LayoutChoiceBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -32025,6 +33550,74 @@ export interface operations {
             };
         };
     };
+    model_files_start_api_model_files_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelFileBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    model_files_state_api_model_files__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     my_work_api_my_work_get: {
         parameters: {
             query?: never;
@@ -32617,106 +34210,6 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Unprocessable Entity */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    person_notes_api_people_notes_get: {
-        parameters: {
-            query?: {
-                about?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PersonNotes"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Unprocessable Entity */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    person_correct_api_people_notes_correct_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["PersonCorrectionRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["NotebookNote"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -34053,170 +35546,6 @@ export interface operations {
             };
         };
     };
-    quotes_list_api_quotes_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-        };
-    };
-    quotes_start_api_quotes_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["QuoteStartBody"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    quotes_get_api_quotes__draft_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                draft_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    quotes_change_api_quotes__draft_id__changes_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                draft_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["QuoteChangeBody"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    quotes_finish_api_quotes__draft_id__finish_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                draft_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["QuoteFinishBody"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     record_pack_api_record_pack__object_type___object_id__get: {
         parameters: {
             query?: never;
@@ -34440,6 +35769,848 @@ export interface operations {
             };
         };
     };
+    shared_list_api_shared_items_get: {
+        parameters: {
+            query?: {
+                scope?: "mine" | "shared";
+                thread?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedItemsOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_create_api_shared_items_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharedCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedItemOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_get_api_shared_items__item_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedItemOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_delete_api_shared_items__item_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_patch_api_shared_items__item_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharedPatch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedItemOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_grant_api_shared_items__item_id__access_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharedGrant"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedItemOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_revoke_api_shared_items__item_id__access__person_key__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+                person_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedItemOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_artifact_view_api_shared_items__item_id__artifact_view_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_artifact_api_shared_items__item_id__artifact_html_get: {
+        parameters: {
+            query?: {
+                view?: string | null;
+            };
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_comments_api_shared_items__item_id__comments_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedComments"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_comment_add_api_shared_items__item_id__comments_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharedCommentIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedComments"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_comment_delete_api_shared_items__item_id__comments__comment_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+                comment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedComments"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_comment_edit_api_shared_items__item_id__comments__comment_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+                comment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharedCommentPatch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedComments"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_figure_add_api_shared_items__item_id__figures_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharedFigureIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedFigureRef"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_figure_api_shared_items__item_id__figures__figure_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+                figure_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedFigureOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_file_api_shared_items__item_id__file_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_item_thumb_api_shared_items__item_id__thumb_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_update_api_shared_items__item_id__updates_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharedUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedSeq"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_versions_api_shared_items__item_id__versions_get: {
+        parameters: {
+            query?: {
+                before?: number | null;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedVersions"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_version_name_api_shared_items__item_id__versions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharedVersionIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedVersions"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_version_state_api_shared_items__item_id__versions__seq__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+                seq: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_made_api_shared_made_get: {
+        parameters: {
+            query?: {
+                removed?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MadeFiles"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_made_mark_api_shared_made__file_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MadePatch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MadeMark"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_made_thumb_api_shared_made__file_id__thumb_get: {
+        parameters: {
+            query?: {
+                answer?: string | null;
+            };
+            header?: never;
+            path: {
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_notices_api_shared_notifications_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedNotices"];
+                };
+            };
+        };
+    };
+    shared_notices_read_api_shared_notifications_read_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["SharedReadIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedNotices"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     sidebar_api_sidebar_get: {
         parameters: {
             query?: never;
@@ -34516,65 +36687,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    source_conversation_api_source_conversation_get: {
-        parameters: {
-            query: {
-                handle: string;
-                cursor?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SourceConversation"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Service Unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -34805,6 +36917,104 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    who_does_what_api_team_who_does_what_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WhoDoesWhat"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    who_does_what_edit_api_team_who_does_what_edits_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WhoEditRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WhoEditDone"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -35320,35 +37530,6 @@ export interface operations {
             };
             /** @description Service Unavailable */
             503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    templates_repo_api_templates_repo_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RepoTemplateListResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
                 headers: {
                     [name: string]: unknown;
                 };

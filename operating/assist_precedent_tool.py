@@ -105,7 +105,7 @@ def local_tool(cases: Sequence[Mapping[str, Any]],
     HR, a person the exclusion names; None passes): a case that fails it is not shown, and the answer
     says how many were left out and why (``left_out``), never silently fewer."""
     from operating.agent_session import LocalTool
-    from operating.card_text import mask_served
+    from operating.card_text import mask_model
     spec = {"name": "plx.precedents",
             "description": "Search the past cases of this person that the prompt does not write out "
                            "(what they did in similar matters: the other side, what was asked, what "
@@ -133,7 +133,7 @@ def local_tool(cases: Sequence[Mapping[str, Any]],
             if left:
                 out["left_out"] = {"count": len(left), "why": sorted({str(w) for w in left}),
                                    "note": "these cases name a person or a subject that may not go to the model"}
-        return json.loads(mask_served(json.dumps(out, ensure_ascii=False, default=str)))
+        return json.loads(mask_model(json.dumps(out, ensure_ascii=False, default=str)))
     return LocalTool(spec=spec, call=call)
 
 
@@ -161,9 +161,9 @@ def handle(cases: Sequence[Mapping[str, Any]], message: Any) -> Optional[dict[st
             return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32602, "message": "unknown tool"}}
         args = params.get("arguments")
         out = search(cases, args if isinstance(args, Mapping) else {})
-        from operating.card_text import mask_served
+        from operating.card_text import mask_model   # a tool result: the model reads it
         return {"jsonrpc": "2.0", "id": ident, "result": {
-            "content": [{"type": "text", "text": mask_served(json.dumps(out, ensure_ascii=False))}],
+            "content": [{"type": "text", "text": mask_model(json.dumps(out, ensure_ascii=False))}],
             "isError": "error" in out}}
     return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": "method not found"}}
 

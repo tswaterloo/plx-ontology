@@ -248,7 +248,7 @@ export function rankNeedsSupport(rows: readonly TeamPerson[], period: Period = 2
 
 /** What a model panel says under its list: not asked (Ask), being worked out, or when its answer
  *  was worked out (Ask again). Only the person's click asks. */
-function PanelLine({ answer, onAsked }: { answer: PanelAnswer | undefined; onAsked?: () => void }) {
+function PanelLine({ answer, onAsked, lead }: { answer: PanelAnswer | undefined; onAsked?: () => void; lead?: string }) {
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   if (!answer) return null;
@@ -257,11 +257,11 @@ function PanelLine({ answer, onAsked }: { answer: PanelAnswer | undefined; onAsk
     setFailed(null);
     try { await askPanel(answer.panel); onAsked?.(); } catch (e) { setFailed(e instanceof Error ? e.message : "Could not ask just now."); } finally { setBusy(false); }
   };
-  const said = answer.status === "ready" ? (answer.asked_at ? `Worked out ${new Date(answer.asked_at).toLocaleString("en-CA", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` : null) : answer.note;
+  const said = answer.status === "ready" ? (answer.asked_at ? `Worked out ${new Date(answer.asked_at).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` : null) : answer.note;
   const left = answer.left_out?.length ? ` ${answer.left_out.length} named in the answer could not be placed on this page: ${answer.left_out.join(", ")}.` : "";
   return (
     <p className="text-[12px] text-faint" data-testid={`team-panel-${answer.panel}`} title={answer.question}>
-      {said}{left}{" "}
+      {lead && <span className="font-medium text-muted">{lead} </span>}{said}{left}{" "}
       {answer.status !== "asking" && <button type="button" disabled={busy} onClick={() => void ask()} className="font-medium text-accent hover:underline disabled:opacity-60 cursor-pointer">{busy ? "Asking…" : answer.status === "not_asked" ? "Ask" : "Ask again"}</button>}
       {failed && <span className="block text-risk">{failed}</span>}
     </p>
@@ -402,7 +402,9 @@ export function TeamDashboard({ data, person = "", onAsked }: { data: TeamView; 
   const [system, setSystem] = useState("");
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "name", desc: false });
-  // owner 12-02: the activity stays, but the page opens by name: never a ranking by message count
+  // owner 12-02: the activity stays, but the page opens by name: never a ranking by message count;
+  // 12-15: people with nothing in the period sit below everyone active, in every order (the first
+  // rows were people with dashes in every column)
   const [open, setOpen] = useState<string | null>(null);
   const handledPerson = useRef<string>("");
 
@@ -465,6 +467,8 @@ export function TeamDashboard({ data, person = "", onAsked }: { data: TeamView; 
       }
     };
     return [...list].sort((a, b) => {
+      const idle = Number(total(a, period) === 0) - Number(total(b, period) === 0);
+      if (idle) return idle;
       const x = value(a), y = value(b);
       const c = x < y ? -1 : x > y ? 1 : (a.name ?? "").localeCompare(b.name ?? "");
       return sort.desc ? -c : c;
@@ -491,7 +495,6 @@ export function TeamDashboard({ data, person = "", onAsked }: { data: TeamView; 
 
   const activePeople = rows.filter((p) => total(p, period) > 0).length;
   const filteredTeamCount = useMemo(() => new Set(rows.map((p) => cleanCsv(p.team)).filter(Boolean)).size, [rows]);
-  const anyMeetings = useMemo(() => people.some((p) => (counts(p, period).meetings ?? 0) > 0), [people, period]);
   const totalOutputs = sum((p) => total(p, period));
   const totalMail = sum((p) => counts(p, period).mail_sent ?? 0);
   const totalTeams = sum((p) => counts(p, period).teams ?? 0);
@@ -668,22 +671,23 @@ export function TeamDashboard({ data, person = "", onAsked }: { data: TeamView; 
 
         <div
           className="py-3.5 lg:px-5 tabular-nums"
-          title="Open replies, Planner tasks, and alerts vs. closed alerts"
+          title="Threads waiting on a reply from someone here, their open alerts and Planner tasks, added up; closed: alerts they closed"
         >
           <dt className="flex items-center justify-between text-[12px] font-medium text-muted">
-            <span>Backlog health</span>
+            <span>Open work</span>
             <span className="num text-[11.5px] font-normal text-faint">
               {totalClosed.toLocaleString("en-US")} closed
             </span>
           </dt>
           <dd className="mt-1 flex items-baseline gap-2">
-            <span className={cn("text-[24px] leading-7 font-semibold tracking-[-0.02em]", totalAwaiting > 15 ? "text-risk" : "text-fg")}>
+            <span className="text-[24px] leading-7 font-semibold tracking-[-0.02em] text-fg">
               {totalBacklog.toLocaleString("en-US")}
             </span>
-            <span className="text-[12px] text-muted">open items</span>
+            <span className="text-[12px] text-muted">open now</span>
           </dd>
-          <dd className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11.5px] text-muted">
-            <span>Replies {totalAwaiting.toLocaleString("en-US")}</span>
+          <dd className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11.5px] text-muted" data-testid="team-open-parts">
+            <span>Replies owed {totalAwaiting.toLocaleString("en-US")}</span>
+            <span>Alerts {totalAlerts.toLocaleString("en-US")}</span>
             {planner && (
               <span>
               Planner{" "}
@@ -712,14 +716,12 @@ export function TeamDashboard({ data, person = "", onAsked }: { data: TeamView; 
           <dd className="mt-1 text-[24px] leading-7 font-semibold tracking-[-0.02em] text-fg">
             {minutes(medianReply) || <span className="text-muted" aria-label="none">-</span>}
           </dd>
-          <dd className="mt-0.5 text-[11.5px] text-faint">
+          <dd className="mt-0.5 text-[11.5px] text-faint" data-testid="team-reply-basis">
             {rows.length === 0
               ? "No matching people"
-              : totalMeetings > 0
-                ? `${totalMeetings.toLocaleString("en-US")} meetings recorded`
-                : anyMeetings
-                  ? "No meetings in current filter"
-                  : "Calendar meetings not connected"}
+              : replies.length === 0
+                ? `Nobody here replied in the last ${period} days`
+                : `The middle of ${replies.length.toLocaleString("en-US")} ${replies.length === 1 ? "person's" : "people's"} usual reply time, last ${period} days`}
           </dd>
         </div>
       </dl>
@@ -729,7 +731,7 @@ export function TeamDashboard({ data, person = "", onAsked }: { data: TeamView; 
         <section
           aria-label="Productivity and monitoring overview"
           data-testid="team-monitoring-panel"
-          className="grid grid-cols-1 gap-5 lg:grid-cols-[1.35fr_1fr]"
+          className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[1.35fr_1fr]"
         >
           {/* Left: Top Output & Channel Mix */}
           <div className="flex flex-col justify-between gap-4 rounded-xl border border-border/80 bg-bg-subtle p-5">
@@ -742,7 +744,7 @@ export function TeamDashboard({ data, person = "", onAsked }: { data: TeamView; 
                   <p className="mt-0.5 text-[12px] text-faint">
                     Asks closed, replies and records handled in the systems, last {period} days; each compared with their own role, never by messages sent
                   </p>
-                  <PanelLine answer={data.panels?.find((x) => x.panel === "team_most_output")} onAsked={onAsked} />
+                  <PanelLine answer={data.panels?.find((x) => x.panel === "team_most_output")} onAsked={onAsked} lead="The ranking:" />
                 </div>
               </div>
 
@@ -776,7 +778,6 @@ export function TeamDashboard({ data, person = "", onAsked }: { data: TeamView; 
                   <p className="mt-0.5 text-[12px] text-faint">
                     Most waiting on them and slowest to reply ({period}-day window), each compared with their own role
                   </p>
-                  <PanelLine answer={data.panels?.find((x) => x.panel === "team_needs_support")} onAsked={onAsked} />
                 </div>
               </div>
 
@@ -800,6 +801,8 @@ export function TeamDashboard({ data, person = "", onAsked }: { data: TeamView; 
                   </dd>
                 </div>
               </dl>
+
+              <PanelLine answer={data.panels?.find((x) => x.panel === "team_needs_support")} onAsked={onAsked} lead="Who needs support most:" />
 
               {watchlist.length === 0 && unanswered(data.panels, "team_needs_support") ? null : watchlist.length === 0 ? (
                 <div className="py-4 text-[12.5px] text-muted" data-testid="team-watchlist-empty">

@@ -70,9 +70,6 @@ _CLASSES = (
     JobClass("tests", 60, 4, 2, 64, preemptible=True, max_attempts=1, max_runtime_s=540,
              pool="workspaces"),
     # Not queued yet: counted against the headroom while their unit is active.
-    JobClass("proactive", 20, 16, 4, 1, unit="plx-proactive.service", queued=False),
-    JobClass("proactive-nightly", 20, 16, 4, 1, unit="plx-proactive-nightly.service",
-             queued=False),
     JobClass("rag-backfill", 30, 11, 4, 1, unit="plx-rag-backfill.service", queued=False),
     JobClass("search-generation", 30, 8, 4, 1, unit="plx-search-generation.service",
              queued=False),

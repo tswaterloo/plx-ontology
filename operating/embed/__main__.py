@@ -364,14 +364,15 @@ def _embed(conn, values, *, kinds, limit, embedder, order, workers, bulk, budget
                 before = meter.position() if meter is not None else None
                 if meter is not None and before is None:
                     raise RuntimeError("wal_position_lost_before_embed_batch")
+                own: list[int] | None = [] if meter is not None else None
                 rows += st.store_embeddings(conn, name, dim, [s for s, _ in found], vectors,
-                                            row_cap=row_cap)
-                if meter is not None:
-                    written = meter.since(before)
-                    if written is None:
+                                            row_cap=row_cap, wal=own)
+                if meter is not None and own is not None:
+                    # charged this write's own WAL, never a concurrent writer's
+                    if meter.since(before) is None:
                         raise RuntimeError("wal_position_lost_during_embed")
-                    wal_written += written
-                    write_budget.record(written)
+                    wal_written += sum(own)
+                    write_budget.record(sum(own))
                 texts_done += len(found)
                 chars += sum(len(t) for _, t in found)
 

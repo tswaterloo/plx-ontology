@@ -5,6 +5,7 @@ import {
   MAX_STORED_CANVAS_TILES,
   applyBentoOrder,
   applyChartKindOverride,
+  BENTO_SIZE_COLS,
   balanceCanvasSizes,
   clearBentoState,
   compatibleChartKinds,
@@ -186,6 +187,18 @@ describe("extractKpiSummary", () => {
     ].map((id) => ({ ...baseInfo, id, title: id }));
     const balanced = balanceCanvasSizes(defaultSix, {}, {});
     expect(Object.values(balanced)).toEqual(["m", "m", "m", "m", "m", "m"]);
+
+    // 12-15 walk: a half-width table beside a 4-wide figure left a third of the row empty; the
+    // table takes it; two figures share it; a size the person chose is kept
+    const table = { ...baseInfo, id: "late", title: "Late POs", chart: { kind: "table" } } as unknown as InsightInfo;
+    const kpi = { ...baseInfo, id: "rev", title: "Revenue", chart: { kind: "kpi" } } as unknown as InsightInfo;
+    const line = { ...baseInfo, id: "trend", title: "Trend", chart: { kind: "line" } } as unknown as InsightInfo;
+    const rows = { columns: ["po", "late"], rows: [["a", "1"], ["b", "2"]], row_count: 2, drawn: null } as unknown as InsightResult;
+    expect(balanceCanvasSizes([table, kpi], { late: rows }, { late: "m" })).toEqual({ late: "m", rev: "m" });
+    const packed = balanceCanvasSizes([table, kpi], { late: rows }, {});
+    expect(Object.values(packed).reduce((n, sz) => n + BENTO_SIZE_COLS[sz], 0)).toBe(12);
+    const two = balanceCanvasSizes([line, kpi], {}, {});
+    expect(Object.values(two).reduce((n, sz) => n + BENTO_SIZE_COLS[sz], 0)).toBe(12);
     expect(normalizeInsightDomain("QA/QC")).toBe("Quality");
     expect(normalizeInsightDomain("Quality")).toBe("Quality");
   });

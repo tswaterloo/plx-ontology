@@ -11,10 +11,32 @@ batch:
   one incident per failing job, quality scores and items waiting on a person apart); an
   incident is new for the release when any of its alarms (the lead or one in ``also``)
   opened in the hour after the switch;
+* an alarm is the release's doing only if its check was quiet before the release went live
+  (12-15): it is excused as recurring when the same key was open within ``QUIET`` (6 h)
+  before the switch, or came and went ``FLAPS`` (2) or more times in the ``LOOKBACK`` (24 h)
+  before it (``operating.ops_alarms_history``, the status's ``history``), unless it is now at
+  a higher level than every one of those episodes (worse than before: held). Excused alarms
+  are listed in the verdict's ``recurring`` with why, never dropped. When the history does not
+  reach back ``QUIET`` before the switch nothing can be told apart and the alarm holds, said.
+  Replayed on 12-15's 106 holds (lander log, the alarm pass's journal, release history):
+  every hold of the slow delta (delta_last_cycle, delta_cycle_runtime, served_lag:*, pg_follow,
+  applied_lag), api_route_speed and unit:plx-search-follow was a recurrence (open 2 min to
+  2.5 h before the switch, 3 to 23 episodes that day); link_coverage after the 1:10 PM ET
+  release had been quiet 14 h with one earlier episode, and still holds;
 * it blocks while that incident is still open; it clears when the incident closes (fixed),
   when another release is switched in (rolled back or replaced: that release gets its own
   hour), or when a person records why it is not the release's doing (``ack``: the key, the
   release and the reason, kept in the state dir with who and when).
+
+A change reviewed as the fix for a blocking alarm is not held by it (12-16): the reviewer records
+the alarm keys with the PASS (``review_add.sh <sha> PASS <reviewer> --fixes <key>[,<key>]``,
+``tools.reviews_ledger`` ``fixes``), and ``pick`` names the queued changes whose reviewed fixes
+meet a blocking incident (its lead key or one in ``also``; the lander asks through
+``python3 -m tools.reviews_ledger gate-pick``); the lander takes only those while the gate
+holds. A change's own queue line or branch claims nothing: only the ledger's PASS counts,
+read from the live release's ledger code, and a withdrawn PASS withdraws its fixes. Every other
+change stays held (an unrelated landing waits as before), and so does every one while the checks
+are not running or the release is unreadable (no blocking key to fix: fail closed).
 
 When the alarm checks are not running nothing can be judged: that blocks too (fail closed),
 said as that. A gate that cannot run at all (this module broken or missing its imports in the
@@ -35,6 +57,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 WINDOW = timedelta(minutes=60)
+QUIET = timedelta(hours=6)       # open this close before the switch: already coming and going
+LOOKBACK = timedelta(hours=24)   # FLAPS or more episodes in this span before it: recurring
+FLAPS = 2
+LEVELS = {"info": 0, "warning": 1, "high": 2, "critical": 3}
 CURRENT = Path(os.environ.get("PLX_CURRENT", "/data/plx-releases/current"))
 GATE_DIR = "release-gate"
 
@@ -65,11 +91,39 @@ def _acks(state: Path) -> list[dict[str, Any]]:
         return []
 
 
+def recurring(key: str, level: Any, history: Any, switched: datetime) -> Optional[str]:
+    """Why ``key`` (at ``level``) is a recurrence from before ``switched``, or None when it
+    is new for the release (its check was quiet, or it is worse than every earlier episode,
+    or the history is too short to tell)."""
+    history = history if isinstance(history, dict) else {}
+    since = _parse(history.get("since"))
+    if since is None or since > switched - QUIET:
+        return None   # cannot tell: held (fail closed)
+    prior = [e for e in (history.get("episodes") or {}).get(key) or ()
+             if isinstance(e, dict) and (o := _parse(e.get("opened_at"))) is not None
+             and (c := _parse(e.get("closed_at"))) is not None
+             and o < switched and c >= switched - LOOKBACK]
+    if not prior:
+        return None
+    if LEVELS.get(str(level), 0) > max(LEVELS.get(str(e.get("level")), 0) for e in prior):
+        return None   # worse than before
+    last = max(_parse(e["closed_at"]) for e in prior)
+    if last >= switched - QUIET:
+        mins = max(0, int((switched - min(last, switched)).total_seconds() // 60))
+        return (f"open until {mins} min before the release went live "
+                f"({len(prior)} episode(s) in the {int(LOOKBACK.total_seconds() // 3600)} h before)")
+    if len(prior) >= FLAPS:
+        return (f"came and went {len(prior)} times in the "
+                f"{int(LOOKBACK.total_seconds() // 3600)} h before the release")
+    return None
+
+
 def judge(status: dict[str, Any], release: Optional[str], switched: Optional[datetime],
           acks: list[dict[str, Any]], now: datetime) -> dict[str, Any]:
     """The gate's verdict over a read_status result."""
     out: dict[str, Any] = {"release": release, "switched_at": switched.isoformat() if switched else None,
-                           "checked_at": now.isoformat(), "new": [], "acked": []}
+                           "checked_at": now.isoformat(), "new": [], "acked": [],
+                           "recurring": []}
     if release is None or switched is None:
         return {**out, "blocked": True, "why": "the live release link cannot be read"}
     if not status.get("running"):
@@ -85,8 +139,16 @@ def judge(status: dict[str, Any], release: Optional[str], switched: Optional[dat
             continue
         keys = {m.get("key") for m in members}
         row = {"key": inc.get("key"), "level": inc.get("level"), "line": inc.get("line"),
-               "opened_at": min(str(m.get("opened_at")) for m in fresh)}
-        (out["acked"] if keys & acked else out["new"]).append(row)
+               "opened_at": min(str(m.get("opened_at")) for m in fresh),
+               "keys": sorted(str(k) for k in keys if k)}
+        why = {str(m.get("key")): recurring(str(m.get("key")), m.get("level") or inc.get("level"),
+                                            status.get("history"), switched) for m in fresh}
+        if keys & acked:
+            out["acked"].append(row)
+        elif all(why.values()):   # every member that opened after the switch was recurring
+            out["recurring"].append({**row, "why": "; ".join(f"{k}: {w}" for k, w in why.items())})
+        else:
+            out["new"].append(row)
     out["blocked"] = bool(out["new"])
     out["why"] = (f"{len(out['new'])} broken alarm(s) opened within 60 min of release {release}"
                   if out["new"] else "")
@@ -108,6 +170,32 @@ def check(state: Path, now: Optional[datetime] = None, current: Path = CURRENT) 
     except OSError as exc:
         verdict["record"] = f"not written: {type(exc).__name__}"
     return verdict
+
+
+def pick(verdict: dict[str, Any], lines: list[str], fixes_of: Any) -> list[tuple[str, list[str]]]:
+    """The queue lines (``branch|sha|...``) a holding gate lets through, each with the blocking
+    alarm keys its reviewed fixes meet. ``fixes_of(sha)``: the alarm keys the change's PASS was
+    reviewed as the fix for (``tools.reviews_ledger.reviewed_fixes``); an error there is no
+    fix. Nothing when the gate is open (the lander's normal path takes the queue) or holds for
+    a reason no change can fix (no blocking incident: checks not running, release unreadable)."""
+    if not verdict.get("blocked"):
+        return []
+    blocking: set[str] = set()
+    for row in verdict.get("new") or ():
+        blocking.update(row.get("keys") or [row.get("key")])
+    blocking.discard(None)
+    out = []
+    for line in lines:
+        fields = line.split("|")
+        if len(fields) < 2 or not fields[1].strip():
+            continue
+        try:
+            met = sorted(set(fixes_of(fields[1].strip())) & blocking)
+        except Exception:  # noqa: BLE001 - an unreadable review is no fix: the change stays held
+            continue
+        if met:
+            out.append((line, met))
+    return out
 
 
 def ack(state: Path, key: str, release: str, why: str) -> None:
@@ -149,6 +237,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 3
     print(f"release gate: open (release {v['release']}"
           + (", inside its first hour" if v.get("window_open") else "") + ")")
+    for row in v.get("recurring") or ():
+        print(f"  not held, recurring: {row['key']}: {row['why']}")
     return 0
 
 

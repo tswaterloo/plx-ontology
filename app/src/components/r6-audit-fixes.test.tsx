@@ -55,8 +55,6 @@ import { PinButton } from "@/components/ui/toolbar";
 import { Button } from "@/components/ui/button";
 import { WorkLogRow } from "@/components/work-log";
 import { AlertKindsSection } from "@/components/watching/alert-kinds";
-import { DeliverableArtwork } from "@/components/artifacts/deliverable-artwork";
-import type { StudioFormatId } from "@/components/artifacts/artifacts-studio";
 import { WeekTracker } from "@/components/team/dashboard";
 import { Holds, resolveHoldTarget } from "@/components/quality-holds";
 
@@ -314,36 +312,6 @@ describe("R6-5 Enterprise Audit Fixes", () => {
 
       const summary = container.querySelector("summary");
       expect(summary?.className).toContain("flex-wrap");
-    });
-  });
-
-  describe("5. DeliverableArtwork SVG contrast and readability", () => {
-    const formats: StudioFormatId[] = ["sheets", "docs", "slides", "charts", "custom"];
-
-    it("has zero low-contrast fills and zero sub-7px text nodes across all 5 deliverable previews", () => {
-      const bannedFills = new Set(["#FFFFFF", "#C9C2B8", "#A8A29E", "#059669", "#D97706", "#0369A1"]);
-      for (const fmt of formats) {
-        const { container } = render(<DeliverableArtwork id={fmt} active />);
-        const texts = Array.from(container.querySelectorAll("svg text"));
-        expect(texts.length).toBeGreaterThan(0);
-
-        for (const node of texts) {
-          const fill = (node.getAttribute("fill") ?? "").toUpperCase();
-          expect(bannedFills.has(fill)).toBe(false);
-
-          const rawSize = node.getAttribute("font-size");
-          expect(rawSize).not.toBeNull();
-          expect(Number(rawSize)).toBeGreaterThanOrEqual(7);
-        }
-
-        if (fmt === "sheets") {
-          const totalText = Array.from(container.querySelectorAll("svg text")).find(
-            (n) => n.textContent?.trim() === "$305,370",
-          );
-          expect(totalText?.getAttribute("fill")?.toUpperCase()).toBe("#065F46");
-        }
-        cleanup();
-      }
     });
   });
 

@@ -1,5 +1,5 @@
-"""Tests for the SharePoint folder/upload studio, non-destructive Excel workbook ops,
-and executive document/deck/sheet visual polish.
+"""Tests for the SharePoint folder/upload studio and Assist's non-destructive Excel workbook
+ops on a person's existing workbook.
 
 Evidence label: ``isolated-fixture`` / ``injected-transport``.
 """
@@ -16,7 +16,6 @@ import zipfile
 
 from operating import assist_doc_prep as doc_prep
 from operating import autopilot_write_adapters as wa
-from operating import chart_ooxml as ox
 from operating import doc_excel_ops as deo
 from operating import instruct_files as inf
 
@@ -234,43 +233,71 @@ class SharePointFolderAndUploadTests(unittest.TestCase):
 
 class NonDestructiveExcelStudioTests(unittest.TestCase):
     def _base_workbook_with_chart_and_formula(self) -> bytes:
-        chart = {
-            "kind": "bar",
-            "title": "Monthly Volume",
-            "x": "Month",
-            "labels": ["Oct", "Nov"],
-            "series": [{"name": "Units", "values": [1200, 1550]}],
-            "rows": 2,
-        }
+        """A person's workbook: a notes tab, the table tab with a live formula and a defined
+        name, and a tab holding a native chart (its drawing and chart parts)."""
         base = inf.make(
             "xlsx",
+            "# Notes\nSupplier quotes for the 8oz line\n\n"
+            "# Table 1\n"
             "| Item | Qty | Unit Cost | Extended |\n"
             "| --- | --- | --- | --- |\n"
-            "| 8oz Bottle | 1000 | $0.45 | $450.00 |\n"
-            "| Pump Cap | 1000 | $0.22 | $220.00 |\n",
-            charts=[chart],
+            "| 8oz Bottle | 1000 | 0.45 | 450.00 |\n"
+            "| Pump Cap | 1000 | 0.22 | 220.00 |\n"
+            "# Chart - Monthly Volume\n| Month | Units |\n| Oct | 1200 |\n| Nov | 1550 |\n",
         )
-        # Add a definedName and a live formula on the table's tab (after the Read Me) to
-        # verify non-destructive preservation.
+        c = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+        r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
         with zipfile.ZipFile(io.BytesIO(base), "r") as zf:
-            book = zf.read("xl/workbook.xml").decode("utf-8")
-            sheet1 = zf.read("xl/worksheets/sheet2.xml").decode("utf-8")
-        book = book.replace(
-            "</definedNames>",
-            '<definedName name="LeadVendor">\'Table 1\'!$A$2</definedName></definedNames>',
-        )
-        sheet1 = sheet1.replace(
+            parts = {n: zf.read(n) for n in zf.namelist()}
+        book = parts["xl/workbook.xml"].decode()
+        parts["xl/workbook.xml"] = book.replace(
+            "</sheets>", "</sheets><definedNames><definedName name=\"LeadVendor\">"
+            "'Table 1'!$A$2</definedName></definedNames>").encode()
+        parts["xl/worksheets/sheet2.xml"] = parts["xl/worksheets/sheet2.xml"].decode().replace(
             "</sheetData>",
             '<row r="4"><c r="A4" t="inlineStr"><is><t>Subtotal</t></is></c>'
-            '<c r="D4"><f>SUM(D2:D3)</f></c></row></sheetData>',
-        )
-        return deo._rezip_with_updates(
-            base,
-            {
-                "xl/workbook.xml": book.encode("utf-8"),
-                "xl/worksheets/sheet2.xml": sheet1.encode("utf-8"),
-            },
-        )
+            '<c r="D4"><f>SUM(D2:D3)</f></c></row></sheetData>').encode()
+        parts["xl/worksheets/sheet3.xml"] = parts["xl/worksheets/sheet3.xml"].decode().replace(
+            "<worksheet ", f'<worksheet xmlns:r="{r}" ').replace(
+            "</worksheet>", '<drawing r:id="rId1"/></worksheet>').encode()
+        parts["xl/worksheets/_rels/sheet3.xml.rels"] = (
+            '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.'
+            f'openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" '
+            f'Type="{rel}drawing" Target="../drawings/drawing3.xml"/></Relationships>').encode()
+        parts["xl/drawings/drawing3.xml"] = (
+            '<?xml version="1.0" encoding="UTF-8"?><xdr:wsDr xmlns:xdr="http://schemas.'
+            'openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.'
+            f'openxmlformats.org/drawingml/2006/main" xmlns:c="{c}" xmlns:r="{r}">'
+            '<xdr:twoCellAnchor><xdr:from><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff>'
+            '<xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>10'
+            '</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>15</xdr:row><xdr:rowOff>0'
+            '</xdr:rowOff></xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr>'
+            '<xdr:cNvPr id="2" name="Chart 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>'
+            '<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic>'
+            f'<a:graphicData uri="{c}"><c:chart r:id="rId1"/></a:graphicData></a:graphic>'
+            '</xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>').encode()
+        parts["xl/drawings/_rels/drawing3.xml.rels"] = (
+            '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.'
+            f'openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" '
+            f'Type="{rel}chart" Target="../charts/chart1.xml"/></Relationships>').encode()
+        parts["xl/charts/chart1.xml"] = (
+            f'<?xml version="1.0" encoding="UTF-8"?><c:chartSpace xmlns:c="{c}"><c:chart>'
+            "<c:plotArea><c:barChart><c:barDir val=\"col\"/><c:ser><c:idx val=\"0\"/>"
+            "<c:order val=\"0\"/><c:val><c:numRef><c:f>'Chart - Monthly Volume'!$B$2:$B$3"
+            "</c:f></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart>"
+            "</c:chartSpace>").encode()
+        types = parts["[Content_Types].xml"].decode().replace("</Types>", (
+            '<Override PartName="/xl/drawings/drawing3.xml" ContentType="application/vnd.'
+            'openxmlformats-officedocument.drawing+xml"/><Override PartName="/xl/charts/'
+            'chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.'
+            'drawingml.chart+xml"/></Types>'))
+        parts["[Content_Types].xml"] = types.encode()
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+            for name, body in parts.items():
+                zf.writestr(name, body)
+        return out.getvalue()
 
     def test_add_sheet_to_workbook_adds_styled_tab_with_formulas_and_preserves_charts_and_existing_tabs(self) -> None:
         original = self._base_workbook_with_chart_and_formula()
@@ -300,7 +327,7 @@ class NonDestructiveExcelStudioTests(unittest.TestCase):
 
         info = deo.inspect_workbook(updated)
         self.assertEqual(info["sheet_names"],
-                         ["Read Me", "Table 1", "Chart - Monthly Volume", "Q4 Margin Summary"])
+                         ["Notes", "Table 1", "Chart - Monthly Volume", "Q4 Margin Summary"])
         self.assertEqual(info["chart_count"], 1)
 
         new_sheet = new_parts["xl/worksheets/sheet4.xml"]
@@ -334,16 +361,16 @@ class NonDestructiveExcelStudioTests(unittest.TestCase):
             match_headers=True,
         )
         parts = _zip_parts(updated)
-        sheet1 = parts["xl/worksheets/sheet2.xml"]
+        sheet1 = parts["xl/worksheets/sheet1.xml"]
         self.assertIn("PO-9001", sheet1)
         self.assertIn("PO-9002", sheet1)
         self.assertIn("Croda", sheet1)
         self.assertIn("<v>6150.50</v>", sheet1)
         self.assertIn("PO-9003", sheet1)
-        self.assertIn('ref="A1:D4"', sheet1)
+        self.assertIn('<row r="4">', sheet1)
 
         info = deo.inspect_workbook(updated)
-        self.assertEqual(info["sheets"][1]["row_count"], 3)
+        self.assertEqual(info["sheets"][0]["row_count"], 3)
 
         # Appending to a missing sheet creates it cleanly with formatted headers.
         with_new = deo.append_rows_to_sheet(
@@ -353,9 +380,9 @@ class NonDestructiveExcelStudioTests(unittest.TestCase):
             match_headers=True,
         )
         info2 = deo.inspect_workbook(with_new)
-        self.assertEqual(info2["sheet_names"], ["Read Me", "Table 1", "QA Hold Log"])
-        self.assertEqual(info2["sheets"][2]["headers"], ["Lot", "Status", "Units"])
-        self.assertEqual(info2["sheets"][2]["row_count"], 1)
+        self.assertEqual(info2["sheet_names"], ["Table 1", "QA Hold Log"])
+        self.assertEqual(info2["sheets"][1]["headers"], ["Lot", "Status", "Units"])
+        self.assertEqual(info2["sheets"][1]["row_count"], 1)
 
     def test_update_named_cells_preserves_formatting_and_protects_formulas(self) -> None:
         original = self._base_workbook_with_chart_and_formula()
@@ -372,63 +399,6 @@ class NonDestructiveExcelStudioTests(unittest.TestCase):
         # Formula cells are protected unless allow_formula_overwrite=True.
         with self.assertRaises(deo.ExcelOpError):
             deo.update_named_cells(updated, {"'Table 1'!D4": 999})
-
-    def test_instruct_files_excel_helpers_round_trip(self) -> None:
-        wb = inf.make("xlsx", "Item | Qty\nBottle | 100")
-        wb2 = inf.add_excel_sheet(wb, "Summary", ["Metric", "Value"], [["Total", "='Table 1'!B2"]])
-        wb3 = inf.append_excel_rows(wb2, "Table 1", [{"Item": "Cap", "Qty": 200}])
-        summary = inf.inspect_excel(wb3)
-        self.assertEqual(summary["sheet_names"], ["Read Me", "Table 1", "Summary"])
-        self.assertEqual(summary["sheets"][1]["row_count"], 2)
-        self.assertEqual(summary["sheets"][2]["formula_count"], 1)
-
-
-class DocumentStudioVisualPolishTests(unittest.TestCase):
-    def test_docx_xlsx_pptx_have_studio_executive_polish_and_zero_em_dashes(self) -> None:
-        # DOCX polish
-        docx_bytes = inf.make(
-            "docx",
-            "# Executive Brief\n\nSummary \u2014 zero em dashes allowed.\n\n"
-            "## Open Orders\n"
-            "| PO | Vendor | Total |\n| --- | --- | --- |\n"
-            "| PO-1 | Berlin | 1250.00 |\n| PO-2 | Croda | 3400.50 |\n",
-        )
-        wparts = _zip_parts(docx_bytes)
-        from operating.doc_render import HOUSE_NAVY
-        self.assertIn(f'w:fill="{HOUSE_NAVY}"', wparts["word/document.xml"])   # the house header
-        self.assertIn("F8FAFC", wparts["word/document.xml"])
-        self.assertIn("0F172A", wparts["word/styles.xml"])
-        self.assertNotIn("\u2014", "".join(wparts.values()))
-
-        # XLSX polish
-        xlsx_bytes = inf.make(
-            "xlsx",
-            "| Item | Amount | Margin |\n| --- | --- | --- |\n| SKU-1 | $1,250.00 | 32.5% |\n",
-        )
-        xparts = _zip_parts(xlsx_bytes)
-        from operating import xlsx_house
-        self.assertIn(f'rgb="FF{xlsx_house.NAVY}"', xparts["xl/styles.xml"])   # the header fill
-        self.assertIn('fitToPage="1"', xparts["xl/worksheets/sheet2.xml"])
-        self.assertIn('customHeight="1"', xparts["xl/worksheets/sheet2.xml"])
-        self.assertNotIn("\u2014", "".join(xparts.values()))
-
-        # PPTX polish + pagination for > 8 bullets
-        many_bullets = "\n".join(f"- Point {i} for review" for i in range(1, 13))
-        pptx_bytes = inf.make(
-            "pptx",
-            f"# Long Agenda\n{many_bullets}\n\n# Table Slide\n- Lead 1\n- Lead 2\n- Lead 3\n"
-            "| SKU | Qty |\n| --- | --- |\n| A-1 | 500 |\n",
-        )
-        pparts = _zip_parts(pptx_bytes)
-        slide_names = sorted(n for n in pparts if re.fullmatch(r"ppt/slides/slide\d+\.xml", n))
-        # 12 bullets split into 2 slides (8 + 4) + 1 table slide = 3 slides
-        self.assertEqual(len(slide_names), 3)
-        self.assertIn("Long Agenda (continued)", pparts["ppt/slides/slide2.xml"])
-        self.assertIn("HeaderRule", pparts["ppt/slides/slide1.xml"])
-        self.assertIn("SlideNumber", pparts["ppt/slides/slide1.xml"])
-        self.assertIn("1 / 3", pparts["ppt/slides/slide1.xml"])
-        self.assertIn("Lead 3", pparts["ppt/notesSlides/notesSlide3.xml"])
-        self.assertNotIn("\u2014", "".join(pparts.values()))
 
 
 class AssistSharePointAndExcelPromptTests(unittest.TestCase):
@@ -483,13 +453,13 @@ class AssistSharePointAndExcelPromptTests(unittest.TestCase):
         self.assertEqual(art["sheet_name"], "Q4 Soapbox")
         self.assertEqual(art["destination_folder"], "Customers/Soapbox/Q4")
         self.assertFalse(art.get("workbook_template_needed", False))
-        self.assertEqual(art["workbook_sheets"], ["Read Me", "Table 1", "Q4 Soapbox"])
+        self.assertEqual(art["workbook_sheets"], ["Table 1", "Q4 Soapbox"])
 
         out_bytes = Path(art["path"]).read_bytes()
         info = deo.inspect_workbook(out_bytes)
-        self.assertEqual(info["sheet_names"], ["Read Me", "Table 1", "Q4 Soapbox"])
-        self.assertEqual(info["sheets"][1]["row_count"], 2)
-        self.assertEqual(info["sheets"][2]["formula_count"], 2)
+        self.assertEqual(info["sheet_names"], ["Table 1", "Q4 Soapbox"])
+        self.assertEqual(info["sheets"][0]["row_count"], 2)
+        self.assertEqual(info["sheets"][1]["formula_count"], 2)
 
     def test_append_rows_to_existing_workbook_prompt_preserves_prior_rows(self) -> None:
         existing_wb = inf.make(
@@ -514,8 +484,8 @@ class AssistSharePointAndExcelPromptTests(unittest.TestCase):
         self.assertEqual(art["workbook_operation"], "append_rows")
         self.assertEqual(art["target_workbook"], "Weekly Supply Tracker.xlsx")
         info = deo.inspect_workbook(Path(art["path"]).read_bytes())
-        self.assertEqual(info["sheets"][1]["row_count"], 2)
-        xml = _zip_parts(Path(art["path"]).read_bytes())["xl/worksheets/sheet2.xml"]
+        self.assertEqual(info["sheets"][0]["row_count"], 2)
+        xml = _zip_parts(Path(art["path"]).read_bytes())["xl/worksheets/sheet1.xml"]
         self.assertIn("PO-1001", xml)
         self.assertIn("PO-1002", xml)
 

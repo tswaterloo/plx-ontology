@@ -197,9 +197,14 @@ class CompactTests(tsp.CaptureCase):
         digest = self.store.current(tsp.DRIVE, "01SCAN")["content_sha256"]
         with mock.patch.object(cs, "DROP_ORIGINALS_ABOVE", 10):
             self.assertEqual(self.store.compact(vacuum=False)["outcomes"]["kept_pending"], 1)
+            # The seeded files go by their own readings (12-15: with MarkItDown's PDF extra
+            # installed a ".pdf" of plain bytes reads as its own text and is kept, without it
+            # it is dropped); the deferral drops the pending scan and nothing else.
+            before = dropped_items(self.store)
             result = self.store.compact(vacuum=False, defer_ocr=True)
+        self.assertNotIn("01SCAN", before)
         self.assertEqual((result["ocr_deferred"], dropped_items(self.store)),
-                         (1, ["01FILEA", "01FILEC", "01SCAN"]))
+                         (1, sorted(before + ["01SCAN"])))
         self.assertEqual(self.store.current(tsp.DRIVE, "01SCAN")["text_status"], ct.OCR_DEFERRED)
         handle = self.handle("01SCAN")
         with fresh_memos():   # a named gap, never an empty or absent reading
@@ -220,6 +225,108 @@ class CompactTests(tsp.CaptureCase):
         with fresh_memos():
             page = self.store.resolve(handle + "#page=2", QUALITY, tsp.reader_audience())
         self.assertIn("PO100235", page["row"]["content_text"])
+
+    def test_kept_originals_stored_compressed_read_the_same_for_every_reader(self):
+        """storage-arch-1215: the originals the store keeps as their bytes (321,607 served,
+        39.6 GB, under 256 KiB, containers) are stored zlib-compressed when that saves at
+        least a tenth; each reader gets the same bytes and text, a restricted reader
+        nothing more; an original that hardly shrinks or whose reading is still pending
+        keeps its bytes file; a second run finds nothing left to do."""
+        import os as _os
+        from reportlab.pdfgen import canvas
+
+        buffer = io.BytesIO()
+        page = canvas.Canvas(buffer, pageCompression=0)   # plain PDF streams: shrink well
+        for number in (1, 2):
+            page.drawString(40, 800, f"Purchase order PO3001{number} lot L77{number} qty 40")
+            page.showPage()
+        page.save()
+        plain = buffer.getvalue()
+        self.assertLess(len(plain), cs.DROP_ORIGINALS_ABOVE)
+        noise = _os.urandom(4000)   # incompressible bytes (a JPEG's are close to this)
+        self.drive.file("01PLAIN", "po.pdf", "01AOS", plain)
+        self.drive.file("01NOISE", "photo.jpg", "01AOS", noise, mime="image/jpeg")
+        self.drive.file("01ZIP2", "bundle.zip", "01AOS", _zip({"a.txt": b"PO300219 " * 400}),
+                        mime="application/zip")
+        self.capture().run(tsp.scope())
+        audience = tsp.reader_audience()
+        digests = {i: self.store.current(tsp.DRIVE, i)["content_sha256"]
+                   for i in ("01PLAIN", "01NOISE", "01ZIP2")}
+
+        def seen(item):
+            handle = self.handle(item)
+            with fresh_memos():
+                row = self.store.resolve(handle, QUALITY, audience)
+                return (self.store.content(handle, QUALITY, audience),
+                        row["row"]["content_text"] if row else None,
+                        [self.store.content(handle, a, audience) for a in (EMPLOYEE, OUTSIDER)])
+        before = {i: seen(i) for i in digests}
+        self.assertEqual(before["01PLAIN"][0], plain)
+        pending = {digests["01ZIP2"]}
+        real = self.store._pending_rows
+        with mock.patch.object(self.store, "_pending_rows",
+                               lambda d: [object()] if d in pending else real(d)):
+            got = self.store.compress_originals()
+        self.assertEqual(forms(self.store, digests["01PLAIN"]),
+                         {"": False, ".z": True, ".dropped": False})
+        self.assertEqual(forms(self.store, digests["01NOISE"])[""], True)    # hardly shrinks
+        self.assertEqual(forms(self.store, digests["01ZIP2"])[""], True)     # reading pending
+        self.assertGreaterEqual(got["compressed"], 1)
+        self.assertGreaterEqual(got["kept_pending"], 1)
+        self.assertGreaterEqual(got["kept_saving_small"], 1)
+        self.assertLess(got["bytes_after"], got["bytes_before"])
+        self.assertEqual({i: seen(i) for i in digests}, before)
+        self.assertEqual(self.store.blob(digests["01PLAIN"]), plain)
+        again = self.store.compress_originals()   # nothing pending now: decided again
+        self.assertEqual(again["kept_pending"], 0)
+        self.assertEqual(again["kept_saving_small"], 0)   # recorded once, never re-read
+        self.assertEqual({i: seen(i) for i in digests}, before)
+
+    def test_a_compressed_copy_that_does_not_read_back_leaves_the_bytes(self):
+        """The .z form is written durably, read back and re-hashed before the bytes file
+        goes: a copy that does not read back as exactly the original (a torn write, a bad
+        disk) is removed and the original keeps its bytes, read as before."""
+        from reportlab.pdfgen import canvas
+
+        buffer = io.BytesIO()
+        page = canvas.Canvas(buffer, pageCompression=0)
+        page.drawString(40, 800, "Purchase order PO400001 lot L881 qty 12")
+        page.showPage()
+        page.save()
+        plain = buffer.getvalue()
+        self.drive.file("01TORN", "po.pdf", "01AOS", plain)
+        self.capture().run(tsp.scope())
+        digest = self.store.current(tsp.DRIVE, "01TORN")["content_sha256"]
+        with mock.patch.object(cs, "inflate", lambda packed: plain[:-1]):
+            got = self.store.compress_originals()
+        self.assertEqual(forms(self.store, digest), {"": True, ".z": False, ".dropped": False})
+        self.assertIsNone(self.store.db.execute(
+            "SELECT stored_bytes FROM blobs WHERE sha256=?", (digest,)).fetchone()[0])
+        self.assertEqual(self.store.blob(digest), plain)
+        self.assertEqual(self.store.content(self.handle("01TORN"), QUALITY,
+                                            tsp.reader_audience()), plain)
+        self.assertEqual(got.get("kept_unverified"), 1)
+        # read back whole, the next run compresses it
+        self.store.compress_originals()
+        self.assertEqual(forms(self.store, digest), {"": False, ".z": True, ".dropped": False})
+        self.assertEqual(self.store.blob(digest), plain)
+
+    def test_compressing_originals_is_bounded_and_resumes(self):
+        for i in range(12):
+            self.drive.file(f"01T{i:02d}", f"note-{i}.pdf", "01AOS",
+                            pdf([[f"Order note {i} " + "x" * 200]]))
+        self.capture().run(tsp.scope())
+        ticks = iter(range(0, 10_000))
+        first = self.store.compress_originals(max_seconds=2.5, monotonic=lambda: next(ticks))
+        self.assertTrue(first["stopped_at_time"])
+        rest = self.store.compress_originals()
+        self.assertFalse(rest["stopped_at_time"])
+        undecided = self.store.db.execute(
+            "SELECT count(*) FROM blobs WHERE kind <> 'text' AND dropped_at IS NULL AND "
+            "stored_bytes IS NULL AND kept_plain_at IS NULL").fetchone()[0]
+        self.assertEqual(undecided, rest["kept_pending"] + rest["kept_absent"]
+                         + rest.get("kept_unreadable", 0))
+        self.assertEqual(self.store.compress_originals()["compressed"], 0)
 
     def test_compact_cli_holds_the_cycle_lock_and_fails_closed(self):
         self.capture().run(tsp.scope())

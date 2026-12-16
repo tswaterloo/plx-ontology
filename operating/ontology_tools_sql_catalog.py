@@ -239,17 +239,21 @@ SNAPSHOT_ABOUT = {
     "po_value_snapshots": (
         "Change-tracked purchase order value snapshots going forward (from purchase_orders): one "
         "row per PO when first observed with a stated non-zero total and whenever its total, "
-        "currency, basis or status changes on a later day. Sage clears a PO's amount when "
+        "currency, status, record class or PO number changes on a later day. Sage clears a PO's amount when "
         "closed, so PO value history before the earliest snapshot_date in this view is NOT "
-        "stated (never inferred as 0). One po_handle may have multiple rows across snapshot_date: "
-        "always deduplicate to one row per po_handle (e.g. SELECT DISTINCT ON (po_handle) ... "
-        "ORDER BY po_handle, snapshot_date DESC for latest, or WHERE snapshot_date <= <date> for "
-        "point-in-time) before joining purchase_orders on po_handle = purchase_orders.handle or "
+        "stated (never inferred as 0). One PO (po_object_id) has one row per day its value "
+        "changed: always deduplicate to one row per po_object_id (e.g. SELECT DISTINCT ON "
+        "(po_object_id) ... ORDER BY po_object_id, snapshot_date DESC for latest, or WHERE "
+        "snapshot_date <= <date> for point-in-time) before joining purchase_orders on po_handle "
+        "= purchase_orders.handle (po_handle is the order's current handle on every row) or "
         "summing; filter record_class = 'real' for business totals.", {
             "snapshot_date": "date: the business day (America/New_York) this PO value was recorded; "
                              "history before the earliest snapshot_date is not stated",
-            "po_handle": "text: the purchase_orders row this snapshot belongs to (join "
-                         "purchase_orders on handle)",
+            "po_object_id": "text: the purchase order's record, the one key of its history "
+                            "(a new version of the record is the same PO)",
+            "po_handle": "text: the order's current purchase_orders row (join purchase_orders "
+                         "on handle); kept current on every row",
+            "po_version_handle": "text: the version of the order this snapshot read",
             "po_number": "text: canonical PO number at snapshot_date",
             "supplier": "text: supplier name at snapshot_date",
             "vendor_number": "text: vendor number on the PO at snapshot_date",

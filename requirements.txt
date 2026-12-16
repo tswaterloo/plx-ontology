@@ -11,6 +11,9 @@ psycopg[binary]==3.3.6    # Postgres store, migrations, search
 numpy==2.5.4              # embeddings and near-duplicate detection
 pandas==3.1.0             # the Ask workspace's python (operating/ask_shell_client/lib/plx.py: plx.sql returns a DataFrame; without it, rows)
 openpyxl==3.1.5          # Excel files: the Ask workspace builds and reads workbooks (plx.build_file, plx.look sheet pages)
+defusedxml==0.7.1        # Anthropic's file skills (operating/file_skills): their scripts parse Office XML safely
+lxml==6.1.3               # the file skills' Office validators (operating/file_skills/*/scripts/office/validators)
+pdfplumber==0.11.10       # the pdf skill's scripts (operating/file_skills/pdf)
 onnxruntime==1.31.1       # operating/search/models.py (local reranker/embedder)
 pypdf==6.21.4             # PDF text and fields
 reportlab==5.1.0          # PDF output (PO drafts, packs)

@@ -93,13 +93,13 @@ _IMAGE_OCR: Mapping[str, tuple[str | None, str]] = {
 
 # The PDF structural walk's operand visitor:
 # ``document_understanding.pdf_page_text`` gains the
-# keyword ``operand_visitor`` (pypdf's ``visitor_operand_before``), so ``operator_api.
-# doc_layout`` and ``report_pages`` open PDFs through the one reader. Without it the function
-# runs exactly as before (the new branch is taken only when it is passed), and no line
+# keyword ``operand_visitor`` (pypdf's ``visitor_operand_before``), so the document tools
+# (then ``doc_layout`` and ``report_pages``, both since removed) open PDFs through the one
+# reader. Without it the function runs exactly as before (the new branch is taken only when it is passed), and no line
 # outside ``pdf_page_text`` moved. Nothing that derives, reads, keeps members, projects,
 # runs the delta or extracts mentions calls ``pdf_page_text`` at all (call graph:
 # ontology/tests/test_code_equivalence.py PdfOperandPinTest); its callers are the Workbench's
-# document tools (doc_fill, doc_style, doc_layout, report_pages). Measured on 200 real PDFs
+# document tools (doc_fill, doc_style). Measured on 200 real PDFs
 # (100 mail attachments, 100 SharePoint files) on a Spark: read_pages, extract_document and
 # every pdf_page_text mode equal, output for output, in both trees. ``then`` is main's file
 # (0b006ab428, the T11 train's), the one the current keys were made with.

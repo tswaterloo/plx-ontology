@@ -457,8 +457,8 @@ def claude_call(text: str, *, binary: str = "claude", model: Optional[str] = Non
     ``images`` (``{"media_type", "data"}``, base64) go in the same turn as image blocks
     (stream-json input on stdin: no file is written). The text goes masked
     (``operating.card_text``): no card number or credential reaches the model."""
-    from operating.card_text import mask_served
-    text = mask_served(text)
+    from operating.card_text import mask_model
+    text = mask_model(text)
     argv = [binary, "-p", "--setting-sources", "", "--tools", "",
             "--no-session-persistence", "--max-turns", "1"]
     if images:
@@ -494,7 +494,8 @@ def _claude_reply(argv: list[str], text: str, seconds: float,
     started = time.monotonic()
     reply: Any = None
     try:
-        done = subprocess.run(argv, input=text, capture_output=True, text=True,
+        from operating.card_text import run_model   # the one masked model entry
+        done = run_model(argv, input=text, capture_output=True, text=True,
                               timeout=seconds * (2 if images else 1),
                               env=agent_environment(os.environ), start_new_session=True)
         if images:

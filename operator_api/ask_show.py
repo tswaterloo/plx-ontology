@@ -11,8 +11,7 @@ block's mark or a reference; no later pass over the answer touches it (the answe
 are polished before the host's values go in: ``ask_refs.print_refs``).
 
 - A table prints every row of the result. When the session was shown them all they are the
-  rows held; else the result's statement is read again as the same reader through their own
-  door (``insights.read_sql`` and ``doc_tables.read_all``, within ``READ_AGAIN_SECONDS``), and the caption says so; when that
+  rows held; when that
   cannot be done (a document's table, another reader, a failed or too slow read) the rows held
   are printed and the caption says how many of how many. What the person should know of the
   rows (read again, their order, cells withheld or cut by the read) is said under the table.
@@ -358,6 +357,10 @@ class Blocks:
             line = []
             for c in cols:
                 v = ask_refs.cell_value(res, r, c)
+                if formats.get(c) is not None:
+                    # a column the writer formats as numbers: a number a text column holds
+                    # is read as one (``as_figure``: a Sage amount to its cent)
+                    v = ask_refs.as_figure(v)
                 if v.number is not None:
                     v = replace(v, qty_unit=None if unit_shown[c] else v.qty_unit,
                                 unit_note=None if v.unit_note == ask_refs.NO_UNIT_COLUMN

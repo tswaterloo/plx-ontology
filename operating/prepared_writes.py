@@ -441,7 +441,11 @@ class Desk:
         if system in NEVER:
             raise Refused([NEVER[system]])
         executor = self.executor()
-        seed = _canonical({"owner": owner, "origin": origin, "request": request})
+        # prepared in a session that read outside text (``taint.acting``, set by the gate):
+        # the item keeps its mark and its confirm acknowledges it (``taint.outbound_holds``)
+        from operating import taint
+        hold = taint.outbound_mark()
+        seed = _canonical({"owner": owner, "origin": origin, "request": request, **hold})
         asked = dict(request)            # as Ask said it (kept: a retry reads anew)
         if system == "bc":
             # the company by its id among the configured ones, before anything is read
@@ -493,7 +497,8 @@ class Desk:
                 request, problems = self._as_read(request, got)
         attempt = self._attempt(seed, now)
         pid = "pw_" + hashlib.sha256(f"{seed}#{attempt}".encode("utf-8")).hexdigest()[:24]
-        item = item_of(request, owner, pid, origin, citations, requested_by=requester)
+        item = {**item_of(request, owner, pid, origin, citations, requested_by=requester),
+                **hold}
         actions = aw.actions_of(item)
         if not actions or any(a.get("kind") not in aw.KINDS for a in actions):
             raise Refused([f"No write path for {system or 'that system'} "

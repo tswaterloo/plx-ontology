@@ -80,7 +80,8 @@ class PairedCurrencyContract(unittest.TestCase):
         self.assertIn("not stated", po_view.col("total").doc.lower())
         snap_doc, snap_cols = catalog.SNAPSHOT_ABOUT["po_value_snapshots"]
         self.assertIn("not stated", snap_doc.lower())
-        self.assertIn("DISTINCT ON (po_handle)", snap_doc)
+        self.assertIn("DISTINCT ON (po_object_id)", snap_doc)
+        self.assertIn("po_object_id", snap_cols)
         self.assertIn("po_handle", snap_cols)
         self.assertIn("po_value_snapshots", catalog._dictionary())
 
@@ -92,10 +93,11 @@ class PoValueSnapshots(unittest.TestCase):
         from operating.pg.migrate import MIGRATIONS_DIR
         cls._install = classmethod(tsv.InstallOnLiveStore._install.__func__)
         tsv.InstallOnLiveStore.setUpClass.__func__(cls)
-        sql = (MIGRATIONS_DIR / "0117_po_value_snapshots.sql").read_text(encoding="utf-8")
         with psycopg.connect(cls.dsn, autocommit=True) as c:
-            c.execute(sql)
-            c.execute(sql)  # migration must be idempotent
+            for mig in ("0117_po_value_snapshots.sql", "0144_po_value_snapshots_object_key.sql"):
+                sql = (MIGRATIONS_DIR / mig).read_text(encoding="utf-8")
+                c.execute(sql)
+                c.execute(sql)  # migration must be idempotent
 
     def conn(self):
         import psycopg
@@ -129,7 +131,7 @@ class PoValueSnapshots(unittest.TestCase):
             "DELETE FROM biz.purchase_orders WHERE handle = %s", (handle,)))
         self.addCleanup(lambda: c.execute(
             "DELETE FROM biz.lineage WHERE view IN ('purchase_orders', 'po_value_snapshots') "
-            "AND (handle = %s OR handle LIKE %s)", (handle, f"po_value_snapshots:%:{handle}")))
+            "AND (handle = %s OR handle LIKE %s)", (handle, f"po_value_snapshots:%:{oid}")))
         return ac_id
 
     def test_snapshot_tracks_changes_preserves_closed_sage_value_and_bumps_door(self) -> None:
@@ -204,7 +206,7 @@ class PoValueSnapshots(unittest.TestCase):
         pvs.run(c, snapshot_date=day1)
 
         # Lineage row must exist for the historical snapshot row
-        snap_handle = f"po_value_snapshots:{day1.isoformat()}:po-perm-1"
+        snap_handle = f"po_value_snapshots:{day1.isoformat()}:PurchaseOrder:perm:1"
         lin = c.execute(
             "SELECT object_ids FROM biz.lineage WHERE view = 'po_value_snapshots' AND handle = %s",
             (snap_handle,),

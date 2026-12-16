@@ -774,6 +774,12 @@ def _words(spec: Spec) -> str:
     return f"ontology.sq_words(concat_ws(' ', {_header(spec)}))"
 
 
+def words_change(spec: Spec, alias: str) -> str:
+    """SQL: the row ``alias``'s words would change (``changes`` for ``words``): a row without
+    words yet is decided without reading its words twice (the OR stops there)."""
+    return f'({alias}.words IS NULL OR {alias}.words IS DISTINCT FROM {_words(spec)})'
+
+
 def _header(spec: Spec) -> str:
     """``spec.header`` with each comms-content column of the table opened (the words are of
     the text, never of its ciphertext): the header itself while the comms switch is off."""
@@ -826,6 +832,20 @@ UNIT_JOIN = ("u.audience_key = {s}.audience_keys[1] AND u.marks = {s}.rec_marks 
              "cardinality({s}.audience_keys) = 1")
 
 
+def changes(sets: Sequence[tuple[str, str]], alias: str) -> str:
+    """SQL: true when an UPDATE's ``sets`` (column, new value expression) would change the
+    row ``alias``: the guard every UPDATE of a served comms table carries, so a row whose
+    values stay the same is not written again. Each write of an unchanged row left a dead
+    copy and wrote the whole row and its ~20 index entries to WAL (12-15: Teams refreshes
+    rewrote every message of each active chat, ~4M row versions a day for ~430 new
+    messages)."""
+    if not sets:
+        raise ValueError("changes_needs_columns")
+    old = ", ".join(f'{alias}."{c}"' for c, _ in sets)
+    new = ", ".join(e for _, e in sets)
+    return f"(ROW({old}) IS DISTINCT FROM ROW({new}))"
+
+
 def _senders(write: Any, table: str, where: str = "true") -> None:
     """``cm_senders``: the bulk-sender verdict of each distinct sender of ``table``'s rows
     matching ``where`` whose flag is not set, by the inbox's own rules (Python, one string
@@ -846,7 +866,8 @@ def _finish(write: Any, table: str, where: str = "true") -> None:
     flag, by the build's own definitions (two UPDATEs of those rows only)."""
     t = f"{bv.SCHEMA}.{table}"
     _senders(write, t, where)
-    write.execute(f"UPDATE {t} SET addresses = {ADDRESSES}, domains = {DOMAINS} WHERE {where}")
+    write.execute(f"UPDATE {t} SET addresses = {ADDRESSES}, domains = {DOMAINS} WHERE ({where}) "
+                  f"AND {changes([('addresses', ADDRESSES), ('domains', DOMAINS)], t)}")
     write.execute(f"UPDATE {t} SET bulk_sender = {BULK_SENDER} FROM cm_senders sv WHERE "
                   f"sv.sender = {t}.sender AND {t}.bulk_sender IS NULL AND ({where})")
 
@@ -1059,7 +1080,8 @@ def _flags(write: Any, table: str, threads: str | None = None, *,
         write.execute(
             f"UPDATE {t} t SET "
             + ", ".join(f"{c} = {e.format(s='t')}" for c, e in FLAG_COLS)
-            + " FROM cm_flag f WHERE f.oid = t.object_ids[1]")
+            + " FROM cm_flag f WHERE f.oid = t.object_ids[1] AND "
+            + changes([(c, e.format(s="t")) for c, e in FLAG_COLS], "t"))
     return {"capture": owners == "capture", "owners": owners, "mailboxes": len(boxes or {})}
 
 
@@ -1522,9 +1544,12 @@ def refresh_changed(write: Any, view: str, since: Mapping[str, Any], *,
         if spec.mail:
             _finish(write, view, "object_ids[1] IN (SELECT object_id FROM cm_changed)")
             got["flags"] = _flags(write, view, "cm_threads")
+        # Teams: the words are decided once, after the members and text below (their scope
+        # holds every changed row), never twice
         got["people"] = _classify(write, spec, view,
                                   "object_ids[1] IN (SELECT object_id FROM cm_changed)",
-                                  since.get("people"))
+                                  since.get("people"),
+                                  words=spec.view != "teams_messages")
         _follow_text_units(write, view)
         teams_scope = "object_ids[1] IN (SELECT object_id FROM cm_changed)"
         if spec.view == "teams_messages":
@@ -1542,7 +1567,10 @@ def refresh_changed(write: Any, view: str, since: Mapping[str, Any], *,
                 teams_scope = ("(object_ids[1] IN (SELECT object_id FROM cm_changed) "
                                "OR chat IN (SELECT chat FROM cm_chats))")
             got["members"] = teams_members.apply(write, t_name, teams_scope)
-            write.execute(f"UPDATE {t_name} SET words = {_words(spec)} WHERE ({teams_scope})")
+            # every message of a changed chat is in scope (its members may have moved), but
+            # only those whose words change are written again
+            write.execute(f"UPDATE {t_name} SET words = {_words(spec)} WHERE ({teams_scope}) "
+                          f"AND {words_change(spec, t_name)}")
             got["teams_links"] = teams_links.apply(write, t_name, teams_scope)
         if spec.view == "meetings":
             from operating.pg import mail_calendar
@@ -1622,7 +1650,8 @@ def people_stamp(write: Any) -> list[Any] | None:
 
 
 def _classify(write: Any, spec: Spec, table: str, where: str,
-              before: Sequence[Any] | None = None) -> list[Any] | None:
+              before: Sequence[Any] | None = None, *, words: bool = True
+              ) -> list[Any] | None:
     """A refresh's door columns of the rows matching ``where`` (just written; a build writes
     them with its rows, ``_compose``, by the same definitions): their unit, the
     Freightcom check of their document text (``text_in_fields``) and the people flag. When
@@ -1635,20 +1664,24 @@ def _classify(write: Any, spec: Spec, table: str, where: str,
                   f"audience_keys[1], rec_marks FROM {t} WHERE cardinality(audience_keys) = 1 "
                   f"AND audience_keys[1] <> '' AND ({where}) ON CONFLICT DO NOTHING")
     write.execute(f"UPDATE {t} SET unit = {UNIT} FROM {bv.SCHEMA}.comms_units u WHERE "
-                  f"{UNIT_JOIN.format(s=t)} AND ({where})")
-    write.execute(f"UPDATE {t} SET words = {_words(spec)} WHERE ({where})")
+                  f"{UNIT_JOIN.format(s=t)} AND ({where}) AND {changes([('unit', UNIT)], t)}")
+    if words:
+        write.execute(f"UPDATE {t} SET words = {_words(spec)} WHERE ({where}) AND "
+                      f"{words_change(spec, t)}")
     if spec.participants:
         _participants(write, t, where)
     stamp = people_stamp(write)
     if stamp is None:
         return None
     peo = "SELECT 1 FROM ontology.people_excluded_objects p WHERE p.object_id = {}.object_ids[1]"
-    # set-based (a semi-join, then the rest), never an EXISTS probe per row: the rows of
-    # ``where`` are this fill's or refresh's (written with no flag), each written once
-    write.execute(f"UPDATE {t} SET excluded = NULL WHERE excluded IS NOT NULL AND ({where})")
-    write.execute(f"UPDATE {t} SET excluded = true WHERE {t}.object_ids[1] IN (SELECT "
-                  f"p.object_id FROM ontology.people_excluded_objects p) AND ({where})")
-    write.execute(f"UPDATE {t} SET excluded = false WHERE excluded IS NULL AND ({where})")
+    # set-based (a semi-join, an anti-join), never an EXISTS probe per row, and each row of
+    # ``where`` written at most once, only when its flag is not already the set's verdict
+    # (it was NULLed, then set: two or three row versions for one value)
+    write.execute(f"UPDATE {t} SET excluded = true WHERE {t}.excluded IS NOT TRUE AND "
+                  f"{t}.object_ids[1] IN (SELECT p.object_id FROM "
+                  f"ontology.people_excluded_objects p) AND ({where})")
+    write.execute(f"UPDATE {t} SET excluded = false WHERE {t}.excluded IS NOT FALSE AND NOT "
+                  f"EXISTS ({peo.format(t)}) AND ({where})")
     if before is not None and list(before) != stamp:
         write.execute(f"UPDATE {t} SET excluded = true FROM ontology.people_excluded_objects "
                       f"p WHERE p.object_id = {t}.object_ids[1] AND {t}.excluded IS NOT TRUE")
@@ -1722,16 +1755,19 @@ def _participants(write: Any, table: str, where: str) -> None:
     of the rows' handles, written in batches); a row whose ACL cannot be read keeps none."""
     handles = [r[0] for r in write.execute(
         f"SELECT handle FROM {table} WHERE handle IS NOT NULL AND ({where})").fetchall()]
-    write.execute(f"UPDATE {table} SET participants = '{{}}' WHERE ({where})")
-    if not handles:
-        return
-    found = captured_participants(meetings_db(), handles)
+    found = captured_participants(meetings_db(), handles) if handles else {}
+    # each row written at most once, and only when its set changes: the rows the capture
+    # holds no ACL for keep none, the others take theirs (was: every row cleared, then set)
+    write.execute(f"UPDATE {table} SET participants = '{{}}' WHERE ({where}) AND "
+                  "participants IS DISTINCT FROM '{}' AND (handle IS NULL OR NOT "
+                  "(handle = ANY(%s::text[])))", (sorted(found),))
     pairs = sorted(found.items())
     for lo in range(0, len(pairs), TEXT_BATCH):
         part = pairs[lo:lo + TEXT_BATCH]
+        new = "ARRAY(SELECT json_array_elements_text(x.ids::json))"
         write.execute(
-            f"UPDATE {table} t SET participants = ARRAY(SELECT json_array_elements_text("
-            "x.ids::json)) FROM unnest(%s::text[], %s::text[]) x(h, ids) WHERE t.handle = x.h",
+            f"UPDATE {table} t SET participants = {new} FROM unnest(%s::text[], %s::text[]) "
+            f"x(h, ids) WHERE t.handle = x.h AND {changes([('participants', new)], 't')}",
             ([h for h, _ in part], [json.dumps(i) for _, i in part]))
 
 

@@ -228,7 +228,8 @@ def grade(directory: Path, budget_usd: float, model: str = "sonnet", limit: int 
                 t = time.perf_counter()
                 # where Claude's login lives (spark_run: the Workbench Claude home via sudo)
                 launcher = shlex.split(os.environ.get("PLX_JUDGE_CLAUDE") or "claude")
-                run = subprocess.run(
+                from operating.card_text import run_model   # the one masked model entry
+                run = run_model(
                     [*launcher, "-p", "--model", model, "--output-format", "json",
                      "--system-prompt", SYSTEM, "--tools", ""],
                     input=prompt, capture_output=True, text=True, timeout=300)

@@ -912,7 +912,8 @@ class BusinessViews(unittest.TestCase):
         import psycopg
         from operating.pg.migrate import MIGRATIONS_DIR
         with psycopg.connect(cls.dsn, autocommit=True) as c:   # the loader stops short of it
-            for mig in ("0038_own_issued_documents.sql", "0040_people_excluded_objects.sql", "0041_business_views.sql"):
+            for mig in ("0038_own_issued_documents.sql", "0040_people_excluded_objects.sql",
+                        "0041_business_views.sql", "0138_row_hashes.sql"):
                 c.execute((MIGRATIONS_DIR / mig).read_text())
             # an excluded person's own record (the exclusion set, migration 0040)
             c.execute("INSERT INTO ontology.people_excluded_objects VALUES (%s, %s, "
@@ -2197,12 +2198,17 @@ class BusinessViews(unittest.TestCase):
         calls, err = [], io.StringIO()
         with mock.patch.object(par, "_each", side_effect=lambda dsn, n, *a: calls.append(
                 list(n)) or ([], {})), contextlib.redirect_stderr(err):
-            par.build("dsn", names, workers=2, peaks=peaks, budget=(8192, "unit/memory.high"))
+            par.build("dsn", names, workers=2, peaks=peaks, budget=(5000, "unit/memory.high"))
         self.assertEqual(len(calls), 1)            # one process builds them all, in turn
         self.assertEqual(sorted(calls[0]), sorted(names))
         said = json.loads(err.getvalue().strip().splitlines()[-1])["view_workers"]
         self.assertEqual((said["configured"], said["used"], said["memory_budget_mb"]),
-                         (2, 1, 8192))
+                         (2, 1, 5000))
+        # 8192 MB: the two large views cannot run side by side, so they share one group,
+        # one after the other, and the small one runs beside them (4900 + 200 fits)
+        groups, why = par.fitting_plan(2, names, peaks, 8192)
+        self.assertEqual(groups, [["sales_invoice_lines", "sales_order_lines"], ["staff"]])
+        self.assertRegex(why, "5100 MB fit in 8192 MB")
         self.assertEqual(par.fitting_workers(2, names, peaks, 9500)[0], 2)
         self.assertEqual(par.fitting_workers(4, names, peaks, 9000)[0], 2)
         # a view not measured (or junk) counts as the largest measured; none measured: one
@@ -2420,6 +2426,7 @@ class BusinessViews(unittest.TestCase):
                 "SELECT tablename FROM pg_tables WHERE schemaname = 'biz'")),
                 sorted([*bv.VIEWS, "state", "access_classes", "col_classes", "lineage",
                         "class_counts", "comms_units",   # comms read units
+                        "row_hashes",                    # each served row's build hash
                         *comms_ranks.SIDE.values()]))   # and who outranks whom
         with self.assertRaises(ValueError):
             bv.drop_scratch_schema(self.dsn)
@@ -2541,7 +2548,7 @@ class BusinessViews(unittest.TestCase):
         with psycopg.connect(self.dsn) as c:
             return sorted(r[0] for r in c.execute(
                 "SELECT tablename FROM pg_tables WHERE schemaname = 'biz' AND "
-                "tablename LIKE '%%next'"))
+                "(tablename LIKE '%%next' OR tablename LIKE '%%next_hash')"))
 
     def test_chunked_build_same_rows_and_a_stopped_build_leaves_nothing(self):
         """Rows are resolved and written a chunk at a time (bounded memory): any chunk
@@ -2718,10 +2725,25 @@ class BusinessViews(unittest.TestCase):
             self.assertTrue(all(call.args[1] != comms or True for call in upd.call_args_list))
             self.assertIn(comms, out["needs_train"])
             self.assertNotIn(comms, [g.get("view") for g in out.get("built", [])])
+            state = "SELECT reason, failing_since, version FROM biz.view_state WHERE view = %s"
             with psycopg.connect(self.dsn) as c:
-                reason = c.execute("SELECT reason FROM biz.view_state WHERE view = %s",
-                                   (comms,)).fetchone()[0]
+                reason, since, built_by = c.execute(state, (comms,)).fetchone()
             self.assertTrue(reason.startswith("needs_train"), reason)
+            self.assertEqual(built_by, "older")   # the print its table was built by
+            # 12-14: every refresh cleared the mark and set it again, so the alarm reopened
+            # with a new "failing since" each time and nobody ran the train. A later
+            # refresh keeps the mark, its first time and the built print.
+            with mock.patch.object(bv, "VIEWS", dict(bv.VIEWS)), mock.patch(
+                    "operating.pg.business_comms.refresh_changed", return_value={}):
+                bv.refresh(self.dsn, schema=SCHEMA, as_of=AS_OF)
+            with psycopg.connect(self.dsn) as c:
+                self.assertEqual(c.execute(state, (comms,)).fetchone(),
+                                 (reason, since, "older"))
+            from operating.pg import view_state
+            found = {k["name"]: k for k in view_state.alarm_checks(self.dsn)}
+            alarm = found[f"view_behind:{comms}"]
+            self.assertEqual((alarm["state"], alarm.get("level")), ("breach", "high"))
+            self.assertIn(f"{since:%Y-%m-%d %H:%M}", alarm["detail"])
         finally:
             with psycopg.connect(self.dsn, autocommit=True) as c:
                 for name, v in bv.VIEWS.items():
@@ -2829,7 +2851,7 @@ class BusinessViews(unittest.TestCase):
                                     "'biz.customers'::regclass").fetchone()[0]
         self.assertEqual(persistence, "p")   # the served table stays logged (the standbys)
         self.assertEqual(tables, sorted([*bv.VIEWS, "state", "access_classes", "col_classes",
-                                         "lineage", "class_counts", "comms_units",
+                                         "lineage", "class_counts", "comms_units", "row_hashes",
                                          *comms_ranks.SIDE.values()]))
         self.assertEqual(state["customers"], 21)   # 20 + the owner's alone
 
@@ -2844,7 +2866,7 @@ class BusinessViews(unittest.TestCase):
             return False
         with mock.patch.object(acc, "same_shape", reshaped):
             again = bv.build(self.dsn, ["customers"], schema=SCHEMA, as_of=AS_OF)
-        self.assertEqual(seen, ["u"])          # staged without WAL
+        self.assertEqual(set(seen), {"u"})     # staged without WAL (each time it is asked)
         self.assertNotIn("rows_deleted", again[0])
         with psycopg.connect(self.dsn) as c:
             self.assertEqual(c.execute("SELECT relpersistence FROM pg_class WHERE oid = "
@@ -3092,7 +3114,8 @@ class PurchaseOrderIdentity(unittest.TestCase):
         import psycopg
         from operating.pg.migrate import MIGRATIONS_DIR
         with psycopg.connect(cls.dsn, autocommit=True) as c:
-            for mig in ("0038_own_issued_documents.sql", "0040_people_excluded_objects.sql", "0041_business_views.sql"):
+            for mig in ("0038_own_issued_documents.sql", "0040_people_excluded_objects.sql",
+                        "0041_business_views.sql", "0138_row_hashes.sql"):
                 c.execute((MIGRATIONS_DIR / mig).read_text())
         mail = "Email:graph_mail.messages:{}"
         rows = [  # (row handle, kind, date, said, message handle, message record, means)

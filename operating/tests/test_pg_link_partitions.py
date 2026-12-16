@@ -14,8 +14,6 @@ SERVED_INDEXES = (
     "CREATE INDEX link_rows_by_type ON ontology.link_rows (link_type, tier)",
     "CREATE INDEX link_rows_from ON ontology.link_rows (from_object, link_type)",
     "CREATE INDEX link_rows_to ON ontology.link_rows (to_object, link_type)",
-    'CREATE INDEX link_rows_lead_from ON ontology.link_rows (from_object, link_id COLLATE "C") '
-    "WHERE tier = 'lead' AND superseded_at IS NULL",
     "CREATE INDEX link_rows_contra_from ON ontology.link_rows (from_object) INCLUDE "
     "(to_object, link_type) WHERE tier = 'contradicted'",
     "CREATE INDEX link_rows_odd_slots ON ontology.link_rows USING gin ((slots[1:ek])) "

@@ -17,7 +17,8 @@ import time
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from .autopilot_records import _addresses, _digest, _instant, _internal, _iso, _read, _types, _v
-from .autopilot_queue import POOL_PREFIX, SUPERSEDED_BY, HandlerTimeout, Queue, TASK_DONE, subject_of, superseded
+from .autopilot_queue import (POOL_PREFIX, SUPERSEDED_BY, HandlerTimeout, Queue, TASK_DONE,
+                              approval_undecided, subject_of, superseded)
 from .autopilot_events import (
     TEAMS_TYPES,
     _mail_events,
@@ -829,6 +830,29 @@ def _owner_mailed_in_thread(st: Any, queue: Queue, item: Mapping[str, Any],
 APPROVAL_PREFIX = "MCApproval:"
 
 
+def approval_status(st: Any, oid: str) -> str:
+    """An MC approval's status now: the MC capture's current row of the gate when the capture
+    reader is here and holds it (``st.autopilot_mc``: the source of record, which the
+    approval events are made from), else the projected object's ``status``; "" when neither
+    holds it. 12-15: 10 of 205 approval needs stayed open on Home after Mission Control
+    decided them, because the projection never received the gate or its decision."""
+    reader = getattr(st, "autopilot_mc", None)
+    if reader is not None and hasattr(reader, "connect"):
+        from ontology.project import native_key_of
+        from .autopilot_fast import capture_rows
+        try:
+            key = json.loads(native_key_of(oid))
+        except (ValueError, IndexError, TypeError):
+            key = {}
+        if isinstance(key, dict) and key.get("id"):
+            with reader.connect() as mc_conn:
+                raw = capture_rows(mc_conn, key.get("scope"), key.get("id"))
+            if raw is not None and raw[1].get("status") not in (None, ""):
+                return str(raw[1].get("status"))
+    r = _read(st, [oid], ("status",)).get(oid)
+    return _v(r, "status") if r else ""
+
+
 _QC_HOLD_AUTOPILOTS = frozenset({"qc_hold", "lot_on_hold", "quality_hold"})
 
 
@@ -945,8 +969,8 @@ def settle(st: Any, queue: Queue, registry: Mapping[str, Any], people: Any, *,
                 # an item about an approval request is done once the approval is decided,
                 # whatever its own rule: a decision made in MC (by anyone) leaves nothing
                 # the item could still offer (a job item's proposals included)
-                r = _read(st, [oid], ("status",)).get(oid)
-                if r and _v(r, "status").lower() not in ("", "pending"):
+                status = approval_status(st, str(oid))
+                if status and not approval_undecided(status):
                     reason = "approval_decided"
             if not reason and item["autopilot"] == "po_followup" and \
                     str(oid or "").startswith("PurchaseOrder:"):
@@ -988,8 +1012,8 @@ def settle(st: Any, queue: Queue, registry: Mapping[str, Any], people: Any, *,
                         (item["owner"], _iso(ended), json.dumps(parties))).fetchone():
                     reason = "owner_mailed_attendees"
             elif rule == "approval_decided" and oid:
-                r = _read(st, [oid], ("status",)).get(oid)
-                if r and _v(r, "status").lower() not in ("", "pending"):
+                status = approval_status(st, str(oid))
+                if status and not approval_undecided(status):
                     reason = "approval_decided"
             elif rule == "task_closed" and oid:
                 r = _read(st, [oid], ("stage", "completed_at")).get(oid)

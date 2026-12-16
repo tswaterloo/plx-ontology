@@ -1,7 +1,7 @@
 """Read-only Genie MCP (JSON-RPC 2.0) endpoint for external tools.
 
-Exposes the business views, the caller's own SQL over them (``genie_sql``) and the
-package tools, strictly through the authenticated ``Reader`` and their Postgres ``Door``.
+Exposes the business views and the caller's own SQL over them (``genie_sql``), strictly
+through the authenticated ``Reader`` and their Postgres ``Door``.
 No formula catalogue: the model decides what a figure means from the data (owner 12-08).
 """
 from __future__ import annotations
@@ -310,37 +310,7 @@ def _run_sql(backend: Any, who: Any, args: Mapping[str, Any]) -> tuple[dict[str,
 
 
 def _all_tools() -> list[dict[str, Any]]:
-    from operating import ontology_tools_packages as pkg
-
-    return [
-        *_TOOLS,
-        *(
-            {
-                "name": spec["name"],
-                "description": spec["description"],
-                "inputSchema": spec["inputSchema"],
-            }
-            for spec in pkg.TOOL_SPECS
-        ),
-    ]
-
-
-def _run_package_tool(backend: Any, who: Any, name: str,
-                      args: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
-    from . import insights as ins
-
-    worker = getattr(backend, "reads", None) or getattr(backend, "access_worker", None)
-    if worker is None:
-        raise RuntimeError(f"{name} is not available on this backend")
-    result = worker.run(
-        who,
-        lambda view: view._call(name, dict(args)),
-        timeout=ins.RUN_SECONDS,
-    )
-    if isinstance(result, Mapping):
-        payload = dict(result)
-        return payload, "error" in payload
-    return {"result": result}, False
+    return list(_TOOLS)
 
 
 def _tool_result(data: Any, *, is_error: bool = False) -> dict[str, Any]:
@@ -447,20 +417,6 @@ async def handle_mcp_request(request: Request, backend: Any, who: Any,
         if name == "genie_sql":
             try:
                 res, is_error = await asyncio.to_thread(_run_sql, backend, who, args)
-                return _rpc_result(req_id, _tool_result(res, is_error=is_error))
-            except _InvalidToolParams as exc:
-                return _rpc_result(req_id, _tool_result({"error": str(exc), "code": "invalid_params"}, is_error=True))
-            except UserFacing as exc:
-                return _rpc_result(req_id, _tool_result({"error": exc.message, "code": exc.code}, is_error=True))
-            except TimeoutError:
-                return _rpc_result(req_id, _tool_result({"error": "Tool execution timed out.", "code": "timeout"}, is_error=True))
-            except Exception:
-                LOG.warning("genie_mcp tool %s failed", name, exc_info=True)
-                return _rpc_result(req_id, _tool_result({"error": "Tool execution failed.", "code": "internal"}, is_error=True))
-        from operating import ontology_tools_packages as pkg
-        if name in pkg.TOOL_NAMES:
-            try:
-                res, is_error = await asyncio.to_thread(_run_package_tool, backend, who, name, args)
                 return _rpc_result(req_id, _tool_result(res, is_error=is_error))
             except _InvalidToolParams as exc:
                 return _rpc_result(req_id, _tool_result({"error": str(exc), "code": "invalid_params"}, is_error=True))

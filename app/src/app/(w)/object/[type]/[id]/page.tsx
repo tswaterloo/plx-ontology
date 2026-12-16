@@ -64,6 +64,10 @@ export default function ObjectPageRoute() {
         if (ctl.signal.aborted) return;
         // 404 simply means no business table page exists for this record kind
         if (err instanceof ApiError && err.status === 404) return;
+        // the first read may be the page's early read, made before a Microsoft sign-in had its
+        // token (12-15 bearer walk: 401, then "could not be loaded" until Retry): only that
+        // refusal, on the first read, is read once more on its own; any other failure is said
+        if (doorAttempt === 0 && err instanceof ApiError && err.status === 401) { setDoorAttempt(1); return; }
         setDoorError(plainError(err));
       },
     );

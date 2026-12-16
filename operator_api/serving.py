@@ -1537,8 +1537,8 @@ class _Watched:
                         and isinstance(response.get("result"), dict):
                     # a connector's tool result holds no card number or credential
                     # (``operating.card_text``)
-                    from operating.card_text import mask_served_in
-                    response = {**response, "result": mask_served_in(response["result"])}
+                    from operating.card_text import mask_model_in
+                    response = {**response, "result": mask_model_in(response["result"])}
                 elif called and isinstance(response, dict) \
                         and isinstance(response.get("result"), dict):
                     # host code reads people's names as written, as the model does

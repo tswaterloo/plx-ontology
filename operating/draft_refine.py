@@ -224,7 +224,7 @@ def refine(writer: Any, people: Any, reader: str, before: Draft, instruction: st
            facts: Sequence[str]) -> Refined:
     """The draft revised by ``writer``'s model from ``instruction`` (module text), or
     ``Refused``. ``people``: the people screen every prompt passes (None: refused)."""
-    from .card_text import mask_served
+    from .card_text import mask_served, mask_model
     from . import chat_ask_model as cm
     instruction = " ".join((instruction or "").split())
     if not instruction:
@@ -233,7 +233,7 @@ def refine(writer: Any, people: Any, reader: str, before: Draft, instruction: st
         raise Refused("no_model")
     if people is None:
         raise Refused("people_screen_unavailable")
-    prompt = mask_served(prompt_of(reader, before, instruction, facts))
+    prompt = mask_model(prompt_of(reader, before, instruction, facts))
     hit = ad.thread_screen(people, prompt)
     if hit:
         raise Refused(hit)

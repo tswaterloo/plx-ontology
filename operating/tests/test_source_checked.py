@@ -67,6 +67,30 @@ class SourceCheckedTests(unittest.TestCase):
                           got["g.messages"]["refreshed_at"][:10]),
                          ("not_stated", None, "2026-12-08"))
 
+    def test_current_through_is_the_newest_read_and_a_retired_table_is_said(self):
+        """12-15: the model was told mail was current to 12-13 and Teams to 11-10 (one
+        quiet folder's and one chat's read) and the Portal stale since 12-05 (a table the
+        Portal no longer offers), while all were read within the hour."""
+        import json
+        mirror = _mirror([("public.mo_line", None, "2026-12-15T20:00:00Z"),
+                          ("public.po", None, "2026-12-05T08:09:36Z")], [])
+        mirror.execute("CREATE TABLE upstream_catalog (id INTEGER, fetched_at TEXT, "
+                       "relations_json TEXT)")
+        mirror.execute("INSERT INTO upstream_catalog VALUES (1, 'x', ?)",
+                       (json.dumps({"public.mo_line": {}, "public.never": {}}),))
+        freshness = {"graph_mail": {"messages": {"last_refresh_at": "2026-12-13T23:04:02Z"}},
+                     "meetings": {"calendarEvents": {"unit_times": [
+                         "2026-12-15T19:09:00Z", "2026-12-01T00:00:00Z"]}}}
+        got = {r["source"]: r for r in sc.rows(
+            _schema(), freshness, mirror, {"graph_mail": "2026-12-15T19:42:48Z"})}
+        mail = got["g.messages"]
+        self.assertEqual((mail["refreshed_at"][:10], mail["current_through"][:16]),
+                         ("2026-12-13", "2026-12-15T19:42"))
+        self.assertEqual(got["m.events"]["current_through"][:13], "2026-12-15T19")
+        self.assertEqual((got["p.po"]["offered"], got["p.mo_lines"]["offered"]), (False, True))
+        self.assertEqual(got["p.mo_lines"]["current_through"][:13], "2026-12-15T20")
+        self.assertIsNone(got["bc.items"]["current_through"])   # nothing stated: none
+
     def test_an_unreadable_mirror_states_nothing_for_the_portal(self):
         got = {r["source"]: r for r in sc.rows(_schema(), {}, None)}
         self.assertEqual({got[b]["checked_by"] for b in ("p.mo_lines", "p.po")}, {"not_stated"})

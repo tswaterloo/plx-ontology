@@ -3,6 +3,7 @@
   "integrations.capture_mail._FOLDER_LISTING_DDL": "6acefe9f1fb5ddeb0e9bbc726e570e6fe23c94f21809947d2b35c49e0fcad5f9",
   "integrations.capture_mail._PRIORITY_DDL": "4df68f6f214c7099b008924f88dc7c30ee85055ec4cb981233e8800d51c2d1cb",
   "integrations.source_mirror._CHANGE_DDL": "ca24924c078f8a57bf2d0a0e7037626d58699fbd6a75dfe9784cd4da5f9ed80a",
+  "integrations.source_mirror._KEY_LOG_DDL": "c8f0a88ca1a18ab8af10c9a7329f04b8f029113acac4eb0bc3152de31996845f",
   "integrations.source_mirror._DDL": "14c60028aec0ba191641f9deffb4084a8e292f13a3de208f8aa1d5b617961161",
   "operating.cases._CURSOR_DDL": "3091a740fc1caeb80835235843b89082d407ba46615b7cb8ada6fb04d8e20a1c",
   "operating.cases._DDL": "96735626ddc0729e8d9036204ff576247520afcbe626e1c01cba05edb5b8360e",
@@ -232,6 +233,12 @@
   "autopilot_queue": [
    [
     "index",
+    "events_object",
+    "events",
+    "CREATE INDEX events_object ON events(object_id, seen_at)"
+   ],
+   [
+    "index",
     "events_state",
     "events",
     "CREATE INDEX events_state ON events(state)"
@@ -247,6 +254,12 @@
     "items_owner",
     "items",
     "CREATE INDEX items_owner ON items(owner, state)"
+   ],
+   [
+    "index",
+    "needs_owner",
+    "needs",
+    "CREATE INDEX needs_owner ON needs(owner, at)"
    ],
    [
     "index",
@@ -289,6 +302,12 @@
     "meta",
     "meta",
     "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)"
+   ],
+   [
+    "table",
+    "needs",
+    "needs",
+    "CREATE TABLE needs (owner TEXT NOT NULL, event_id TEXT NOT NULL,\n                decided_at TEXT NOT NULL, at TEXT, body TEXT NOT NULL,\n                PRIMARY KEY (owner, event_id))"
    ],
    [
     "table",
@@ -861,14 +880,6 @@
     "slow",
     "slow",
     "CREATE TABLE slow (digest TEXT PRIMARY KEY, timeouts INTEGER NOT NULL)"
-   ]
-  ],
-  "digest_reports": [
-   [
-    "table",
-    "report",
-    "report",
-    "CREATE TABLE report (owner TEXT NOT NULL, rid TEXT NOT NULL, ran_at REAL NOT NULL, text TEXT NOT NULL, PRIMARY KEY (owner, rid))"
    ]
   ],
   "document_fields": [
@@ -1517,6 +1528,12 @@
     "thread_shares_recipient",
     "thread_shares",
     "CREATE INDEX thread_shares_recipient\n  ON thread_shares (recipient_key, revoked_at, shared_at)"
+   ],
+   [
+    "table",
+    "ask_service",
+    "ask_service",
+    "CREATE TABLE ask_service (seq INTEGER PRIMARY KEY)"
    ],
    [
     "table",

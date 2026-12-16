@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from operating import ops_alarms, ops_health, ops_notify
-from operating.tests.test_ops_alarms import Fake, healthy_units, unit
+from operating.tests.test_ops_alarms import Fake, healthy_units, own_interval_table, unit
 from operating.tests.test_ops_health import NOW, make_state
 
 T = ops_health.targets({})
@@ -82,6 +82,7 @@ class BackupAgeTest(unittest.TestCase):
 
 class PassTest(unittest.TestCase):
     def setUp(self):
+        own_interval_table(self)
         self.tmp = tempfile.TemporaryDirectory()
         # mail captured 2 min before NOW: fresh past the last pass under the 30-minute mail
         # bound (7909fdfa28), as test_ops_alarms' fixture, so only what a test breaks opens
@@ -334,8 +335,8 @@ class ForecastTest(unittest.TestCase):
         data = got["disk_forecast:/data"]
         self.assertEqual(data["state"], "breach")
         self.assertEqual(data["level"], "critical")   # 24 GB/day, 34 GB free: 1.4 days
-        self.assertIn("/data fills in about", data["detail"])
-        self.assertTrue(ops_alarms.line(data).startswith("Disk forecast: /data fills in about"))
+        self.assertIn("/data: about 1.4 days left until full at", data["detail"])
+        self.assertTrue(ops_alarms.line(data).startswith("Disk forecast: /data: about 1.4 days left"))
         self.assertEqual(got["disk_forecast:/"]["state"], "ok")
         self.assertEqual(got["disk_forecast:postgres"]["state"], "unknown")
 
@@ -357,13 +358,78 @@ class ForecastTest(unittest.TestCase):
         self.assertEqual(data["state"], "breach")
         self.assertAlmostEqual(data["value"], round((81.25 - 60) / 5, 1))
         self.assertEqual(data["level"], "high")
-        self.assertIn("reaches its 60 GB floor in about 4.2 days", data["detail"])
+        self.assertIn("about 4.2 days left until its 60 GB floor at 5 GB/day over the last 3 days",
+                      data["detail"])
         self.assertIn("full in about 16.2 days", data["detail"])
-        root = got["disk_forecast:/"]           # (38.75 - 10) / 3 = 9.6 days: under 14
+        root = got["disk_forecast:/"]           # (38.75 - 10) / 3 = 9.6 days: under 10
         self.assertEqual((root["state"], root["value"]), ("breach", 9.6))
         pg = got["disk_forecast:postgres"]      # 59 GB free under the 60 GB floor: now
         self.assertEqual((pg["state"], pg["value"], pg["level"]), ("breach", 0.0, "critical"))
         self.assertIn("already under its 60 GB floor", pg["detail"])
+
+    def test_days_left_are_at_the_last_three_days_rate_and_page_under_ten(self):
+        """Owner 12-15: the box's disk alarm is the days left at the last 3 days' rate,
+        paging under 10 days. A disk flat for six days that then loses 20 GB a day is read at
+        20 GB/day, not diluted by the flat days before; the bound is the
+        target's (10), the tiers critical under 3 and high under 7."""
+        gb, hour = 1024 ** 3, 3600
+        now = NOW.timestamp()
+
+        def disk(free_now_gb: float, per_day_gb: float) -> list[list[float]]:
+            # 9 days hourly: flat until 3 days ago, then per_day_gb a day
+            out = []
+            for h in range(9 * 24, -1, -1):
+                lost = per_day_gb * max(0.0, 3 * 24 - h) / 24
+                free = free_now_gb + per_day_gb * 3 - lost
+                out.append([now - h * hour, (900 - free) * gb, free * gb])
+            return out
+        floors = {"/data": 60 * gb}
+        for free_now, rate, state, level in ((154, 20, "breach", "high"),       # 4.7 days
+                                             (259, 20, "breach", "warning"),    # 9.95 days
+                                             (262, 20, "ok", None),             # 10.1 days
+                                             (100, 20, "breach", "critical")):  # 2.0 days
+            with self.subTest(free=free_now):
+                got = {c["name"]: c for c in ops_alarms.forecast_checks(
+                    {"/data": disk(free_now, rate)}, NOW, T, floors)}["disk_forecast:/data"]
+                self.assertEqual((got["state"], got.get("level")), (state, level), got)
+                self.assertAlmostEqual(got["value"], (free_now - 60) / rate, delta=0.06)
+                self.assertIn("days left until its 60 GB floor at 20 GB/day over the last 3 "
+                              "days", got["detail"])
+        self.assertEqual(ops_alarms.GROWTH_WINDOW_DAYS, 3)
+
+    def test_a_cleanup_inside_the_window_does_not_hide_the_growth(self):
+        """12-15 live: /data lost ~24 GB a day while the 12-13/14 cleanups freed ~110 GB
+        inside the 3 days; the least-squares rate read 'not growing' (net -39 GB/day) with
+        about 4 days left. The typical (median) step counts; the net rate is said beside."""
+        gb, hour = 1024 ** 3, 3600
+        now = NOW.timestamp()
+        pts = []
+        for h in range(72, -1, -1):
+            freed = 110 if h < 40 else 0
+            used = 780 + (72 - h) / 24 * 24 - freed
+            pts.append([now - h * hour, used * gb, (900 - used) * gb])
+        got = {c["name"]: c for c in ops_alarms.forecast_checks(
+            {"/data": pts}, NOW, T, {"/data": 60 * gb})}["disk_forecast:/data"]
+        free = 900 - (780 + 72 - 110)                                   # 158 GB
+        self.assertEqual((got["state"], got["level"]), ("breach", "high"), got)
+        self.assertAlmostEqual(got["value"], (free - 60) / 24, delta=0.06)
+        self.assertIn("at 24 GB/day over the last 3 days", got["detail"])
+        self.assertIn("typical hourly growth; net -", got["detail"])
+        rate, net, typical = ops_alarms.growth_rate([(p[0], p[1]) for p in pts])
+        self.assertLess(net, 0)
+        self.assertAlmostEqual(rate / gb, 24.0, places=3)
+
+    def test_a_disk_that_shrank_over_three_days_has_no_days_left_alarm(self):
+        """A cleanup inside the window: the net 3-day rate is not growth, said as such (with
+        the free space), never a breach and never an invented rate."""
+        gb, hour = 1024 ** 3, 3600
+        now = NOW.timestamp()
+        pts = [[now - h * hour, (700 + (40 if h > 36 else 0)) * gb,
+                (160 - (40 if h > 36 else 0)) * gb] for h in range(72, -1, -1)]
+        got = {c["name"]: c for c in ops_alarms.forecast_checks(
+            {"/data": pts}, NOW, T, {"/data": 60 * gb})}["disk_forecast:/data"]
+        self.assertEqual((got["state"], got["value"]), ("ok", None), got)
+        self.assertIn("not growing over the last 3 days (160 GB free)", got["detail"])
 
     def test_the_postgres_forecast_names_the_tables_that_grow(self):
         day, gb = 86400, 1024 ** 3

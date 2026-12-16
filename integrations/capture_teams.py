@@ -838,16 +838,24 @@ def _census_config(value: Any) -> dict[str, Any]:
 class _Text(HTMLParser):
     _BLOCK = frozenset({"br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "blockquote"})
 
-    def __init__(self) -> None:
+    def __init__(self, pictures: Sequence[str] = ()) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self._skip = 0
+        # the pictures the body carries, in order (``teams_hosted.refs``): each ``<img>`` of
+        # one is said in the text as ``[image <n>]``, so a reader knows it is there
+        self._pictures = {content: n for n, content in enumerate(pictures, start=1)}
 
     def handle_starttag(self, tag: str, attrs: Any) -> None:
         if tag in ("style", "script"):
             self._skip += 1
         elif tag in self._BLOCK:
             self.parts.append("\n")
+        elif tag == "img" and self._pictures and not self._skip:
+            from .teams_hosted import refs
+            got = refs("<img src=\"" + str(dict(attrs).get("src") or "") + "\">")
+            if got and got[0] in self._pictures:
+                self.parts.append(f" [image {self._pictures[got[0]]}] ")
 
     def handle_endtag(self, tag: str) -> None:
         if tag in ("style", "script"):
@@ -859,8 +867,11 @@ class _Text(HTMLParser):
 
 
 def html_text(content: str) -> str:
-    """Plain text of a Teams HTML body (tags dropped, entities decoded)."""
-    parser = _Text()
+    """Plain text of a Teams HTML body (tags dropped, entities decoded); a picture pasted
+    into it is ``[image <n>]`` (its place among the body's pictures, ``teams_hosted.refs``:
+    ``plx.read_document`` reads it as ``<message handle>#image=<n>``)."""
+    from .teams_hosted import refs
+    parser = _Text(refs(content))
     parser.feed(content)
     parser.close()
     lines = (" ".join(line.split()) for line in "".join(parser.parts).splitlines())
@@ -987,18 +998,25 @@ def _mention(raw: Any) -> dict[str, Any] | None:
             "display_name": target["display_name"] if target else None}
 
 
+def body_text(content: str, content_type: str, attachments: Sequence[Mapping[str, Any]]
+              ) -> tuple[str, list[str]]:
+    """(text, card texts) of a message: its body as text (``html_text``) and, a card being
+    what the person sees of a card message (its body is often only the attachment's
+    placeholder), each card's words after the body's."""
+    text = html_text(content) if content_type == "html" else content
+    cards = [a["content_text"] for a in attachments if a.get("content_text")]
+    if cards:
+        text = "\n".join([text, *cards]) if text.strip() else "\n".join(cards)
+    return text, cards
+
+
 def message_row(conversation: Conversation, raw: Mapping[str, Any]) -> dict[str, Any]:
     """The captured row of one Graph chatMessage (JSON values only)."""
     body = raw.get("body") if isinstance(raw.get("body"), Mapping) else {}
     content = body.get("content") if isinstance(body.get("content"), str) else ""
     content_type = "html" if str(body.get("contentType") or "").lower() == "html" else "text"
-    text = html_text(content) if content_type == "html" else content
     attachments = [a for a in map(_attachment, raw.get("attachments") or []) if a]
-    # A card is what the person sees of a card message (its body is often only the
-    # attachment's placeholder): its words follow the body's in ``body_text``.
-    cards = [a["content_text"] for a in attachments if a.get("content_text")]
-    if cards:
-        text = "\n".join([text, *cards]) if text.strip() else "\n".join(cards)
+    text, cards = body_text(content, content_type, attachments)
     where = ({"team_id": conversation.team, "channel_id": conversation.thread}
              if conversation.kind == "channel" else {"chat_id": conversation.thread})
     return {
@@ -1238,7 +1256,11 @@ def _new_counts() -> dict[str, int]:
     return {"pages": 0, "messages_read": 0, "replies_read": 0, "versions_new": 0,
             "unchanged": 0, "provenance_dropped": 0, "replies_capped": 0,
             "acl_refreshed": 0, "members": 0, "round_restarts": 0, "people_dropped": 0,
-            "replies_swept_roots": 0, "state_fallbacks": 0}
+            "replies_swept_roots": 0, "state_fallbacks": 0,
+            # pictures pasted into messages (``teams_hosted``; ``_pictures``)
+            "hosted_text_saved": 0, "hosted_stored": 0, "hosted_bytes": 0,
+            "hosted_failed": 0, "hosted_gone": 0, "hosted_over_cap": 0,
+            "hosted_over_count": 0, "hosted_waiting": 0, "hosted_pruned": 0}
 
 
 def _instant(value: Any, *, ceil: bool = False) -> datetime | None:
@@ -1323,6 +1345,10 @@ class TeamsCapture:
         # ``lastUpdatedDateTime``, no content): a membership recorded before it is read
         # again first.
         self.hints: dict[str, str] = {}
+        # the pictures store and what is left of this run's picture fetches, shared by the
+        # conversation threads (``_pictures``)
+        self._pictures_state: dict[str, Any] = {"store": None, "left": None,
+                                                "lock": threading.Lock()}
         # Per chat unit, the newest ``lastMessagePreview.createdDateTime`` a listing gave
         # (the time only): a chat with a message newer than any held is due (``_schedule``).
         self.previews: dict[str, datetime] = {}
@@ -1794,6 +1820,63 @@ class TeamsCapture:
                                   "source_acl": _message_acl(conversation, acl, row),
                                   "source_api": op}},
                               version[:200], LINEAGE)
+
+    def _pictures(self, conversation: Conversation, run_id: int, cursor: Any,
+                  counts: dict[str, int]) -> None:
+        """The pictures pasted into the conversation's held messages (``teams_hosted``):
+        a message held from before its text said them (``[image <n>]``) is saved again
+        with that text in this run (no request: derived from its stored body), and each
+        picture not kept yet is fetched, within ``teams_hosted.PER_RUN`` pictures a run
+        for the whole capture (the rest wait, counted). Never fails the conversation's
+        read: a failure is kept per picture and counted."""
+        from . import teams_hosted as th
+        kind = conversation.source_kind
+        shared = self._pictures_state
+        with shared["lock"]:
+            if shared["store"] is None:
+                shared["store"] = th.HostedStore(th.path_of(self.store.path.parent.parent))
+                shared["left"] = th.PER_RUN
+                # retention: the pictures of messages the store no longer holds go too
+                counts["hosted_pruned"] = th.prune(shared["store"], self.store._db)
+        pictures = shared["store"]
+        rows = self.store._db.execute(
+            "SELECT path, payload, source_version, lineage FROM versions WHERE kind = ? AND "
+            "unit = ? AND superseded_at IS NULL AND missing_from_source_since IS NULL AND "
+            "payload LIKE '%hostedContents%'", (kind.name, conversation.unit)).fetchall()
+        now = datetime.now(timezone.utc)
+        again: list[CapturedRecord] = []
+        for row in rows:
+            payload = json.loads(row["payload"])
+            message = payload.get("row") or {}
+            ids = th.refs(message.get("body_content"))
+            if not ids:
+                continue
+            path = kind.canonical_path([unquote(p) for p in row["path"].split("/")])
+            if message.get("body_content_type") == "html":
+                text, _cards = body_text(message.get("body_content") or "", "html",
+                                         message.get("attachments") or [])
+                if text[:MAX_BODY_CHARS] != message.get("body_text"):
+                    again.append(CapturedRecord(path, {**payload, "row": {
+                        **message, "body_text": text[:MAX_BODY_CHARS]}},
+                        row["source_version"], row["lineage"]))
+            with shared["lock"]:
+                todo = th.due(message, pictures.held(th.message_base(kind, path)), now,
+                              th.DAYS)
+                waiting, todo = todo[shared["left"]:], todo[:shared["left"]]
+                shared["left"] -= len(todo)
+            if waiting:
+                counts["hosted_waiting"] = counts.get("hosted_waiting", 0) + len(waiting)
+            if not todo:
+                continue
+            got = {k: 0 for k in th.COUNTS}
+            with shared["lock"]:   # one writer of the pictures store at a time
+                th.fetch(pictures, self.api, kind, path, payload, todo, now, got)
+            for key, value in got.items():
+                counts[key] = counts.get(key, 0) + value
+        if again:
+            saved = self.store.save_page(run_id, again, cursor)
+            counts["versions_new"] += saved["new_versions"]
+            counts["hosted_text_saved"] = counts.get("hosted_text_saved", 0) + len(again)
 
     def _details(self, conversation: Conversation) -> Mapping[str, Any] | None:
         """The conversation's own Graph chat or channel (name or topic, type, times), or
@@ -2315,6 +2398,10 @@ class TeamsCapture:
             state, reason = "partial", "acl_refreshed"
         if (self.store.run(conversation.source_kind.name, conversation.unit) or {}).get("dropped"):
             reasons.add("provenance_dropped")  # items of another conversation: never complete
+        # the pictures of what this conversation holds, this run's messages included
+        self._pictures(conversation, run_id, (self.store.run(
+            conversation.source_kind.name, conversation.unit) or {}).get("cursor"),
+            result["counts"])
         self.store.finish_run(run_id, state, reason=reason, detail=detail)
         return self._result(result, reasons)
 

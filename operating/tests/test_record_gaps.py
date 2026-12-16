@@ -38,16 +38,23 @@ def _schema(**extra):
     return SimpleNamespace(object_types=types, link_types={})
 
 
-def _mirror(rows):
-    """rows: (relation, key id, first capture, row dict or raw text, missing)."""
+GEN = "5a1c29f59e06162d"
+
+
+def _mirror(rows, generation=None):
+    """rows: (relation, key id, first capture, row dict or raw text, missing[, capture]):
+    the current row's capture is its first unless given."""
     db = sqlite3.connect(":memory:")
     db.execute("CREATE TABLE row_current (relation TEXT, key_json TEXT, run_index INTEGER, "
                "row_json TEXT, first_seen_capture INTEGER, missing_from_source_since TEXT, "
-               "deleted_in_source TEXT, absent_since_capture INTEGER)")
-    for i, (rel, key, first, row, missing) in enumerate(rows):
-        db.execute("INSERT INTO row_current VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)",
+               "deleted_in_source TEXT, absent_since_capture INTEGER, capture_id INTEGER)")
+    for i, (rel, key, first, row, missing, *capture) in enumerate(rows):
+        db.execute("INSERT INTO row_current VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?)",
                    (rel, json.dumps({"id": key}), i, row if isinstance(row, str)
-                    else json.dumps(row), first, missing))
+                    else json.dumps(row), first, missing, capture[0] if capture else first))
+    if generation is not None:
+        db.execute("CREATE TABLE mirror_meta (name TEXT PRIMARY KEY, value TEXT)")
+        db.execute("INSERT INTO mirror_meta VALUES ('generation', ?)", (generation,))
     return db
 
 
@@ -63,7 +70,9 @@ class _Pg:
         if sql is rg.HELD_OF:
             return iter([(o, o in self.missing) for o in self.served.get(params[0], ())])
         if sql is rg.HANDLES_OF:
-            return iter([(f"api://{REL}/%7B%7D@5a1c29f59e06162d-{c}",)
+            # a capture alone (the binding's reach) or (object id, capture[, generation])
+            return iter([(c[0], f"api://{REL}/%7B%7D@{c[2] if len(c) > 2 else GEN}-{c[1]}")
+                         if isinstance(c, tuple) else ("?", f"api://{REL}/%7B%7D@{GEN}-{c}")
                          for c in self.captures.get(params[0], ())])
         if sql is rg.REMOVED:
             return iter([(o, b) for o, b in self.removed.items()
@@ -192,6 +201,74 @@ class RecordGapsTests(unittest.TestCase):
         short = rg.summary(report)["bindings"]["b"]
         self.assertEqual((short["gap"], len(short["gap_sample"])), (3, rg.SAMPLE))
         self.assertNotIn("gaps", short)
+
+    def test_a_scoped_audit_reads_only_its_bindings_says_so_and_refuses_an_unknown_id(self):
+        # 12-15: a whole audit reads every relation of a 111 GB mirror; the Sage invoice
+        # lines a delta cursor skipped are one binding's gaps, audited and queued alone
+        rows = [(REL, 1, 100, {"id": 1, "kind": "PO"}, None),
+                (REL, 2, 100, {"id": 2, "kind": "PO"}, None),
+                ("public.odd", 9, 100, {"id": 9}, None)]
+        asked = []
+
+        class Seen(_Pg):
+            def execute(self, sql, params=()):
+                if sql in (rg.HELD_OF, rg.HANDLES_OF, rg.REMOVED, rg.EXCLUDED):
+                    asked.append(params[0])
+                return super().execute(sql, params)
+        pg = Seen({"p.item": [_oid(1)]}, {"p.item": [100, 500]})
+        out = rg.audit(lambda: pg, _mirror(rows), _schema(), only=["p.item"])
+        self.assertEqual(out["scope"], ["p.item"])
+        self.assertEqual(sorted(out["bindings"]), ["p.item"])
+        self.assertEqual((out["gap"], out["bindings"]["p.item"]["gaps"]), (1, [_oid(2)]))
+        self.assertTrue(all(a in ("p.item", ["p.item"]) for a in asked), asked)
+        self.assertEqual(rg.audit(lambda: pg, _mirror(rows), _schema())["scope"], "all")
+        for bad in (["p.nope"], ["m.mail"], ["p.item", "p.nope"]):   # mail: not the mirror's
+            with self.assertRaises(ValueError):
+                rg.audit(lambda: pg, _mirror(rows), _schema(), only=bad)
+        buf = io.StringIO()
+        with mock.patch.object(rg, "audit", side_effect=ValueError("not a binding")), \
+                mock.patch("psycopg.connect"), mock.patch("sqlite3.connect"), \
+                redirect_stdout(buf):
+            self.assertEqual(rg.main(["queue", "L", "--max", "5", "--dsn", "x",
+                                      "--binding", "p.nope"]), 2)
+        self.assertIn("not a binding", buf.getvalue())
+
+    def test_a_served_record_behind_a_change_the_delta_passed_is_stale_and_queued(self):
+        # 12-15 live: order 7833744 served from its 10-29 version (total 50,790) while Sage
+        # has said 31,525.54 since 12-02; the delta's cursor had passed that capture
+        rows = [(REL, 1, 100, {"id": 1, "kind": "PO"}, None, 400),   # changed at 400: stale
+                (REL, 2, 100, {"id": 2, "kind": "PO"}, None, 400),   # restamped at 400 only
+                (REL, 3, 100, {"id": 3, "kind": "PO"}, None, 600),   # past the reach: not yet
+                (REL, 4, 100, {"id": 4, "kind": "PO"}, None, 400),   # served by another mirror
+                (REL, 5, 100, {"id": 5, "kind": "PO"}, None, 100),   # served as captured
+                (REL, 6, 100, {"id": 6, "kind": "PO"}, None)]        # never served: a gap
+        asked = []
+
+        def same(key, served, current):
+            asked.append((json.loads(key[1])["id"], served, current))
+            return key[1] == json.dumps({"id": 2})
+        pg = _Pg({"p.item": [_oid(n) for n in range(1, 6)]},
+                 {"p.item": [(_oid(1), 100), (_oid(2), 100), (_oid(3), 100),
+                             (_oid(4), 100, "0000000000000000"), (_oid(5), 100), 500]})
+        out = rg.audit(lambda: pg, _mirror(rows, GEN), _schema(), only=["p.item"], same=same)
+        item = out["bindings"]["p.item"]
+        self.assertEqual({k: item[k] for k in ("captured", "served", "stale", "gap")},
+                         {"captured": 6, "served": 4, "stale": 1, "gap": 1})
+        self.assertEqual((item["stale_ids"], item["gaps"], out["stale"]), ([_oid(1)], [_oid(6)], 1))
+        self.assertEqual(sorted(asked), [(1, 100, 400), (2, 100, 400)])   # only those due
+        self.assertNotIn("stale_not_checked", item)
+        self.assertEqual(rg.to_queue(out, 10), [_oid(6), _oid(1)])
+        self.assertEqual(rg.summary(out)["bindings"]["p.item"]["stale_sample"], [_oid(1)])
+        with mock.patch.object(rg, "audit", return_value={"bindings": {}, "gap": 0, "stale": 1,
+                                                          "failed": 0}), \
+                mock.patch("psycopg.connect"), mock.patch("sqlite3.connect"), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(rg.main(["audit", "--dsn", "x"]), 1)   # stale is never "no gap"
+        # a mirror that states no generation: captures do not compare, said, never "fresh"
+        out = rg.audit(lambda: pg, _mirror(rows), _schema(), only=["p.item"], same=same)
+        item = out["bindings"]["p.item"]
+        self.assertEqual((item["stale"], item["served"]), (0, 5))
+        self.assertIn("generation", item["stale_not_checked"])
 
     def test_capture_of_reads_only_mirror_handles(self):
         self.assertEqual(rg.capture_of(f"api://{REL}/x@5a1c29f59e06162d-154329"), 154329)

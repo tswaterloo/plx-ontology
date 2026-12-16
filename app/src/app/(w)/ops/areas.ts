@@ -16,34 +16,11 @@ export function areaOf(key: string): Area {
   return "Other";
 }
 
-const guidance: Record<Area, string> = {
-  "Data freshness": "Compare the last successful refresh with the latest source update.",
-  "Data quality": "Check when the comparison last ran and which records it covered.",
-  Services: "Check the current status and the last reported failure time.",
-  Postgres: "Compare the database reading with its threshold and recent trend.",
-  Machine: "Check the affected resource and whether the pressure is continuing.",
-  Backups: "Check whether a backup is running and when the last full set completed.",
-  Other: "Review the check details and compare them with the last successful reading.",
-};
-
-export function nextStep(key: string): string {
-  switch (key) {
-    case "pg_vacuum":
-      return "Check for long-running vacuum jobs and tables with dead rows overdue for cleanup.";
-    case "pg_idle_in_transaction":
-      return "Check which transactions are idle and how long they have been open.";
-    case "pg_wraparound":
-      return "Check the oldest transaction age and whether vacuum is freezing rows.";
-    case "backup_offbox":
-      return "Check transfer progress and which completed off-site copy last passed a restore test.";
-    case "restore_test":
-    case "backup_physical_restore":
-      return "Check which backup was tested and when a restore last succeeded.";
-    case "backup_set_partial":
-      return "Compare the reported omissions with the files expected in the nightly set.";
-    case "invoice_lines_reconcile":
-      return "Check for missing or unpriced lines and currency differences. Compare line revenue with the invoice subtotal.";
-    default:
-      return guidance[areaOf(key)];
-  }
+/** What is being done about an open problem, from the data only: who has it (the known-alarms
+ *  file) or that it is paused, else that nobody has it yet. Never advice per type (12-15 owner:
+ *  one canned line per area said nothing about the problem in front of them). */
+export function beingDone(i: { known?: { owner: string; why: string; until?: string } | null; paused?: { until: string; why: string } | null }): string {
+  if (i.known?.owner) return `With ${i.known.owner}${i.known.why ? `: ${i.known.why}` : ""}`;
+  if (i.paused) return `Paused${i.paused.why ? `: ${i.paused.why}` : ""}`;
+  return "Nobody has taken this yet.";
 }

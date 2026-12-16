@@ -1,27 +1,25 @@
 """The company's own logo, kept as a company asset beside its mined document layouts
-(``<state>/doc-style/company-logo.json`` and the image it names) and printed by the host in
-the letterhead of a document the model designs (``report_page.fill``: ``data-plx-letterhead``).
+(``<state>/doc-style/company-logo.json`` and the image it names) and given to a file the
+model builds as ``/work/in/company-logo.<ext>`` (``file_build``): the only picture of the
+company a file carries.
 
 * **Where it comes from.** A person names one captured original (a SharePoint file of the
   SharePoint capture, by its ``sharepoint://`` handle, and for an Office file the member
   inside it, ``word/media/image6.svg``); ``install`` copies those bytes, read-only from the
   capture store, and keeps the handle, path, version time and digests with it. Nothing is
   chosen from names or shapes here: the asset is the file a person named.
-* **What it may be.** An SVG (checked as an XML tree: the drawing elements a designed page
-  may use, ``report_page.SVG_TAGS``, an embedded PNG/JPEG picture at most; no script, event
-  attribute, DOCTYPE or entity, outside address, ``@import`` or loading CSS) or a PNG or
-  JPEG (by its bytes). Anything else is refused with why, never kept.
-* **How it is printed.** As ``<img src="data:...">`` the host writes after the page is
-  sanitised (the model itself can never write an image): the page's content policy allows
-  only ``data:`` images, nothing loads, and an SVG in an image runs nothing.
+* **What it may be.** An SVG (checked as an XML tree: drawing elements only, ``SVG_TAGS``,
+  an embedded PNG/JPEG picture at most; no script, event attribute, DOCTYPE or entity,
+  outside address, ``@import`` or loading CSS, ``css_problems``) or a PNG or JPEG (by its
+  bytes). Anything else is refused with why, never kept.
 * **Reading** (``load``): the kept bytes are checked against their recorded digest on every
-  read; none on record is ``None`` (the letterhead prints its lines alone), a damaged or
-  unreadable asset is logged and ``None`` too, never a broken picture.
+  read; none on record is ``None`` (a file is built without it), a damaged or unreadable
+  asset is logged and ``None`` too, never a broken picture.
 
 CLI (after review): ``python3 -m operator_api.company_logo install
 --state-dir <state> --sharepoint '<handle>' [--member <path inside it>]``; ``show``
 prints what is kept and where it came from. Evidence: isolated-fixture
-(``operator_api/tests/test_report_layout.py``)."""
+(``operator_api/tests/test_company_logo.py``)."""
 from __future__ import annotations
 
 import argparse
@@ -41,11 +39,24 @@ from xml.etree import ElementTree as ET
 
 LOG = logging.getLogger("operator_api.company_logo")
 META = "company-logo.json"
-MIMES = {"svg": "image/svg+xml", "png": "image/png", "jpeg": "image/jpeg"}
+MIMES = {"svg": "image/svg+xml", "png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp"}
 MAX_BYTES = 2_000_000      # a letterhead logo; a larger file is refused, said, never cut
 _SVG_NS = "{http://www.w3.org/2000/svg}"
 _XLINK = "{http://www.w3.org/1999/xlink}href"
 _PICTURE = re.compile(r"data:image/(?:png|jpeg);base64,[A-Za-z0-9+/=\s]+")
+# the drawing elements a logo may hold (no script, foreignObject, animation or outside load)
+SVG_TAGS = frozenset("""svg g defs title desc rect circle ellipse line polyline polygon path
+text tspan lineargradient radialgradient stop marker clippath pattern use symbol""".split())
+# CSS, read as a browser reads it (``css_plain``): a function that loads something, an at-rule
+# outside this list, or a script address is refused
+_URL_IN_CSS = re.compile(r"(?<![\w-])url\s*\(\s*(?!['\"]?\s*#)", re.I)
+_LOADS_CSS = re.compile(r"(?<![\w-])(?:src|image|image-set|-webkit-image-set|cross-fade|"
+                        r"-webkit-cross-fade|element|-moz-element|expression|paint|attr)\s*\(",
+                        re.I)
+_BAD_CSS = re.compile(r"javascript:|vbscript:|behavior\s*:|-moz-binding|-o-link", re.I)
+_AT_RULES = frozenset("""media page supports keyframes -webkit-keyframes container layer
+property counter-style""".split())
+_AT_RULE = re.compile(r"@(-?[a-z_][a-z0-9_-]*)", re.I)
 
 
 class LogoRefused(ValueError):
@@ -53,20 +64,54 @@ class LogoRefused(ValueError):
 
 
 def kind_of(data: bytes) -> str:
-    """``svg``, ``png`` or ``jpeg`` from the bytes; LogoRefused for anything else."""
+    """``svg``, ``png``, ``jpeg`` or ``webp`` from the bytes; LogoRefused for anything else."""
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
     if data.startswith(b"\xff\xd8\xff"):
         return "jpeg"
     head = data[:512].lstrip(b"\xef\xbb\xbf \t\r\n")
     if head.startswith((b"<svg", b"<?xml")):
         return "svg"
-    raise LogoRefused("not an SVG, PNG or JPEG image")
+    raise LogoRefused("not an SVG, PNG, JPEG or WebP image")
+
+
+def css_plain(css: str) -> str:
+    """CSS as a browser reads it: comments removed (an unclosed one runs to the end), then
+    every escape decoded (``\\75 rl`` and ``u\\72l`` are ``url``; ``@\\69mport`` is
+    ``@import``)."""
+    css = re.sub(r"/\*.*?(?:\*/|\Z)", "", css or "", flags=re.S)
+
+    def one(m: re.Match[str]) -> str:
+        if m.group(1):
+            cp = int(m.group(1), 16)
+            return chr(cp) if 0 < cp <= 0x10FFFF and not 0xD800 <= cp <= 0xDFFF else "\ufffd"
+        ch = m.group(2)
+        return "" if ch is None or ch in "\n\r\f" else ch
+    return re.sub(r"\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(.)|\Z)", one, css,
+                  flags=re.S)
+
+
+def css_problems(css: str, where: str) -> list[str]:
+    """What in ``css`` (a style attribute) a logo may not hold, each named: a load (url()
+    other than url(#id), image-set(), @import ...), an at-rule outside the list, or a
+    script address."""
+    plain = css_plain(css)
+    problems = []
+    if _URL_IN_CSS.search(plain) or _LOADS_CSS.search(plain):
+        problems.append(f"{where}: no outside address (url() only to #id; no image-set(), "
+                        "attr() or other function that loads)")
+    for name in dict.fromkeys(m.group(1).lower() for m in _AT_RULE.finditer(plain)):
+        if name not in _AT_RULES:
+            problems.append(f"{where}: no @{name} (no @import, @font-face or @namespace)")
+    if _BAD_CSS.search(plain):
+        problems.append(f"{where}: no script address or binding")
+    return problems
 
 
 def svg_problems(data: bytes) -> list[str]:
-    """What keeps an SVG from being the letterhead's logo (module doc); [] when none."""
-    from . import report_page as rp
+    """What keeps an SVG from being the company's logo (module doc); [] when none."""
     text = data.decode("utf-8", "replace")
     if re.search(r"<!DOCTYPE|<!ENTITY", text, re.I):
         return ["it declares a DOCTYPE or entity"]
@@ -79,7 +124,7 @@ def svg_problems(data: bytes) -> list[str]:
         problems.append("its root is not <svg>")
     for el in root.iter():
         name = el.tag.split("}")[-1]
-        if name.lower() not in rp.SVG_TAGS and name != "image":
+        if name.lower() not in SVG_TAGS and name != "image":
             problems.append(f"<{name}> is not a drawing element a page may hold")
         for key, value in el.attrib.items():
             attr = key.split("}")[-1].lower()
@@ -91,7 +136,7 @@ def svg_problems(data: bytes) -> list[str]:
                     problems.append(f"<{name}> links to {v[:60]!r}: only #ids and an "
                                     "embedded PNG/JPEG picture")
             elif attr == "style":
-                problems += [f"<{name}> style: {p}" for p in rp.css_problems(value, "style")]
+                problems += [f"<{name}> style: {p}" for p in css_problems(value, "style")]
         if name == "image" and not any(k == _XLINK or k.split("}")[-1] == "href"
                                        for k in el.attrib):
             problems.append("<image> without an embedded picture")
@@ -122,7 +167,7 @@ def load(state_dir: Any) -> Optional[dict[str, Any]]:
     try:
         meta = json.loads(meta_path.read_text("utf-8"))
     except FileNotFoundError:
-        return None
+        return _uploaded(state_dir)
     except (OSError, ValueError) as err:
         LOG.warning("company logo not read (%s): the letterhead prints without it",
                     type(err).__name__)
@@ -142,6 +187,34 @@ def load(state_dir: Any) -> Optional[dict[str, Any]]:
     mime = MIMES[kind]
     return {"data_uri": f"data:{mime};base64," + base64.b64encode(data).decode("ascii"),
             "mime": mime, "sha256": meta["sha256"], "source": meta.get("source") or {}}
+
+
+def _uploaded(state_dir: Any) -> Optional[dict[str, Any]]:
+    """The logo the company uploaded on the Artifacts page (``brand_api``: Brand & Logo)
+    when none was installed from a captured original; checked here as any logo is
+    (``checked``), else None (logged)."""
+    path = Path(str(state_dir)) / "brand-kit" / "brand_kit.json"
+    try:
+        kit = json.loads(path.read_text("utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as err:
+        LOG.warning("uploaded logo not read (%s)", type(err).__name__)
+        return None
+    url = kit.get("logo_data_url") if isinstance(kit, dict) else None
+    if not isinstance(url, str) or ";base64," not in url:
+        return None
+    try:
+        data = base64.b64decode(url.split(";base64,", 1)[1], validate=True)
+        kind = checked(data)
+    except (ValueError, LogoRefused) as err:
+        LOG.warning("uploaded logo not used (%s)", str(err)[:200])
+        return None
+    mime = MIMES[kind]
+    return {"data_uri": f"data:{mime};base64," + base64.b64encode(data).decode("ascii"),
+            "mime": mime, "sha256": hashlib.sha256(data).hexdigest(),
+            "source": {"uploaded": kit.get("logo_filename") or "company logo",
+                       "by": kit.get("updated_by"), "at": kit.get("updated_at")}}
 
 
 def install(state_dir: Any, data: bytes, source: Mapping[str, Any]) -> dict[str, Any]:

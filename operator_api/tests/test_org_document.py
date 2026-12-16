@@ -237,7 +237,21 @@ class OrgDocumentNotes(unittest.TestCase):
         for words in ("MFA", "analima", "ana.home@mail.test", "deploy-bot", "Vercel member",
                       "SUPER_ADMIN"):
             self.assertNotIn(words, seen, words)
-        about = json.dumps(zed.get(f"/api/people/notes?about={ANA}").json())
+        # the Ask: plx.notes leaves the org documents to plx.who and says how many matched;
+        # plx.who gives this reader the org's words under the same rules, never access
+        from operator_api import who_tool
+        reader = tn.reader(tn.key_of("staff:zed"))
+        with mock.patch.object(nb, "reader_oid", lambda r: CAL), \
+                mock.patch.object(who_tool, "matrix", lambda b: (None, "not loaded")):
+            notes = nb.tool(self.backend, reader).call({"action": "read", "query": "Ana"})
+            who = json.dumps(who_tool.read(self.backend, reader, {"query": "Ana"}))
+        self.assertNotIn("Ana Lima's role", json.dumps(notes["notes"]))
+        self.assertIn("plx.who reads them", notes["org_documents"])
+        self.assertIn("Ana Lima's role", who)
+        for words in restricted_words:
+            self.assertNotIn(words, who, words)
+        with mock.patch.object(nb, "reader_oid", lambda r: CAL):
+            about = json.dumps(nb.about_person(self.backend, reader, ANA))
         self.assertIn("Ana Lima's role", about)
         for words in ("MFA", "analima", "ana.home@mail.test"):
             self.assertNotIn(words, about, words)
@@ -247,13 +261,11 @@ class OrgDocumentNotes(unittest.TestCase):
         for words in ("MFA: No", "analima", "ana.home@mail.test", "deploy-bot",
                       "Vercel member", "SUPER_ADMIN"):
             self.assertIn(words, whole, words)
-        # the readers of notes about a person (alert judge, Autopilot, people map) get the
-        # role card and the alias, never an owner-only note
-        from operating import alert_judge as aj
+        # the readers of notes about a person (Autopilot, people map) get the role card and
+        # the alias, never an owner-only note
         from operator_api import autopilot_context as ac
-        judged = aj.notes_for(self.store, mock.Mock(oid=ANA), lambda h: True)
         proposed, _ = ac.propose_notes(self.state)(ANA)
-        for got in (json.dumps(judged), json.dumps(proposed)):
+        for got in (json.dumps(proposed),):
             self.assertIn("Ana Lima's role", got)
             for words in restricted_words:
                 self.assertNotIn(words, got, words)
@@ -345,8 +357,8 @@ class OrgDocumentNotes(unittest.TestCase):
         self.assertTrue(all(n["retired_at"] for n in cal))
         self.assertIn("no longer holds it", cal[0]["retired_why"])
         # the readers of notes about Ana see the current card only
-        from operating import alert_judge as aj
-        judged = json.dumps(aj.notes_for(self.store, mock.Mock(oid=ANA), lambda h: True))
+        from operator_api import autopilot_context as ac
+        judged = json.dumps(ac.propose_notes(self.state)(ANA)[0])
         self.assertIn("Raise and chase", judged)
         self.assertNotIn("Raise the POs.", judged)
         # an older version is refused, nothing changed

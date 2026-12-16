@@ -17,7 +17,10 @@ Usage metering (``operating.usage_meter``): ``CLAUDE_CODE_ENABLE_TELEMETRY``, th
 headless call reports its tokens and cost; the content switches (``CONTENT_SWITCHES``:
 prompts, responses, tool text, raw bodies) and exporter headers/keys never do. With
 telemetry on, the module that asked for the environment is added to
-``OTEL_RESOURCE_ATTRIBUTES`` as ``plx.caller``.
+``OTEL_RESOURCE_ATTRIBUTES`` as ``plx.caller``. A session run for a service login
+(``for_service``: the quality watch's walk, the Ask canary) is metered as that job,
+``plx.source=<the unit>/<service>`` (the unit kept as ``plx.via``), so a nightly job's spend is
+never read as the unit's own (12-15: the watch's $14 hour of Asks was alarmed as plx-api's).
 """
 
 from __future__ import annotations
@@ -50,10 +53,11 @@ def telemetry_name(name: str) -> bool:
 
 
 def agent_environment(environ: Mapping[str, str], *, caller: str | None = None,
-                      require: bool = True) -> dict[str, str]:
+                      require: bool = True, for_service: str | None = None) -> dict[str, str]:
     """The environment of an agent session: ``ENV_ALLOW`` and ``LC_*`` only, the login
     from ``TOKEN_ALIAS`` when the canonical name is absent or empty, and the metering
-    settings when telemetry is on (tagged with the calling module or explicit ``caller``)."""
+    settings when telemetry is on (tagged with the calling module or explicit ``caller``;
+    ``for_service``: the service login the session runs for, its job in the metering)."""
     env = {name: value for name, value in environ.items()
            if name in ENV_ALLOW or name.startswith("LC_")}
     if not env.get(TOKEN) and environ.get(TOKEN_ALIAS):
@@ -69,11 +73,21 @@ def agent_environment(environ: Mapping[str, str], *, caller: str | None = None,
     if str(environ.get(TELEMETRY) or "").strip() not in ("", "0", "false"):
         env.update({name: value for name, value in environ.items() if telemetry_name(name)})
         tag_caller = caller or (sys._getframe(1).f_globals.get("__name__") or "?")
-        tag = "plx.caller=" + "".join(c if c.isalnum() or c in "._-" else "_" for c in tag_caller)
+        tag = "plx.caller=" + _tag_text(tag_caller)
         kept = [p.strip() for p in str(environ.get(RESOURCE) or "").split(",")
                 if p.strip() and not p.strip().startswith("plx.caller=")]
+        if for_service:
+            unit = next((p.split("=", 1)[1] for p in kept if p.startswith("plx.source=")), "")
+            kept = [p for p in kept if not p.startswith(("plx.source=", "plx.via="))]
+            kept += [f"plx.source={unit or '?'}/{_tag_text(for_service)}"] + (
+                [f"plx.via={unit}"] if unit else [])
         env[RESOURCE] = ",".join(kept + [tag])
     return env
+
+
+def _tag_text(text: str) -> str:
+    """``text`` as a resource attribute value (letters, digits, ``._-``; anything else ``_``)."""
+    return "".join(c if c.isalnum() or c in "._-" else "_" for c in text)
 
 
 __all__ = ["CONTENT_SWITCHES", "ENV_ALLOW", "TELEMETRY", "TOKEN", "TOKEN_ALIAS",

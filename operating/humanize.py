@@ -522,9 +522,9 @@ def rewriter(binary: str = "claude", model: Optional[str] = None,
     def call(prompt: str) -> Optional[str]:
         from . import model_ledger
         from .agent_environment import agent_environment
-        from .card_text import mask_served
-        prompt = mask_served(prompt)   # no card number or credential reaches the model
-        sys_prompt = mask_served(system_prompt) if system_prompt else NEUTRAL_SYSTEM
+        from .card_text import mask_model
+        prompt = mask_model(prompt)   # no card number or credential reaches the model
+        sys_prompt = mask_model(system_prompt) if system_prompt else NEUTRAL_SYSTEM
         argv = [binary, "-p", "--setting-sources", "", "--tools", "",
                 "--no-session-persistence", "--max-turns", "1", "--output-format", "json",
                 "--system-prompt", sys_prompt, "--exclude-dynamic-system-prompt-sections",
@@ -535,7 +535,8 @@ def rewriter(binary: str = "claude", model: Optional[str] = None,
                  seconds or float(os.environ.get(SECONDS_ENV) or SECONDS))
         started = time.monotonic()
         try:
-            done = subprocess.run(argv, input=prompt, capture_output=True, text=True,
+            from operating.card_text import run_model   # the one masked model entry
+            done = run_model(argv, input=prompt, capture_output=True, text=True,
                                   timeout=limit, env=agent_environment(os.environ, caller=caller),
                                   cwd=neutral_dir(), start_new_session=True)
             reply = json.loads(done.stdout or "{}")
@@ -670,10 +671,10 @@ def polish(text: str, *, kind: str = "answer", person: Optional[str] = None,
         # the model is shown the text masked (``operating.card_text``: no card number or
         # credential reaches it, whichever ``rewrite`` a caller passes), and its rewrite
         # is checked against that masked text: a rewrite used shows them masked too
-        from .card_text import mask_served
-        base, base_after, original = mask_served(out), after, text
+        from .card_text import mask_model
+        base, base_after, original = mask_model(out), after, text
         if base != out:
-            original = mask_served(text)
+            original = mask_model(text)
             base_after = style.check(base, kind=kind, allow=allow)
         try:
             said = call(rewrite_prompt(base, base_after, kind=kind, person=person,

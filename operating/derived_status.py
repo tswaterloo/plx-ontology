@@ -164,7 +164,7 @@ ARTIFACTS: tuple[Artifact, ...] = (
     Artifact("proactive-inbox", "Proactive claims and inbox (Home, briefing, Today)",
              "operating.vendor_watch / proactive_engine.refresh",
              "projection/ontology.sqlite.gap-inbox.sqlite", "service",
-             unit="plx-proactive.service",
+             unit="plx-proactive-whole.service",
              roots=(("operating.proactive_engine", None), ("operating.vendor_watch", None),
                     ("operating.proactive_incremental", None),
                     ("operating.declared_inputs", None)),

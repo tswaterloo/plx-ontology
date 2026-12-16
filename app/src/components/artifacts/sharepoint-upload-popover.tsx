@@ -13,12 +13,13 @@ import {
   X,
 } from "@/lib/icons";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import * as Dialog from "@radix-ui/react-dialog";
 import { Button } from "@/components/ui/button";
 import {
   browseSharePoint,
   checkSharePointSave,
   fetchMadeFile,
+  makeFileByModel,
   uploadArtifactToSharePoint,
   type SharePointBrowse,
   type SharePointBrowseFolder,
@@ -28,7 +29,7 @@ import {
   type SharePointUploadResponse,
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { plainError } from "@/lib/errors";
+import { ApiError, plainError } from "@/lib/errors";
 import { safeHref } from "@/lib/format";
 import type { ArtifactBadgeType, GalleryArtifact } from "./artifacts-studio";
 
@@ -54,9 +55,13 @@ function defaultFormatForType(type: ArtifactBadgeType): string {
   }
 }
 
-/** The name the file gets in SharePoint: the title with the format's extension. */
+// every extension a title may already end in comes off before the format's own goes on: a
+// name never carries two (12-15: a page offered as `petra-fy-growth.html.docx`)
+const FILE_EXTS = /(?:\.(?:docx|xlsx|xlsm|pdf|pptx|csv|xls|doc|ppt|html|htm|md|txt))+$/i;
+
+/** The name the file gets in SharePoint: the title with the format's extension and no other. */
 export function saveName(title: string, format: string): string {
-  const base = title.trim().replace(/\.(docx|xlsx|pptx|pdf|csv)$/i, "") || "Document";
+  const base = title.trim().replace(FILE_EXTS, "").replace(/[ .]+$/, "") || "Document";
   return `${base}.${format}`;
 }
 
@@ -84,22 +89,32 @@ async function downloadThrough(url: string, name: string): Promise<void> {
   setTimeout(() => URL.revokeObjectURL(href), 10_000);
 }
 
+/** A folder the person picked by clicking (``onPick``), or one to open the dialog at. */
+export type PickedFolder = Pick<SharePointBrowseFolder, "drive_id" | "folder_id" | "location">;
+
 export function SharePointUploadPopover({
   artifact,
   defaultFormat,
+  initialFolder,
+  onPick,
   onClose,
 }: {
   artifact: GalleryArtifact;
   /** Loaded by older callers; the dialog browses the directory itself. */
   folders?: SharePointFolderInfo[];
   defaultFormat?: string;
+  /** Open at this folder (one the person picked before), still checked live. */
+  initialFolder?: Pick<PickedFolder, "drive_id" | "folder_id"> | null;
+  /** Choose a folder only (no file is saved): the picked folder, after its live check. */
+  onPick?: (folder: PickedFolder) => void;
   onClose: () => void;
 }) {
   const madeFile = MADE_FILE.test(artifact.href ?? "");
   const [format, setFormat] = useState(() => defaultFormat || defaultFormatForType(artifact.type));
   const [name, setName] = useState(() => saveName(artifact.title, defaultFormat || defaultFormatForType(artifact.type)));
   const nameEdited = useRef(false);
-  const [place, setPlace] = useState<Place>({ kind: "libraries" });
+  const [place, setPlace] = useState<Place>(() =>
+    initialFolder ? { kind: "folder", drive_id: initialFolder.drive_id, folder_id: initialFolder.folder_id } : { kind: "libraries" });
   const [query, setQuery] = useState("");
   const [page, setPage] = useState<SharePointBrowse | null>(null);
   const [rows, setRows] = useState<(SharePointLibrary | SharePointBrowseFolder)[]>([]);
@@ -111,6 +126,7 @@ export function SharePointUploadPopover({
   const [mounted, setMounted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [making, setMaking] = useState<string | null>(null);
   const [result, setResult] = useState<SharePointUploadResponse | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
@@ -119,18 +135,16 @@ export function SharePointUploadPopover({
   useEffect(() => setMounted(true), []);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
-  useEffect(() => {
     if (!nameEdited.current) setName(saveName(artifact.title, format));
   }, [artifact.title, format]);
 
   // the folder list for where the picker is (a page; "Show more" reaches every row)
+  // the dialog opens on a place a save works: the folders they saved into before, listed
+  // first, else their own OneDrive (12-15: a team-site save needs their own Microsoft
+  // sign-in, still waiting on admin approval); once, and never over a folder they were sent
+  // to or one they went to themselves
+  const defaulted = useRef(!!initialFolder);
+  const [teamSitesClosed, setTeamSitesClosed] = useState(false);
   const load = useCallback(
     (where: Place, offset: number, signal?: AbortSignal) => {
       setLoading(true);
@@ -144,6 +158,17 @@ export function SharePointUploadPopover({
       browseSharePoint(ask, signal)
         .then((got) => {
           if (signal?.aborted) return;
+          if (got.kind === "libraries") {
+            const libs = got.libraries ?? [];
+            if (libs.some((l) => !l.personal && !!l.note)) setTeamSitesClosed(true);
+            const own = libs.find((l) => l.personal);
+            if (!defaulted.current && offset === 0 && own && (got.recent ?? []).length === 0) {
+              defaulted.current = true;
+              setPlace({ kind: "folder", drive_id: own.drive_id, folder_id: own.folder_id });
+              return;
+            }
+            defaulted.current = true;
+          }
           setPage(got);
           const next = (got.kind === "libraries" ? got.libraries : got.folders) ?? [];
           setRows((prev) => (offset === 0 ? next : [...prev, ...next]));
@@ -211,24 +236,44 @@ export function SharePointUploadPopover({
   }, [runCheck]);
 
   const retryable = !!error && !!check?.retry;
-  const canSave = !!chosen && !submitting && ((check?.status === "ok" && !check.taken) || retryable);
+  const canSave = !!chosen && !submitting && ((check?.status === "ok" && (!check.taken || !!onPick)) || retryable);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!chosen || !canSave) return;
+    if (onPick) {
+      onPick({ drive_id: chosen.drive_id, folder_id: chosen.folder_id, location: chosen.location });
+      onClose();
+      return;
+    }
     setSubmitting(true);
     setError(null);
     try {
-      const res = await uploadArtifactToSharePoint({
-        title: artifact.title,
-        format,
-        drive_id: chosen.drive_id,
-        folder_id: chosen.folder_id,
-        name: name.trim(),
-        confirm: true,
-        artifact_id: artifact.id,
-        source_url: artifact.href,
-      });
+      const upload = (source: string | undefined) =>
+        uploadArtifactToSharePoint({
+          title: artifact.title,
+          format,
+          drive_id: chosen.drive_id,
+          folder_id: chosen.folder_id,
+          name: name.trim(),
+          confirm: true,
+          artifact_id: artifact.id,
+          source_url: source,
+        });
+      let res;
+      try {
+        res = await upload(artifact.href);
+      } catch (err) {
+        // an answer with no file made of it: the model makes the file (owner 12-14: no house
+        // layout), then that file is saved under the same confirm
+        if (!(err instanceof ApiError && err.code === "no_made_file") || !artifact.id.startsWith("chat:")) throw err;
+        const made = await makeFileByModel(
+          { kind: format as "docx" | "pptx" | "pdf" | "xlsx" | "csv", name: name.trim() || artifact.title, chat: artifact.id },
+          setMaking,
+        );
+        setMaking(null);
+        res = await upload(made.download_url);
+      }
       if (res.download_url) setKeptUrl(res.download_url);
       if (res.status === "saved") setResult(res);
       else {
@@ -236,8 +281,9 @@ export function SharePointUploadPopover({
         setError(res.message || "SharePoint did not save the file.");
       }
     } catch (err) {
-      setError(plainError(err));
+      setError(err instanceof ApiError && err.code === "not_made" && err.detail ? err.detail : plainError(err));
     } finally {
+      setMaking(null);
       setSubmitting(false);
     }
   }
@@ -267,35 +313,35 @@ export function SharePointUploadPopover({
   const madeUrl = madeFile ? safeHref(artifact.href) : keptUrl ? safeHref(keptUrl) : null;
   const where = result?.folder?.personal ? "OneDrive" : "SharePoint";
 
+  // its own dialog layer (Radix): opened from inside another modal (the library's viewer,
+  // an expanded preview) it stacks on it and takes the pointer and focus; a bare portal under
+  // <body> inherited the outer modal's pointer-events: none (12-15)
   const modalTree = (
-    <div data-dir="w" className="contents">
-      <div
-        className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--w-scrim)] p-4 backdrop-blur-xs"
-        role="presentation"
-        onClick={(e) => {
-          if (e.target === e.currentTarget) onClose();
-        }}
-      >
-      <div
-        role="dialog"
-        aria-modal="true"
+    <Dialog.Root open onOpenChange={(open) => !open && onClose()}>
+      <Dialog.Portal>
+      <Dialog.Overlay data-dir="w" className="fixed inset-0 z-[70] bg-[var(--w-scrim)] backdrop-blur-xs" />
+      <Dialog.Content
+        data-dir="w"
         aria-labelledby="sp-upload-title"
+        aria-describedby={undefined}
         data-testid="sharepoint-upload-popover"
-        className="glass plx-panel-animate w-full max-w-[480px] rounded-[16px] border border-border/80 bg-bg/95 shadow-[var(--w-shadow-2)]"
+        className="glass plx-panel-animate fixed left-1/2 top-1/2 z-[70] w-[calc(100%-2rem)] max-w-[480px] -translate-x-1/2 -translate-y-1/2 rounded-[16px] border border-border/80 bg-bg/95 shadow-[var(--w-shadow-2)] outline-none"
       >
         <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-muted">
               <FolderUp className="size-3.5" aria-hidden />
-              <span>Save to SharePoint</span>
+              <span>{onPick ? "Choose where to save" : "Save to SharePoint"}</span>
             </div>
-            <h3
-              id="sp-upload-title"
-              title={artifact.title}
-              className="line-clamp-2 break-words text-[14.5px] leading-5 font-semibold tracking-[-0.01em] text-fg"
-            >
-              {artifact.title}
-            </h3>
+            <Dialog.Title asChild>
+              <h3
+                id="sp-upload-title"
+                title={artifact.title}
+                className="line-clamp-2 break-words text-[14.5px] leading-5 font-semibold tracking-[-0.01em] text-fg"
+              >
+                {artifact.title}
+              </h3>
+            </Dialog.Title>
           </div>
           <button
             type="button"
@@ -382,6 +428,12 @@ export function SharePointUploadPopover({
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4 p-5">
+            {teamSitesClosed && (
+              <p className="rounded-md border border-border bg-surface/60 px-3 py-2 text-[12px] leading-relaxed text-muted" data-testid="sp-upload-team-sites-note">
+                Team sites can&apos;t be saved to yet: that needs your own Microsoft sign-in, which is waiting on admin approval.
+                Your OneDrive works.
+              </p>
+            )}
             <div className="space-y-1.5">
               <label htmlFor="sp-upload-search" className="block text-[12px] font-medium text-muted">
                 Destination folder
@@ -446,10 +498,38 @@ export function SharePointUploadPopover({
                     </button>
                   </div>
                 )}
+                {!browseError && place.kind === "folder" && (page?.live?.status === "unreachable" || page?.live?.status === "partial") && (
+                  <p className="px-2 py-1 text-[11.5px] text-faint" data-testid="sp-upload-live-note">
+                    {page.live.status === "partial"
+                      ? "This folder holds more than SharePoint returns in one read; folders made recently may be missing here."
+                      : "SharePoint could not be read just now: these are the folders as last recorded, and one made since may be missing."}
+                  </p>
+                )}
                 {!browseError && !loading && rows.length === 0 && (
                   <p className="px-2 py-1 text-[12px] text-faint">
                     {place.kind === "search" ? "No folder matches." : place.kind === "folder" ? "No sub-folders here." : "No SharePoint locations you can browse."}
                   </p>
+                )}
+                {place.kind === "libraries" && (page?.recent?.length ?? 0) > 0 && (
+                  <div className="pb-1" data-testid="sp-upload-recent">
+                    <p className="px-2 pt-0.5 pb-1 text-[11px] font-medium text-faint">Where you saved before</p>
+                    {page!.recent!.map((r) => (
+                      <button
+                        key={`recent:${r.drive_id}:${r.folder_id}`}
+                        type="button"
+                        onClick={() => {
+                          setQuery("");
+                          setPlace({ kind: "folder", drive_id: r.drive_id, folder_id: r.folder_id });
+                        }}
+                        data-testid="sp-upload-recent-place"
+                        className="flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 text-left text-[12px] text-muted transition-colors hover:bg-hover hover:text-fg"
+                      >
+                        <span className="min-w-0 truncate font-mono text-[11.5px]">{r.location}</span>
+                        <ChevronRight className="size-3 shrink-0 text-faint" aria-hidden />
+                      </button>
+                    ))}
+                    <p className="border-t border-border/70 px-2 pt-1.5 pb-1 mt-1 text-[11px] font-medium text-faint">All locations</p>
+                  </div>
                 )}
                 {rows.map((row) => {
                   const isLibrary = !("location" in row);
@@ -508,7 +588,7 @@ export function SharePointUploadPopover({
               </div>
             </div>
 
-            <div className="space-y-1.5">
+            {!onPick && <div className="space-y-1.5">
               <label htmlFor="sp-upload-name" className="block text-[12px] font-medium text-muted">
                 File name
               </label>
@@ -523,9 +603,14 @@ export function SharePointUploadPopover({
                 data-testid="sp-upload-name"
                 className="h-9 w-full rounded-md border border-border-strong bg-bg px-3 font-mono text-[12.5px] text-fg placeholder:text-faint focus:border-accent/60 focus:outline-none"
               />
-            </div>
+            </div>}
 
-            {!madeFile && (
+            {madeFile && !onPick && (
+              <p className="text-[12px] text-muted" data-testid="sp-upload-kind">
+                Saved as it was made: a .{format} file.
+              </p>
+            )}
+            {!madeFile && !onPick && (
               <div className="space-y-1.5">
                 <span className="block text-[12px] font-medium text-muted">File format</span>
                 <div
@@ -555,12 +640,13 @@ export function SharePointUploadPopover({
             )}
 
             <div className="space-y-1 text-[12px]" data-testid="sp-upload-status" aria-live="polite">
+              {making && <p className="text-fg" data-testid="sp-upload-making">{making}</p>}
               {chosen ? (
                 <p className="truncate font-mono text-[11.5px] text-fg" title={chosen.location}>
                   {chosen.location}
                 </p>
               ) : (
-                <p className="text-faint">Open a folder to save into it.</p>
+                <p className="text-faint">{onPick ? "Open a folder to choose it." : "Open a folder to save into it."}</p>
               )}
               {chosen && checking && (
                 <p className="flex items-center gap-1.5 text-faint">
@@ -568,10 +654,10 @@ export function SharePointUploadPopover({
                   Checking your access in SharePoint
                 </p>
               )}
-              {chosen && !checking && check?.status === "ok" && !check.taken && (
-                <p className="text-muted">Saves a copy here without replacing anything.</p>
+              {chosen && !checking && check?.status === "ok" && (!check.taken || onPick) && (
+                <p className="text-muted">{onPick ? "You can save here." : "Saves a copy here without replacing anything."}</p>
               )}
-              {chosen && !checking && check?.status === "ok" && check.taken && (
+              {chosen && !checking && check?.status === "ok" && check.taken && !onPick && (
                 <p className="text-late">
                   A file with this name is already there; nothing is overwritten.{" "}
                   {check.free_name && (
@@ -631,7 +717,7 @@ export function SharePointUploadPopover({
 
             <div className="flex items-center justify-between gap-2 border-t border-border pt-3.5">
               <div>
-                {madeUrl && (
+                {madeUrl && !onPick && (
                   <button
                     type="button"
                     onClick={() => void handleDownload(madeUrl, name.trim() || artifact.title)}
@@ -668,7 +754,7 @@ export function SharePointUploadPopover({
                   ) : (
                     <>
                       <FolderUp className="size-3.5" aria-hidden />
-                      <span>Save here</span>
+                      <span>{onPick ? "Use this folder" : "Save here"}</span>
                     </>
                   )}
                 </Button>
@@ -676,10 +762,10 @@ export function SharePointUploadPopover({
             </div>
           </form>
         )}
-      </div>
-      </div>
-    </div>
+      </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 
-  return createPortal(modalTree, document.body);
+  return modalTree;
 }

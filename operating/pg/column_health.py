@@ -378,11 +378,11 @@ def alarm_checks(conn: Any, schema: str = "biz") -> list[dict[str, Any]]:
     parts = []
     if loud:
         parts.append(f"0 on at least {zeros.ZERO_SHARE:.0%} with no decision: "
-                     + "; ".join(f"{n} ({f:.0%})" for n, f in loud[:8]))
+                     + "; ".join(f"{n} ({f:.0%})" for n, f in loud))   # every one named
     if moved:
         parts.append(f"ambiguous zero share moved more than {zeros.ZERO_DRIFT:.0%}: "
                      + "; ".join(f"{n} ({now:.0%} vs {base:.0%} declared)"
-                                 for n, (now, base) in moved[:8]))
+                                 for n, (now, base) in moved))
     detail = "; ".join(parts) if parts else f"{len(got)} number columns read"
     out.append(_check("zero_defaults", len(loud) + len(moved), 0, bool(parts), "zeros", detail))
     return out

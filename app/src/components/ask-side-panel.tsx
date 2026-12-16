@@ -1,27 +1,34 @@
 "use client";
 
 import Link from "next/link";
-import { createPortal } from "react-dom";
-import { useCallback, useEffect, useRef, useState } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { fastLazy } from "@/lib/fast-lazy";
 import { cellText, colLabel, formatCellValue, isHiddenColumn, isIdColumn, isMonthStartColumn, RecordCell } from "@/components/answer-format";
 import { AnswerCharts } from "@/components/answer-chart";
 import type { GalleryArtifact } from "@/components/artifacts/artifacts-studio";
 import { pinChartSpec, type CanvasArtifact } from "@/components/ask-answer-helpers";
 import { AnswerContextPanel } from "@/components/answer-context";
+import { ArtifactFrame } from "@/components/artifact-frame";
 import { saveCsv } from "@/components/charts/export";
 import { FileViewer, viewOf } from "@/components/file-viewer/file-viewer";
-import { getSharePointFolders, reportHref, saveInsight, type SharePointFolderInfo } from "@/lib/api";
+import { OpenInOffice } from "@/components/file-viewer/open-in-office";
+import { toDocumentArtifact, type AskDrawerFile } from "@/components/ask-chats";
+import { getSharePointFolders, keepLayout, saveInsight, type SharePointFolderInfo } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
 import { formatDate, plural, safeHref } from "@/lib/format";
-import { BarChart3, Check, Download, Ellipsis, FileSpreadsheet, FileText, FolderUp, Maximize2, Pin, Table2, X } from "@/lib/icons";
+import { BarChart3, Check, Download, Ellipsis, FileSpreadsheet, FileText, FolderUp, Maximize2, Pencil, Pin, Table2, X } from "@/lib/icons";
+import { SheetEditor } from "./sheet-editor/sheet-editor";
+import { editableSheets } from "./sheet-editor/inline-sheets";
 
 const ExcelExportButton = fastLazy(() => import("@/components/excel-export-button").then((m) => m.ExcelExportButton));
 const SharePointUploadPopover = fastLazy(() =>
   import("@/components/artifacts/sharepoint-upload-popover").then((m) => m.SharePointUploadPopover),
 );
 
+const ARTIFACT_RE = /^\/api\/instruct\/files\/f_[0-9a-f]{24}\/artifact\.html$/;
 const FILE_ID_RE = /\/api\/instruct\/files\/(f_[0-9a-f]{24})(?:\?|$)/;
 
 function extractFileId(downloadUrl: string): string | null {
@@ -42,13 +49,13 @@ function docBadgeType(name: string, kind?: string): GalleryArtifact["type"] {
   return "Doc";
 }
 
-function docUploadFormat(name: string, kind?: string): string {
-  const k = (kind || "").toLowerCase();
-  if (k === "csv" || /\.csv$/i.test(name || "")) return "csv";
-  if (k === "xlsx" || /\.xlsx$/i.test(name || "")) return "xlsx";
-  if (k === "pptx" || /\.pptx$/i.test(name || "")) return "pptx";
-  if (k === "pdf" || /\.pdf$/i.test(name || "")) return "pdf";
-  return "docx";
+/** The format a made file is saved in: its own kind (a page stays a page, never `.html.docx`);
+ * only an answer with no file made of it yet picks one, Word by default. */
+export function docUploadFormat(name: string, kind?: string): string {
+  const k = (kind || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (k) return k;
+  const ext = /\.([a-z0-9]{1,8})$/i.exec(name || "");
+  return ext ? ext[1].toLowerCase() : "docx";
 }
 
 const PANEL_BTN =
@@ -69,10 +76,18 @@ export function AskSidePanelContent({
   artifact,
   onClose,
   inLightbox = false,
+  editing = false,
+  threadFiles = [],
+  onOpenFile,
 }: {
   artifact: CanvasArtifact;
   onClose?: () => void;
   inLightbox?: boolean;
+  /** in the expanded layer: the workbook open in the editor (Edit), not the viewer */
+  editing?: boolean;
+  /** every file made in this chat, newest first: listed above a file when there is more than one */
+  threadFiles?: AskDrawerFile[];
+  onOpenFile?: (artifact: CanvasArtifact) => void;
 }) {
   if (artifact.kind === "context" && artifact.context) {
     const ctx = artifact.context;
@@ -82,25 +97,69 @@ export function AskSidePanelContent({
         openKey={artifact.id}
         onClose={onClose}
         renderFile={(doc) => (
-          <Deliverable artifact={{ id: `doc:${doc.download_url}`, kind: "document", title: doc.name, subtitle: "", question: artifact.question, documents: [doc] }} inLightbox={inLightbox} />
+          <Deliverable artifact={{ id: `doc:${doc.download_url}`, kind: "document", title: doc.name, subtitle: "", question: artifact.question, documents: [doc] }} inLightbox={inLightbox} threadFiles={threadFiles} onOpenFile={onOpenFile} />
         )}
       />
     );
   }
-  return <Deliverable artifact={artifact} onClose={onClose} inLightbox={inLightbox} />;
+  return <Deliverable artifact={artifact} onClose={onClose} inLightbox={inLightbox} editing={editing} threadFiles={threadFiles} onOpenFile={onOpenFile} />;
+}
+
+/** The files made in this chat, one row: the one shown marked, any other one click away. */
+function ThreadFiles({ files, current, onOpen }: { files: AskDrawerFile[]; current: string; onOpen: (artifact: CanvasArtifact) => void }) {
+  return (
+    <nav aria-label="Files in this chat" data-testid="thread-files" className="mt-2 flex items-center gap-1 overflow-x-auto text-[12px] [scrollbar-width:thin]">
+      <span className="shrink-0 pr-1 text-muted">{plural(files.length, "file")} in this chat</span>
+      {files.map((f) => {
+        const here = f.downloadUrl === current;
+        const Glyph = /\.(xlsx|xlsm|csv)$/i.test(f.name) || ["xlsx", "csv"].includes((f.kind || "").toLowerCase()) ? FileSpreadsheet : FileText;
+        return (
+          <button
+            key={f.id}
+            type="button"
+            aria-current={here || undefined}
+            onClick={() => !here && onOpen(toDocumentArtifact(f))}
+            title={f.name}
+            className={cn(
+              "inline-flex h-6 max-w-[220px] shrink-0 items-center gap-1 rounded-md border px-1.5 cursor-pointer",
+              here ? "border-border-strong bg-surface-2 font-medium text-fg" : "border-transparent text-muted hover:bg-surface-2 hover:text-fg",
+            )}
+          >
+            <Glyph className="size-3 shrink-0" strokeWidth={2} aria-hidden />
+            <span className="truncate">{f.name}</span>
+          </button>
+        );
+      })}
+    </nav>
+  );
 }
 
 function Deliverable({
   artifact,
   onClose,
   inLightbox = false,
+  editing = false,
+  threadFiles = [],
+  onOpenFile,
 }: {
   artifact: CanvasArtifact;
   onClose?: () => void;
   inLightbox?: boolean;
+  editing?: boolean;
+  threadFiles?: AskDrawerFile[];
+  onOpenFile?: (artifact: CanvasArtifact) => void;
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
+  // "use this layout from now on": the kind of document it is the layout of, in the person's words
+  const [layoutKind, setLayoutKind] = useState("");
+  const [layoutSaid, setLayoutSaid] = useState("");
+  // the company's default is the owner's own second step: what it shares, then Confirm
+  const [companyAsk, setCompanyAsk] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  // Edit opens the workbook in the editor in the expanded layer, room to work; closing it
+  // comes back to the viewer here (12-15: an editable grid drawn in the chat column after a
+  // reload, a read-only viewer when it was made: one place to view, one Edit to change it)
+  const [editOpen, setEditOpen] = useState(false);
   const [sheetCount, setSheetCount] = useState<number | null>(null);
   const [pinState, setPinState] = useState<"idle" | "saving" | "pinned" | "failed">("idle");
   const [pinError, setPinError] = useState("");
@@ -109,8 +168,6 @@ function Deliverable({
   const spFoldersAbortRef = useRef<AbortController | null>(null);
   const moreRef = useRef<HTMLDivElement>(null);
   const expandBtnRef = useRef<HTMLButtonElement>(null);
-  const lightboxRef = useRef<HTMLDivElement>(null);
-  const wasExpandedRef = useRef(false);
   const tableScrollRef = useRef<HTMLDivElement>(null);
   const [canScrollRight, setCanScrollRight] = useState(false);
 
@@ -140,38 +197,14 @@ function Deliverable({
     };
   }, [moreOpen]);
 
-  useEffect(() => {
-    if (!expanded) {
-      if (wasExpandedRef.current) {
-        wasExpandedRef.current = false;
-        expandBtnRef.current?.focus();
-      }
-      return;
-    }
-    wasExpandedRef.current = true;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    const focusTarget =
-      lightboxRef.current?.querySelector<HTMLElement>('[data-testid="close-side-panel"]') ??
-      lightboxRef.current;
-    focusTarget?.focus();
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
-      if (
-        lightboxRef.current?.querySelector('[role="menu"]') ||
-        document.querySelector('[data-testid="sharepoint-upload-popover"]')
-      ) {
-        return;
-      }
-      e.preventDefault();
-      setExpanded(false);
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("keydown", onKeyDown);
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [expanded]);
+  // the folder the person picked when asking for the file (the Create studio's "Save to"):
+  // the save opens there, checked live, and saves only on their confirm
+  const searchParams = useSearchParams();
+  const saveTo = useMemo(() => {
+    const raw = searchParams?.get("save_to") ?? "";
+    const [drive_id, folder_id] = raw.split("|");
+    return drive_id && folder_id ? { drive_id, folder_id } : null;
+  }, [searchParams]);
 
   const openSharePointUpload = useCallback(
     (doc: { name: string; kind?: string; download_url: string; size?: number }) => {
@@ -236,9 +269,29 @@ function Deliverable({
   }, [artifact.id, artifact.kind, syncTableScroll]);
 
   const docs = artifact.kind === "document" ? (artifact.documents ?? []) : [];
-  const primaryDoc = docs.length === 1 ? docs[0] : null;
+  // a made file's versions (a page fixed or edited again is its next version, never a second
+  // file), oldest first, the latest shown unless the person picks an earlier one
+  const latestDoc = docs.length === 1 ? docs[0] : null;
+  const versions = latestDoc ? [...(latestDoc.versions ?? []), latestDoc] : [];
+  const [pickedVersion, setPickedVersion] = useState<{ id: string; url: string } | null>(null);
+  const shownVersion = versions.find((v) => pickedVersion?.id === artifact.id && v.download_url === pickedVersion.url);
+  const primaryDoc =
+    latestDoc && shownVersion && shownVersion !== latestDoc
+      ? {
+          ...latestDoc,
+          name: shownVersion.name ?? latestDoc.name,
+          size: shownVersion.size ?? 0,
+          download_url: shownVersion.download_url,
+          artifact_url: shownVersion.artifact_url ?? null,
+          changes: [],
+          versions: [],
+        }
+      : latestDoc;
   const primaryDocFileId = primaryDoc ? extractFileId(primaryDoc.download_url) : null;
   const primaryIsSpreadsheet = Boolean(primaryDoc && primaryDocFileId && isSpreadsheetDoc(primaryDoc.name, primaryDoc.kind));
+  // a workbook the editor opens (the latest version of it: an earlier one is only viewed)
+  const editable = Boolean(primaryDoc && latestDoc && primaryDoc.download_url === latestDoc.download_url
+    && editableSheets([primaryDoc]).length > 0);
   const primaryDownloadHref = primaryDoc ? safeHref(primaryDoc.download_url) : null;
 
   const meta = KIND_META[artifact.kind === "context" ? "document" : artifact.kind];
@@ -293,7 +346,17 @@ function Deliverable({
   const isGeneratedDocument = artifact.kind === "document" && docs.length > 0;
   const showExportExcel =
     !isGeneratedDocument && (exportTables.length > 0 || (artifact.charts ?? []).length > 0);
-  const hasMoreMenu = showExportExcel || Boolean(pinnableChart);
+  const hasMoreMenu = showExportExcel || Boolean(pinnableChart) || Boolean(primaryDocFileId);
+  const keepAsLayout = async (scope: "me" | "company", confirm = false) => {
+    if (!primaryDocFileId || !layoutKind.trim()) return;
+    setCompanyAsk(false);
+    try {
+      const got = await keepLayout(layoutKind.trim(), `file:${primaryDocFileId}`, scope, confirm);
+      setLayoutSaid(scope === "company" ? `The company's ${got.kind ?? "documents"} now follow this layout.` : `Your ${got.kind ?? "documents"} now follow this layout.`);
+    } catch (err) {
+      setLayoutSaid(err instanceof Error ? err.message : "Not kept.");
+    }
+  };
 
   const headerTitle = primaryDoc
     ? primaryDoc.name
@@ -309,6 +372,8 @@ function Deliverable({
       ? primarySizeLabel || artifact.subtitle
       : artifact.subtitle;
 
+  // an interactive page made in this chat: only its own artifact route, never another address
+  const primaryArtifactSrc = primaryDoc?.artifact_url && ARTIFACT_RE.test(primaryDoc.artifact_url) ? primaryDoc.artifact_url : null;
   // one made file fills the panel, shown as it is (a workbook's grid, a document's pages)
   const fullHeightFile = Boolean(
     primaryDoc && primaryDocFileId && !primaryDoc.artifact_url && viewOf(primaryDoc.name, primaryDoc.kind),
@@ -332,7 +397,7 @@ function Deliverable({
         <div
           role="menu"
           data-testid="side-panel-more-menu"
-          className="absolute right-0 z-40 mt-1 flex w-48 flex-col gap-0.5 rounded-xl border border-border bg-raised p-1 shadow-pop"
+          className="absolute right-0 z-40 mt-1 flex w-60 flex-col gap-0.5 rounded-xl border border-border bg-raised p-1 shadow-pop"
         >
           {showExportExcel && (
             <ExcelExportButton
@@ -376,13 +441,49 @@ function Deliverable({
               </button>
             )
           )}
+          {primaryDocFileId && (
+            <form
+              data-testid="side-panel-keep-layout"
+              className="flex flex-col gap-1 border-t border-border/70 px-2.5 py-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void keepAsLayout("me");
+              }}
+            >
+              <label className="text-[12px] text-muted" htmlFor="keep-layout-kind">Use this layout from now on for</label>
+              <input
+                id="keep-layout-kind"
+                value={layoutKind}
+                onChange={(e) => setLayoutKind(e.target.value)}
+                placeholder="customer quotes"
+                className="rounded-md border border-border bg-bg px-2 py-1 text-[12.5px] text-fg"
+              />
+              <div className="flex gap-1.5">
+                <button type="submit" disabled={!layoutKind.trim()} className="rounded-md px-2 py-1 text-[12.5px] font-medium text-fg hover:bg-hover disabled:opacity-50">Mine</button>
+                <button type="button" disabled={!layoutKind.trim()} onClick={() => { setLayoutSaid(""); setCompanyAsk(true); }} className="rounded-md px-2 py-1 text-[12.5px] font-medium text-fg hover:bg-hover disabled:opacity-50">Company default</button>
+              </div>
+              {companyAsk && (
+                <div data-testid="side-panel-company-confirm" className="flex flex-col gap-1">
+                  <p className="text-[12px] text-muted">Everyone who makes {layoutKind.trim() || "this kind of document"} will open this file to follow it, with what it says.</p>
+                  <div className="flex gap-1.5">
+                    <button type="button" onClick={() => void keepAsLayout("company", true)} className="rounded-md px-2 py-1 text-[12.5px] font-medium text-fg hover:bg-hover">Confirm</button>
+                    <button type="button" onClick={() => setCompanyAsk(false)} className="rounded-md px-2 py-1 text-[12.5px] font-medium text-muted hover:bg-hover">Cancel</button>
+                  </div>
+                </div>
+              )}
+              {layoutSaid && <p role="status" className="text-[12px] text-muted">{layoutSaid}</p>}
+            </form>
+          )}
         </div>
       )}
     </div>
   ) : null;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-bg">
+    // an interactive page fills the viewer's height in every place the panel is shown: a flex
+    // column (the lightbox) sizes it by flex-1, a block of set height (the reader, the phone
+    // sheet) by h-full; without it the frame keeps a browser's default 150 px
+    <div className={cn("flex min-h-0 flex-1 flex-col bg-bg", primaryArtifactSrc && "h-full")} data-testid="side-panel-root">
       {/* Header: Row 1 gives long filenames full width beside Expand/Close; Row 2 holds primary document actions */}
       <div className="shrink-0 border-b border-border/80 bg-bg px-4 py-2.5">
         <div
@@ -438,11 +539,55 @@ function Deliverable({
             )}
           </div>
         </div>
+        {primaryDoc && onOpenFile && threadFiles.length > 1 && (
+          <ThreadFiles files={threadFiles} current={latestDoc?.download_url ?? primaryDoc.download_url} onOpen={onOpenFile} />
+        )}
+        {primaryDoc && versions.length > 1 && (
+          <nav aria-label="Versions of this file" data-testid="file-versions" className="mt-2 flex items-center gap-1 text-[12px]">
+            <span className="shrink-0 pr-1 text-muted">Version</span>
+            {versions.map((v, i) => {
+              const here = v.download_url === primaryDoc.download_url;
+              return (
+                <button
+                  key={v.download_url}
+                  type="button"
+                  aria-current={here || undefined}
+                  onClick={() => setPickedVersion({ id: artifact.id, url: v.download_url })}
+                  title={i === versions.length - 1 ? "Latest version" : `Version ${i + 1}`}
+                  className={cn(
+                    "inline-flex h-6 min-w-6 items-center justify-center rounded-md border px-1.5 tabular-nums cursor-pointer",
+                    here ? "border-border-strong bg-surface-2 font-medium text-fg" : "border-transparent text-muted hover:bg-surface-2 hover:text-fg",
+                  )}
+                >
+                  {i + 1}
+                </button>
+              );
+            })}
+            {primaryDoc.download_url !== latestDoc?.download_url && <span className="pl-1 text-muted">an earlier version</span>}
+          </nav>
+        )}
         {primaryDoc && (
           <div
             className="mt-2 flex flex-wrap items-center gap-1.5"
             data-testid="side-panel-actions"
           >
+            {editable && !inLightbox && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditOpen(true);
+                  setExpanded(true);
+                }}
+                data-testid="side-panel-edit"
+                className={cn(PANEL_BTN, "font-semibold text-fg")}
+              >
+                <Pencil className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                <span>Edit</span>
+              </button>
+            )}
+            {primaryDocFileId && (
+              <OpenInOffice doc={primaryDoc} onSaveElsewhere={() => openSharePointUpload(primaryDoc)} />
+            )}
             <button
               type="button"
               onClick={() => openSharePointUpload(primaryDoc)}
@@ -453,17 +598,6 @@ function Deliverable({
               <FolderUp className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
               <span>Save to SharePoint</span>
             </button>
-            {reportHref(primaryDoc.download_url) && (
-              <a
-                href={reportHref(primaryDoc.download_url) ?? undefined}
-                target="_blank"
-                rel="noreferrer"
-                data-testid="side-panel-report"
-                className={PANEL_BTN}
-              >
-                <span>Open as report</span>
-              </a>
-            )}
             {primaryDownloadHref && (
               <a
                 href={primaryDownloadHref}
@@ -488,7 +622,21 @@ function Deliverable({
 
 
       {/* Body fills 100% of remaining vertical height — zero dead whitespace below the grid */}
-      {fullHeightFile && primaryDoc && primaryDocFileId ? (
+      {primaryArtifactSrc && primaryDoc ? (
+        // an interactive page the Ask built, run as it was made: its own scripts in a frame
+        // with no same-origin access, no parent and no network (the API serves it under
+        // file_build.artifact_csp; the frame's sandbox says the same here)
+        <ArtifactFrame key={primaryArtifactSrc} title={primaryDoc.name} src={primaryArtifactSrc} />
+      ) : editing && editable && primaryDoc && primaryDocFileId ? (
+        <div className="flex min-h-0 flex-1 flex-col p-3" data-testid="side-panel-editor">
+          <SheetEditor
+            handle={`file:${primaryDocFileId}`}
+            name={primaryDoc.name}
+            showName={false}
+            height={Math.max(360, Math.round((typeof window !== "undefined" ? window.innerHeight : 900) * 0.9) - 170)}
+          />
+        </div>
+      ) : fullHeightFile && primaryDoc && primaryDocFileId ? (
         <div className="flex min-h-0 flex-1 flex-col">
           <FileViewer
             handle={`file:${primaryDocFileId}`}
@@ -703,32 +851,51 @@ function Deliverable({
       {spUpload && (
         <SharePointUploadPopover
           artifact={spUpload.artifact}
+          initialFolder={saveTo}
           folders={spFolders}
           defaultFormat={spUpload.defaultFormat}
           onClose={() => setSpUpload(null)}
         />
       )}
 
-      {!inLightbox && expanded && typeof document !== "undefined" &&
-        createPortal(
-          <div
-            ref={lightboxRef}
-            tabIndex={-1}
-            role="dialog"
-            aria-modal="true"
-            aria-label={headerTitle || "Expanded preview"}
-            data-testid="side-panel-lightbox"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) setExpanded(false);
-            }}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-fg/40 p-4 backdrop-blur-xs outline-none"
-          >
-            <div className="flex h-[90vh] w-[90vw] max-w-[1440px] flex-col overflow-hidden rounded-2xl border border-border-strong bg-bg shadow-2xl">
-              <AskSidePanelContent artifact={artifact} onClose={() => setExpanded(false)} inLightbox />
-            </div>
-          </div>,
-          document.body,
-        )}
+      {!inLightbox && (
+        // The expanded preview is its own dialog layer (Radix): opened from inside another
+        // modal (the library's viewer) it stacks on it, so it takes the pointer and focus
+        // (a bare portal under <body> inherited the outer dialog's pointer-events: none:
+        // nothing in it scrolled or clicked, 12-15) and Esc or X close only this layer.
+        <Dialog.Root open={expanded} onOpenChange={(open) => {
+          setExpanded(open);
+          if (!open) setEditOpen(false);
+        }}>
+          <Dialog.Portal>
+            <Dialog.Overlay className="fixed inset-0 z-[60] bg-fg/40 backdrop-blur-xs" />
+            <Dialog.Content
+              aria-describedby={undefined}
+              data-testid="side-panel-lightbox"
+              onOpenAutoFocus={(e) => {
+                const close = (e.currentTarget as HTMLElement | null)?.querySelector<HTMLElement>('[data-testid="close-side-panel"]');
+                if (close) {
+                  e.preventDefault();
+                  close.focus();
+                }
+              }}
+              onCloseAutoFocus={(e) => {
+                e.preventDefault();
+                expandBtnRef.current?.focus();
+              }}
+              onEscapeKeyDown={(e) => {
+                // a menu or the save dialog open inside it takes Esc first
+                const here = e.currentTarget as HTMLElement | null;
+                if (here?.querySelector('[role="menu"]') || document.querySelector('[data-testid="sharepoint-upload-popover"]')) e.preventDefault();
+              }}
+              className="fixed left-1/2 top-1/2 z-[60] flex h-[90vh] w-[90vw] max-w-[1440px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-border-strong bg-bg shadow-2xl outline-none"
+            >
+              <Dialog.Title className="sr-only">{headerTitle || "Expanded preview"}</Dialog.Title>
+              <AskSidePanelContent artifact={artifact} onClose={() => { setExpanded(false); setEditOpen(false); }} inLightbox editing={editOpen} />
+            </Dialog.Content>
+          </Dialog.Portal>
+        </Dialog.Root>
+      )}
     </div>
   );
 }

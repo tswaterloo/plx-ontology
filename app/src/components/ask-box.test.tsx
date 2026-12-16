@@ -150,6 +150,22 @@ describe("AskBox autocomplete", () => {
     expect(sessionStorage.getItem("t.draft")).toBeNull();
   });
 
+  // 12-15: an edited question stayed in the box for every later chat, New chat included
+  it("keeps each chat's unsent question to that chat: another chat opens with its own or an empty box", () => {
+    sessionStorage.clear();
+    const { rerender } = render(<AskBox onSubmit={vi.fn()} draftKey="t.draft:a" />);
+    type(screen.getByRole("combobox"), "make me a quote for Westside");
+    const box = () => (screen.getByRole("combobox") as HTMLTextAreaElement).value;
+    rerender(<AskBox onSubmit={vi.fn()} draftKey="t.draft:new:1" />);
+    expect(box()).toBe("");
+    expect(sessionStorage.getItem("t.draft:new:1")).toBeNull();
+    type(screen.getByRole("combobox"), "late POs");
+    rerender(<AskBox onSubmit={vi.fn()} draftKey="t.draft:a" />);
+    expect(box()).toBe("make me a quote for Westside");
+    rerender(<AskBox onSubmit={vi.fn()} draftKey="t.draft:new:1" />);
+    expect(box()).toBe("late POs");
+  });
+
   it("works when storage throws", () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new Error("off");

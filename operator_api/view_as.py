@@ -58,13 +58,13 @@ ROUTES = frozenset({
     "/api/schedule/overview", "/api/finance/currency-audit",
     # Files (read-only through the viewed person's host item gate)
     "/api/files", "/api/files/original",
-    "/api/files/pages", "/api/files/grid", "/api/files/grid/rows",
+    "/api/files/pages", "/api/files/grid", "/api/files/grid/rows", "/api/files/sheet",
     # Assist / Autopilot / Memory / Work Log / Switches
     "/api/autopilot", "/api/autopilot/drafts", "/api/autopilot/schedules", "/api/autopilot/audit",
     "/api/autopilot/catalog", "/api/autopilot/colleagues",
     "/api/autopilot/scorecard", "/api/autopilot/time-saved",
     "/api/assist/workflows", "/api/assist/jobs",
-    "/api/prepared", "/api/digests", "/api/instructions/recurring",
+    "/api/prepared", "/api/instructions/recurring",
     "/api/memory", "/api/memory/people",
     "/api/work-log", "/api/work-log/autopilot-days", "/api/time-saved", "/api/actions/log",
     "/api/teams/connection",
@@ -74,12 +74,12 @@ ROUTES = frozenset({
     "/api/insights", "/api/insights/all/stream", "/api/insights/pages", "/api/insight-news",
     # Documents & Templates
     "/api/templates", "/api/templates/learned", "/api/templates/suggest",
-    "/api/templates/answer-bank", "/api/templates/repo", "/api/brand-kit",
+    "/api/templates/answer-bank", "/api/brand-kit",
     "/api/sharepoint/folders",
     # Records, Search & Trust
     "/api/records/views", "/api/records/list", "/api/biz/page", "/api/suggest",
     "/api/order", "/api/account",
-    "/api/source", "/api/source/records", "/api/source/conversation", "/api/feeds", "/api/trust",
+    "/api/source", "/api/source/records", "/api/feeds", "/api/trust",
     # Ask history & optionality catalog (read-only; POST /api/ask remains refused)
     "/api/ask/chats", "/api/ask/optionality",
     # Alerts & Watching

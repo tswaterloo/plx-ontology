@@ -64,7 +64,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS thread_shares_active_uniq
   WHERE revoked_at IS NULL;
 """
 
+# A service session's asks (the quality walk) by seq: the chats list leaves them out without
+# reading every answer's detail to find its "service" mark (12-15: 0.4-2.5 s per load for a
+# reader with a few hundred answers). Filled once from the marks already kept, then by
+# ``WorkLog.record`` as each is written.
+_SERVICE_ASKS = """
+CREATE TABLE IF NOT EXISTS ask_service (seq INTEGER PRIMARY KEY);
+INSERT OR IGNORE INTO ask_service (seq)
+  SELECT seq FROM event WHERE kind = 'ask' AND detail LIKE '%"service":%'
+    AND json_valid(detail) AND json_extract(detail, '$.service') IS NOT NULL;
+"""
+
 STEPS = ((1, "initial", (_DDL,)),
          (2, "covering_indexes", (_COVERING,)),
          (3, "hidden_threads", (_HIDDEN,)),
-         (4, "thread_shares", (_SHARES,)))
+         (4, "thread_shares", (_SHARES,)),
+         (5, "service_asks", (_SERVICE_ASKS,)))

@@ -200,12 +200,24 @@ def apply(write: Any, table: str, where: str = "true") -> dict[str, int]:
                 comms.scope_keys_sql("biz.teams_messages", "chat_topic", "t", table)
                 + f" WHERE t.chat IN (SELECT chat_key FROM pg_temp.tm_members) AND ({where})"
             ).fetchall())
+        # only the rows whose conversation values change are written: every message of a
+        # changed chat is in ``where``, nearly all of them with the values they already hold
+        # (the stored topic compared as text: opened when sealed)
+        from operating.pg.business_comms import changes
+        ctype = ("coalesce(m.chat_type, CASE WHEN starts_with(t.handle, 'teams-channel://') "
+                 "THEN 'channel' END)")
+        stored_topic = comms.opened("t.chat_topic", "biz.teams_messages", "chat_topic",
+                                    "t.handle")
+        if stored_topic != "t.chat_topic":   # this session opens the stored topics
+            comms.attach(write if hasattr(write, "cursor") else write.connection)
         write.execute(
-            f"UPDATE {table} t SET chat_topic = {topic}, "
-            "chat_type = coalesce(m.chat_type, CASE WHEN starts_with(t.handle, 'teams-channel://') THEN 'channel' END), "
+            f"UPDATE {table} t SET chat_topic = {topic}, chat_type = {ctype}, "
             "members = m.members, addresses = m.addresses, domains = m.domains, "
             f"member_ids = m.member_ids FROM pg_temp.tm_members m WHERE m.chat_key = t.chat "
-            f"AND ({where})")
+            f"AND ({where}) AND (({stored_topic}) IS DISTINCT FROM m.chat_topic OR "
+            + changes([("chat_type", ctype), ("members", "m.members"),
+                       ("addresses", "m.addresses"), ("domains", "m.domains"),
+                       ("member_ids", "m.member_ids")], "t") + ")")
         row = write.execute(
             f"SELECT count(*), "
             "count(*) FILTER (WHERE cardinality(members) > 0), "

@@ -14,6 +14,8 @@ from operating.pg import bare_mentions as BM
 from operating.pg.sqlite_compat import PgCompatConnection
 
 OWN = BM.own_words()
+# the served-mention probe: link_rows by the mail objects and the schema's mention types
+SERVED_PROBE = "from_object = ANY(%s) AND link_type = ANY(%s) AND superseded_at"
 
 
 class FakeConn:
@@ -105,14 +107,14 @@ class Rows(unittest.TestCase):
         with mock.patch.object(conn, "execute", wraps=conn.execute) as execute:
             rows = BM.mail_rows(conn, mails, OWN, "t", stats)
             probes = [params[0] for (sql, params), _ in execute.call_args_list
-                      if "link_type LIKE" in sql]
+                      if SERVED_PROBE in sql]
         self.assertEqual(probes, [sorted([self.MAIL, "Email:other"])])
         self.assertEqual(stats["ambiguous"], 1)
         self.assertEqual([(r["from_object"], r["to_object"]) for r in rows],
                          [("Email:other", "Product:portal:1")])
         conn.sql.clear()
         self.assertEqual(BM.mail_rows(conn, mails[1:], OWN, "t"), [])
-        self.assertFalse(any("link_type LIKE" in sql for sql in conn.sql))
+        self.assertFalse(any(SERVED_PROBE in sql for sql in conn.sql))
 
     def test_rows_carry_mail_markings_and_skip_served(self):
         mails = [{"handle": "h1", "text": "RE: WINN01 MC4206 IN1000118446"}]
@@ -229,6 +231,19 @@ class Serving(unittest.TestCase):
         BM.check_schema(load_schema().link_types)
         with self.assertRaises(SystemExit):
             BM.check_schema({"Email.mentions_customer": {"from": "Email", "to": "Supplier"}})
+        # the twin and mention reads name the schema's link types; a schema with no
+        # same_record type refuses (every holder pair would look unjoined)
+        twins, mentions = BM.link_types()
+        self.assertIn("Customer.same_record_as", twins)
+        self.assertIn("Email.mentions_customer", mentions)
+        BM.link_types.cache_clear()
+        fake = type("S", (), {"link_types": {"Email.mentions_customer": {"bindings": []}}})()
+        try:
+            with mock.patch("ontology.schema.load_schema", return_value=fake), \
+                    self.assertRaises(SystemExit):
+                BM.link_types()
+        finally:
+            BM.link_types.cache_clear()
 
     def test_search_path_by_switches(self):
         cases = {(): "ontology, public",

@@ -294,10 +294,13 @@ class DocFillApi(ti.InstructApi):
         fill = self.fill_from_mail()
         card = {"card_id": fill["reply"]["card_id"], "kind": "reply_in_thread"}
         shown = self.ana.post("/api/actions/preview", json=card).json()
-        # the kept file changes on disk after the preview: the confirm refuses, nothing sent
+        # the kept file changes in the store after the preview: the confirm refuses, nothing
+        # sent
         file_id = fill["download_url"].rsplit("/", 1)[1]
-        path = self.tmp / "instruct" / "files" / file_id
-        path.write_bytes(path.read_bytes() + b"x")
+        desk = self.backend._uploads()
+        changed = desk.kept_bytes(file_id) + b"x"
+        with desk.store.engine.tx() as tx:
+            tx.x("UPDATE made.versions SET body = ? WHERE file_id = ?", (changed, file_id))
         done = self.ana.post("/api/actions/confirm", json={
             **card, "confirm": True, "idempotency_key": "fill-reply-0002-key",
             "payload_hash": shown["payload_hash"]})

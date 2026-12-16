@@ -138,7 +138,7 @@ export function recentChips(chats: AskChats | null | undefined): string[] {
 }
 
 /** How many recent questions show before "Show all" (display only: Show all lists every one). */
-export const RECENT_SHOWN = 6;
+export const RECENT_SHOWN = 3;
 
 export function GenieOneBar({ mode, onModeChange, onSubmitPrompt, seed }: GenieOneBarProps) {
   const [draft, setDraft] = useState("");
@@ -155,6 +155,8 @@ export function GenieOneBar({ mode, onModeChange, onSubmitPrompt, seed }: GenieO
   const [recent, setRecent] = useState<string[] | null>(null);
   const [recentFailed, setRecentFailed] = useState(false);
   const [allRecent, setAllRecent] = useState(false);
+  // 12-15 owner walk: the person's questions as big chips read as clutter; folded behind one quiet line
+  const [recentOpen, setRecentOpen] = useState(false);
   useEffect(() => {
     const ctl = new AbortController();
     Promise.resolve()
@@ -244,15 +246,24 @@ export function GenieOneBar({ mode, onModeChange, onSubmitPrompt, seed }: GenieO
 
       <div className="mt-2 space-y-2 border-t border-border/50 pt-2" data-testid="insights-samples">
         {recent && recent.length > 0 ? (
-          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Your recent questions" data-testid="genie-one-chips">
-            <span className="mr-1 text-[11.5px] font-medium text-faint">Your recent questions:</span>
-            {(allRecent ? recent : recent.slice(0, RECENT_SHOWN)).map((q) => (
-              <SampleButton key={q} text={q} onAsk={submit} />
-            ))}
-            {recent.length > RECENT_SHOWN && (
-              <button type="button" onClick={() => setAllRecent((v) => !v)} data-testid="genie-one-chips-all" className="h-6 rounded-md px-2 text-[11.5px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer">
-                {allRecent ? "Fewer" : `Show all ${recent.length}`}
-              </button>
+          <div className="text-[12px]">
+            <button type="button" aria-expanded={recentOpen} onClick={() => setRecentOpen((v) => !v)} data-testid="genie-one-recent-toggle"
+              className="font-medium text-faint hover:text-fg cursor-pointer">
+              Your recent questions <span className="num">{recent.length}</span>
+            </button>
+            {recentOpen && (
+              <ul className="mt-1 space-y-0.5" aria-label="Your recent questions" data-testid="genie-one-chips">
+                {(allRecent ? recent : recent.slice(0, RECENT_SHOWN)).map((q) => (
+                  <li key={q}><SampleButton text={q} onAsk={submit} /></li>
+                ))}
+                {recent.length > RECENT_SHOWN && (
+                  <li>
+                    <button type="button" onClick={() => setAllRecent((v) => !v)} data-testid="genie-one-chips-all" className="text-[11.5px] font-medium text-muted hover:text-fg cursor-pointer">
+                      {allRecent ? "Fewer" : `Show all ${recent.length}`}
+                    </button>
+                  </li>
+                )}
+              </ul>
             )}
           </div>
         ) : recent ? (
@@ -271,7 +282,7 @@ function SampleButton({ text, onAsk }: { text: string; onAsk: (q: string) => voi
       type="button"
       onClick={() => onAsk(text)}
       title={text}
-      className="inline-flex min-h-7 max-w-[340px] items-center rounded-md border border-border/80 bg-bg px-2.5 py-1 text-left text-[12.5px] text-fg/85 transition-colors hover:border-border-strong hover:bg-hover hover:text-fg cursor-pointer"
+      className="block max-w-full truncate text-left text-[12px] text-muted transition-colors hover:text-fg hover:underline cursor-pointer"
     >
       <span className="truncate">{text}</span>
     </button>

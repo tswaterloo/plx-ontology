@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 from operating import humanize, mcp_server, measures, ontology_tools_sql as sqlt  # noqa: F401
-from operating import ontology_tools_packages as pkgs, purchasing_loop as pl
+from operating import purchasing_loop as pl
 from operator_api import (
     ask_queries,
     ask_refs,
@@ -45,51 +45,7 @@ class Wave20ESpeedAndAccuracyTests(unittest.TestCase):
             humanize.polish(jargon_with_tic)
             self.assertEqual(len(calls), 1)
 
-    def test_invoice_payment_status_annotated_in_packages_and_po_lifecycle_edge_cases(self) -> None:
-        paid_inv = pkgs._annotate_invoice_payment({
-            "document_number": "INV-1",
-            "original_amount": "500.00",
-            "original_amount_currency": "CAD",
-            "amount_due": "0.00",
-            "amount_due_currency": "CAD",
-            "paid": True,
-        })
-        self.assertEqual(paid_inv["payment_status"], "paid in full (0 due)")
-
-        # $0 unpaid invoice MUST NOT be mislabeled as paid in full!
-        zero_unpaid = pkgs._annotate_invoice_payment({
-            "document_number": "INV-ZERO",
-            "original_amount": "0.00",
-            "original_amount_currency": "CAD",
-            "amount_due": "0.00",
-            "amount_due_currency": "CAD",
-            "paid": False,
-        })
-        self.assertEqual(zero_unpaid["payment_status"], "unpaid")
-
-        # Applied credit memo (negative original, 0 due) -> "credit applied (0 due)"
-        credit_applied = pkgs._annotate_invoice_payment({
-            "document_number": "CM-1",
-            "original_amount": "-150.00",
-            "original_amount_currency": "CAD",
-            "amount_due": "0.00",
-            "amount_due_currency": "CAD",
-            "paid": None,
-        })
-        self.assertEqual(credit_applied["payment_status"], "credit applied (0 due)")
-
-        open_inv = pkgs._annotate_invoice_payment({
-            "document_number": "INV-2",
-            "original_amount": "500.00",
-            "original_amount_currency": "CAD",
-            "amount_due": "250.00",
-            "amount_due_currency": "CAD",
-            "due_date": "2026-12-10",
-            "paid": False,
-        })
-        self.assertIn("open, 250.00 CAD due", open_inv["payment_status"])
-        self.assertIn("due 2026-12-10", open_inv["payment_status"])
-
+    def test_po_lifecycle_edge_cases(self) -> None:
         report = pl.build_purchasing_loop(
             purchase_orders=[{
                 "handle": "po://1",

@@ -2325,6 +2325,43 @@ class Coverage(Fixture, unittest.TestCase):
         self.assertIn(("unreachable", "Email"),
                       {(f["kind"], f.get("type")) for f in again["findings"]})
 
+    def test_a_refresh_between_the_held_count_and_the_door_count_is_no_mismatch(self):
+        """Both sides of the door cross-check are one snapshot: a row a refresh commits
+        between them is counted by neither (12-12..12-15 the delta added purchase orders
+        between the two reads and every run alarmed door_mismatch)."""
+        import psycopg
+        from operating.pg import sql_views
+        dst = sql_views.guarded_schema("biz")
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute("CREATE TABLE biz.cov_probe (handle text, ai_ok boolean, "
+                      "access_class int)")
+            c.execute("INSERT INTO biz.cov_probe VALUES ('a', true, 7), ('b', true, 7), "
+                      "('c', false, 7), ('d', true, 8)")
+            c.execute(f"CREATE VIEW {dst}.cov_probe AS SELECT handle FROM biz.cov_probe "
+                      "WHERE ai_ok AND access_class = 7")
+            c.execute(f"GRANT SELECT ON {dst}.cov_probe TO {sql_views.INTERNAL_ROLE}")
+        self.addCleanup(self._drop_probe, dst)
+        real = cov._set_reader
+
+        def refresh_commits_then_read(pg, settings):
+            with psycopg.connect(self.dsn, autocommit=True) as w:
+                w.execute("INSERT INTO biz.cov_probe VALUES ('e', true, 7)")
+            real(pg, settings)
+        with psycopg.connect(self.dsn, autocommit=True) as pg, \
+                mock.patch.object(cov, "_set_reader", refresh_commits_then_read):
+            got = cov._door_counts(pg, "biz", {}, ["cov_probe"], [7])
+        self.assertEqual((got["held"]["cov_probe"], got["views"]["cov_probe"]), (2, 2))
+        # the next run sees the committed row on both sides
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            got = cov._door_counts(pg, "biz", {}, ["cov_probe"], [7])
+        self.assertEqual((got["held"]["cov_probe"], got["views"]["cov_probe"]), (3, 3))
+
+    def _drop_probe(self, dst):
+        import psycopg
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute(f"DROP VIEW IF EXISTS {dst}.cov_probe")
+            c.execute("DROP TABLE IF EXISTS biz.cov_probe")
+
     def test_a_failed_records_read_is_a_failed_run_not_every_type_unreachable(self):
         import tempfile
         from pathlib import Path
@@ -2332,8 +2369,8 @@ class Coverage(Fixture, unittest.TestCase):
         decide(self.dsn, None)
         real = cov._door_counts
 
-        def broken(pg, s, settings, views):
-            got = real(pg, s, settings, views)
+        def broken(pg, s, settings, views, held=()):
+            got = real(pg, s, settings, views, held)
             got["views"]["records"], got["records"] = None, {}
             return got
         with tempfile.TemporaryDirectory() as tmp, \

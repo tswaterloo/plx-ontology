@@ -1,0 +1,419 @@
+{
+ "AWSTemplateFormatVersion": "2010-09-09",
+ "Description": "PLX Security Tooling: Entra key copier and KMS key cutoff",
+ "Parameters": {
+  "CodeBucket": {
+   "Type": "String"
+  },
+  "CodeKey": {
+   "Type": "String"
+  },
+  "CryptoAccountId": {
+   "Type": "String"
+  },
+  "TenantId": {
+   "Type": "String"
+  },
+  "K1Arn": {
+   "Type": "String"
+  },
+  "K2Arn": {
+   "Type": "String"
+  },
+  "BurstNormal": {
+   "Type": "String",
+   "Default": "",
+   "Description": "measured decrypts per 5 min; empty = burst rule unarmed"
+  },
+  "OwnerEmail": {
+   "Type": "String",
+   "Description": "where alarms go (the owner's address)"
+  }
+ },
+ "Resources": {
+  "CopierRole": {
+   "Type": "AWS::IAM::Role",
+   "Properties": {
+    "RoleName": "plx-jwks-copy",
+    "AssumeRolePolicyDocument": {
+     "Version": "2012-10-17",
+     "Statement": [
+      {
+       "Effect": "Allow",
+       "Principal": {
+        "Service": "lambda.amazonaws.com"
+       },
+       "Action": "sts:AssumeRole"
+      }
+     ]
+    },
+    "ManagedPolicyArns": [
+     "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+    ],
+    "Policies": [
+     {
+      "PolicyName": "own",
+      "PolicyDocument": {
+       "Version": "2012-10-17",
+       "Statement": [
+        {
+         "Effect": "Allow",
+         "Action": "s3:PutObject",
+         "Resource": {
+          "Fn::Sub": "arn:aws:s3:::plx-door-jwks-${CryptoAccountId}/entra-jwks.json"
+         }
+        }
+       ]
+      }
+     }
+    ]
+   }
+  },
+  "Copier": {
+   "Type": "AWS::Lambda::Function",
+   "Properties": {
+    "FunctionName": "plx-jwks-copy",
+    "Runtime": "python3.12",
+    "Architectures": [
+     "arm64"
+    ],
+    "Handler": "operating.record_door.jwks_copy.handler",
+    "MemorySize": 256,
+    "Timeout": 30,
+    "Role": {
+     "Fn::GetAtt": [
+      "CopierRole",
+      "Arn"
+     ]
+    },
+    "Code": {
+     "S3Bucket": {
+      "Ref": "CodeBucket"
+     },
+     "S3Key": {
+      "Ref": "CodeKey"
+     }
+    },
+    "Environment": {
+     "Variables": {
+      "PLX_TENANT_ID": {
+       "Ref": "TenantId"
+      },
+      "PLX_JWKS_BUCKET": {
+       "Fn::Sub": "plx-door-jwks-${CryptoAccountId}"
+      }
+     }
+    }
+   }
+  },
+  "Hourly": {
+   "Type": "AWS::Events::Rule",
+   "Properties": {
+    "ScheduleExpression": "rate(1 hour)",
+    "Targets": [
+     {
+      "Id": "copy",
+      "Arn": {
+       "Fn::GetAtt": [
+        "Copier",
+        "Arn"
+       ]
+      }
+     }
+    ]
+   }
+  },
+  "HourlyMayInvoke": {
+   "Type": "AWS::Lambda::Permission",
+   "Properties": {
+    "FunctionName": {
+     "Ref": "Copier"
+    },
+    "Action": "lambda:InvokeFunction",
+    "Principal": "events.amazonaws.com",
+    "SourceArn": {
+     "Fn::GetAtt": [
+      "Hourly",
+      "Arn"
+     ]
+    }
+   }
+  },
+  "CutoffTable": {
+   "Type": "AWS::DynamoDB::Table",
+   "Properties": {
+    "TableName": "plx-cutoff-state",
+    "BillingMode": "PAY_PER_REQUEST",
+    "AttributeDefinitions": [
+     {
+      "AttributeName": "k",
+      "AttributeType": "S"
+     }
+    ],
+    "KeySchema": [
+     {
+      "AttributeName": "k",
+      "KeyType": "HASH"
+     }
+    ],
+    "TimeToLiveSpecification": {
+     "AttributeName": "expires",
+     "Enabled": true
+    }
+   }
+  },
+  "CutoffRole": {
+   "Type": "AWS::IAM::Role",
+   "Properties": {
+    "RoleName": "plx-key-cutoff",
+    "AssumeRolePolicyDocument": {
+     "Version": "2012-10-17",
+     "Statement": [
+      {
+       "Effect": "Allow",
+       "Principal": {
+        "Service": "lambda.amazonaws.com"
+       },
+       "Action": "sts:AssumeRole"
+      }
+     ]
+    },
+    "ManagedPolicyArns": [
+     "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+    ],
+    "Policies": [
+     {
+      "PolicyName": "own",
+      "PolicyDocument": {
+       "Version": "2012-10-17",
+       "Statement": [
+        {
+         "Effect": "Allow",
+         "Action": [
+          "kms:DisableKey",
+          "kms:DescribeKey"
+         ],
+         "Resource": [
+          {
+           "Ref": "K1Arn"
+          },
+          {
+           "Ref": "K2Arn"
+          }
+         ]
+        },
+        {
+         "Effect": "Allow",
+         "Action": [
+          "dynamodb:GetItem",
+          "dynamodb:UpdateItem",
+          "dynamodb:ConditionCheckItem"
+         ],
+         "Resource": {
+          "Fn::GetAtt": [
+           "CutoffTable",
+           "Arn"
+          ]
+         }
+        }
+       ]
+      }
+     }
+    ]
+   }
+  },
+  "Cutoff": {
+   "Type": "AWS::Lambda::Function",
+   "Properties": {
+    "FunctionName": "plx-key-cutoff",
+    "Runtime": "python3.12",
+    "Architectures": [
+     "arm64"
+    ],
+    "Handler": "operating.record_door.cutoff.handler",
+    "MemorySize": 256,
+    "Timeout": 30,
+    "Role": {
+     "Fn::GetAtt": [
+      "CutoffRole",
+      "Arn"
+     ]
+    },
+    "Code": {
+     "S3Bucket": {
+      "Ref": "CodeBucket"
+     },
+     "S3Key": {
+      "Ref": "CodeKey"
+     }
+    },
+    "Environment": {
+     "Variables": {
+      "PLX_CUTOFF": {
+       "Fn::Sub": [
+        "{\"keys\": [\"${K1Arn}\", \"${K2Arn}\"], \"state_table\": \"plx-cutoff-state\", \"door_roles\": [\"arn:aws:iam::${CryptoAccountId}:role/plx-record-door\", \"arn:aws:iam::${CryptoAccountId}:role/plx-door-restricted\"], \"burst_normal\": \"${BurstNormal}\", \"burst_window_seconds\": 300}",
+        {}
+       ]
+      }
+     }
+    },
+    "ReservedConcurrentExecutions": 5
+   }
+  },
+  "CutoffBus": {
+   "Type": "AWS::Events::EventBus",
+   "Properties": {
+    "Name": "plx-kms-events"
+   }
+  },
+  "CryptoMayPut": {
+   "Type": "AWS::Events::EventBusPolicy",
+   "Properties": {
+    "EventBusName": {
+     "Ref": "CutoffBus"
+    },
+    "StatementId": "crypto-account",
+    "Statement": {
+     "Effect": "Allow",
+     "Principal": {
+      "AWS": {
+       "Fn::Sub": "arn:aws:iam::${CryptoAccountId}:root"
+      }
+     },
+     "Action": "events:PutEvents",
+     "Resource": {
+      "Fn::GetAtt": [
+       "CutoffBus",
+       "Arn"
+      ]
+     }
+    }
+   }
+  },
+  "KmsEvents": {
+   "Type": "AWS::Events::Rule",
+   "Properties": {
+    "EventBusName": {
+     "Ref": "CutoffBus"
+    },
+    "EventPattern": {
+     "source": [
+      "aws.kms"
+     ]
+    },
+    "Targets": [
+     {
+      "Id": "cutoff",
+      "Arn": {
+       "Fn::GetAtt": [
+        "Cutoff",
+        "Arn"
+       ]
+      }
+     }
+    ]
+   }
+  },
+  "KmsEventsMayInvoke": {
+   "Type": "AWS::Lambda::Permission",
+   "Properties": {
+    "FunctionName": {
+     "Ref": "Cutoff"
+    },
+    "Action": "lambda:InvokeFunction",
+    "Principal": "events.amazonaws.com",
+    "SourceArn": {
+     "Fn::GetAtt": [
+      "KmsEvents",
+      "Arn"
+     ]
+    }
+   }
+  },
+  "OwnerTopic": {
+   "Type": "AWS::SNS::Topic",
+   "Properties": {
+    "TopicName": "plx-security-alarms",
+    "Subscription": [
+     {
+      "Protocol": "email",
+      "Endpoint": {
+       "Ref": "OwnerEmail"
+      }
+     }
+    ]
+   }
+  },
+  "CutoffLines": {
+   "Type": "AWS::Logs::MetricFilter",
+   "DependsOn": [
+    "Cutoff"
+   ],
+   "Properties": {
+    "LogGroupName": "/aws/lambda/plx-key-cutoff",
+    "FilterPattern": "{ $.cutoff = \"disable\" }",
+    "MetricTransformations": [
+     {
+      "MetricNamespace": "PLX/Cutoff",
+      "MetricName": "Disables",
+      "MetricValue": "1"
+     }
+    ]
+   }
+  },
+  "DisableToOwner": {
+   "Type": "AWS::CloudWatch::Alarm",
+   "Properties": {
+    "AlarmName": "plx-key-disabled",
+    "Namespace": "PLX/Cutoff",
+    "MetricName": "Disables",
+    "Statistic": "Sum",
+    "Period": 60,
+    "EvaluationPeriods": 1,
+    "Threshold": 1,
+    "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+    "TreatMissingData": "notBreaching",
+    "AlarmActions": [
+     {
+      "Ref": "OwnerTopic"
+     }
+    ]
+   }
+  },
+  "CopierErrorsToOwner": {
+   "Type": "AWS::CloudWatch::Alarm",
+   "Properties": {
+    "AlarmName": "plx-jwks-copy-errors",
+    "Namespace": "AWS/Lambda",
+    "MetricName": "Errors",
+    "Dimensions": [
+     {
+      "Name": "FunctionName",
+      "Value": "plx-jwks-copy"
+     }
+    ],
+    "Statistic": "Sum",
+    "Period": 3600,
+    "EvaluationPeriods": 1,
+    "Threshold": 1,
+    "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+    "TreatMissingData": "breaching",
+    "AlarmActions": [
+     {
+      "Ref": "OwnerTopic"
+     }
+    ]
+   }
+  }
+ },
+ "Outputs": {
+  "BusArn": {
+   "Value": {
+    "Fn::GetAtt": [
+     "CutoffBus",
+     "Arn"
+    ]
+   }
+  }
+ }
+}

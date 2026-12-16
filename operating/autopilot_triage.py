@@ -2,8 +2,8 @@
 full words, its files and the states of the orders it names (split from
 ``operating.autopilot``). The per-message triage batch and the reply-rule rechecks that used
 to live here are gone (12-09): the per-person model pass (``autopilot_propose``) decides which
-events get work; both its reads get this context (``earlier_for``). ``readings``: the
-triage readings an older cycle kept (``chat_asks``), still read by the brief.
+events get work; both its reads get this context (``earlier_for``). The triage readings an
+older cycle kept (``chat_asks``, not written since 12-09) are read by nothing.
 
 * ``earlier_of``: what the model reads beside the message, the conversation just before it
   (a mail's quoted message, a chat's last messages, the reader's own marked): on fresh days
@@ -185,41 +185,4 @@ def earlier_for(st: Any, queue: Queue, people: Any, addresses_of: Mapping[str, A
     return read
 
 
-def readings(queue_path: Any, readers: Sequence[str], records: Sequence[str]
-             ) -> dict[str, str]:
-    """``{record id: kind}``: the triage reading kept for each message record (its
-    ``object_id``) for one of ``readers`` (the person's own mailbox ids), read-only from the
-    autopilot queue at ``queue_path``; a record with no reading, or no readable queue, is
-    absent (the caller keeps it)."""
-    import sqlite3
-    from pathlib import Path
-    from .chat_ask_model import triage_of
-    path = Path(queue_path) if queue_path else None
-    wanted = sorted({str(r) for r in records if r})
-    who = sorted({str(r) for r in readers if r})
-    if path is None or not path.is_file() or not wanted or not who:
-        return {}
-    out: dict[str, str] = {}
-    try:
-        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
-    except sqlite3.Error:
-        return {}
-    try:
-        for start in range(0, len(wanted), 400):
-            chunk = wanted[start:start + 400]
-            rows = conn.execute(
-                f"SELECT message_id, reason FROM chat_asks WHERE message_id IN "
-                f"({','.join('?' * len(chunk))}) AND reader IN ({','.join('?' * len(who))})",
-                [*chunk, *who]).fetchall()
-            for record, reason in rows:
-                kind = triage_of(reason)[0]
-                if kind:
-                    out[str(record)] = kind
-    except sqlite3.Error:
-        return {}
-    finally:
-        conn.close()
-    return out
-
-
-__all__ = ["earlier_for", "readings"]
+__all__ = ["earlier_for"]

@@ -1228,15 +1228,6 @@ class PageReads:
             log.warning("item gate failed on %d of %d linked files", failed, len(handles))
         return sorted(allowed), "gate_error" if failed else ""
 
-    def _raw_door(self, relations: Any, actor: Any) -> dict[str, Any]:
-        """``{"raw_door": {relation: {"settings", "masked"} or {"refused"}}}``: the reader's door
-        over the source systems' copies ``relations`` names, decided as ``plx.sql`` decides it
-        (``SqlTool.raw_door``) for a fixed statement that sets the settings itself."""
-        if self.sql is None or not isinstance(relations, (list, tuple)) or not all(
-                isinstance(r, str) for r in relations):
-            raise PageReadError("not_served", "this host decides no raw door")
-        return {"raw_door": self.sql.raw_door(list(relations), actor)}
-
     def _decide_door(self, actor: Any, *, records_only: bool = False) -> dict[str, Any]:
         """The reader's door as a page read decides it (``actor``: the gated actor the host
         passes, under the policy the host pinned for this call), checked in a read
@@ -1304,8 +1295,6 @@ class PageReads:
                 return self._resolve(arguments, dsn)
             if isinstance(arguments, Mapping) and "items_gate" in arguments:
                 return self._items_gate(arguments, actor)
-            if isinstance(arguments, Mapping) and "raw_door" in arguments:
-                return self._raw_door(arguments["raw_door"], actor)
             if isinstance(arguments, Mapping) and arguments.get("decide_door"):
                 if door is not None:
                     raise PageReadError("invalid_request", "a door ahead is not decided again")
@@ -1497,19 +1486,6 @@ class PageReads:
 # the record pages a record id can open (``PageReads._resolve``)
 RESOLVABLE = frozenset({"purchase_orders", "sales_orders", "customers", "suppliers", "products",
                         "batches", "supplier_invoices"})
-
-
-def raw_door_ahead(view: Any, relations: Sequence[str]) -> dict[str, dict[str, Any]]:
-    """A worker job (``operator_api.quote_api``): the reader's raw door over ``relations``
-    (``PageReads._raw_door``), by the host's gated actor and pinned policy as ``grant_ahead``."""
-    table = getattr(getattr(getattr(view, "access", None), "host", None), "table", None) or {}
-    reads = (table.get(TOOL_NAME) or {}).get("reads")
-    if not isinstance(reads, PageReads):
-        raise PageReadError("not_served", "this reader's host serves no page reads")
-    out = view._call(TOOL_NAME, {"raw_door": list(relations)})
-    if isinstance(out, Mapping) and "error" in out:
-        raise PageReadError(str(out["error"].get("code")), str(out["error"].get("message")))
-    return dict((out or {}).get("raw_door") or {})
 
 
 def register(table: dict[str, dict[str, Any]], base: Any, sql: Any = None) -> PageReads:

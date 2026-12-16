@@ -4,15 +4,24 @@ headless Chromium in the build sandbox, driven over its DevTools pipe (no port, 
 loads the page, clicks every button, link and clickable element, steps every select through
 its options, types into every field and toggles every box. What it finds:
 
-* **Anything leaving** (``problems``): a request for anything but the page itself (``data:``
-  and ``blob:`` excepted) is blocked and refuses the page; so does any navigation of the
-  page or a frame after it loaded (a link, a location change, a meta refresh) and any new
-  window. ``static_problems`` refuses, before anything runs, the source forms that navigate
-  or run strings as code (a location assignment, a meta refresh, ``window.name``,
-  ``eval``/``Function``/``import()``, a ``src``/``srcdoc``/``href`` set at runtime, a
-  ``window.open``, ``document.write``, a form, a base, a frame or an object).
+* **Anything leaving** (``problems``): what the page DOES, never strings in its source (owner
+  decision 12-15: library code names URLs and namespaces it never requests). It runs under the
+  policy the app frames it with (``file_build.check_csp``); every request it makes is seen in the
+  browser's request log: the page itself, ``data:`` and ``blob:`` go on; one its own policy
+  allows (``artifact_cdn.within``: a pinned library it names, a file under that version, a
+  Google font) is fetched by the host and answered (one that cannot be fetched is said and
+  refuses the page: whether it leaves the page is not known); any other is blocked and
+  refuses the page. So does any navigation of the page or a frame after it loaded (a link, a
+  location change, a meta refresh, a form), any new window, and any resource hint it holds or
+  adds (dns-prefetch, preconnect, prefetch, ...) to an origin its own policy does not allow: a
+  hint resolves a name with no request to see (review 12-15). The page's responses also send
+  ``X-DNS-Prefetch-Control: off`` (``file_build.NO_PREFETCH``).
+* **What went wrong** (``errors``): an uncaught error, a ``console.error`` and a browser
+  message at error level (a script the policy blocked, a resource that failed) while it
+  loaded and was used, said to the model; ``file_build.rendered_page`` keeps no page until it
+  runs clean. Its screenshot waits for its typefaces and two frames.
 
-The app keeps a third layer: it blanks the frame on any second load (``artifact-frame``).
+The app keeps a third layer: it blanks the frame on any second load (``ask-side-panel``).
 What remains possible is said in ``file_build``'s module doc. Evidence: isolated-fixture
 (``operator_api/tests/test_file_build.py``)."""
 from __future__ import annotations
@@ -22,7 +31,6 @@ import json
 import logging
 import os
 import queue
-import re
 import subprocess
 import threading
 import time
@@ -37,6 +45,24 @@ INSTRUMENT = r"""
 (() => {
   window.open = function () { window.__plxOpened = true; return null; };
   // a link that would leave the page is recorded and kept from leaving (a fragment stays)
+  // every resource hint the page holds or adds (a dns-prefetch or preconnect resolves a name
+  // without a request the policy or the request log sees): recorded as it enters the document
+  window.__plxHints = [];
+  const HINT = /(^|\s)(dns-prefetch|preconnect|prefetch|prerender|preload|modulepreload)(\s|$)/i;
+  const note = (n) => {
+    if (n && n.tagName === 'LINK' && HINT.test(n.getAttribute('rel') || ''))
+      window.__plxHints.push({ rel: n.getAttribute('rel'), href: n.href || n.getAttribute('href') || '' });
+  };
+  new MutationObserver((ms) => {
+    for (const m of ms) {
+      if (m.type === 'attributes') note(m.target);
+      for (const n of m.addedNodes || []) {
+        note(n);
+        if (n.querySelectorAll) n.querySelectorAll('link').forEach(note);
+      }
+    }
+  }).observe(document, { childList: true, subtree: true, attributes: true,
+                         attributeFilter: ['rel', 'href'] });
   document.addEventListener('click', (e) => {
     const a = e.target && e.target.closest && e.target.closest('a[href], area[href]');
     if (a && !String(a.getAttribute('href')).startsWith('#')) { window.__plxNav = a.href; e.preventDefault(); }
@@ -69,41 +95,10 @@ EXERCISE = r"""
       }
     } catch (e) { /* a control that throws is still exercised as far as it goes */ }
   }
-  return { opened: !!window.__plxOpened,
+  return { opened: !!window.__plxOpened, hints: window.__plxHints || [],
            nav: window.__plxNav || '', controls: els.length };
 })()
 """
-
-# the source forms that navigate the page or run strings as code (module doc)
-_STATIC = [
-    (r"\b(?:window|self|top|parent|document|globalThis)\s*\.\s*location\b|"
-     r"(?<![\w.$])location\s*(?:=[^=]|\.\s*(?:href|assign|replace|reload)\b)",
-     "it changes the page's location"),
-    (r"<meta\b[^>]*http-equiv\s*=\s*['\"]?\s*refresh", "it has a meta refresh"),
-    (r"\b(?:window|self|top)\s*\.\s*name\b", "it uses window.name"),
-    (r"(?<![\w.$])eval\s*\(|(?<![\w.$])(?:new\s+)?Function\s*\(|(?<![\w.$])import\s*\(",
-     "it runs a string as code (eval, Function or import())"),
-    (r"\bset(?:Timeout|Interval)\s*\(\s*['\"`]", "it runs a string as code on a timer"),
-    (r"\.\s*(?:src|srcdoc|href|action|formAction|data)\s*=[^=]|"
-     r"setAttribute\s*\(\s*['\"](?:src|srcdoc|href|action|formaction|data|http-equiv)['\"]",
-     "it sets an address (src, srcdoc, href, action) at runtime"),
-    (r"\bwindow\s*\.\s*open\b|(?<![\w.$])open\s*\(\s*['\"`]", "it opens a window"),
-    (r"\bdocument\s*\.\s*write(?:ln)?\s*\(", "it writes the document with document.write"),
-    (r"<\s*(?:form|base|iframe|frame|object|embed|link|portal)\b", "it holds a form, base, "
-     "frame, object or link element"),
-    (r"\b(?:fetch|XMLHttpRequest|WebSocket|EventSource|sendBeacon)\b", "it makes requests"),
-]
-
-
-def static_problems(source: str) -> list[str]:
-    """What in the page's source navigates or runs strings as code (module doc)."""
-    out = []
-    for pattern, why in _STATIC:
-        m = re.search(pattern, source, re.I)
-        if m:
-            out.append(f"{why} ({m.group(0).strip()[:60]!r})")
-    return out
-
 
 class _Pipe:
     """Chromium's DevTools over its pipe (``--remote-debugging-pipe``: JSON messages, each
@@ -176,13 +171,66 @@ class _Pipe:
         return False
 
 
-def exercise(work: Path, name: str, run: Any, chrome: str, browser_dir: str,
-             csp: str) -> dict[str, Any]:
-    """Run and exercise ``/work/out/<name>`` (module doc): ``{"png", "problems",
-    "controls"}``, or ``{"why"}`` when the browser could not do it."""
+# what a page reports going wrong as it runs: an uncaught error, console.error, a browser
+# message at error level (a library its policy blocks, a resource that failed)
+ERRORS = ("Runtime.exceptionThrown", "Runtime.consoleAPICalled", "Log.entryAdded")
+# the screenshot waits for the page's typefaces and two frames (a script that draws on load)
+SETTLED = ("document.fonts.ready.then(() => new Promise((r) => "
+           "requestAnimationFrame(() => requestAnimationFrame(r))))")
+
+
+def _error(e: dict[str, Any]) -> "tuple[str, str] | None":
+    """(what went wrong, the address it concerns or "") of one browser event, or None."""
+    p = e.get("params") or {}
+    if e.get("method") == "Runtime.exceptionThrown":
+        d = p.get("exceptionDetails") or {}
+        return (str((d.get("exception") or {}).get("description") or d.get("text") or
+                    "an uncaught error"), str(d.get("url") or ""))
+    if e.get("method") == "Runtime.consoleAPICalled" and p.get("type") in ("error", "assert"):
+        said = " ".join(str(a.get("value", a.get("description", ""))) for a in p.get("args") or [])
+        return f"console.{p['type']}: {said}", ""
+    entry = p.get("entry") or {}
+    if e.get("method") == "Log.entryAdded" and entry.get("level") == "error":
+        return str(entry.get("text") or ""), str(entry.get("url") or "")
+    return None
+
+
+def _origins(allowed: dict[str, list[str]]) -> set[str]:
+    """The origins of what the page's own policy allows (``artifact_cdn.sources``)."""
+    from urllib.parse import urlsplit
+    out = set()
+    for srcs in allowed.values():
+        for src in srcs:
+            u = urlsplit(src)
+            if u.scheme == "https" and u.netloc:
+                out.add(f"https://{u.netloc.lower()}")
+    return out
+
+
+def _hint_allowed(href: str, reach: set[str], allowed: dict[str, list[str]]) -> bool:
+    """A resource hint the page may hold: to itself (no host), or to an origin, or under a
+    library, its own policy already allows (it names nothing new to the browser)."""
+    from urllib.parse import urlsplit
+    from . import artifact_cdn
+    u = urlsplit(href)
+    if u.scheme in ("data", "blob", "about") or (u.scheme in ("", "file") and not u.netloc):
+        return True     # the page itself; "//host" checked from file:// names a host, as in the app
+    origin = f"{u.scheme}://{u.netloc.lower()}"
+    return origin in reach and (u.path in ("", "/") or
+                                artifact_cdn.within(href, allowed) is not None)
+
+
+def exercise(work: Path, name: str, run: Any, chrome: str, browser_dir: str) -> dict[str, Any]:
+    """Run and exercise ``/work/out/<name>`` (module doc) under the policy the app frames it
+    with (``file_build.check_csp``): ``{"png", "problems", "errors", "controls"}``, or
+    ``{"why"}`` when the browser could not do it. ``errors``: what the page reported going
+    wrong as it loaded and was used (said to the model; the page is still its own)."""
+    from . import artifact_cdn
+    from .file_build import check_csp
     src = (work / "out" / name).read_text("utf-8", "replace")
+    allowed = artifact_cdn.sources(src)
     view = work / "render" / "exercised-page.html"   # a plain name: its address as asked
-    policy = f'<meta http-equiv="Content-Security-Policy" content="{csp}">'
+    policy = f'<meta http-equiv="Content-Security-Policy" content="{check_csp(src)}">'
     at = src.lower().find("<head>")
     view.write_text(src[:at + 6] + policy + src[at + 6:] if at >= 0 else policy + src, "utf-8")
     url = f"file:///work/render/{view.name}"
@@ -208,7 +256,7 @@ def exercise(work: Path, name: str, run: Any, chrome: str, browser_dir: str,
             sid = cdp.call("Target.attachToTarget", {"targetId": target, "flatten": True})[
                 "sessionId"]
             for method, params in (("Page.enable", {}), ("Runtime.enable", {}),
-                                   ("Network.enable", {}),
+                                   ("Network.enable", {}), ("Log.enable", {}),
                                    ("Fetch.enable", {"patterns": [{"urlPattern": "*"}]}),
                                    ("Page.addScriptToEvaluateOnNewDocument",
                                     {"source": INSTRUMENT}),
@@ -217,18 +265,46 @@ def exercise(work: Path, name: str, run: Any, chrome: str, browser_dir: str,
                                      "mobile": False})):
                 cdp.call(method, params, sid)
             blocked: list[str] = []
+            missing: list[str] = []
             stop = threading.Event()
 
-            def gate() -> None:   # every request the page makes: itself, or blocked and said
+            def answer(rid: str, asked: str, fetch_url: str) -> None:
+                # a library, font or file its own policy allows: the host's copy (GET, cached)
+                try:
+                    body = artifact_cdn.fetch(fetch_url)
+                except OSError as err:
+                    LOG.warning("artifact library not fetched: %s", str(err)[:200])
+                    missing.append(asked)
+                    body = None
+                try:
+                    if body is None:
+                        cdp.call("Fetch.failRequest", {"requestId": rid,
+                                                       "errorReason": "Failed"}, sid)
+                    else:
+                        cdp.call("Fetch.fulfillRequest", {
+                            "requestId": rid, "responseCode": 200, "body":
+                            base64.b64encode(body).decode(), "responseHeaders": [
+                                {"name": "Content-Type",
+                                 "value": artifact_cdn.content_type(fetch_url)},
+                                {"name": "Access-Control-Allow-Origin", "value": "*"}]},
+                            sid, wait=60)
+                except (RuntimeError, TimeoutError, ConnectionError):
+                    pass
+
+            def gate() -> None:   # every request the page makes: itself, its own policy's, or blocked
                 done = 0
                 while not stop.is_set():
                     for e in cdp.events[done:]:
                         if e.get("method") == "Fetch.requestPaused":
                             asked = e["params"]["request"]["url"]
                             rid = e["params"]["requestId"]
+                            fetch_url = artifact_cdn.within(asked, allowed)
                             try:
                                 if asked == url or asked.startswith(("data:", "blob:")):
                                     cdp.call("Fetch.continueRequest", {"requestId": rid}, sid)
+                                elif fetch_url:
+                                    threading.Thread(target=answer, args=(rid, asked, fetch_url),
+                                                     daemon=True).start()
                                 else:
                                     blocked.append(asked)
                                     cdp.call("Fetch.failRequest", {
@@ -242,8 +318,13 @@ def exercise(work: Path, name: str, run: Any, chrome: str, browser_dir: str,
             if not cdp.wait_for("Page.loadEventFired", 30):
                 result["why"] = "the page did not finish loading"
                 return
-            loaded = len(cdp.events)
             time.sleep(0.3)
+            try:
+                cdp.call("Runtime.evaluate", {"expression": SETTLED, "awaitPromise": True},
+                         sid, wait=15)
+            except (RuntimeError, TimeoutError):
+                pass   # a page whose fonts never settle is drawn as it stands
+            loaded = len(cdp.events)
             shot = cdp.call("Page.captureScreenshot", {"format": "png"}, sid)
             try:
                 got = cdp.call("Runtime.evaluate", {"expression": EXERCISE,
@@ -257,7 +338,13 @@ def exercise(work: Path, name: str, run: Any, chrome: str, browser_dir: str,
             stop.set()
             value = (got.get("result") or {}).get("value") or {}
             later = cdp.events[loaded:]
-            problems = [f"it asked for {u[:80]!r} (blocked)" for u in dict.fromkeys(blocked)]
+            problems = [f"the library {u[:80]!r} could not be fetched to check the page"
+                        for u in dict.fromkeys(missing)]
+            problems += [f"it asked for {u[:80]!r} (blocked: {artifact_cdn.why_not(u)})"
+                         for u in dict.fromkeys(blocked)]
+            said = set(blocked) | set(missing)
+            errors = [err for err, at in filter(None, map(_error, list(cdp.events)))
+                      if at not in said]
             if any(e.get("method") in ("Page.frameRequestedNavigation",
                                        "Page.frameScheduledNavigation") or
                    (e.get("method") == "Page.frameNavigated" and e.get("sessionId") == sid)
@@ -267,12 +354,21 @@ def exercise(work: Path, name: str, run: Any, chrome: str, browser_dir: str,
             if value.get("nav"):
                 problems.append(f"a link or control leaves the page ({str(value['nav'])[:80]!r})"
                                 ": a page shown in the app never leaves itself")
+            reach = _origins(allowed)
+            for hint in {(str(h.get("rel")), str(h.get("href"))) for h in
+                         value.get("hints") or [] if isinstance(h, dict)}:
+                if not _hint_allowed(hint[1], reach, allowed):
+                    problems.append(f"it hints the browser to reach {hint[1][:80]!r} "
+                                    f"({hint[0]}): a host outside the libraries it names; a "
+                                    "page shown in the app reaches no other")
             if value.get("opened") or any(e.get("method") == "Target.targetCreated" and
                                           e["params"]["targetInfo"].get("type") == "page" and
                                           e["params"]["targetInfo"]["targetId"] != target
                                           for e in later):
                 problems.append("it opens a window")
             result.update({"problems": problems,
+                           "errors": [e if len(e) <= 500 else e[:500] + " (cut)"
+                                      for e in dict.fromkeys(errors)],
                            "controls": value.get("controls", 0),
                            "png": base64.b64decode(shot["data"]) if shot.get("data") else None})
         except (RuntimeError, TimeoutError, ConnectionError, KeyError) as err:
@@ -306,4 +402,4 @@ def exercise(work: Path, name: str, run: Any, chrome: str, browser_dir: str,
     return result
 
 
-__all__ = ["exercise", "static_problems"]
+__all__ = ["exercise"]

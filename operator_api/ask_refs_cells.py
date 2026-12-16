@@ -20,11 +20,21 @@ if TYPE_CHECKING:
 
 
 class RefError(ValueError):
-    pass
+    """A reference that does not resolve: why, in words for the writer, and its ``kind``
+    (missing_column, unread_row, ambiguous_row, no_result, not_a_number, empty_cell,
+    not_summed, partial_profile, currency, units, grammar, other) for the log line, which never carries the words: they may
+    hold the data's values."""
+
+    def __init__(self, message: str = "", kind: str = "other") -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 class UnitsMixed(RefError):
     """A quantity column in several units: no one unit to print, but its parts can be."""
+
+    def __init__(self, message: str = "", kind: str = "units") -> None:
+        super().__init__(message, kind)
 
 
 _ISO_CURRENCY_CODES = frozenset({"CAD", "USD", "EUR", "GBP", "AUD", "CHF"})
@@ -197,6 +207,57 @@ def row_currency(res: "Result", row: Sequence[Any], col_name: str = "") -> Optio
     return None
 
 
+def _iso(cell: Any) -> Optional[str]:
+    code = str(_plain(cell) or "").strip().upper()
+    return code if code in _ISO_CURRENCY_CODES else None
+
+
+def code_columns(res: "Result") -> list[int]:
+    """The result's columns whose every value read is an ISO 4217 code (Sage's
+    ``codecurn``, a home-currency code beside it). Never a label for an amount (which
+    currency an amount is in is stated only by its own ``<col>_currency`` partner or the
+    writer): read only so a figure over rows holding different codes is refused, never one
+    number (``ask_refs._text_figure``). Read once per result."""
+    held = getattr(res, "_code_columns", None)
+    if held is not None and held[0] == len(res.rows):
+        return list(held[1])
+    out = []
+    for idx, c in enumerate(res.columns):
+        try:
+            stat = res.stat(c)
+        except RefError:
+            stat = {}
+        if _holds_codes(res, idx, stat):
+            out.append(idx)
+    res._code_columns = (len(res.rows), tuple(out))
+    return out
+
+
+def partner_currency(res: "Result", row: Sequence[Any], col_name: str) -> Optional[str]:
+    """The currency the row states for the cell ``col_name`` through its own partner column
+    (``<col>_currency``: the pairing the business views declare), or None."""
+    partner = f"{_unquote_col(col_name).lower()}_currency"
+    for idx, c in enumerate(res.columns):
+        if c.lower() == partner and idx < len(row):
+            return _iso(row[idx])
+    return None
+
+
+def _holds_codes(res: "Result", idx: int, stat: Mapping[str, Any]) -> bool:
+    """Whether every value of column ``idx`` read (each row shown and, when the profile
+    lists them, every value of the whole result) is an ISO 4217 code, and one is read."""
+    cells = [_plain(r[idx]) for r in res.rows.values() if idx < len(r)]
+    present = [c for c in cells if c is not None and str(c).strip()]
+    if not present or any(_iso(c) is None for c in present):
+        return False
+    listed = stat.get("values")
+    if isinstance(listed, list):
+        return all(isinstance(v, Mapping) and (_plain(v.get("cell")) is None
+                                                or _iso(v.get("cell")) is not None)
+                   for v in listed)
+    return True
+
+
 @dataclass
 class Value:
     number: Optional[Decimal] = None
@@ -213,6 +274,21 @@ class Value:
     empty: bool = False             # an empty cell: ``text`` says what it means
     parts: tuple["Value", ...] = ()  # a sum over several currencies or units: its parts, each
                                      # a figure of its own (``figure_sums.split``), never one total
+    # a number held in a text column (a code, or an amount a source stores as text: every
+    # Sage view): printed as stored, and read as this figure (its digits, with the kind,
+    # currency and unit a number cell of its column gets) when the writer gives it a
+    # number's format (``| money``, ``| N``) or does arithmetic with it (``as_figure``)
+    digits: Optional["Value"] = None
+
+
+def as_figure(value: Value) -> Value:
+    """``value`` as a figure: a number held in a text column read as the number its digits
+    state (``Value.digits``), when the writer formats it as a number or computes with it;
+    any other value as it is. The digits are the cell's own: nothing is read that the
+    result does not hold."""
+    if value.number is None and value.digits is not None:
+        return value.digits
+    return value
 
 
 # What an empty cell means, in words (never a placeholder): a cell the reader's door withheld
@@ -328,13 +404,20 @@ def cell_value(res: "Result", cells: Sequence[Any], col: str) -> Value:
         return Value(text="Yes" if plain else "No")
     got = _cell_value(raw)
     if got.number is not None and not res.numeric(col) and not is_quantity(res, col):
-        # a number held in a text column (a PO or item number): printed as stored
-        return Value(text=str(plain))
+        # a number held in a text column (a PO or item number, or a Sage amount): printed
+        # as stored; a number's format or arithmetic reads its digits (``as_figure``)
+        return Value(text=str(plain), digits=_figure(res, cells, col, got))
     if got.number is None:
         return got
     name = _unquote_col(col).casefold()
     if name in _SMALL_MEANS and got.number <= 0:
         return Value(text=_SMALL_MEANS[name])
+    return _figure(res, cells, col, got)
+
+
+def _figure(res: "Result", cells: Sequence[Any], col: str, got: Value) -> Value:
+    """The number ``got`` of the cell ``col`` of the row ``cells`` with its kind: money,
+    its currency, a percent, a quantity's unit (``cell_value``)."""
     got = replace(got, money=_money_col(res, col),
                   currency=_cell_currency(res, cells, col), unit=_infer_col_unit(col))
     if is_quantity(res, col):

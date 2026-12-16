@@ -584,9 +584,16 @@ class CertificatesOfAnalysisViewTests(unittest.TestCase):
 
 class PlxBgSliceAndPromptBudgetTests(unittest.TestCase):
     def test_plx_bg_slice_memory_limits_raised_cleanly(self) -> None:
+        # the sizes follow the jobs' measured concurrent peak (raised 12-14 to 22G/26G, then
+        # max 24G): this checks the
+        # shape (a soft limit under the hard one, never back under the 16G the jobs outgrew),
+        # not one day's numbers
+        import re
         text = (ROOT / "deploy/systemd/plx-bg.slice").read_text(encoding="utf-8")
-        self.assertIn("MemoryHigh=16G", text)
-        self.assertIn("MemoryMax=20G", text)
+        gb = {k: int(v) for k, v in re.findall(r"^(MemoryHigh|MemoryMax)=(\d+)G$", text, re.M)}
+        self.assertEqual(sorted(gb), ["MemoryHigh", "MemoryMax"], text)
+        self.assertGreater(gb["MemoryHigh"], 16)
+        self.assertLess(gb["MemoryHigh"], gb["MemoryMax"])
         self.assertIn("MemorySwapMax=512M", text)
         self.assertIn("CPUWeight=15", text)
         self.assertIn("IOWeight=10", text)

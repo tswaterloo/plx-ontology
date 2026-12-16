@@ -21,6 +21,8 @@ UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SEC
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
 ExecStart=/data/venv/bin/python3 -m operating.exclusion_leak run --state-dir ${PLX_INGEST_STATE}
+# a background job: in plx-bg.slice, whose weights keep the app and Postgres first
+Slice=plx-bg.slice
 Nice=10
 CPUWeight=20
 IOWeight=20

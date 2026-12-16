@@ -72,6 +72,11 @@ ALLOWED lists (path, qualified enclosing function) pairs verified by reading the
       (GetSecretValue only, deploy/aws_secrets/plx_secrets.py, 11-30, behind the
       PLX_SECRETS_SOURCE switch), PUT http://169.254.169.254/latest/api/token and GET
       .../latest/meta-data/iam/security-credentials/[<role>] (IMDSv2 instance-role credentials),
+      POST https://dynamodb.<region>.amazonaws.com/ (the record door's state items only, 12-14),
+      GET https://s3.<region>.amazonaws.com/<bucket>/<key> (the door's JWKS copy) and PUT of
+      .../<bucket>/entra-jwks.json (the hourly copier), GET
+      https://login.microsoftonline.com/<tenant guid>/discovery/v2.0/keys (public keys), POST to a
+      Lambda function URL <id>.lambda-url.<region>.on.aws/ (the API calling the record door),
       and http://127.0.0.1:<port>/ only while PLX_CRYPTO_FAKE_AWS=1 (the tests' fake KMS); any
       other method or url raises before the request, redirects refused, no proxy. It reaches no
       business system.
@@ -138,7 +143,9 @@ SENDER_URLS = {"operating/messages_planner.py": {"https://api.anthropic.com/v1/m
                "operating/canary_sender.py": {"http://127.0.0.1:8780/api/"},
                "operating/measure_sender.py": {"http://127.0.0.1:8780/api/"},
                "operating/crypto/kms_sender.py": {"https://kms.", "https://secretsmanager.",
-                                                  "https://sts.",
+                                                  "https://sts.", "https://dynamodb.",
+                                                  "https://s3.",
+                                                  "https://login.microsoftonline.com/",
                                                   "http://169.254.169.254/latest/",
                                                   "http://127.0.0.1:"}}
 # Exception classes only (no connection can be opened through them).

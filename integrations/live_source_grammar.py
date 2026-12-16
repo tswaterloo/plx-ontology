@@ -291,6 +291,9 @@ TYPES: dict[str, ParamType] = {t.name: t for t in (
     ParamType("teams_thread", _teams_thread_ok, _SEG, lambda v: v),
     ParamType("search_text", search_text_ok, r"[^/()']+", lambda v: quote(v, safe="")),
     ParamType("teams_message_id", _rx(_MAIL_ID), _SEG, lambda v: v),
+    # A Teams message's hosted content (a picture pasted into it): Graph's own opaque id,
+    # base64 text in the shared Graph id grammar (measured 12-15: 144-248 characters)
+    ParamType("teams_hosted_id", _rx(_MAIL_ID), _SEG, lambda v: v),
     # An online meeting or transcript id and a Planner plan, bucket or task id: opaque
     # Graph ids in the shared Graph id grammar (an id outside it is never addressed).
     ParamType("meeting_id", _rx(_MAIL_ID), _SEG, lambda v: v),
@@ -439,6 +442,18 @@ TEMPLATES: dict[str, tuple[str, str]] = {
     "graph.channel_message": (GRAPH, _CHANNEL + "/messages/{message:teams_message_id}"),
     "graph.channel_message_reply": (GRAPH, _CHANNEL + "/messages/{parent:teams_message_id}"
                                            "/replies/{message:teams_message_id}"),
+    # The bytes of a picture pasted into a Teams message (its body's
+    # ``<img src=".../hostedContents/{id}/$value">``; ``integrations.teams_hosted``), read
+    # as a document (``SourceApi.get_document``) under the capture's ChatMessage.Read.All /
+    # ChannelMessage.Read.All, never listed beyond what the body names
+    "graph.chat_message_hosted": (GRAPH, "/v1.0/chats/{chat:teams_thread}/messages/"
+                                  "{message:teams_message_id}/hostedContents/"
+                                  "{content:teams_hosted_id}/$value"),
+    "graph.channel_message_hosted": (GRAPH, _CHANNEL + "/messages/{message:teams_message_id}"
+                                     "/hostedContents/{content:teams_hosted_id}/$value"),
+    "graph.channel_reply_hosted": (GRAPH, _CHANNEL + "/messages/{parent:teams_message_id}"
+                                   "/replies/{message:teams_message_id}/hostedContents/"
+                                   "{content:teams_hosted_id}/$value"),
     # The Teams census (``capture_teams.TeamsCapture.census``): every team, one team's
     # and one chat's own record (names, read only once its members cleared the people
     # guard) and the tenant's 30-day per-team activity report (counts, no content).

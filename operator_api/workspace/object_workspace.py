@@ -2567,8 +2567,6 @@ class WorkspaceActions:
 # plx.sql: a statement read through that door as the reader (Insights tiles, document charts)
 SERVED_TOOLS = TOOLS + (
     DOCUMENTS_TOOL, INVESTIGATE_TOOL, AGGREGATE_TOOL, "plx.page", "plx.sql",
-    "plx.purchase_order_package", "plx.party_relationship_brief",
-    "plx.shipment_cost_package", "plx.pricing_catalog_brief",
 )
 
 

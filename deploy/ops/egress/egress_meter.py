@@ -22,7 +22,11 @@ weeks before anyone looked. This makes the cost a number that is read every minu
   and raised on the host's own list (``unit_alarm.py raise egress-pace``).
 * kill switch: the 10-minute pace over ``kill_usd_per_day`` (default $15) -> stop what
   sends bytes that are not owed: the old relay if it is back, a listed path with
-  ``kill: true`` (a read path that ran away before) over its own budget, and an ad-hoc
+  ``kill: true`` (a read path that ran away before) over its own budget whose OWN rate ran
+  away (at least RUNAWAY_BPS over the kill window: 12-15 05:55 the restore test's dump
+  stream put the box over the line and the Ask's standby tunnel, at its usual ~0.013 MB/s
+  (1.1 GB/day against 1.0), was stopped for it: stopping it saved nothing and the Ask read
+  the primary; a small path over its budget is alarmed in ``over_budget``), and an ad-hoc
   process (ssh/nc/rsync/scp/socat outside our services) whose OWN rate to the tailnet ran
   away (``runaways``: over 1 MB/s for 5 minutes); a Spark run's own push (spark_test,
   spark_run in its ancestry) is listed in ``exempt``, never ended. A scheduled job (any plx- service, listed or not) is never stopped: its bytes are
@@ -426,7 +430,9 @@ def decide(charges: list[Mapping[str, Any]], now: float, reg: Mapping[str, Any],
             rate_gb = n / cov10 * 86400 / 1e9 if cov10 else 0.0
             if entry is None:
                 continue   # ad-hoc senders: by their own runaway rate, below
-            if entry is not None and entry.get("kill") and rate_gb > float(entry["budget_gb_day"]):
+            # a kill:true path is ended for its own runaway rate, never for the box's pace
+            if entry is not None and entry.get("kill") and rate_gb > float(entry["budget_gb_day"]) \
+                    and cov10 and n / cov10 >= RUNAWAY_BPS:
                 stop.append({"unit": unit, "why": f"{rate_gb:.1f} GB/day over its budget "
                                                   f"{entry['budget_gb_day']} GB/day"})
         out["exempt"] = []

@@ -219,6 +219,8 @@ export interface ProjectDetail {
 export interface ProjectPerson {
   name: string;
   email: string;
+  /** Where the company's RACI matrix has them doing (R) and deciding (A), by area. */
+  raci?: string | null;
 }
 
 export interface ProjectLedgerRow {

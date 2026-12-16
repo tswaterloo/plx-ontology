@@ -183,6 +183,13 @@ class SessionIdentityRefused(EmployeeAccessRefused):
     """No session identity; ``reason`` is a code, safe to log (no ticket, no identity)."""
 
 
+class SessionRightsUnresolved(SessionIdentityRefused):
+    """No session identity because a permission input's provider failed just now (the Portal
+    access read, the Entra directory or groups: an outage, ``rights_unresolved``), not because
+    the person was refused. Still no identity and nothing served; callers may say "try again"
+    instead of "no access"."""
+
+
 # ------------------------------------------------------------------ tickets
 
 def _b64(data: bytes) -> str:
@@ -881,7 +888,7 @@ __all__ = ["DEFAULT_CLIENT", "INTENT_IDENTITY_SCHEMA", "STATE_LABEL_FILE", "AUTH
            "PROOF_CONFIGURED", "PROOF_ENTRA", "PROOF_EVAL", "PROOF_FIXTURE", "PROOF_TICKET",
            "PROOF_VIEW_AS", "PROOF_WARM", "SERVICE_CANARY", "SERVICE_MEASURE", "SERVICE_WALK", "WALK_CLIENT", "ticket_service", "service_jti", "view_as_session", "warm_session", "SESSION_TICKET_AUDIENCE",
            "SESSION_TICKET_SECRET_ENV", "SESSION_TICKET_TTL_SECONDS", "SessionIdentity",
-           "SessionIdentityRefused", "REPLAY_GUARD_FILE", "TicketReplayGuard", "bind_state_dir", "check_runtime", "employee_session", "fixture_session",
+           "SessionIdentityRefused", "SessionRightsUnresolved", "REPLAY_GUARD_FILE", "TicketReplayGuard", "bind_state_dir", "check_runtime", "employee_session", "fixture_session",
            "intent_identity", "mint_session_ticket", "replay_guard_for", "session_secret",
            "state_label", "verify_session_ticket"]
 # ``SessionIdentity.access``: a full-read code (``FullReadGrant.code``).

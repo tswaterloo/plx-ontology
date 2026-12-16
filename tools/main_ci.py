@@ -20,7 +20,7 @@ an expiry in an untouched file would otherwise never turn anything red. An expir
 fails this run (on main, never a candidate's gate).
 
 The suite runs on this host: ``deploy/ops/suite_nightly.sh`` (user timer
-``deploy/user/plx-suite.timer``) calls it on a detached ``origin/main`` worktree. The GitHub
+``deploy/systemd/plx-suite.timer``) calls it on a detached ``origin/main`` worktree. The GitHub
 workflow that used to call it is gone (the repository's Actions allowance is spent, owner
 2026-11-05).
 """
@@ -36,7 +36,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Mapping
+from typing import Callable, Mapping
 
 KNOWN_RED = "tools/KNOWN-RED.md"
 FLAKY = "tools/FLAKY.md"
@@ -65,6 +65,7 @@ KEYLESS = re.compile(r"^(AWS_.*|AZURE_.*|GOOGLE_.*|CLOUDSDK_.*|GH_.*|GITHUB_TOKE
 HOST_ONLY = ("PLX_ONTOLOGY_PG", "PLX_ONTOLOGY_PG_PARTIAL")
 
 
+PROGRESS_ENV = "PLX_MAIN_CI_PROGRESS"
 TEST_MARK = re.compile(r"\bunittest\b|\bTestCase\b|^\s*def test", re.MULTILINE)
 
 
@@ -134,12 +135,15 @@ def order_by_timings(modules: list[str], timings: Mapping[str, float]) -> list[s
 def run_modules(tree: str, modules: list[str], env: Mapping[str, str],
                 workers: int, *, prefix: list[str] | None = None, min_free_gb: float = 0.0,
                 timeout: float | None = None,
-                meminfo: Path = Path("/proc/meminfo")) -> list[tuple[str, bool, str, float]]:
+                meminfo: Path = Path("/proc/meminfo"),
+                on_done: Callable[[str, bool, float], None] | None = None,
+                ) -> list[tuple[str, bool, str, float]]:
     """`python3 -m unittest <module>`, one process per module, `workers` at a time:
     (module, passed, output tail, seconds) in the order given. `prefix` wraps each
     command (``tools/testslot.py`` shares the machine's test slots); with `min_free_gb`
     a module starts only while that much memory is available (the host keeps headroom
-    for its services), waiting up to the module timeout."""
+    for its services), waiting up to the module timeout. `on_done(module, passed, seconds)`
+    is called as each module ends (the progress lines of a run that may be cut short)."""
     limit = MODULE_TIMEOUT_SECONDS if timeout is None else timeout
     gate = threading.Lock()
 
@@ -160,10 +164,30 @@ def run_modules(tree: str, modules: list[str], env: Mapping[str, str],
             passed, tail = proc.returncode == 0, (proc.stdout + proc.stderr)[-1500:]
         except subprocess.TimeoutExpired:
             passed, tail = False, f"timed out after {limit:g} s"
-        return module, passed, tail, round(time.monotonic() - started, 1)
+        seconds = round(time.monotonic() - started, 1)
+        if on_done:
+            on_done(module, passed, seconds)
+        return module, passed, tail, seconds
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         return list(pool.map(one, modules))
+
+
+def _progress_printer(listed: set[str]) -> Callable[[str, bool, float], None]:
+    """One ``progress: <state> <seconds>s <module>`` line per module of the parallel pass, on
+    stdout as it ends (``PLX_MAIN_CI_PROGRESS=1``; deploy/spark/spark_test_remote.sh sets it).
+    A Spark run the lander preempts, or one cut at its time bound, prints no report: its
+    passes are kept from these lines (tools/run_cache.py record-partial) and its re-run runs
+    only the rest. The state is the parallel pass's: a quarantined module's alone re-run and
+    a timed-out module's rerun come only in the final report, so a ``FAIL`` here is not final."""
+    lock = threading.Lock()
+
+    def done(module: str, passed: bool, seconds: float) -> None:
+        state = "pass" if passed else "known red" if module in listed else "FAIL"
+        with lock:
+            sys.stdout.write(f"progress: {state} {seconds:6.1f}s {module}\n")
+            sys.stdout.flush()
+    return done
 
 
 def run(tree: str, workers: int, *, modules: list[str] | None = None,
@@ -178,9 +202,10 @@ def run(tree: str, workers: int, *, modules: list[str] | None = None,
     listed_in = Path(tree, KNOWN_RED)
     listed = known_red(listed_in.read_text() if listed_in.is_file() else None)
     env = {name: value for name, value in os.environ.items()
-           if not KEYLESS.match(name) and name not in HOST_ONLY}
+           if not KEYLESS.match(name) and name not in HOST_ONLY and name != PROGRESS_ENV}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     chosen = discover(tree) if modules is None else modules
+    progress = _progress_printer(listed) if os.environ.get(PROGRESS_ENV) == "1" else None
     timings: dict[str, float] = {}
     if timings_path:
         try:
@@ -188,7 +213,8 @@ def run(tree: str, workers: int, *, modules: list[str] | None = None,
         except (OSError, ValueError):
             timings = {}
         chosen = order_by_timings(chosen, timings)
-    runs = run_modules(tree, chosen, env, workers, prefix=prefix, min_free_gb=min_free_gb)
+    runs = run_modules(tree, chosen, env, workers, prefix=prefix, min_free_gb=min_free_gb,
+                       on_done=progress)
     flaky_in = Path(tree, FLAKY)
     quarantined = known_red(flaky_in.read_text() if flaky_in.is_file() else None, r"\bquarantined\b")
     retry = [module for module, passed, _t, _s in runs if not passed and module in quarantined]

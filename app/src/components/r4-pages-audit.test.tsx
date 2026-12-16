@@ -123,7 +123,6 @@ import HelpPage from "@/app/(w)/help/page";
 import TemplatesPage from "@/app/(w)/templates/page";
 import SourcePage from "@/app/(w)/source/page";
 import TeamPage from "@/app/(w)/team/page";
-import { ArtifactsStudio } from "@/components/artifacts/artifacts-studio";
 import { LabourView } from "@/components/labour-view";
 import { LabelChangesView } from "@/components/label-changes";
 import { LabelRevisionsView } from "@/components/label-revisions";
@@ -150,14 +149,14 @@ afterEach(() => {
 });
 
 describe("R4 secondary and record page audit", () => {
-  it("keeps the assigned team and its note once, alongside guidance on unassigned checks", async () => {
+  it("keeps the assigned team and its note once, and says plainly that nobody has an unassigned one", async () => {
     const opened_at = "2026-11-28T15:00:00Z";
     const known = { owner: "Example team", why: "Waiting for source records", until: "2026-12-01T15:00:00Z" };
     keepRead("/api/ops/status", {
       configured: true, running: true, checked_at: opened_at, every_minutes: 5,
       open: [
         { key: "unit:refresh.service", line: "Example refresh failed", opened_at, known },
-        { key: "pg_vacuum", line: "Cleanup is overdue", opened_at },
+        { key: "pg_vacuum", line: "Postgres upkeep: 3 tables overdue", title: "Postgres upkeep", now: "3 tables overdue for cleanup, oldest 9 days", opened_at },
       ],
       known: [{ key: "backup", line: "A file is missing", opened_at, known: { ...known, owner: "Backup team" } }],
       paused: [], recovered: [], checks: [],
@@ -168,7 +167,11 @@ describe("R4 secondary and record page audit", () => {
     expect(note).toHaveTextContent(known.why);
     expect(screen.getAllByText(/With Example team/)).toHaveLength(1);
     expect(screen.getAllByText(/With Backup team/)).toHaveLength(1);
-    expect(screen.getByText(/Check for long-running vacuum jobs/)).toBeInTheDocument();
+    // 12-15: the check's own words (its title, then what it measured now), never one canned line per area
+    expect(screen.getByText("Postgres upkeep")).toBeInTheDocument();
+    expect(screen.getByText("3 tables overdue for cleanup, oldest 9 days")).toBeInTheDocument();
+    expect(screen.getByText("Nobody has taken this yet.")).toBeInTheDocument();
+    expect(screen.queryByText(/Check for long-running vacuum jobs|Check the affected resource/)).toBeNull();
     expect(screen.queryByText(/Check the current status and the last reported failure/)).toBeNull();
     unmount();
     forgetKeptReads();
@@ -369,19 +372,6 @@ describe("R4 secondary and record page audit", () => {
       </div>,
     );
     expect(partsDom.container.innerHTML).not.toContain("rounded-full");
-  });
-
-  it("ArtifactsStudio surfaces retry error when all sources fail", async () => {
-    apiMocks.getSharePointFolders.mockResolvedValue({ folders: [] });
-    apiMocks.getAskChats.mockRejectedValue(new ApiError(503, "upstream_unavailable"));
-    apiMocks.getInsights.mockRejectedValue(new ApiError(503, "upstream_unavailable"));
-    apiMocks.getAssistJobs.mockRejectedValue(new ApiError(503, "upstream_unavailable"));
-
-    render(<ArtifactsStudio />);
-    const err = await screen.findByTestId("artifacts-error");
-    expect(err).toHaveTextContent(/not answering|try again/i);
-    expect(within(err).getByRole("button", { name: /try again|retry/i })).toBeInTheDocument();
-    expect(screen.getByTestId("artifacts-empty")).toBeInTheDocument();
   });
 
   it("SourcePage with empty handle renders friendly empty state without calling getSource", () => {

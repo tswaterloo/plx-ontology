@@ -30,8 +30,8 @@ LIVE = [
     inc("view_behind:mission_control_items", level="warning"),
     inc("disk_used:box:/boot", level="critical"),
     inc("numbers_check"),
-    inc("quality_watch"),
-    inc("unit:plx-quality-watch.service"),
+    inc("source_coverage"),
+    inc("unit:plx-source-coverage.service"),
     inc("capture_undecided_list", level="warning"),
     inc("some_new_check_nobody_classified"),
 ]
@@ -39,7 +39,7 @@ LIVE = [
 
 # the pass's checks behind the two scores: measured numbers below their targets
 CHECKS = [{"name": "numbers_check", "state": "breach", "value": 15, "target": 0},
-          {"name": "quality_watch", "state": "breach", "value": 7, "target": 0}]
+          {"name": "source_coverage", "state": "breach", "value": 7, "target": 0}]
 
 
 class TriageTest(unittest.TestCase):
@@ -66,11 +66,11 @@ class TriageTest(unittest.TestCase):
 
     def test_quality_scores_are_apart_and_an_unknown_check_stays_broken(self):
         got = ops_triage.apply({"open": [dict(i) for i in LIVE], "checks": CHECKS})
-        self.assertEqual({i["key"] for i in got["quality"]}, {"numbers_check", "quality_watch"})
+        self.assertEqual({i["key"] for i in got["quality"]}, {"numbers_check", "source_coverage"})
         self.assertTrue(all(i["measures"] for i in got["quality"]))
         keys = {i["key"] for i in got["open"]}
         # the job that measures quality failing is broken; its score is not
-        self.assertIn("unit:plx-quality-watch.service", keys)
+        self.assertIn("unit:plx-source-coverage.service", keys)
         self.assertIn("some_new_check_nobody_classified", keys)
         self.assertIn("disk_used:box:/boot", keys)
 
@@ -127,7 +127,7 @@ class TriageTest(unittest.TestCase):
         self.assertEqual([a["key"] for a in waiting[0]["also"]],
                          ["timer_late:sb4ec:system:uat-ops-digest-page.timer"])
         # quality scores stay apart even when nobody owns them
-        self.assertEqual({i["key"] for i in shown["quality"]}, {"numbers_check", "quality_watch"})
+        self.assertEqual({i["key"] for i in shown["quality"]}, {"numbers_check", "source_coverage"})
         # a blank person is no route: that alarm stays where it was
         self.assertIn("x", {i["key"] for i in shown["open"] + shown["known"]})
         self.assertTrue(shown["running"])

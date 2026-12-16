@@ -204,7 +204,8 @@ def probe(environ: Mapping[str, str], *, run: Optional[Callable[..., Any]] = Non
         env = dict(agent_environment(environ))
         env["HOME"] = home
         env["CLAUDE_CONFIG_DIR"] = os.path.join(home, ".claude")
-        done = run(argv, input="Reply with the single word: ok", capture_output=True,
+        from operating.card_text import run_model   # the one masked model entry
+        done = run_model(argv, runner=run, input="Reply with the single word: ok", capture_output=True,
                    text=True, timeout=PROBE_SECONDS, env=env, cwd=humanize.neutral_dir(),
                    start_new_session=True)
         try:

@@ -277,7 +277,7 @@ describe("QuoteScenarioStudio", () => {
     fireEvent.click(screen.getByTestId("quote-export-xlsx"));
     await waitFor(() => expect(mocks.exportXlsx).toHaveBeenCalledTimes(1));
     expect(mocks.exportXlsx.mock.calls[0][0].tables[0].rows).toHaveLength(3);
-    expect(await screen.findByTestId("studio-status-message")).toHaveTextContent("Downloaded formatted quote workbook");
+    expect(await screen.findByTestId("studio-status-message")).toHaveTextContent("Downloaded the quote workbook");
 
     // 1-click Prepare BC Quote & Petra Template in Assist (strictly 2-step confirmation)
     fireEvent.change(screen.getByTestId("studio-customer-ref"), { target: { value: "Aurora Goods" } });

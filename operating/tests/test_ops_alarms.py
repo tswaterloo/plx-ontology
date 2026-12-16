@@ -93,6 +93,20 @@ class Fake:
 
 
 
+def own_interval_table(test: unittest.TestCase) -> None:
+    """The pass under test reads an expected-interval table of its own (no timer rows): the
+    Fake's units list no timers, so the repo's table would make every row it expects
+    ``timer_not_scheduled`` and every expected outcome check due. Those are tested in
+    tests/test_ops_alarms_outputs.py."""
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    path = Path(folder.name) / "intervals.json"
+    path.write_text(json.dumps({"schema": "plx-expected-intervals/v1", "timers": {}}))
+    patcher = mock.patch("operating.ops_alarms_timers.TABLE_PATH", path)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
 def no_send():
     """The mail send path, made to fail the test if anything builds it."""
     def refuse(*a, **k):
@@ -100,8 +114,37 @@ def no_send():
     return mock.patch("integrations.graph_send.ActionSender", refuse)
 
 
+class CheckWordsTest(unittest.TestCase):
+    """12-15 owner: the Reliability page showed raw check strings as titles and one canned
+    advice line per area. Each check says its own short title (its label, a unit's own
+    Description) and what it measured now; the line is the two joined (one source)."""
+
+    def test_title_and_now_come_from_the_check(self):
+        unit = {"name": "unit:plx-suite.service", "state": "breach", "value": 2.0, "unit": "h",
+                "detail": "failed: it ended with an error",
+                "_about": "PLX nightly full test suite at 01:30 ET"}
+        self.assertEqual(ops_alarms.words(unit), ("nightly full test suite at 01:30 ET",
+                                                  "plx-suite.service: failed: it ended with an error"))
+        bare = dict(unit, _about="")
+        self.assertEqual(ops_alarms.words(bare), ("plx-suite.service (system)",
+                                                  "failed: it ended with an error"))
+        self.assertEqual(ops_alarms.line(bare), "plx-suite.service (system): failed: it ended with an error")
+        sp = {"name": "capture_current:sharepoint", "state": "breach", "value": 22, "unit": "",
+              "detail": "sharepoint: 208 of 230 libraries current within 6 h; 18 behind"}
+        title, now = ops_alarms.words(sp)
+        self.assertNotIn("capture_current", title)
+        self.assertIn("208 of 230", now)
+        self.assertEqual(ops_alarms.line(sp), f"{title}: {now}")
+        late = {"name": "delta_last_cycle", "state": "breach", "value": 16, "unit": "min",
+                "target": 15, "detail": ""}
+        title, now = ops_alarms.words(late)
+        self.assertEqual(ops_alarms.line(late), f"{title} {now}")
+        self.assertIn("target", now)
+
+
 class AlarmPassTest(unittest.TestCase):
     def setUp(self) -> None:
+        own_interval_table(self)
         self.tmp = tempfile.TemporaryDirectory()
         # the delta's last cycle stays fresh however far the passes below run
         # mail captured 2 min before NOW: fresh past the last pass (+25 min) under the
@@ -201,7 +244,7 @@ class AlarmPassTest(unittest.TestCase):
         status = self.run_at(fake, 20, env)
         self.assertEqual(status["open"], [])
         self.assertEqual(status["recovered"][0]["closed_at"], "2030-01-02T12:20:00Z")
-        self.assertEqual(set(status["recovered"][0]), {"key", "line", "opened_at",
+        self.assertEqual(set(status["recovered"][0]), {"key", "line", "title", "now", "opened_at",
                                                        "last_seen_at", "closed_at", "level"})
         # breaks again: a new incident
         fake.units["system"] = healthy_units() + [
@@ -591,10 +634,24 @@ class DeltaCycleAlarmsTest(unittest.TestCase):
         path.write_text("\n".join(lines) + "\n")
 
     @staticmethod
-    def run_record(hours_before, owned, seconds, deferred=None, applied=True):
+    def run_record(hours_before, owned, seconds, deferred=None, applied=True, rows=None,
+                   beside=(), side=0.0, lock_wait=0.0):
+        """A cycle line as ``ontology.delta`` writes it: ``seconds`` the apply's row parts
+        (``apply_measure``'s ``row_seconds``) over ``rows`` compared (default 1,000 a
+        record, so its ms per 1,000 rows reads as ms per record); ``side`` the per-cycle
+        work after the layers (whole-store steps, bare mentions), never per row."""
         at = (NOW - timedelta(hours=hours_before)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        number = isinstance(seconds, (int, float)) and isinstance(owned, int)
+        rows = (owned * 1000 if number else owned) if rows is None else rows
+        parts = {"keyed": seconds / 4, "values": seconds / 2, "links": seconds / 4,
+                 "text": 0.0, "lock_wait": lock_wait, "facts": 3.0} if number else seconds
+        measure = {"measured": True, "rows": rows, "row_seconds": seconds,
+                   "lock_wait": lock_wait, "beside": list(beside), "seconds": parts}
         record = {"command": "run", "started_at": at, "owned": owned,
-                  "seconds": {"postgres": seconds}, "postgres": {"applied": applied}}
+                  "seconds": {"postgres": seconds + side + lock_wait if number else seconds,
+                              "bare_mentions": side},
+                  "postgres": {"applied": applied, "apply": measure,
+                               "whole_steps": {"seconds": side}}}
         if deferred is not None:
             record["deferred"] = deferred
         return record
@@ -615,8 +672,12 @@ class DeltaCycleAlarmsTest(unittest.TestCase):
                     r(2, 780_000, 25_000.0, {}), junk=True)
         lines = self.opened(Fake(), 5)
         self.assertIn("delta_apply_cost", lines)
-        self.assertIn("32.0 then 32.1 ms per record", lines["delta_apply_cost"])
-        self.assertIn("best 2.0 ms", lines["delta_apply_cost"])
+        self.assertIn("32.0 then 32.1 ms per 1,000 rows", lines["delta_apply_cost"])
+        self.assertIn("best 2.0 of 14 days", lines["delta_apply_cost"])
+        # where the time went, said: the rows, the biggest parts, the lock wait
+        self.assertIn("780,000,000 rows; values 12500 s, keyed 6250 s, links 6250 s",
+                      lines["delta_apply_cost"])
+        self.assertIn("lock wait 0 s", lines["delta_apply_cost"])
         # back under twice the best: closes after two passing runs
         self.cycles(old, *best, r(1, 700_000, 2100.0, {}), r(0.5, 700_000, 2000.0, {}))
         self.run_at(Fake(), 10)
@@ -637,14 +698,86 @@ class DeltaCycleAlarmsTest(unittest.TestCase):
         self.assertIn("Records waiting on a missing object", lines["delta_awaited:records"])
         self.assertNotIn("delta_awaited:oldest", lines)
 
-    def test_the_cycles_bare_mentions_refresh_counts_in_the_apply_cost(self) -> None:
+    def test_the_cost_is_per_row_compared_never_per_record_of_another_mix(self) -> None:
+        # 12-15 live: a Teams cycle (53 rows a record, 8.8 ms a record) was the "best"; two
+        # Portal/BC catch-ups (448 and 428 rows a record) read 64.4 and 67.1 ms a record,
+        # "over 2x", at 0.09-0.18 ms a row like the Teams ones. Per row they are alike.
         r = self.run_record
-        best = [r(30, 700_000, 1400.0, {}), r(20, 100_000, 300.0, {})]   # 2 ms, 3 ms
-        slow = [r(4, 100_000, 300.0, {}), r(2, 100_000, 300.0, {})]       # 3 ms apply ...
-        for record in slow:   # ... plus a 500 s refresh: 8 ms
-            record["seconds"]["bare_mentions"] = 500.0
+        teams = [r(30, 20_444, 179.3 - 33, rows=1_077_722),
+                 r(20, 20_355, 183.1 - 53, rows=743_984)]
+        portal = [r(4, 12_130, 748.0 - 259, rows=5_435_418),
+                  r(2, 10_246, 642.0 - 44, rows=4_391_106)]
+        self.cycles(*teams, *portal)
+        self.assertNotIn("delta_apply_cost", self.opened(Fake()))
+        found = {c["name"]: c for c in ops_alarms.delta_cycle_checks(
+            self.root, NOW, ops_health.targets({}))}
+        self.assertEqual(found["delta_apply_cost"]["state"], "ok")
+        self.assertEqual(found["delta_apply_cost"]["unit"], "ms per 1,000 rows")
+
+    def test_per_cycle_work_and_lock_waits_are_said_never_counted_per_row(self) -> None:
+        # the whole-store steps, the bare mentions refresh and a wait for the follower's or a
+        # fold's lock do not grow with the rows; a slow apply's line says them and who ran
+        # beside it (12-14/15: both slow catch-ups ran inside plx-business-views runs)
+        r = self.run_record
+        best = [r(30, 700_000, 1400.0), r(20, 100_000, 300.0)]           # 2, 3 ms
+        busy = [r(4, 100_000, 300.0, side=900.0, lock_wait=600.0),
+                r(2, 100_000, 300.0, side=900.0, lock_wait=600.0)]        # still 3 ms
+        self.cycles(*best, *busy)
+        self.assertNotIn("delta_apply_cost", self.opened(Fake()))
+        slow = [r(4, 100_000, 900.0, beside=["plx-business-views", "plx-api"], lock_wait=12.0),
+                r(2, 100_000, 800.0, beside=["plx-business-views"], lock_wait=7.0)]
         self.cycles(*best, *slow)
-        self.assertIn("8.0 then 8.0 ms per record", self.opened(Fake())["delta_apply_cost"])
+        line = self.opened(Fake(), 5)["delta_apply_cost"]
+        self.assertIn("9.0 then 8.0 ms per 1,000 rows", line)
+        self.assertIn("lock wait 7 s; beside plx-business-views", line)
+
+    def test_a_cycle_whose_apply_measured_nothing_is_never_compared(self) -> None:
+        # cycles of the code before the apply timed its parts (no ``apply``), a failed or
+        # yielded apply, or a measure that is not numbers: not comparable, never a pass
+        r = self.run_record
+        older = [r(30, 700_000, 1400.0), r(20, 100_000, 300.0), r(10, 100_000, 300.0)]
+        for record in older:
+            del record["postgres"]["apply"]
+        odd = r(2, 100_000, 300.0)
+        odd["postgres"]["apply"].update(rows="many")
+        unmeasured = r(1, 100_000, 300.0)
+        unmeasured["postgres"]["apply"]["measured"] = False
+        self.cycles(*older, odd, unmeasured)
+        found = {c["name"]: c for c in ops_alarms.delta_cycle_checks(
+            self.root, NOW, ops_health.targets({}))}
+        self.assertEqual(found["delta_apply_cost"]["state"], "unknown")
+        self.assertIn("0 applied cycles of 10,000+ records in the window measured per row",
+                      found["delta_apply_cost"]["detail"])
+
+    def test_unknown_for_days_while_large_cycles_apply_opens_a_warning(self) -> None:
+        # nothing goes stale silently: large cycles of the measuring code keep applying, yet
+        # fewer than three measured their apply per row (measured nothing, or too few)
+        r = self.run_record
+        empty = [r(h, 100_000, 300.0) for h in (24 * 4, 24 * 2, 5)]
+        for record in empty:
+            record["postgres"]["apply"]["measured"] = False
+        two = [r(24 * 4, 100_000, 300.0), r(5, 100_000, 300.0)]
+        for case in (empty, two):
+            self.cycles(*case)
+            found = {c["name"]: c for c in ops_alarms.delta_cycle_checks(
+                self.root, NOW, ops_health.targets({}))}["delta_apply_cost"]
+            self.assertEqual((found["state"], found.get("level")), ("breach", "warning"))
+            self.assertIn("unknown for over 3 days", found["detail"])
+            self.assertIn(f"{len(case)} large cycles applied since", found["detail"])
+        status = self.run_at(Fake())
+        opened = {i["key"]: i for i in status["open"]}
+        self.assertIn("unknown for over 3 days", opened["delta_apply_cost"]["line"])
+        # under three days, or only cycles of the code before the apply measured itself (no
+        # ``apply``: the day it lands): unknown, no warning
+        older = [r(h, 100_000, 300.0) for h in (24 * 10, 24 * 6, 24 * 4)]
+        for record in older:
+            del record["postgres"]["apply"]
+        for case in ([r(24 * 2, 100_000, 300.0), r(5, 100_000, 300.0)], older):
+            self.cycles(*case)
+            found = {c["name"]: c for c in ops_alarms.delta_cycle_checks(
+                self.root, NOW, ops_health.targets({}))}["delta_apply_cost"]
+            self.assertEqual(found["state"], "unknown")
+            self.assertNotIn("level", found)
 
     def test_a_reading_older_than_a_day_is_unknown_never_the_apply_now(self) -> None:
         # 11-17 live: two catch-up cycles of 11-16 (7.9 then 40.2 ms) kept it in breach a
@@ -657,13 +790,14 @@ class DeltaCycleAlarmsTest(unittest.TestCase):
         found = {c["name"]: c for c in ops_alarms.delta_cycle_checks(
             self.root, NOW, ops_health.targets({}))}
         self.assertEqual(found["delta_apply_cost"]["state"], "unknown")
-        self.assertIn("then 7.9 and 40.2 ms per record", found["delta_apply_cost"]["detail"])
+        self.assertIn("then 7.9 and 40.2 ms per 1,000 rows", found["delta_apply_cost"]["detail"])
         self.assertIn("no applied cycle of 10,000+ records since",
                       found["delta_apply_cost"]["detail"])
         self.assertNotIn("delta_apply_cost", self.opened(Fake()))
         # the same two inside the day still breach
         self.cycles(*best, r(5, 146_215, 1155.0, {}), r(1, 18_701, 752.0, {}), *small)
-        self.assertIn("7.9 then 40.2 ms per record", self.opened(Fake(), 5)["delta_apply_cost"])
+        self.assertIn("7.9 then 40.2 ms per 1,000 rows",
+                      self.opened(Fake(), 5)["delta_apply_cost"])
 
     def test_too_few_cycles_say_nothing_and_unknown_inputs_never_pass(self) -> None:
         checks = ops_alarms.delta_cycle_checks(self.root, NOW, ops_health.targets({}))
@@ -857,6 +991,7 @@ class CarriedSourcesTest(unittest.TestCase):
 
 class OpsStatusRouteTest(unittest.TestCase):
     def test_the_owner_and_the_team_readers_read_the_alarms_and_no_one_else(self) -> None:
+        own_interval_table(self)
         from fastapi.testclient import TestClient
         from operating.session_identity import CHANNEL_CONSOLE, fixture_session
         from operator_api.app import create_app

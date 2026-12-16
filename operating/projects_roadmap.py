@@ -556,7 +556,8 @@ class ProjectsRoadmapStore:
         for row in staff:
             name, email = _clean_text(row.get("name"), 120), _clean_text(row.get("email"), 200).lower()
             if name and email and "@" in email:
-                out[email] = {"name": name, "email": email}
+                out[email] = {"name": name, "email": email,
+                              "person_id": str(row.get("person_id") or "").lower()}
         return sorted(out.values(), key=lambda p: p["name"].casefold())
 
     def ledger(self, backend: Any, reader: Any) -> list[dict[str, Any]]:

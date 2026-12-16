@@ -11,6 +11,5 @@ Three checks over the live app and the records, each graded against an independe
 * ``census``: every page, route, API endpoint and Home/Insights module, enumerated from the
   code, opened as the owner reader, and set against the checks that cover it (``census``).
 
-``nightly`` runs them, keeps the score history and writes the status the reliability alarm
-reads (``operating.ops_alarms_watch``). See docs/quality-watch.md.
+``nightly`` runs them, keeps the score history and writes the status record. Retired 12-15 (owner): unscheduled, no alarm reads it. See docs/quality-watch.md.
 """

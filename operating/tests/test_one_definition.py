@@ -22,7 +22,6 @@ import unittest
 
 from operating import governed_truth as gt
 from operating import measures as ms
-from operating import ontology_tools_packages as pkg
 from operating import schedule_productivity as sp
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,12 +35,6 @@ class EveryStatementSelectsWithTheMeasure(unittest.TestCase):
     def assert_uses(self, sql: str, *names: str) -> None:
         for name in names:
             self.assertIn(ms.where_sql(name), sql, name)
-
-    def test_party_brief_and_purchase_order_package(self) -> None:
-        self.assert_uses(pkg.party_open_orders_sql(), OPEN_SO)
-        self.assert_uses(pkg.party_open_order_rows_sql(), OPEN_SO)
-        self.assertEqual(pkg.po_open_sql(True), ms.where_sql(OPEN_PO))   # pilot counted: the default
-        self.assertEqual(pkg.po_open_sql(False), ms.counted_where(OPEN_PO, {"bc_pilot": False}))
 
     def test_schedule_loader(self) -> None:
         self.assert_uses(sp.open_orders_sql("biz_sql"), OPEN_SO, LATE_SO)
@@ -130,7 +123,6 @@ class EveryStatementSelectsWithTheMeasure(unittest.TestCase):
 # --------------------------------------------------------------------------- source scan
 
 SCANNED = (
-    "operating/ontology_tools_packages.py",
     "operating/schedule_productivity.py",
     "operating/governed_truth.py",
     # 12-04: every purchase-order count, list, total and alert counts a BC pilot order in,
@@ -142,7 +134,6 @@ SCANNED = (
     # 12-06: a BC pilot record of any kind (invoice, line, receipt, shipment) is its record class,
     # never the row's raw flag
     "operating/briefs.py",
-    "operating/quote_evidence.py",
     "operating/purchasing_loop.py",
     "operating/ops_alarms_invoices.py",
 )

@@ -65,7 +65,15 @@ class BuildError(RuntimeError):
 
 
 def keyring_for(directory: Path, dev_key_file: Optional[str]) -> KeyRing:
-    """The build's key ring: DEK records in ``<dir>/keys.json`` (wrapped only)."""
+    """The build's key ring: DEK records in ``<dir>/keys.json`` (wrapped only). With
+    ``PLX_SEALED_SEARCH_KEYS=door`` the record door wraps them (``operating.record_door.
+    index_keys``; config ``PLX_RECORD_DOOR_CONFIG``): only the search-index job opens them."""
+    if os.environ.get("PLX_SEALED_SEARCH_KEYS", "").strip().lower() == "door":
+        from operating.record_door import index_keys, local
+        cfg = local.load(Path(os.environ["PLX_RECORD_DOOR_CONFIG"]))
+        return index_keys.door_keyring(directory, DataClass.COMMS, DirKeyStore(directory), cfg)
+    if os.environ.get("PLX_SEALED_SEARCH_KEYS", "").strip().lower() not in ("", "kms"):
+        raise BuildError("PLX_SEALED_SEARCH_KEYS is kms (the default) or door")
     if dev_key_file:
         from operating.crypto.local import LocalDevProvider
         provider: Any = LocalDevProvider(Path(dev_key_file))

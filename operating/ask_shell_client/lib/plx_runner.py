@@ -7,10 +7,14 @@ is kept. A stream is kept whole under /work/.plx/out up to ``PLX_OUT_BYTES``; pa
 counted, not kept, and the answer says so. /work is the session's size-capped tmpfs: a full
 workspace stops the write that filled it (ENOSPC), said in the answer. The pictures the command
 asked to show the model (``plx-show`` / ``plx-look``: ``SHOW``) go with the answer, each read
-whole, or why not. The files the command gave the person (``plx-give``: ``GIVE``) are listed
+whole, or why not. The files the command gave the person (``plx-give``: ``GIVE``) and the
+pages it asked to look at (``plx-look`` of a page: ``look``) are listed
 with the answer (``give``: path, name and size, or why not); the host then reads each one in
 pieces (a ``{"read": path, "offset": n}`` line, answered ``READ_BYTES`` at a time), only a
-file the last command gave. Standard library only."""
+file the last command gave. The host writes back only what it drew of a page the command
+asked to look at (a ``{"write": path, "data": ..., "offset": n}`` line, under ``LOOK_DIR``),
+so the screenshot is a file of the workspace like any page ``plx-look`` draws. Standard
+library only."""
 from __future__ import annotations
 
 import base64
@@ -29,6 +33,7 @@ SHOW_BYTES = 64 << 20             # one picture sent to the host (the protocol's
 GIVE = "/work/.plx/give.jsonl"   # written by plx_give
 READ_BYTES = 8 << 20              # one piece of a given file sent to the host (protocol memory)
 _GIVEN: set = set()               # the files the last command gave (the only ones read out)
+LOOK_DIR = "/work/.plx/look"      # what plx-look drew (a page's screenshot written back here)
 GRACE_SECONDS = 2.0   # after bash ends: what its ended processes already wrote is read
 
 
@@ -106,22 +111,46 @@ def given() -> list:
     out, seen = [], set()
     for line in lines:
         try:
-            path = os.path.realpath(str(json.loads(line)["path"]))
-        except (ValueError, KeyError, TypeError):
+            asked = json.loads(line)
+            path = os.path.realpath(str(asked["path"]))
+            look = asked.get("look") is True   # a page to run and show, never kept (plx_look)
+        except (ValueError, KeyError, TypeError, AttributeError):
             out.append({"path": None, "why": "an unreadable give request"})
             continue
-        if path in seen:
+        older = asked.get("version_of")
+        if (path, look) in seen:
             continue
-        seen.add(path)
-        if not path.startswith("/work/") or path.startswith("/work/.plx/"):
+        seen.add((path, look))
+        if not path.startswith("/work/") or (path.startswith("/work/.plx/")
+                                             and not path.startswith(LOOK_DIR + "/")):
             out.append({"path": path, "why": "only a file made in /work is given"})
         elif not os.path.isfile(path):
             out.append({"path": path, "why": "no such file (now)"})
         else:
             _GIVEN.add(path)
             out.append({"path": path, "name": os.path.basename(path),
-                        "size": os.path.getsize(path)})
+                        "size": os.path.getsize(path), **({"look": True} if look else {}),
+                        **({"version_of": older} if isinstance(older, str) else {})})
     return out
+
+
+def write(path: object, data: object, offset: object) -> dict:
+    """One piece of what the host drew of a page the command looked at, written at
+    ``offset`` of ``path`` (0: a new file); only under ``LOOK_DIR``."""
+    if not isinstance(path, str) or os.path.realpath(path) != path \
+            or not path.startswith(LOOK_DIR + "/"):
+        return {"write": path, "why": f"only a picture drawn under {LOOK_DIR} is written"}
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0 \
+            or not isinstance(data, str):
+        return {"write": path, "why": "offset: a whole number from 0; data: base64"}
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "r+b" if offset else "wb") as fh:
+            fh.seek(offset)
+            fh.write(base64.b64decode(data))
+    except (OSError, ValueError) as exc:
+        return {"write": path, "why": f"could not be written: {exc}"}
+    return {"write": path, "offset": offset}
 
 
 def read(path: object, offset: object) -> dict:
@@ -211,6 +240,8 @@ def main() -> int:
         try:
             req = json.loads(line)
             reply = (read(req["read"], req.get("offset")) if "read" in req
+                     else write(req["write"], req.get("data"), req.get("offset"))
+                     if "write" in req
                      else run(int(req["n"]), str(req["command"]), shown, cap))
         except Exception as exc:  # noqa: BLE001 - said to the host, which says it to the model
             reply = {"n": None, "runner_error": f"{type(exc).__name__}: {exc}"}

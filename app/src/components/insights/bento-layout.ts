@@ -543,6 +543,12 @@ export function defaultTileSize(item: InsightInfo, result?: InsightResult | null
 
 const DEFAULT_EXECUTIVE_CANVAS_SET = new Set<string>(PREFERRED_DEFAULT_CANVAS_IDS.slice(0, DEFAULT_CANVAS_TILES));
 
+/** A tile that shows rows as a table (its drawn kind, or rows with no drawing). */
+function isTableTile(item: InsightInfo | undefined, result: InsightResult | null | undefined): boolean {
+  const kind = result?.drawn?.kind ?? item?.chart?.kind ?? null;
+  return kind === "table" || (!result?.drawn && !!result && result.row_count > 1);
+}
+
 /**
  * Pure: compute balanced 12-column row widths for canvas tiles that do not have explicit user overrides.
  * Ensures the 6 default executive tiles sit in clean [6, 6], [6, 6], [6, 6] rows with zero half-row voids,
@@ -552,6 +558,9 @@ export function balanceCanvasSizes(
   items: readonly InsightInfo[],
   results: Record<string, InsightResult | null | undefined>,
   userSizes: Record<string, BentoSize>,
+  // a tile alone on its row widens to the full row (My charts); the All view's area grids keep a
+  // lone tile its own size (one KPI stretched across the page reads as a banner)
+  fillLone = true,
 ): Record<string, BentoSize> {
   const out: Record<string, BentoSize> = {};
   const isDefaultExecSix =
@@ -568,6 +577,7 @@ export function balanceCanvasSizes(
   for (const it of items) {
     out[it.id] = userSizes[it.id] ?? defaultTileSize(it, results[it.id]);
   }
+  const itemsById = new Map(items.map((it) => [it.id, it]));
 
   // Pack rows greedily and promote non-overridden compact/half tiles that would leave awkward voids
   let i = 0;
@@ -586,10 +596,14 @@ export function balanceCanvasSizes(
     if (rowCols < 12) {
       const flexible = rowIds.filter((id) => !userSizes[id]);
       if (rowIds.length === 1 && flexible.length === 1) {
-        out[rowIds[0]] = "full";
+        if (fillLone) out[rowIds[0]] = "full";
       } else if (rowIds.length === 2 && rowCols === 10) {
+        // a half-width table beside a figure takes the room (12-15 walk: a cramped late-PO table
+        // beside a KPI and an empty third of the row); otherwise the figure widens to half
+        const tableFlex = flexible.find((id) => out[id] === "m" && isTableTile(itemsById.get(id), results[id]));
         const smallFlex = flexible.find((id) => out[id] === "s");
-        if (smallFlex) out[smallFlex] = "m";
+        if (tableFlex) out[tableFlex] = "l";
+        else if (smallFlex) out[smallFlex] = "m";
       } else if (rowIds.length === 2 && rowCols === 8 && flexible.length >= 2) {
         out[flexible[0]] = "m";
         out[flexible[1]] = "m";

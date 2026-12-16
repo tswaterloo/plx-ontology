@@ -13,9 +13,17 @@ so no dev or mock API anyone starts on a TCP port or elsewhere can ever be sent 
 At rest only plx-api.service listens, on 8780. A restart:
 
 1. mirrors plx-api.service's drop-ins into `/etc/systemd/system/plx-api@.service.d/` (symlinks,
-   plus `zzzz-slot.conf`: plx-api.service's own ExecStart with `--port %i`) and checks that every
+   plus `zzzz-slot.conf`: plx-api.service's own ExecStart with `--unix-socket`, and
+   `RuntimeDirectoryMode=0711`) and checks that every
    setting deciding what the API may read, write and run is the same for plx-api and
-   plx-api@standby (user, environment, sandbox, capabilities, weights, ExecStart but the port);
+   plx-api@standby (user, environment, sandbox, capabilities, weights, ExecStart but the port),
+   and that the standby's socket directory lets others search it (o+x). systemd keeps ONE
+   RuntimeDirectoryMode for all of a unit's runtime directories: from 12-08 to 12-15 the mirrored
+   `zzzz-ask-shell.conf` (its `plx-ask-shell` directory, 0700) made `/run/plx-api-standby` 0700,
+   so neither Caddy nor this probe (other users) reached `api.sock`, the standby (ready in about
+   a minute) looked unready for the whole wait and every warm switch rolled back. The slot's
+   drop-in sorts last and sets 0711 (each Ask workspace's own directory is 0700); a standby
+   that never answers is said with what the probe got (`never answered /api/health: ...`);
 2. checks the host has memory for a second API (MemAvailable minus the serving API's
    anonymous memory >= 2 GiB), that role `plx_api` has room for a second API's Postgres
    sessions (in use + the API's own + 8 <= its connection limit) and that the running Caddy
@@ -25,20 +33,58 @@ At rest only plx-api.service listens, on 8780. A restart:
    its socket or port only once ready, at most 180 s (the Today and main screens of the
    readers active in the last 30 min read and kept on disk under the new code version, cut at
    25 s; everyone else, the directory too, is read after, while it serves;
-   operator_api/server.py, operator_api/warm_process.py). plx-release waits for its
+   operator_api/server.py, operator_api/warm_process.py). A read-ahead reads pages only: no
+   Ask session (a Claude Code process and its tool host) is made ready by the API's own
+   warm-up requests, in the warm-up process or on the standby at all; the serving API makes
+   one when a reader opens a page (`simple_ask.ready_sessions_off`). plx-release waits for its
    `/api/health` and `/api/ready` (at most 240 s, past the 180 s hold; below 1 GiB available
    it stops it);
 4. restarts plx-api.service held the same way (`/run/plx-api/hold-8780`). SIGTERM makes the
-   API close 8780, end the requests under way (at most 60 s; an Ask still streaming then is
-   cut) and exit, so Caddy sends the next request to the standby; the new plx-api opens 8780
-   once warm and Caddy sends to it again. Both units have TimeoutStopSec=210 and KillMode=mixed (180 s drain +
-   20 s worker joins);
-5. waits 3 s (Caddy's 2 s pass-over) and stops plx-api@standby the same graceful way.
+   API close 8780, so Caddy sends the next request to the standby, and drain: the requests
+   and every Ask answer under way run to their end, at most `PLX_API_DRAIN_SECONDS` (1800 s),
+   then it exits (12-15 3:35 PM ET the old 180 s drain cut two answers). A reader the switch
+   sends to the other API still reads the answer: the run's owner appends every frame it sends
+   to a journal beside the run's mark (`<state>/ask-runs/`), and the other API follows it for
+   a reattach, the thread read and the chats list; a Stop or an answer to the run's question
+   asked there is handed to the owner through a file beside the mark
+   (operator_api/ask_runs.py). The finished answer is kept in the work log, which every API
+   reads. The stop waits only while something still runs and says so ("plx-api stops: ...");
+   the hold file's age limit counts the drain. The new plx-api opens 8780 once warm and Caddy
+   sends to it again. Both units have `Environment=PLX_API_DRAIN_SECONDS=1800`,
+   `TimeoutStopSec=1830` (the drain + 20 s worker joins + margin) and KillMode=mixed;
+5. waits 3 s (Caddy's 2 s pass-over) and stops plx-api@standby the same graceful way, without
+   waiting for it: it drains the answers it took while 8780 serves their readers (the next
+   switch's start of the standby waits for that stop).
 
 Hold files are removed after each start, on an interrupted run (a trap), and at the start of
 the next switch. Two APIs share the state directory for the switch: the work log, feedback,
 replay guard and action journals are cross-process safe, and the known readers' file is
 written under a file lock.
+
+A rollback never waits on a drain: `plx-release rollback` (and the self-rollback) leaves a mark
+that makes the restart loading the old release cut the drain of each API it stops (the bad
+plx-api, and the standby still draining from the switch): SIGUSR1 to the API's main process only
+(`systemctl kill --kill-whom=main`, never its Ask helpers). An API stopping ends its drain at
+once; one still serving drains nothing at its stop. A failed switch cuts the drain of the API it
+stops too. The answers still running on the release taken off end "restart": their readers are
+told and they show as interrupted. A rollback beats an answer. (An API sent the cut whose stop
+then never comes drains nothing at a later stop either; it says so in its log.)
+
+Drain bound (12-15): Ask answers have no run limit; 1800 s is every read's own ceiling
+(`operating.runaway.RUNAWAY_SECONDS`). Of the 1,018 Asks kept 11-15..12-15, 1,016 took less
+(p90 255 s, p99 793 s). An answer still running at the bound ends "restart", said to its reader
+and kept as interrupted, as before. Install (once, with sudo; the drain applies to an API
+started after it, so from the second switch on):
+
+```
+R=<a checkout or release of this change>
+python3 $R/deploy/render.py --out /tmp/plx-units
+sudo install -m 644 /tmp/plx-units/plx-api.service.d/zz-stop.conf /etc/systemd/system/plx-api.service.d/
+sudo systemctl daemon-reload
+systemctl show -p TimeoutStopUSec plx-api plx-api@standby    # 30min 30s for both
+```
+
+Undo: install the previous zz-stop.conf (TimeoutStopSec=210, no drain line) and daemon-reload.
 
 Edge cases left: a POST that Caddy sends on a pooled keep-alive connection at the instant the
 old API closes it gets a 502 (never sent twice: Caddy retries only GETs after a connection was

@@ -49,6 +49,10 @@ describe("object routes and labels", () => {
     expect(typeLabel("purchase_order")).toBe("Purchase order");
     expect(typeLabel("QualityCertificate")).toBe("Quality certificate");
     expect(typeLabel("")).toBe("Record");
+    // an initialism stays as written, never "Mcapproval"
+    expect(typeLabel("MCApproval")).toBe("MC approval");
+    expect(typeLabel("MCTaskEvent")).toBe("MC task event");
+    expect(typeLabel("TeamsChatMessage")).toBe("Teams chat message");
   });
 
   it("formats Money objects", () => {

@@ -64,7 +64,11 @@ def workbook(data_rows: int) -> bytes:
              '<c:strCache><c:pt idx="0"><c:v>MC0000</c:v></c:pt><c:pt idx="1"><c:v>MC0001'
              '</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache>'
              '<c:pt idx="0"><c:v>-1234.5</c:v></c:pt><c:pt idx="1"><c:v>101</c:v></c:pt>'
-             '</c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart>'
+             '</c:numCache></c:numRef></c:val></c:ser><c:dLbls><c:showVal val="1"/>'
+             '</c:dLbls></c:barChart><c:catAx><c:scaling><c:orientation val="maxMin"/>'
+             '</c:scaling><c:delete val="0"/></c:catAx><c:valAx><c:delete val="1"/>'
+             '<c:numFmt formatCode="#,##0" sourceLinked="0"/></c:valAx></c:plotArea>'
+             '</c:chart>'
              '</c:chartSpace>')
     drawing = ('<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/'
                'spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/'
@@ -234,6 +238,11 @@ class FileViewerRouteTests(unittest.TestCase):
                 (chart,) = lines["charts"]
                 self.assertEqual((chart["title"], chart["kind"]), ("Amounts", "column"))
                 self.assertEqual(chart["series"][0]["values"], ["-1234.5", "101"])
+                # drawn as its XML says Excel draws it (no legend element: no legend)
+                self.assertEqual((chart["reverse"], chart["axes"], chart["value_format"],
+                                  chart["data_labels"], chart["legend"]),
+                                 (True, {"category": True, "value": False}, "#,##0", True,
+                                  None))
                 # what is not drawn is said
                 self.assertTrue(any("Conditional formatting" in x for x in lines["notes"]))
                 self.assertTrue(any("a shape or text box" in x for x in lines["notes"]))

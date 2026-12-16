@@ -386,12 +386,14 @@ _PO_SYSTEM_NAMES = (("portal", "Portal"), ("filemaker", "FileMaker"), ("sage", "
                     ("bc", "BC"))
 # Sage's document total is what is still outstanding with tax (0 once complete)
 _PO_FIGURE_WORDS = {("sage", "total"): "Outstanding with tax"}
+NO_HEADER_TOTAL = "No total on the order header"
 
 
 def _po_figure_facts(h: Mapping[str, Any], label: str, fig: str) -> list[m.BizFact]:
     """One figure (``total``, ``subtotal``, ``tax``) as each system states it."""
     facts: list[m.BizFact] = []
     said: dict[tuple[Any, Any], list[str]] = {}
+    zero: list[str] = []
     for system, name in _PO_SYSTEM_NAMES:
         col = f"{system}_{fig}"
         if _hidden(h, col):
@@ -404,7 +406,16 @@ def _po_figure_facts(h: Mapping[str, Any], label: str, fig: str) -> list[m.BizFa
             continue
         key = (Decimal(str(amount)), h.get(f"{col}_currency"))
         words = _PO_FIGURE_WORDS.get((system, fig), label)
+        if fig == "total" and key[0] == 0 and (system, fig) not in _PO_FIGURE_WORDS:
+            # a header total of zero is no total (12-15 walk, PO5482: "$0.00" headlined an order
+            # whose line is $3,169.40): said in words, the lines' sum beside it as its own figure,
+            # neither promoted to the order's total (rule 12-14 stands)
+            zero.append(name)
+            continue
         said.setdefault((key, words), []).append(name)
+    if zero:   # the systems whose header states no total: one fact, the systems named
+        facts.append(m.BizFact(label=f"{label} ({', '.join(zero)})",
+                               value=m.BizCell(text=NO_HEADER_TOTAL)))
     for ((_amount, _cur), words), names in said.items():
         col = f"{next(s for s, n in _PO_SYSTEM_NAMES if n == names[0])}_{fig}"
         facts.append(m.BizFact(label=f"{words} ({', '.join(names)})", value=_m(h, col)))
@@ -413,6 +424,36 @@ def _po_figure_facts(h: Mapping[str, Any], label: str, fig: str) -> list[m.BizFa
         # each copy's where they differ; withheld said withheld)
         facts.append(m.BizFact(label=label, value=_m(h, fig)))
     return facts
+
+
+# each system's own status word on a purchase order (``spec`` in the page builder)
+_PO_STATUS_SAYS = ("filemaker_status", "portal_status", "bc_status")
+
+
+def _one_status(h: Mapping[str, Any], shown: list[tuple[str, str, m.BizCell]]
+                ) -> list[tuple[str, str, m.BizCell]]:
+    """One status for one fact (12-15 walk: "Open", then "FileMaker says Pending", then
+    "Portal says Pending"): where every system that states a word states the same one and no
+    copy of the status is disputed (``value_disputes``), their word rides on the Status cell
+    (its ``why``, with the systems named) instead of a line each; where they differ, or a
+    dispute is recorded, each stays its own line. Nothing is dropped: the words are kept."""
+    says = [(label, col, v) for label, col, v in shown if col in _PO_STATUS_SAYS]
+    words = {str(v.text or "").strip().lower() for _l, _c, v in says if not v.hidden}
+    if len(says) < 1 or len(words) != 1 or any(v.hidden for _l, _c, v in says) \
+            or _disputed(h, "status") is not None:
+        return shown
+    names = [label[:-len(" says")] for label, _c, _v in says]
+    who = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+    word = str(says[0][2].text or "").strip()
+    out = []
+    for label, col, v in shown:
+        if col in _PO_STATUS_SAYS:
+            continue
+        if col == "status":
+            v = v.model_copy(update={"why": "; ".join(x for x in (
+                v.why, f"{who} {'says' if len(names) == 1 else 'say'} {word}") if x)})
+        out.append((label, col, v))
+    return out
 
 
 def po_money_facts(h: Mapping[str, Any]) -> list[m.BizFact]:
@@ -2114,9 +2155,11 @@ def order(backend: Any, reader: Any, kind: str, handle: str,
             facts.append(m.BizFact(label="Past its required date, not counted late",
                                    value=m.BizCell(text=not_live)) if not_live
                          else m.BizFact(label="Days late", value=_n(h, "days_late")))
-    for label, col, cell in spec:
-        if _shows(h, col):
-            facts.append(m.BizFact(label=label, value=cell(h, col)))
+    shown_spec = [(label, col, cell(h, col)) for label, col, cell in spec if _shows(h, col)]
+    if kind == "purchase_order":
+        shown_spec = _one_status(h, shown_spec)
+    for label, col, value in shown_spec:
+        facts.append(m.BizFact(label=label, value=value))
     note = None if lines else "No lines on record."
     line_due = (_line_expected_date(lines)
                 if kind == "purchase_order" and h.get("requested_date") is None

@@ -1,0 +1,10 @@
+[Unit]
+Description=PLX link judge every 6 hours (no model call when every candidate is settled)
+
+[Timer]
+OnCalendar=*-*-* 01,07,13,19:23:00 America/New_York
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

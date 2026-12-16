@@ -96,7 +96,7 @@ describe("Home, 12-05 owner walk", () => {
       need({ id: "late:po1", kind: "late_po", source: "pos", title: "PO4837", object_type: "PurchaseOrder", days_late: 258, plan_status: null, matter_id: null }),
       need({ id: "alert:h1", kind: "alert", source: "alerts", title: "BC-26280B", object_type: "Batch", plan_status: null, matter_id: null }),
     ];
-    api.meta = { status: "partial", why: "Open work was last refreshed 5 Dec, 8:56 p.m. ET; matters opened or closed since then are not in this list yet." };
+    api.meta = { status: "partial", why: "Open work was last refreshed 5 Dec, 8:56 PM ET; matters opened or closed since then are not in this list yet." };
     render(<WHome />);
     const section = await screen.findByRole("region", { name: /Needs/ });
     await within(section).findByText("PO4837");
@@ -104,7 +104,7 @@ describe("Home, 12-05 owner walk", () => {
     expect(section).toHaveTextContent("2 open");
     expect(section).not.toHaveTextContent("0 open");
     const note = within(section).getByTestId("needs-partial-note");
-    expect(note).toHaveTextContent("Open work was last refreshed 5 Dec, 8:56 p.m. ET");
+    expect(note).toHaveTextContent("Open work was last refreshed 5 Dec, 8:56 PM ET");
     expect(note).not.toHaveTextContent("still loading");
   });
 

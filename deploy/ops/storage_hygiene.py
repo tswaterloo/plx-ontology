@@ -35,6 +35,20 @@ intervention:
    entry is deleted without a verified copy; a disk under its free-space floor, a missing
    destination or a held file skips the entry and says why (``skipped``), never silently.
 
+5. **Cold /data offload** (owner 12-15: /data must last a year unattended): the same
+   verified move (copy, SHA-256 compare, symlink at the old path) for cold entries of the
+   folders that grew /data by hand-made copies (``DATA_OFFLOAD_RULES``: MC agent task
+   copies after 3 days unwritten, work worktrees and scratch folders after 7) to
+   ``/data2/plx-offload/data-cold``. Nothing is deleted: every path still opens. An entry
+   that host configuration names (a systemd unit, the scripts it runs, ``/data/scratch/cfg``,
+   the crontab: ``host_config_paths``) or that sits in ``DATA_OFFLOAD_NEVER`` never moves
+   (11-17 and 12-22: cleanups of worktrees the lander and Caddy used broke the host).
+   Undo: ``rm <path> && mv <dest> <path>`` (the report lists both).
+
+Every run writes ``<state>/storage-hygiene/last.json`` (``finished_at``, ``ok``); the
+output alarm ``output_late:storage_hygiene`` (deploy/ops/expected-outputs.json) pages when
+it is older than 28 h or not ok.
+
 CLI::
 
     python3 -m deploy.ops.storage_hygiene [--dry-run] [--usage-dir DIR]
@@ -50,6 +64,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from typing import Any, Sequence
@@ -88,6 +103,29 @@ OFFLOAD_RULES: tuple[tuple[str, float], ...] = (
 OFFLOAD_NEVER: frozenset[str] = frozenset({"memory"})
 # A folder holding one of these is never moved whole (Claude Code's project folder keeps its
 # live auto-memory there beside the session files): only its closed child entries move.
+
+# Step 5: cold entries of /data moved to /data2 (glob under DATA_OFFLOAD_ROOT, days unwritten).
+DATA_OFFLOAD_ROOT = "/data"
+DATA_OFFLOAD_DEST = "/data2/plx-offload/data-cold"
+DATA_OFFLOAD_MAX_SECONDS = 1200.0
+DATA_OFFLOAD_RULES: tuple[tuple[str, float], ...] = (
+    ("plx-state/mc-agents/threads/*", 3.0),   # one MC agent task's working copy (12-12..15:
+                                             # 3.8 -> 13.2 GB in two days, emptied by hand)
+    ("scratch/wt/*", 7.0),                   # a worktree nobody wrote for a week
+    ("scratch/*", 7.0),                      # a one-off scratch folder or file
+)
+# Infrastructure the host runs from, whatever its age (the lander, its batch tree, the Spark
+# launcher); the protected scratch names (PROTECTED_SCRATCH_NAMES) never move either.
+DATA_OFFLOAD_NEVER: frozenset[str] = frozenset({   # under DATA_OFFLOAD_ROOT
+    "scratch/wt/landtool", "scratch/wt/batch-land", "scratch/wt/spark-launch-main",
+})
+# Where host configuration names /data paths (scanned for path tokens only; never printed).
+HOST_CONFIG_SOURCES: tuple[str, ...] = (
+    "/etc/systemd/system", "~/.config/systemd/user", "/data/scratch/cfg", "/etc/caddy",
+)
+HOST_CONFIG_ROOTS: tuple[str, ...] = ("/data/scratch", "/data/plx-state")
+HOST_CONFIG_MAX_BYTES = 1 << 20
+STATUS_DIR = "/data/plx-state/storage-hygiene"
 
 # Hardcoded top-level names under /data/scratch that hygiene must NEVER touch.
 PROTECTED_SCRATCH_NAMES: frozenset[str] = frozenset({
@@ -434,10 +472,13 @@ def _subtree_stats(path: Path) -> tuple[float, int, bool, bool]:
     """Return ``(newest_mtime, total_bytes, has_symlink, unreadable)`` for ``path``
     without following symlinks. Any unreadable directory/file sets ``unreadable=True`` so
     callers fail safe and never prune partially-inspected trees."""
-    st = os.lstat(path)
-    if path.is_symlink():
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 0.0, 0, False, True
+    if stat.S_ISLNK(st.st_mode):
         return st.st_mtime, 0, True, False
-    if not path.is_dir():
+    if not stat.S_ISDIR(st.st_mode):
         return st.st_mtime, st.st_size, False, False
     newest = st.st_mtime
     total = 0
@@ -456,29 +497,21 @@ def _subtree_stats(path: Path) -> tuple[float, int, bool, bool]:
                 newest = rst.st_mtime
         except OSError:
             unreadable = True
-        for name in dirs:
-            child = rpath / name
-            if child.is_symlink():
-                has_symlink = True
-                continue
+        # one lstat per child, its errors counted (12-15: Path.is_symlink() raised
+        # PermissionError under a folder this user cannot search, ending the whole run)
+        for name, is_file in [(n, False) for n in dirs] + [(n, True) for n in files]:
             try:
-                cst = os.lstat(child)
-                if cst.st_mtime > newest:
-                    newest = cst.st_mtime
+                st = os.lstat(rpath / name)
             except OSError:
                 unreadable = True
-        for name in files:
-            child = rpath / name
-            if child.is_symlink():
+                continue
+            if stat.S_ISLNK(st.st_mode):
                 has_symlink = True
                 continue
-            try:
-                fst = os.lstat(child)
-                if fst.st_mtime > newest:
-                    newest = fst.st_mtime
-                total += fst.st_size
-            except OSError:
-                unreadable = True
+            if st.st_mtime > newest:
+                newest = st.st_mtime
+            if is_file:
+                total += st.st_size
     return newest, total, has_symlink, unreadable
 
 
@@ -665,6 +698,8 @@ def hygiene_offload(
     max_seconds: float | None = DEFAULT_OFFLOAD_MAX_SECONDS,
     proc_dir: str | Path = "/proc",
     require_other_disk: bool = True,
+    protect: Sequence[str] = (),
+    never_names: frozenset[str] = OFFLOAD_NEVER,
     now: datetime | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -684,7 +719,10 @@ def hygiene_offload(
     after the copy the entry's newest ``mtime`` is read again, so a write during the copy
     discards the copy and keeps the original. A process that only reads an entry while it is
     swapped keeps reading its open file (unlinked, still whole); the next open follows the
-    symlink to the copy."""
+    symlink to the copy.
+
+    ``protect``: absolute paths never moved, nor any entry holding one (listed under
+    ``protected``, so a kept entry is said, not silent)."""
     import time as _time
     home_p, dest_p = Path(os.path.realpath(home)), Path(dest_root)
     moment = now or datetime.now(timezone.utc)
@@ -692,7 +730,8 @@ def hygiene_offload(
         moment = moment.replace(tzinfo=timezone.utc)
     report: dict[str, Any] = {"home": str(home_p), "dest": str(dest_p), "dry_run": bool(dry_run),
                               "moved": [], "skipped": [], "errors": [], "left": 0,
-                              "bytes_moved": 0}
+                              "bytes_moved": 0, "protected": []}
+    kept = [os.path.normpath(p) for p in protect]
     parent = dest_p if dest_p.exists() else dest_p.parent
     if not parent.is_dir():
         report["errors"].append({"step": "offload", "error": f"destination {parent} missing"})
@@ -708,14 +747,28 @@ def hygiene_offload(
         for entry in sorted(home_p.glob(pattern)):
             candidates.append((entry, days))
     moved_dirs: list[str] = []
+    seen: set[str] = set()
     for entry, days in candidates:
-        if entry.is_dir() and not entry.is_symlink() and \
-                any((entry / name).exists() for name in OFFLOAD_NEVER):
+        if str(entry) in seen:
+            continue   # two rules matched it: judged once, by the first
+        seen.add(str(entry))
+        try:
+            mode = os.lstat(entry).st_mode
+        except OSError:
+            report["skipped"].append({"entry": str(entry), "why": "unreadable"})
+            continue
+        is_link = stat.S_ISLNK(mode)
+        if stat.S_ISDIR(mode) and \
+                any(os.path.lexists(entry / name) for name in never_names):
             continue   # holds the live memory: its closed children move, never the whole
-        if entry.name in OFFLOAD_NEVER or entry.name.endswith(".offloading") or \
-                entry.is_symlink() or os.path.realpath(entry.parent) != str(entry.parent) or \
+        if entry.name in never_names or entry.name.endswith(".offloading") or \
+                is_link or os.path.realpath(entry.parent) != str(entry.parent) or \
                 any(str(entry).startswith(d + os.sep) for d in moved_dirs):
             continue   # (under a folder moved already, or in this dry run: the other disk)
+        prefix = str(entry)
+        if any(k == prefix or k.startswith(prefix + os.sep) for k in kept):
+            report["protected"].append(prefix)
+            continue
         cutoff = (moment - timedelta(days=days)).timestamp()
         newest, size, _links, unreadable = _subtree_stats(entry)
         if newest >= cutoff:
@@ -726,7 +779,6 @@ def hygiene_offload(
         if unreadable:
             report["skipped"].append({"entry": str(entry), "why": "unreadable"})
             continue
-        prefix = str(entry)
         if any(h == prefix or h.startswith(prefix + os.sep) for h in held):
             report["skipped"].append({"entry": str(entry), "why": "held open by a process"})
             continue
@@ -777,6 +829,98 @@ def hygiene_offload(
     return report
 
 
+def _path_pattern(roots: Sequence[str]) -> "re.Pattern[str]":
+    return re.compile("(?:" + "|".join(re.escape(r.rstrip("/")) for r in roots)
+                      + r")/[A-Za-z0-9._@+/-]+")
+
+
+def _path_tokens(text: str, pattern: "re.Pattern[str]") -> set[str]:
+    return {m.rstrip("/.") for m in pattern.findall(text)}
+
+
+def _read_small(path: Path) -> str | None:
+    try:
+        if not path.is_file() or path.stat().st_size > HOST_CONFIG_MAX_BYTES:
+            return None
+        return path.read_text(errors="ignore")
+    except OSError:
+        return None
+
+
+def host_config_paths(sources: Sequence[str] = HOST_CONFIG_SOURCES,
+                      crontab: str | None = None,
+                      roots: Sequence[str] = HOST_CONFIG_ROOTS) -> tuple[set[str], list[str]]:
+    """The paths under ``roots`` (/data/scratch, /data/plx-state) host configuration
+    names: every file under ``sources`` (units, drop-ins, the cfg scripts) and the user's
+    ``crontab`` text, plus, one level on, the files those paths name (the script a unit runs names the
+    checkout it ``cd``s into). Returns (paths, unreadable sources); an unreadable source is
+    reported by the caller, never read as naming nothing."""
+    found: set[str] = set()
+    unreadable: list[str] = []
+    texts: list[str] = []
+    for src in sources:
+        root = Path(os.path.expanduser(src))
+        if not root.exists():
+            continue
+        try:
+            files = [root] if root.is_file() else [p for p in root.rglob("*") if p.is_file()]
+        except OSError:
+            unreadable.append(str(root))
+            continue
+        for f in files:
+            text = _read_small(f)
+            if text is not None:
+                texts.append(text)
+    if crontab is None:
+        try:
+            done = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10)
+            crontab = done.stdout if done.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            unreadable.append("crontab")
+            crontab = ""
+    texts.append(crontab)
+    pattern = _path_pattern(roots)
+    for text in texts:
+        found |= _path_tokens(text, pattern)
+    for named in sorted(found):
+        text = _read_small(Path(named))
+        if text is not None:
+            found |= _path_tokens(text, pattern)
+    return found, unreadable
+
+
+def hygiene_data_offload(root: str | Path = DATA_OFFLOAD_ROOT,
+                         dest: str | Path = DATA_OFFLOAD_DEST, *,
+                         rules: Sequence[tuple[str, float]] = DATA_OFFLOAD_RULES,
+                         config_paths: tuple[set[str], list[str]] | None = None,
+                         max_seconds: float | None = DATA_OFFLOAD_MAX_SECONDS,
+                         **kw: Any) -> dict[str, Any]:
+    """Step 5: cold /data entries moved to /data2 behind a symlink (``hygiene_offload``),
+    never one host configuration names, a protected scratch name or ``DATA_OFFLOAD_NEVER``.
+    A host configuration source that cannot be read moves nothing (an error): a path it
+    names could be moved."""
+    named, unreadable = config_paths if config_paths is not None else host_config_paths()
+    if unreadable:
+        return {"dest": str(dest), "moved": [], "skipped": [], "left": 0, "bytes_moved": 0,
+                "protected": [], "errors": [{"step": "data_offload", "error":
+                                            "host configuration unreadable: "
+                                            + ", ".join(unreadable)}]}
+    root_p = Path(root)
+    protect = set(named) | {str(root_p / n) for n in DATA_OFFLOAD_NEVER} | {
+        str(root_p / "scratch" / n) for n in PROTECTED_SCRATCH_NAMES}
+    return hygiene_offload(root_p, dest, rules=rules, protect=sorted(protect),
+                           never_names=frozenset(), max_seconds=max_seconds, **kw)
+
+
+def write_status(summary: dict[str, Any], status_dir: str | Path = STATUS_DIR) -> None:
+    """``last.json`` (the run's summary) for the output alarm, written atomically."""
+    d = Path(status_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = d / f".last.json.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(summary, sort_keys=True))
+    os.replace(tmp, d / "last.json")
+
+
 def hygiene_source_mirror(
     mirror_db: str | Path,
     *,
@@ -798,11 +942,14 @@ def hygiene_source_mirror(
                 "bytes_reclaimed": 0, "rows_deleted": 0}
     cpath = (Path(cursor_path) if cursor_path is not None
              else path.parent / ".source-mirror-prune-cursor.json")
-    from integrations.source_mirror import prune_history
-    return prune_history(
+    from integrations.source_mirror import prune_history, prune_key_log
+    result = prune_history(
         path, keep_days=keep_days, keep_per_key=keep_per_key, batch_size=batch_size,
         vacuum_pages=vacuum_pages, vacuum_max_seconds=vacuum_max_seconds,
         max_seconds=max_seconds, cursor_path=cpath, dry_run=dry_run, now=now)
+    # the raw copy's key log, by its own retention (``prune_key_log``)
+    result["key_log"] = prune_key_log(path, max_seconds=max_seconds, dry_run=dry_run, now=now)
+    return result
 
 
 def run_all(
@@ -824,6 +971,8 @@ def run_all(
     scratch_keep_days: float = DEFAULT_SCRATCH_KEEP_DAYS,
     offload_home: str | Path | None = DEFAULT_OFFLOAD_HOME,
     offload_dest: str | Path = DEFAULT_OFFLOAD_DEST,
+    data_offload_root: str | Path | None = DATA_OFFLOAD_ROOT,
+    data_offload_dest: str | Path = DATA_OFFLOAD_DEST,
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -884,6 +1033,17 @@ def run_all(
             offload_res = {"error": err["error"], "bytes_moved": 0}
             errors.append(err)
 
+    data_res: dict[str, Any] | None = None
+    if data_offload_root is not None:
+        try:
+            data_res = hygiene_data_offload(data_offload_root, data_offload_dest,
+                                            now=started, dry_run=dry_run)
+            errors.extend(data_res.get("errors") or [])
+        except Exception as exc:  # noqa: BLE001
+            err = {"section": "data_offload", "error": f"{type(exc).__name__}: {exc}"[:200]}
+            data_res = {"error": err["error"], "bytes_moved": 0}
+            errors.append(err)
+
     total_freed = (
         int((usage_res or {}).get("bytes_freed") or 0)
         + int((mirror_res or {}).get("bytes_reclaimed") or 0)
@@ -900,6 +1060,7 @@ def run_all(
         "source_mirror": mirror_res,
         "scratch": scratch_res,
         "offload": offload_res,
+        "data_offload": data_res,
         "errors": errors,
         "ok": len(errors) == 0,
     }
@@ -930,6 +1091,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--offload-home", default=DEFAULT_OFFLOAD_HOME)
     ap.add_argument("--offload-dest", default=DEFAULT_OFFLOAD_DEST)
     ap.add_argument("--skip-offload", action="store_true")
+    ap.add_argument("--data-offload-root", default=DATA_OFFLOAD_ROOT)
+    ap.add_argument("--data-offload-dest", default=DATA_OFFLOAD_DEST)
+    ap.add_argument("--skip-data-offload", action="store_true")
+    ap.add_argument("--status-dir", default=STATUS_DIR,
+                    help="where last.json goes (a dry run writes none)")
     args = ap.parse_args(argv)
 
     summary = run_all(
@@ -948,8 +1114,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         scratch_keep_days=args.scratch_keep_days,
         offload_home=None if args.skip_offload else args.offload_home,
         offload_dest=args.offload_dest,
+        data_offload_root=None if args.skip_data_offload else args.data_offload_root,
+        data_offload_dest=args.data_offload_dest,
         dry_run=args.dry_run,
     )
+    if not args.dry_run:
+        try:
+            write_status(summary, args.status_dir)
+        except OSError as exc:   # the output alarm then pages as late: said here too
+            print(f"storage_hygiene: status not written: {exc}", file=sys.stderr)
+            summary["ok"] = False
     print(json.dumps(summary, indent=1, sort_keys=True))
     return 0 if summary["ok"] else 1
 

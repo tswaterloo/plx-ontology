@@ -54,6 +54,9 @@ from typing import Any, Iterable, Sequence
 FEED = "ontology.change_feed"
 CYCLES = "ontology.change_cycles"
 CURSORS = "ontology.change_cursors"
+# the link types behind each ``l`` row (migration 0137): (cycle, record, link type); an
+# ``l`` row with none is "any link type" to its readers (``moved_since``)
+LINKS = "ontology.change_feed_links"
 PRUNED = "_pruned"   # change_cursors row: the newest seq pruned
 # every consumer that reads the feed; any other name is refused (a typo would otherwise
 # start a cursor nobody reads and hold rows until they age out)
@@ -180,15 +183,33 @@ def _cycle(cur: Any, name: str, source: str, generation: str | None) -> int:
     return cur.fetchone()[0]
 
 
-def _close_cycle(cur: Any, cycle: int, inserted: str, params: Sequence[Any]) -> dict[str, int]:
+def links_present(cur: Any) -> bool:
+    cur.execute(f"SELECT to_regclass('{LINKS}') IS NOT NULL")
+    return bool(cur.fetchone()[0])
+
+
+def _close_cycle(cur: Any, cycle: int, inserted: str, params: Sequence[Any],
+                 link_types: tuple[str, Sequence[Any]] | None = None) -> dict[str, int]:
     """Run ``inserted`` (an ``INSERT INTO change_feed ... RETURNING seq``), record its
-    first and last seq on the cycle, prune; the counts."""
+    first and last seq on the cycle, write the link types behind its ``l`` rows
+    (``link_types``: a select of (record, link type) and its parameters; only for records
+    this cycle wrote an ``l`` row for), prune; the counts."""
     cur.execute(f"WITH ins AS ({inserted}) SELECT count(*), min(seq), max(seq) FROM ins",
                 params)
     rows, first, last = cur.fetchone()
     cur.execute(f"UPDATE {CYCLES} SET rows = %s, first_seq = %s, last_seq = %s "
                 "WHERE cycle_id = %s", (rows, first, last, cycle))
-    return {"cycle": cycle, "rows": rows, **prune(cur)}
+    typed = 0
+    if link_types is not None and rows and links_present(cur):
+        select, args = link_types
+        cur.execute(
+            f"INSERT INTO {LINKS} (cycle_id, object_id, link_type) SELECT DISTINCT %s, "
+            f"e.object_id, e.link_type FROM ({select}) e(object_id, link_type) JOIN {FEED} f "
+            "ON f.object_id = e.object_id AND f.seq BETWEEN %s AND %s AND f.cycle_id = %s "
+            "AND f.kind = 'l' WHERE e.link_type IS NOT NULL ON CONFLICT DO NOTHING",
+            (cycle, *args, first, last, cycle))
+        typed = cur.rowcount
+    return {"cycle": cycle, "rows": rows, "link_types": typed, **prune(cur)}
 
 
 def record_delta(cur: Any, name: str, generation: str | None,
@@ -209,15 +230,19 @@ def record_delta(cur: Any, name: str, generation: str | None,
                 "ELSE 'c' END AS kind FROM feed_after a JOIN feed_before b USING (object_id) "
                 "WHERE a.sig IS DISTINCT FROM b.sig OR a.present <> b.present")
     cur.execute("ALTER TABLE feed_moved ADD PRIMARY KEY (object_id)")
-    linked, steps = "SELECT NULL::text WHERE false", []
+    linked, typed = "SELECT NULL::text WHERE false", None
     if link_undo is not None:
         schema, step = link_undo
-        sql = link_ends_sql(schema)
         cur.execute("SELECT to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL",
                     (f"{schema}.undo_deleted", f"{schema}.undo_inserted"))
         if cur.fetchone()[0]:
-            # the links this apply deleted (kept as they were) and inserted (their ids)
-            linked, steps = sql, [step] * 4
+            # the links this apply deleted (kept as they were) and inserted, each end with
+            # its link's type: read once (a layer's undo is large), its ends and types
+            # both taken from it
+            cur.execute("CREATE TEMP TABLE feed_link_ends ON COMMIT DROP AS "
+                        f"{link_end_types_sql(schema)}", [step] * 2)
+            linked = "SELECT DISTINCT from_object FROM feed_link_ends"
+            typed = ("SELECT from_object, link_type FROM feed_link_ends", [])
     inserted = (
         f"INSERT INTO {FEED} (cycle_id, object_id, object_type, kind) "
         "SELECT %s::bigint, object_id, object_type, kind FROM ("
@@ -226,9 +251,10 @@ def record_delta(cur: Any, name: str, generation: str | None,
         f"({linked}) e(object_id) JOIN ontology.objects ob ON ob.object_id = e.object_id "
         "WHERE NOT EXISTS (SELECT 1 FROM feed_moved m WHERE m.object_id = e.object_id)"
         ") x ORDER BY object_id RETURNING seq")
-    out = _close_cycle(cur, cycle, inserted, [cycle, *steps])
+    out = _close_cycle(cur, cycle, inserted, [cycle], link_types=typed)
     for table in ("feed_moved", "feed_after", "feed_before"):
         cur.execute(f"DROP TABLE {table}")
+    cur.execute("DROP TABLE IF EXISTS feed_link_ends")
     return out
 
 
@@ -240,9 +266,12 @@ def generation(cur: Any) -> str | None:
 
 
 def record_select(cur: Any, name: str, source: str, gen: str | None, select: str,
-                  params: Sequence[Any] = (), kind: str = "l") -> dict[str, Any] | None:
+                  params: Sequence[Any] = (), kind: str = "l",
+                  link_types: tuple[str, Sequence[Any]] | None = None
+                  ) -> dict[str, Any] | None:
     """The records ``select`` names (one text column of object ids) as one cycle of
-    ``kind``, set-based, in the caller's transaction; None without the feed."""
+    ``kind``, set-based, in the caller's transaction; None without the feed.
+    ``link_types``: the (record, link type) select behind its ``l`` rows."""
     if kind not in KINDS or kind == "m":
         raise ValueError(f"change_feed_kind_unknown:{kind!r}")
     if not present(cur):
@@ -253,15 +282,23 @@ def record_select(cur: Any, name: str, source: str, gen: str | None, select: str
         f"INSERT INTO {FEED} (cycle_id, object_id, object_type, kind) SELECT %s, x.id, "
         f"ob.object_type, %s FROM (SELECT DISTINCT id FROM ({select}) s(id) WHERE id IS NOT "
         "NULL) x LEFT JOIN ontology.objects ob ON ob.object_id = x.id ORDER BY x.id "
-        "RETURNING seq", (cycle, kind, *params))
+        "RETURNING seq", (cycle, kind, *params), link_types=link_types)
 
 
 def record_ids(cur: Any, name: str, source: str, gen: str | None,
-               ids: Iterable[str], kind: str = "l") -> dict[str, Any] | None:
+               ids: Iterable[str], kind: str = "l",
+               link_types: Sequence[tuple[str, str]] | None = None) -> dict[str, Any] | None:
     """Records changed outside a layer apply (a whole-steps run's changed link ends) as
-    one cycle of ``kind``; None without the feed. Same transaction as the change."""
+    one cycle of ``kind``; None without the feed. Same transaction as the change.
+    ``link_types``: (record, link type) of every changed link at them (None: not known,
+    read as any link type)."""
+    typed = None
+    if link_types is not None:
+        pairs = sorted(set(link_types))
+        typed = ("SELECT * FROM unnest(%s::text[], %s::text[])",
+                 [[a for a, _ in pairs], [b for _, b in pairs]])
     return record_select(cur, name, source, gen, "SELECT unnest(%s::text[])",
-                         (sorted(set(ids)),), kind)
+                         (sorted(set(ids)),), kind, link_types=typed)
 
 
 # Cross-type links whose target (``to_object``) does NOT need a ``kind = 'l'`` feed row
@@ -367,24 +404,35 @@ def _target_end_sql(alias: str) -> str:
 
 
 def link_ends_sql(schema: str, step_column: str = "step", part: bool = False) -> str:
+    """The affected ends of the links an undo-kept apply deleted and inserted
+    (:func:`link_end_types_sql`): one column of distinct ids. Parameters: the step (and
+    the part) twice."""
+    return (f"SELECT DISTINCT e.object_id FROM ({link_end_types_sql(schema, step_column, part)}"
+            ") e(object_id, link_type)")
+
+
+def link_end_types_sql(schema: str, step_column: str = "step", part: bool = False) -> str:
     """The affected ends of the links an undo-kept apply deleted (``undo_deleted``, the
-    rows as they were) and inserted (``undo_inserted`` joined to the served rows): one
-    column of ids. ``from_object`` is always emitted; ``to_object`` is emitted only when
-    :func:`target_end_emitted` holds for ``link_type`` (so comms mentions and cross-type
-    reference links never falsely dirty unrelated ERP views). Parameters: the step (and
-    the part) four times."""
+    rows as they were) and inserted (``undo_inserted`` joined to the served rows), each
+    with the type of the link that changed at it: (id, link type). ``from_object`` is
+    always emitted; ``to_object`` is emitted only when :func:`target_end_emitted` holds
+    for ``link_type`` (so comms mentions and cross-type reference links never falsely
+    dirty unrelated ERP views). Each undo table is read once, both ends of each row taken
+    from it (four passes before: each table twice; 12-15 ~60 s an apply over a 4.4 GB
+    ``undo_deleted``). Parameters: the step (and the part) twice."""
     if not re.fullmatch(r"[a-z_][a-z0-9_]*", schema) or step_column not in ("step",
                                                                              "link_type"):
         raise ValueError(f"change_feed_stage_schema:{schema}")
     where = f"{{a}}.{step_column} = %s" + (f" AND {{a}}.part = %s" if part else "")
     d, u = where.format(a="d"), where.format(a="u")
     td, tl = _target_end_sql("d"), _target_end_sql("l")
-    return (f"SELECT d.from_object FROM {schema}.undo_deleted d WHERE {d} "
-            f"UNION SELECT d.to_object FROM {schema}.undo_deleted d WHERE {d} AND {td} "
-            f"UNION SELECT l.from_object FROM {schema}.undo_inserted u JOIN "
-            f"ontology.link_rows l ON l.link_id = u.link_id WHERE {u} "
-            f"UNION SELECT l.to_object FROM {schema}.undo_inserted u JOIN "
-            f"ontology.link_rows l ON l.link_id = u.link_id WHERE {u} AND {tl}")
+    return ("SELECT DISTINCT e.object_id AS from_object, x.link_type FROM ("
+            f"SELECT d.from_object, d.to_object, d.link_type, ({td}) AS target FROM "
+            f"{schema}.undo_deleted d WHERE {d} UNION ALL SELECT l.from_object, l.to_object, "
+            f"l.link_type, ({tl}) AS target FROM {schema}.undo_inserted u JOIN "
+            f"ontology.link_rows l ON l.link_id = u.link_id WHERE {u}) x CROSS JOIN LATERAL "
+            "(VALUES (x.from_object), (CASE WHEN x.target THEN x.to_object END)) e(object_id) "
+            "WHERE e.object_id IS NOT NULL")
 
 
 def record_link_ends(cur: Any, name: str, schema: str, key: Sequence[Any], *,
@@ -396,8 +444,18 @@ def record_link_ends(cur: Any, name: str, schema: str, key: Sequence[Any], *,
     step (and part), or the link type. None without the feed."""
     if not present(cur):
         return None
-    sql = link_ends_sql(schema, step_column, part=len(key) == 2)
-    return record_select(cur, name, source, generation(cur), sql, list(key) * 4)
+    part = len(key) == 2
+    # read once, its ends and their link types both taken from it
+    cur.execute("DROP TABLE IF EXISTS feed_link_ends")
+    cur.execute("CREATE TEMP TABLE feed_link_ends AS "
+                f"{link_end_types_sql(schema, step_column, part=part)}", list(key) * 2)
+    try:
+        return record_select(cur, name, source, generation(cur),
+                             "SELECT DISTINCT from_object FROM feed_link_ends",
+                             link_types=("SELECT from_object, link_type FROM feed_link_ends",
+                                         []))
+    finally:
+        cur.execute("DROP TABLE IF EXISTS feed_link_ends")
 
 
 def record_scope(cur: Any, name: str, gen: str | None, scope: Iterable[str],
@@ -436,8 +494,11 @@ def prune(cur: Any, *, keep_days: float | None = None,
     cur.execute(f"DELETE FROM {FEED} WHERE seq > %s AND seq <= %s", (done, through))
     pruned = cur.rowcount
     cur.execute(f"DELETE FROM {CYCLES} WHERE (last_seq IS NOT NULL AND last_seq <= %s) OR "
-                "(last_seq IS NULL AND applied_at < now() - make_interval(secs => %s))",
-                (through, keep * 86400))
+                "(last_seq IS NULL AND applied_at < now() - make_interval(secs => %s)) "
+                "RETURNING cycle_id", (through, keep * 86400))
+    gone = [r[0] for r in cur.fetchall()]
+    if gone and links_present(cur):
+        cur.execute(f"DELETE FROM {LINKS} WHERE cycle_id = ANY(%s)", (gone,))
     cur.execute(f"INSERT INTO {CURSORS} (consumer, position) VALUES (%s, %s) ON CONFLICT "
                 "(consumer) DO UPDATE SET position = greatest(excluded.position, "
                 f"{CURSORS}.position), updated_at = now()", (PRUNED, through))

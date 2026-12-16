@@ -277,16 +277,32 @@ export function AskBox({
     }
   }, [prefill]);
 
-  // an unsent question is kept for the tab and comes back with it
+  // an unsent question is kept for the tab, per chat (`draftKey`), and comes back with it;
+  // another chat's key shows that chat's own draft or an empty box, never the last one typed
+  // (12-15: an edited question stayed in the box for every later chat and visit)
+  const loadedDraftKey = useRef<string | undefined>(undefined);
+  const switchedDraft = useRef(false);
   useEffect(() => {
-    if (draftKey && !initial && !prefill?.text) {
-      const d = recall(draftKey, (v): v is string => typeof v === "string");
+    if (!draftKey || loadedDraftKey.current === draftKey) return;
+    const first = loadedDraftKey.current === undefined;
+    loadedDraftKey.current = draftKey;
+    if (initial || prefill?.text) return;
+    const d = recall(draftKey, (v): v is string => typeof v === "string");
+    if (first) {
       if (d) setValue((cur) => cur || d);
+      return;
     }
+    switchedDraft.current = true;
+    setValue(d ?? "");
   }, [draftKey, initial, prefill]);
   // written as it is typed; cleared where the text is emptied (an edit to nothing, a send)
   useEffect(() => {
-    if (draftKey && value) remember(draftKey, value);
+    if (switchedDraft.current) {
+      // the text still on screen is the chat left's: never kept under the chat opened
+      switchedDraft.current = false;
+    } else if (draftKey && value) {
+      remember(draftKey, value);
+    }
     onDraftChange?.(value);
   }, [draftKey, value, onDraftChange]);
 

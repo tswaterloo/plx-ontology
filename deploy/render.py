@@ -34,6 +34,11 @@ DEPLOY = Path(__file__).resolve().parent
 PLACEHOLDER = re.compile(r"@(PLX_[A-Z_]+)@")
 UNIT = ("*.service", "*.timer", "*.path", "*.target", "*.slice")
 CHECK_DROPINS = "plx-api-check@.service.d"
+# The Ask's standby (PLX_ASK_STANDBY_DSN and the tunnel it needs) is defined once, in the
+# API's drop-in; every job that reads that standby gets the very same file (12-15: the people
+# map's unit read only /etc/plx/workbench-api.env, had no standby named and failed nightly).
+ASK_STANDBY_DROPIN = "zz-ask-standby.conf"
+ASK_STANDBY_READERS = ("plx-people-map.service.d", "plx-link-judge.service.d")
 SERVICE_USERS = DEPLOY / "service-users.json"
 
 
@@ -117,6 +122,8 @@ def sources(user: bool, api_user: bool = False) -> list[tuple[Path, str]]:
             if conf.parent.name == "plx-api.service.d":
                 # the preflight runs under the API's very configuration (plx-api-check@)
                 found.append((conf, f"{CHECK_DROPINS}/{conf.name}"))
+                if conf.name == ASK_STANDBY_DROPIN:
+                    found += [(conf, f"{reader}/{conf.name}") for reader in ASK_STANDBY_READERS]
     return found
 
 

@@ -1,12 +1,16 @@
 # The model's alerts (operating/alert_judge.py): what changed in the business records since the
-# last run (the change feed, consumer alert_judge), one shared model pass per group of people
-# who may see the same changes, then one pass per person with their people-map notes; the
-# model's reasons are written as private alerts (biz.alerts, rule model_alert) the read door
-# re-checks. No model call when nothing changed. Each pass is read first by a small model
-# (PLX_ALERT_JUDGE_MODEL, haiku); only what it is not sure of goes to the strong model
-# (PLX_ALERT_JUDGE_STRONG_MODEL, opus; off: the first reading stands, counted). Everyone with
-# an object id is judged (PLX_ALERT_JUDGE_PEOPLE=all, overridable in
-# @PLX_SECRETS@/alert-judge.env). Ceilings: PLX_ALERT_JUDGE_RUN_USD / _DAY_USD.
+# last run (the change feed, consumer alert_judge), read once by a shared model pass, then each
+# kept record decided ONCE for the people actually involved in it (named on it, on its mail
+# threads, holding its RACI activity), written as private alerts (biz.alerts, rule model_alert)
+# keyed by the version-free record key; open alerts not judged for a day are re-read against
+# the record as it stands and closed when the model says so. Each pass is read first by a small
+# model (PLX_ALERT_JUDGE_MODEL, haiku); only what it is not sure of goes to the strong model
+# (PLX_ALERT_JUDGE_STRONG_MODEL, opus). Everyone with an object id may be in an audience
+# (PLX_ALERT_JUDGE_PEOPLE=all, overridable in @PLX_SECRETS@/alert-judge.env). Mission Control's
+# own work records are never alerted (PLX_ALERT_JUDGE_SOURCES_OFF, owner: "Mission Control:
+# forget it"). Ceilings: PLX_ALERT_JUDGE_RUN_USD / _DAY_USD; each run spends at most its share of
+# what is left of the day (PLX_ALERT_JUDGE_RUN_MINUTES = the timer's 15), so the day's money
+# lasts the day; a run a share or ceiling stopped is recorded deferred, never ok.
 # Sends nothing; reads no business system.
 [Unit]
 Description=PLX alerts by the model's judgement (what changed, per person)
@@ -26,6 +30,7 @@ Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
 Environment=PLX_ONTOLOGY_PG=only
 Environment=PLX_ALERT_JUDGE_PEOPLE=all
+Environment=PLX_ALERT_JUDGE_SOURCES_OFF=mission_control
 ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock" 2>/dev/null || exit 0; exec /data/venv/bin/python3 -m ontology.window_lock check delta'
 ExecStart=/data/venv/bin/python3 -m operator_api.alert_judge_cli run
 Slice=plx-bg.slice

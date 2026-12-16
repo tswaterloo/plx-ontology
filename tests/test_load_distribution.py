@@ -29,7 +29,6 @@ class LoadDistributionTest(unittest.TestCase):
             DEPLOY / "systemd/plx-reply-drafts.timer",
             DEPLOY / "systemd/plx-truth-check.timer",
             DEPLOY / "systemd/plx-proactive-whole.timer",
-            DEPLOY / "systemd/plx-proactive-nightly.timer",
             DEPLOY / "systemd/plx-search-dedup.timer",
             DEPLOY / "systemd/plx-qbank-refresh.timer",
             DEPLOY / "systemd/plx-assist-routines.timer",
@@ -76,7 +75,7 @@ class LoadDistributionTest(unittest.TestCase):
             "plx-assist-readings", "plx-assist-readings-fresh", "plx-assist-workflows",
             "plx-delta", "plx-delta-compact", "plx-ontology-pg-follow",
             "plx-rag-backfill", "plx-search-generation", "plx-search-follow",
-            "plx-plan-pull", "plx-doc-style", "plx-labour",
+            "plx-plan-pull", "plx-history-pull", "plx-doc-style", "plx-labour",
             "plx-learning",
         ]
         for name in bounded:

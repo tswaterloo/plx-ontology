@@ -148,11 +148,8 @@ Results go to `/data/scratch/runs/suite/latest.{txt,json}`. Modules listed in
 `tools/KNOWN-RED.md` are reported but do not fail the run.
 
 ```sh
-python3 /data/plx-releases/current/deploy/render.py --user --out ~/.config/systemd/user
-systemctl --user daemon-reload
-systemctl --user enable --now plx-suite.timer            # 01:30 ET nightly
-loginctl enable-linger "$(id -un)"                        # user timers run without a login session
-systemctl --user start plx-suite.service                 # once now, optional
+python3 /data/plx-releases/current/deploy/ops/host/install.py   # installs and enables plx-suite.timer (02:00 ET)
+sudo systemctl start plx-suite.service                  # once now, optional
 tail -1 /data/scratch/runs/suite/latest.txt
 ```
 

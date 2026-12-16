@@ -18,6 +18,14 @@ Kept in one private SQLite file (``saved-tiles.sqlite`` in the API's data direct
 * ``shared``: an answer readers alike share (``operator_api.tile_refresh.share_key``), with
   the data version it read.
 
+Sealed (security plan v4, record door; ``PLX_RECORD_SEAL``, off by default): a pinned answer
+and the answer it replaced (``answers.answer``, ``answers.before``) are the person's own kept
+answers. With the switch on they are written sealed for the row's ``oid``
+(``operating.record_door.context.seal_value``) and every read opens a page's sealed values in
+one door call; a value the reader may not open, or a read with no reader, comes back as
+``{"sealed": true, "not_opened": <why>}`` in its place, never as empty. The ``shared`` answers
+(one answer shared by readers alike, no single owner) are not sealed yet.
+
 Statuses: ``wanted`` (to be asked), ``asking`` (a run holds it), ``ready`` (pinned),
 ``failed`` (the run gave no answer; ``note`` says why). Nothing here reads a business
 system or runs a question; ``operator_api.tiles`` does, off the request path.
@@ -202,12 +210,39 @@ class TileStore:
 
     # ---- answers -----------------------------------------------------------------------
 
+    SEALED_TABLE = "saved_tiles.answers"
+    SEALED = ("answer", "before")
+
     @staticmethod
-    def _answer(row: sqlite3.Row) -> dict[str, Any]:
+    def _row_key(tile_id: str, reader: str) -> str:
+        return f"{tile_id}|{reader}"
+
+    @staticmethod
+    def _answer(row: Any) -> dict[str, Any]:
         out = dict(row)
         for key in ("answer", "marks", "reason", "before"):
-            out[key] = json.loads(out[key]) if out.get(key) else None
+            value = out.get(key)
+            if isinstance(value, dict):          # a sealed value not opened (``_opened``)
+                continue
+            out[key] = json.loads(value) if value else None
         return out
+
+    def _opened(self, rows: list[Any], purpose: str) -> list[dict[str, Any]]:
+        """``rows`` with their sealed answers opened (one door call per column for the whole
+        page) and parsed; a value not opened is ``{"sealed": True, "not_opened": why}``."""
+        from operating.record_door import sealed
+        out = [dict(r) for r in rows]
+        if not any(sealed.is_sealed(r.get(c)) for r in out for c in self.SEALED):
+            return [self._answer(r) for r in out]
+        from operating.record_door.context import NotOpened, open_values
+        for column in self.SEALED:
+            got = open_values(self.SEALED_TABLE, column,
+                              [(self._row_key(r["tile_id"], r["reader"]), r.get("oid") or "",
+                                r.get(column)) for r in out], purpose=purpose)
+            for r, value in zip(out, got):
+                r[column] = ({"sealed": True, "not_opened": value.why}
+                             if isinstance(value, NotOpened) else value)
+        return [self._answer(r) for r in out]
 
     def answers(self, reader: str, tile_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
         ids = sorted(set(tile_ids))
@@ -217,7 +252,7 @@ class TileStore:
             rows = conn.execute(
                 f"SELECT * FROM answers WHERE reader = ? AND tile_id IN ({','.join('?' * len(ids))})",
                 (reader, *ids)).fetchall()
-        return {r["tile_id"]: self._answer(r) for r in rows}
+        return {a["tile_id"]: a for a in self._opened(rows, "tile answers")}
 
     def pinned(self, reader: Optional[str]) -> list[dict[str, Any]]:
         """Every pinned answer (a row holding an answer), newest first: ``reader``'s own, or
@@ -229,7 +264,7 @@ class TileStore:
             args = (reader,)
         with self._db() as conn:
             rows = conn.execute(sql + " ORDER BY coalesce(asked_at, 0) DESC", args).fetchall()
-        return [self._answer(r) for r in rows]
+        return self._opened(rows, "pinned tile answers")
 
     def answer(self, reader: str, tile_id: str) -> Optional[dict[str, Any]]:
         return self.answers(reader, [tile_id]).get(tile_id)
@@ -304,7 +339,7 @@ class TileStore:
                 "SELECT * FROM answers WHERE status = 'wanted' OR (status = 'asking' AND "
                 "coalesce(claimed_at, 0) < ?) ORDER BY wanted_at",
                 (now - STALE_CLAIM_SECONDS,)).fetchall()
-        return [self._answer(r) for r in rows]
+        return self._opened(rows, "tiles to ask")
 
     def restamp(self, reader: str, tile_id: str, *, door_mark: str, was: str) -> bool:
         """The pinned answer was decided open under the reader's access now (``ask_reopen``):
@@ -361,23 +396,31 @@ class TileStore:
         now = time.time() if now is None else now
         same, args = self._asked(question)
         with self._db() as conn:
-            held = conn.execute("SELECT answer, as_of, asked_at FROM answers WHERE "
-                                "tile_id = ? AND reader = ?" + same,
+            held = conn.execute("SELECT tile_id, reader, oid, answer, as_of, asked_at FROM "
+                                "answers WHERE tile_id = ? AND reader = ?" + same,
                                 (tile_id, reader, *args)).fetchone()
             if held is None:
                 return False
             before = None
-            if held is not None and held["answer"]:
-                old = json.loads(held["answer"])
-                before = {"text": str(old.get("direct_answer") or ""), "as_of": held["as_of"],
-                          "asked_at": held["asked_at"]}
+            if held["answer"]:
+                old = self._opened([held], "the answer a fresh one replaces")[0]["answer"]
+                text = (str(old.get("direct_answer") or "") if not old.get("sealed")
+                        else None)
+                before = {"text": text, "as_of": held["as_of"], "asked_at": held["asked_at"]}
+                if text is None:   # the old answer could not be opened: said, not blanked
+                    before["not_opened"] = old.get("not_opened")
+            from operating.record_door.context import seal_value
+            key, oid = self._row_key(tile_id, reader), held["oid"]
+            stored = seal_value(self.SEALED_TABLE, "answer", key, oid, json.dumps(answer))
+            stored_before = (seal_value(self.SEALED_TABLE, "before", key, oid, json.dumps(before))
+                             if before else None)
             return conn.execute(
                 "UPDATE answers SET status = 'ready', answer = ?, marks = ?, door_mark = ?, "
                 "as_of = ?, asked_at = ?, checked_at = ?, claimed_at = NULL, note = ?, "
                 "before = coalesce(?, before), reason = coalesce(?, reason) "
                 "WHERE tile_id = ? AND reader = ?" + same,
-                (json.dumps(answer), json.dumps(marks) if marks is not None else None,
-                 door_mark, as_of, now, now, note, json.dumps(before) if before else None,
+                (stored, json.dumps(marks) if marks is not None else None,
+                 door_mark, as_of, now, now, note, stored_before,
                  json.dumps(reason) if reason is not None else None,
                  tile_id, reader, *args)).rowcount > 0
 

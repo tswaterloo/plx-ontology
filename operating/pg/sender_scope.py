@@ -300,7 +300,7 @@ def _judge_write(s: _Session, cur: Any, ctx: Mapping[str, Any], objects: Sequenc
     """Judge ``objects`` in chunks and make the served rows theirs; the from-ends whose
     links changed (counted in ``totals`` also when ``write`` is False). ``journal``: a
     file each write's replaced served rows and written ids go to (a backfill's)."""
-    ends: set[str] = set()
+    ends = whole_steps.LinkEnds()
     ordered = sorted(set(objects))
     for i in range(0, len(ordered), CHUNK):
         part = ordered[i:i + CHUNK]
@@ -506,7 +506,7 @@ def rejudge(dsn: str, objects: Iterable[str], *, work: str | Path | None = None,
                     layers.append(whole_steps._record(cur, ends, newest, now + i / 1e6,
                                                       prefix=LAYER_PREFIX))
                     ps._fold_marks(s.native, marks_start, ends)
-                    ends_all |= ends
+                    ends_all |= set(ends)   # the ends; their link types went to the feed
                 cur.execute("ROLLBACK" if dry_run else "COMMIT")
             except BaseException:
                 cur.execute("ROLLBACK")

@@ -1,0 +1,1267 @@
+{
+ "schema": "plx-expected-outputs/v1",
+ "about": [
+  "Every producer's output and how stale it may get (late_h, hours), read by operating/ops_alarms_outputs.py every 5 minutes: output_late:<producer> opens when it is staler.",
+  "A unit can succeed every run while producing nothing (12-15 audit: ~18 producers dead or partial for days with no alarm); this table watches the output itself.",
+  "tests/test_ops_alarms_outputs.py requires a row for every migration-created table and every state store the backup lists: a watched row, or {\"watch\": false, \"why\": ...}. See docs/ops-alarms.md."
+ ],
+ "outputs": [
+  {
+   "producer": "memory_distill",
+   "kind": "pg",
+   "target": "memory.item",
+   "time_col": "at",
+   "where": "source IN ('chat', 'working')",
+   "late_h": 72,
+   "upstream": {
+    "target": "memory.log",
+    "time_col": "at",
+    "where": "kind = 'answer'",
+    "min_rows": 20
+   },
+   "why": "the Ask memory's distill (operator_api/memory.py Memory.distill, deployed 12-15 8:23 PM ET): after each person's Ask turn the model keeps what they stated (source chat: facts, preferences, instructions, commitments) and the conversation's summary (source working), so every real conversation writes at least its summary. Replaces memory_facts and memory_instructions (12-16): those watched kind fact/instruction, whose only producer (facts kept from answer values, source ask) was stopped on purpose 11-17 (8dd316c3d5); which kinds a turn yields is the model's reading of the person's words, not the producer's health. Late only while 20+ answers came in the window."
+  },
+  {
+   "producer": "memory_preferences",
+   "kind": "pg",
+   "target": "memory.item",
+   "time_col": "at",
+   "where": "kind = 'preference'",
+   "late_h": 72,
+   "upstream": {
+    "target": "memory.log",
+    "time_col": "at",
+    "where": "kind IN ('answer', 'draft')",
+    "min_rows": 20
+   },
+   "why": "preferences learned from what people do with answers and drafts (source learn); 78 rows, newest daily in December. Late after 3 days with 20+ answers or drafts and none learned."
+  },
+  {
+   "producer": "memory_summaries",
+   "kind": "pg",
+   "target": "memory.item",
+   "time_col": "at",
+   "where": "kind = 'summary'",
+   "late_h": 168,
+   "upstream": {
+    "target": "memory.log",
+    "time_col": "at",
+    "where": "kind = 'answer'",
+    "min_rows": 20
+   },
+   "why": "working summaries (source working): 10 rows, newest 12-09; no daily cadence, so a week with 20+ answers and no summary is late."
+  },
+  {
+   "producer": "memory_instructions",
+   "kind": "pg",
+   "target": "memory.item",
+   "time_col": "at",
+   "where": "kind = 'instruction'",
+   "late_h": 504,
+   "upstream": {
+    "target": "memory.log",
+    "time_col": "at",
+    "where": "kind = 'answer'",
+    "min_rows": 20
+   },
+   "why": "instructions people give Ask: kept by Memory.state when they ask it to keep one, and since 12-15 8:23 PM ET by the distill (source chat) when they state one in a turn; 7 rows ever, newest 11-19. Rare by nature: three weeks with 20+ answers and none is late."
+  },
+  {
+   "producer": "memory_commitments",
+   "kind": "pg",
+   "target": "memory.item",
+   "time_col": "at",
+   "where": "kind = 'commitment'",
+   "late_h": 504,
+   "upstream": {
+    "target": "memory.log",
+    "time_col": "at",
+    "where": "kind = 'answer'",
+    "min_rows": 20
+   },
+   "why": "commitments a person records (source you): 3 rows ever, newest 11-25. Rare by nature: three weeks with 20+ answers and none is late."
+  },
+  {
+   "producer": "memory_answer_records",
+   "kind": "pg",
+   "target": "memory.log",
+   "time_col": "at",
+   "where": "kind = 'answer' AND cardinality(records) > 0",
+   "late_h": 24,
+   "upstream": {
+    "target": "memory.log",
+    "time_col": "at",
+    "where": "kind = 'answer'",
+    "min_rows": 10
+   },
+   "why": "Ask's answer log rows carrying the records they cite (what memory and follow-ups read): 5 of 741 answers ever, none since 11-18 23:24. Late after a day with 10+ answers and none carrying records."
+  },
+  {
+   "producer": "alerts_opened",
+   "kind": "pg",
+   "target": "biz.alerts",
+   "time_col": "first_seen",
+   "late_h": 12,
+   "why": "the alert judge's alerts (biz.alerts first_seen). 12-09..12-12 the longest gap was 10 h (a Saturday night); since 12-14 the $30 day ceiling stops it for ~21 h a day while every run records ok."
+  },
+  {
+   "producer": "alert_judge_judged_nothing",
+   "kind": "pg",
+   "target": "biz.alert_runs",
+   "exists": true,
+   "late_h": 1,
+   "where": "rule = 'model_alert' AND (skipped ->> 'judged_nothing')::boolean",
+   "why": "the judge ran with changes waiting but its spend ceiling let no model call through (judged_nothing) for more than 1 h. Each run spends its share of what is left of the day (12-16), so this means the day's money is gone or the share is too small to read anything."
+  },
+  {
+   "producer": "alert_judge_cursor",
+   "kind": "pg",
+   "target": "ontology.change_cursors",
+   "where": "consumer = 'alert_judge'",
+   "value": "position",
+   "pending": "position < (SELECT max(seq) FROM ontology.change_feed)",
+   "late_h": 6,
+   "why": "the judge's feed cursor (one, for every record) has not moved for 6 h while the change feed is ahead of it (runs every 3 h: two runs without progress). 12-15: 2.0M changes behind."
+  },
+  {
+   "producer": "record_history",
+   "kind": "pg",
+   "target": "biz.page_items",
+   "time_col": "as_of",
+   "where": "page_kind = 'history'",
+   "late_h": 48,
+   "why": "record history pages (biz.page_items kind history): 63,471 items all built 11-24 18:06 and never since; records change daily, so two days without a rebuild is late."
+  },
+  {
+   "producer": "record_history_stale",
+   "kind": "pg",
+   "target": "biz.page_items",
+   "exists": true,
+   "since_col": "stale_since",
+   "where": "page_kind = 'history' AND stale_since IS NOT NULL",
+   "late_h": 6,
+   "why": "history items marked stale and not rebuilt: 49 since 11-24 18:01. A stale item should be rebuilt within hours."
+  },
+  {
+   "producer": "record_comms",
+   "kind": "pg",
+   "target": "biz.record_comms",
+   "time_col": "at",
+   "late_h": 48,
+   "why": "the content-free 'this message names this record' index the record page reads (0068): 0 rows, and no code writes it, so every record page's messages read empty."
+  },
+  {
+   "producer": "source_checked_relations",
+   "kind": "pg",
+   "target": "biz.source_checked",
+   "group_by": "source",
+   "time_col": "checked_at",
+   "where": "checked_by <> 'not_stated'",
+   "late_h": 168,
+   "why": "per binding, when the source last confirmed which records exist (deletions). The mirror states no rotation period; 7 days is the bound the 12-09 finding (Portal relations unchecked since Oct 28-30) needed. Bindings whose capture states nothing (not_stated, said in the table) are not judged."
+  },
+  {
+   "producer": "embedding_gate",
+   "kind": "json_field",
+   "target": "search/embedded_gate.json",
+   "time_field": "checked_at_iso",
+   "expect": {
+    "status": "pass"
+   },
+   "say_field": "eta.line",
+   "late_h": 3,
+   "why": "search-follow's embedded share gate (operating/embed/follow.py write_gate_state, at most hourly): fresh within 3 h, and passing (95% of each judged kind's chunks with a vector); the line carries each failing kind's shortfall and the ETA at its measured rate (gate_eta), and the alarm clears when the gate passes. 12-15: fail, mail 94.6%, meeting 21.3%, sharepoint 78.8%, sheet_row 75.4%. 12-16: the row read fields the file never had (at, gate.status), so it could not judge."
+  },
+  {
+   "producer": "landed_actuals",
+   "kind": "json_field",
+   "target": "landed-actuals/landed_actuals.json",
+   "time_field": "built_at",
+   "late_h": 48,
+   "why": "the landed-cost actuals plx.investigate reads (operating/duty_actual.py, built at capture time): built 10-27 12:04 and never since; purchase orders arrive daily."
+  },
+  {
+   "producer": "bc_unit_reads",
+   "kind": "sqlite",
+   "target": "bc-capture/capture.sqlite:runs",
+   "group_by": "unit",
+   "time_col": "finished_at",
+   "where": "state IN ('complete', 'partial') AND error IS NULL",
+   "late_h": 6,
+   "why": "per BC unit (company x set) the newest read that ended without error; each unit is read ~92 times a day. A unit whose every read fails stops here while the source as a whole looks fresh."
+  },
+  {
+   "producer": "people_map",
+   "kind": "sqlite",
+   "target": "notebook/notebook.sqlite:person",
+   "time_col": "updated_at",
+   "late_h": 50,
+   "why": "the people map's nightly pass (plx-people-map, 03:47 ET) updates a person with new activity; 44 people, newest 12-09 19:10 (the timer is not installed). 50 h lets one quiet night pass."
+  },
+  {
+   "producer": "own_issued_judged",
+   "kind": "pg",
+   "target": "ontology.own_issued_judged",
+   "watch": false,
+   "why": "retired 12-09 (5428a786d8): plx-own-issued, the Sage record-line hide list that wrote this table, was replaced by plx-document-readings (the model's reading of each document, nothing hidden); the table is kept, written by nothing. The live output is watched as document_readings (ontology.document_readings, 48 h)."
+  },
+  {
+   "producer": "meeting_transcripts",
+   "kind": "sqlite",
+   "target": "meetings-capture/capture.db:versions",
+   "time_col": "recorded_at",
+   "where": "kind = 'meeting_transcript'",
+   "late_h": 168,
+   "why": "Teams meeting transcripts (capture_meetings kind meeting_transcript): none ever captured while ~106k calendar events are; online meetings with transcripts happen weekly."
+  },
+  {
+   "producer": "jobq_events",
+   "kind": "pg",
+   "database": "jobq",
+   "target": "jobq.event_queue",
+   "time_col": "done_at",
+   "late_h": 6,
+   "why": "the event queue (Autopilot's events from capture): 50k done, newest minutes ago; capture publishes around the clock, so 6 h with none handled is a stop."
+  },
+  {
+   "producer": "employee_policy",
+   "kind": "json_field",
+   "target": "/var/lib/plx-ops/employee-policy.json",
+   "expect": {
+    "state": "in_force"
+   },
+   "since_field": "since",
+   "missing_ok": true,
+   "late_h": 1,
+   "why": "the employee permission policy reload (operating.employee_permissions, written on a reload event): an edit refused and the last good policy kept for over 1 h. 12-15: kept_last_good since 11-19, written by a process whose policy file sat under an agent's /tmp (a test writing into the host's ops dir)."
+  },
+  {
+   "producer": "reading_runs",
+   "kind": "pg",
+   "target": "assist.reading_runs",
+   "time_col": "run_at",
+   "late_h": 6,
+   "why": "Assist message readings' runs: longest gap over 14 days 2.4 h (timer every 15 min)."
+  },
+  {
+   "producer": "assist_worker_runs",
+   "kind": "pg",
+   "target": "assist.worker_runs",
+   "time_col": "at",
+   "late_h": 8,
+   "why": "Assist worker runs: longest gap over 14 days 4.5 h."
+  },
+  {
+   "producer": "po_event_runs",
+   "kind": "pg",
+   "target": "assist.po_event_runs",
+   "time_col": "run_at",
+   "late_h": 8,
+   "why": "purchase-order event readings' runs: longest gap over 14 days 3.4 h."
+  },
+  {
+   "producer": "assist_precedents",
+   "kind": "pg",
+   "target": "assist.precedents",
+   "time_col": "built_at",
+   "late_h": 12,
+   "why": "Assist precedents: longest gap over 14 days 6.9 h."
+  },
+  {
+   "producer": "assist_work_types",
+   "kind": "pg",
+   "target": "assist.work_types",
+   "time_col": "read_at",
+   "late_h": 12,
+   "why": "work type readings: longest gap over 14 days 6.5 h."
+  },
+  {
+   "producer": "document_readings",
+   "kind": "pg",
+   "target": "ontology.document_readings",
+   "time_col": "read_at",
+   "late_h": 48,
+   "why": "document readings (timer every 3 h): longest gap over 14 days 33.7 h."
+  },
+  {
+   "producer": "link_judge",
+   "kind": "json_field",
+   "target": "link-judge/status.json",
+   "time_field": "at",
+   "late_h": 14,
+   "why": "the link judge's scheduled pass (plx-link-judge.timer, every 6 h: export on the Ask standby, apply on the primary) writes its status every run, judged or not; two missed runs is late. Unjudged keys waiting are links_unjudged's."
+  },
+  {
+   "producer": "link_judgements",
+   "kind": "pg",
+   "target": "biz.link_judgements",
+   "time_col": "read_at",
+   "late_h": 168,
+   "why": "link judgements: runs in bursts, longest gap over 14 days 5.1 days."
+  },
+  {
+   "producer": "column_health",
+   "kind": "pg",
+   "target": "biz.column_health",
+   "time_col": "measured_at",
+   "late_h": 24,
+   "why": "column fill and link measures, re-measured as views refresh (C6): every view refreshes within the day."
+  },
+  {
+   "producer": "person_work",
+   "kind": "pg",
+   "target": "assist.person_work",
+   "time_col": "counted_at",
+   "late_h": 30,
+   "why": "Assist per-person work counts: recounted whole (182 rows at one time); 30 h lets a daily recount slip a few hours."
+  },
+  {
+   "producer": "sharepoint_census",
+   "kind": "json_field",
+   "target": "host/sharepoint-census.json",
+   "watch": false,
+   "why": "written only by operating.host's cycles check (sharepoint_coverage), the pre-ingest host mode no unit runs since plx-ingest (ingest mode) captures SharePoint; last 10-26. SharePoint coverage is watched per library by capture_current:sharepoint (operating/ops_alarms_sharepoint.py: every library brought current within 6 h, never-walked ones named), which is the open finding today."
+  },
+  {
+   "kind": "pg",
+   "target": "assist.actions",
+   "watch": false,
+   "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
+  },
+  {
+   "kind": "pg",
+   "target": "assist.job_log",
+   "watch": false,
+   "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
+  },
+  {
+   "kind": "pg",
+   "target": "assist.matter_log",
+   "watch": false,
+   "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
+  },
+  {
+   "kind": "pg",
+   "target": "assist.matter_places",
+   "watch": false,
+   "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
+  },
+  {
+   "kind": "pg",
+   "target": "assist.matters",
+   "watch": false,
+   "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
+  },
+  {
+   "kind": "pg",
+   "target": "assist.person_profiles",
+   "watch": false,
+   "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
+  },
+  {
+   "kind": "pg",
+   "target": "assist.po_closures",
+   "watch": false,
+   "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
+  },
+  {
+   "kind": "pg",
+   "target": "assist.po_events",
+   "watch": false,
+   "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
+  },
+  {
+   "kind": "pg",
+   "target": "assist.precedent_vectors",
+   "watch": false,
+   "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
+  },
+  {
+   "kind": "pg",
+   "target": "assist.readings",
+   "watch": false,
+   "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
+  },
+  {
+   "kind": "pg",
+   "target": "assist.routines",
+   "watch": false,
+   "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
+  },
+  {
+   "kind": "pg",
+   "target": "assist.scores",
+   "watch": false,
+   "why": "lookup rows written by migrations, not on a schedule"
+  },
+  {
+   "kind": "pg",
+   "target": "assist.workflow_log",
+   "watch": false,
+   "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
+  },
+  {
+   "kind": "pg",
+   "target": "assist.write_classes",
+   "watch": false,
+   "why": "lookup rows written by migrations, not on a schedule"
+  },
+  {
+   "kind": "pg",
+   "target": "assist.write_journal",
+   "watch": false,
+   "why": "the confirmed-writes journal: written only when a person confirms a write"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.access_classes",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.ar_daily_snapshots",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.class_counts",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.col_classes",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.comm_party_links",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.comm_text",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.comm_text_state",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.daily_changes",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.daily_changes_mark",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.daily_changes_objects",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.lineage",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.mail_layout_attached",
+   "watch": false,
+   "why": "mail layout images: the feature has not been switched on (0 rows); its run row says so when it is"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.mail_layout_images",
+   "watch": false,
+   "why": "mail layout images: the feature has not been switched on (0 rows); its run row says so when it is"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.mail_layout_state",
+   "watch": false,
+   "why": "mail layout images: the feature has not been switched on (0 rows); its run row says so when it is"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.mailbox_owners",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.measure_stamps",
+   "watch": false,
+   "why": "measure values move only when a measure's inputs change (34 stamps, gaps up to 9.8 days); numbers_check compares them with the database nightly"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.measure_values",
+   "watch": false,
+   "why": "measure values move only when a measure's inputs change (34 stamps, gaps up to 9.8 days); numbers_check compares them with the database nightly"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.page_requests",
+   "watch": false,
+   "why": "served page items are watched per kind where a producer was found dead (record_history); the API builds the rest on request"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.parties",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.party_candidates",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.party_members",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.po_value_snapshots",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.record_dates",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.row_hashes",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.state",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.teams_file_links",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "biz.view_state",
+   "watch": false,
+   "why": "business views' own tables, rebuilt with each view; a view that fails or falls behind alarms as view_behind:<view>"
+  },
+  {
+   "kind": "pg",
+   "target": "insights.insight",
+   "watch": false,
+   "why": "saved insights run when a person opens or reruns one; no schedule"
+  },
+  {
+   "kind": "pg",
+   "target": "insights.layout",
+   "watch": false,
+   "why": "saved insights run when a person opens or reruns one; no schedule"
+  },
+  {
+   "kind": "pg",
+   "target": "insights.run",
+   "watch": false,
+   "why": "saved insights run when a person opens or reruns one; no schedule"
+  },
+  {
+   "kind": "pg",
+   "target": "jobq.event_handled",
+   "watch": false,
+   "why": "handled-event marks: written with each event handled, watched through jobq_events"
+  },
+  {
+   "kind": "pg",
+   "target": "jobq.events",
+   "watch": false,
+   "why": "on-demand jobs (workspace, land): the queue's own health alarms as jobq_worker and jobq_head_wait"
+  },
+  {
+   "kind": "pg",
+   "target": "jobq.jobs",
+   "watch": false,
+   "why": "on-demand jobs (workspace, land): the queue's own health alarms as jobq_worker and jobq_head_wait"
+  },
+  {
+   "kind": "pg",
+   "target": "made.access",
+   "watch": false,
+   "why": "what people make (docs, uploads, comments): written only when a person acts"
+  },
+  {
+   "kind": "pg",
+   "target": "made.comments",
+   "watch": false,
+   "why": "what people make (docs, uploads, comments): written only when a person acts"
+  },
+  {
+   "kind": "pg",
+   "target": "made.figures",
+   "watch": false,
+   "why": "what people make (docs, uploads, comments): written only when a person acts"
+  },
+  {
+   "kind": "pg",
+   "target": "made.heads",
+   "watch": false,
+   "why": "what people make (docs, uploads, comments): written only when a person acts"
+  },
+  {
+   "kind": "pg",
+   "target": "made.items",
+   "watch": false,
+   "why": "what people make (docs, uploads, comments): written only when a person acts"
+  },
+  {
+   "kind": "pg",
+   "target": "made.marks",
+   "watch": false,
+   "why": "what people make (docs, uploads, comments): written only when a person acts"
+  },
+  {
+   "kind": "pg",
+   "target": "made.migrated",
+   "watch": false,
+   "why": "the one-time migration of made things into Postgres (0141): written once per migration run"
+  },
+  {
+   "kind": "pg",
+   "target": "made.migration_runs",
+   "watch": false,
+   "why": "the one-time migration of made things into Postgres (0141): written once per migration run"
+  },
+  {
+   "kind": "pg",
+   "target": "made.notices",
+   "watch": false,
+   "why": "what people make (docs, uploads, comments): written only when a person acts"
+  },
+  {
+   "kind": "pg",
+   "target": "made.segments",
+   "watch": false,
+   "why": "what people make (docs, uploads, comments): written only when a person acts"
+  },
+  {
+   "kind": "pg",
+   "target": "made.updates",
+   "watch": false,
+   "why": "what people make (docs, uploads, comments): written only when a person acts"
+  },
+  {
+   "kind": "pg",
+   "target": "made.upload_events",
+   "watch": false,
+   "why": "what people make (docs, uploads, comments): written only when a person acts"
+  },
+  {
+   "kind": "pg",
+   "target": "made.versions",
+   "watch": false,
+   "why": "what people make (docs, uploads, comments): written only when a person acts"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.applied_owned",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.bare_mentions",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.change_cursors",
+   "watch": false,
+   "why": "feed cursors: each consumer's progress; the alert judge's is watched as alert_judge_cursor, the others alarm through their own last-pass checks"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.change_cycles",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.change_feed",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.change_feed_links",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.chunk_words",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.document_object_types",
+   "watch": false,
+   "why": "lookup rows written by migrations and builds, not on a schedule"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.document_reading_undo",
+   "watch": false,
+   "why": "the undo log of document readings: written only when a reading is undone"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.event_objects",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.events",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.identifiers",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.item_acl_state",
+   "watch": false,
+   "why": "item audience rows: written when captured items carry permissions; their capture alarms as capture:<source>"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.item_audience_rosters",
+   "watch": false,
+   "why": "item audience rows: written when captured items carry permissions; their capture alarms as capture:<source>"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.item_audiences",
+   "watch": false,
+   "why": "item audience rows: written when captured items carry permissions; their capture alarms as capture:<source>"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.link_marks",
+   "watch": false,
+   "why": "the link-marks cache; its rebuild alarms as link_marks"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.link_marks_build",
+   "watch": false,
+   "why": "the link-marks cache; its rebuild alarms as link_marks"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.link_marks_dirty",
+   "watch": false,
+   "why": "the link-marks cache; its rebuild alarms as link_marks"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.link_marks_write_slots",
+   "watch": false,
+   "why": "the link-marks cache; its rebuild alarms as link_marks"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.link_rows",
+   "watch": false,
+   "why": "empty since the compact store moved links to link_marks (0 rows); kept for old readers"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.link_skeletons",
+   "watch": false,
+   "why": "empty since the compact store moved links to link_marks (0 rows); kept for old readers"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.link_texts",
+   "watch": false,
+   "why": "empty since the compact store moved links to link_marks (0 rows); kept for old readers"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.load_ranges",
+   "watch": false,
+   "why": "empty since the compact store moved links to link_marks (0 rows); kept for old readers"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.load_state",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.mention_repeats",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.object_removals",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.objects",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.own_issued_documents",
+   "watch": false,
+   "why": "a document is detected only when judged own: its producer is watched as own_issued_judged"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.packed_sources",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.people_excluded_objects",
+   "watch": false,
+   "why": "the people exclusion's set; its failures alarm as exclusion_unavailable:<source> and exclusion_leak"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.people_excluded_state",
+   "watch": false,
+   "why": "the people exclusion's set; its failures alarm as exclusion_unavailable:<source> and exclusion_leak"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.reader_key_set_heads",
+   "watch": false,
+   "why": "reader key sets: written when a reader's permissions change, no schedule"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.reader_key_sets",
+   "watch": false,
+   "why": "reader key sets: written when a reader's permissions change, no schedule"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.reproject",
+   "watch": false,
+   "why": "a work list filled only when a step migration asks for a reprojection"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.schema_migrations",
+   "watch": false,
+   "why": "lookup rows written by migrations and builds, not on a schedule"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.store_meta",
+   "watch": false,
+   "why": "lookup rows written by migrations and builds, not on a schedule"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.text_chunks",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.text_fields",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.value_cells",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.value_fields",
+   "watch": false,
+   "why": "lookup rows written by migrations and builds, not on a schedule"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.value_kinds",
+   "watch": false,
+   "why": "lookup rows written by migrations and builds, not on a schedule"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.value_sources",
+   "watch": false,
+   "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "org.raci_edits",
+   "watch": false,
+   "why": "the RACI chart: changes only when someone edits it"
+  },
+  {
+   "kind": "pg",
+   "target": "org.raci_people",
+   "watch": false,
+   "why": "the RACI chart: changes only when someone edits it"
+  },
+  {
+   "kind": "pg",
+   "target": "org.raci_rows",
+   "watch": false,
+   "why": "the RACI chart: changes only when someone edits it"
+  },
+  {
+   "kind": "pg",
+   "target": "org.raci_versions",
+   "watch": false,
+   "why": "the RACI chart: changes only when someone edits it"
+  },
+  {
+   "kind": "pg",
+   "target": "raw_store.hide_sets",
+   "watch": false,
+   "why": "the raw Portal copies: their lag alarms as portal_relation_age, the raw-source lag and portal copy checks"
+  },
+  {
+   "kind": "pg",
+   "target": "raw_store.relations",
+   "watch": false,
+   "why": "the raw Portal copies: their lag alarms as portal_relation_age, the raw-source lag and portal copy checks"
+  },
+  {
+   "kind": "pg",
+   "target": "search.audience_units",
+   "watch": false,
+   "why": "search index: its follower alarms as search_follow_lag and search_follow_last_pass"
+  },
+  {
+   "kind": "pg",
+   "target": "search.chunk_groups",
+   "watch": false,
+   "why": "search index: its follower alarms as search_follow_lag and search_follow_last_pass"
+  },
+  {
+   "kind": "pg",
+   "target": "search.chunk_vectors",
+   "watch": false,
+   "why": "search index: its follower alarms as search_follow_lag and search_follow_last_pass"
+  },
+  {
+   "kind": "pg",
+   "target": "search.chunks",
+   "watch": false,
+   "why": "search index: its follower alarms as search_follow_lag and search_follow_last_pass"
+  },
+  {
+   "kind": "pg",
+   "target": "search.embedding_config",
+   "watch": false,
+   "why": "settings rows changed by an operator, no schedule"
+  },
+  {
+   "kind": "pg",
+   "target": "search.entities",
+   "watch": false,
+   "why": "search index: its follower alarms as search_follow_lag and search_follow_last_pass"
+  },
+  {
+   "kind": "pg",
+   "target": "search.feedback",
+   "watch": false,
+   "why": "written when people search or give feedback; no schedule (usage, not a producer)"
+  },
+  {
+   "kind": "pg",
+   "target": "search.query_log",
+   "watch": false,
+   "why": "written when people search or give feedback; no schedule (usage, not a producer)"
+  },
+  {
+   "kind": "pg",
+   "target": "search.reader_bits",
+   "watch": false,
+   "why": "search index: its follower alarms as search_follow_lag and search_follow_last_pass"
+  },
+  {
+   "kind": "pg",
+   "target": "search.reader_bits_state",
+   "watch": false,
+   "why": "search index: its follower alarms as search_follow_lag and search_follow_last_pass"
+  },
+  {
+   "kind": "pg",
+   "target": "search.vector_mode",
+   "watch": false,
+   "why": "settings rows changed by an operator, no schedule"
+  },
+  {
+   "kind": "pg",
+   "target": "templates.template",
+   "watch": false,
+   "why": "written when a person saves a template; no schedule"
+  },
+  {
+   "kind": "file",
+   "target": "console-journal.sqlite",
+   "watch": false,
+   "why": "the case console's actions journal: written when a person acts"
+  },
+  {
+   "kind": "file",
+   "target": "projection/ontology.sqlite.gap-inbox.sqlite",
+   "watch": false,
+   "why": "the gap inbox: written when a gap is noted or acknowledged"
+  },
+  {
+   "kind": "file",
+   "target": "projection/CURRENT",
+   "watch": false,
+   "why": "the full-build generation served: changes only with a full build (none since 11-06 by decision)"
+  },
+  {
+   "kind": "file",
+   "target": "projection/delta/CURRENT.json",
+   "watch": false,
+   "why": "the delta's served layers: alarms as delta_last_cycle"
+  },
+  {
+   "kind": "file",
+   "target": "projection/delta/cycles.jsonl",
+   "watch": false,
+   "why": "the delta's cycles: alarms as delta_last_cycle, delta_backlog and delta_step_failed"
+  },
+  {
+   "kind": "file",
+   "target": "search/follow.json",
+   "watch": false,
+   "why": "the search follower's cursor: alarms as search_follow_last_pass"
+  },
+  {
+   "kind": "file",
+   "target": "truth-check/status.json",
+   "watch": false,
+   "why": "the truth check's result: its timer alarms as timer_late (every 4 h) and its share as truth_checked_share"
+  },
+  {
+   "kind": "file",
+   "target": "truth-check/report.md",
+   "watch": false,
+   "why": "the truth check's report, written with its status"
+  },
+  {
+   "kind": "file",
+   "target": "console-ticket-audit.jsonl",
+   "watch": false,
+   "why": "an audit journal: written when a ticket is touched"
+  },
+  {
+   "kind": "file",
+   "target": "reviews.sqlite",
+   "watch": false,
+   "why": "reviews: written when a person reviews"
+  },
+  {
+   "kind": "file",
+   "target": "case-runtime/originals.sqlite",
+   "watch": false,
+   "why": "case originals: written when a case is opened"
+  },
+  {
+   "kind": "file",
+   "target": "case-runtime/cases.sqlite",
+   "watch": false,
+   "why": "the case store: written when a case is opened"
+  },
+  {
+   "kind": "file",
+   "target": "case-runtime/cases.sqlite.cursors",
+   "watch": false,
+   "why": "the case store's cursors, written with it"
+  },
+  {
+   "kind": "file",
+   "target": "case-runtime/kind-confirmations.sqlite",
+   "watch": false,
+   "why": "kind confirmations: written when a person confirms"
+  },
+  {
+   "kind": "file",
+   "target": "host/host.sqlite",
+   "watch": false,
+   "why": "the capture ledger: every source's runs, which alarm as capture:<source> and capture_failing:<source>"
+  },
+  {
+   "kind": "file",
+   "target": "carried-cloud/host.sqlite",
+   "watch": false,
+   "why": "the carried cloud capture ledger, retired 10-28 (kept for history)"
+  },
+  {
+   "kind": "file",
+   "target": "session-replay.sqlite",
+   "watch": false,
+   "why": "session replays: written when Ask sessions run"
+  },
+  {
+   "kind": "file",
+   "target": "session-state-label.json",
+   "watch": false,
+   "why": "a label set once by an operator"
+  },
+  {
+   "kind": "file",
+   "target": "host/cycle-children.json",
+   "watch": false,
+   "why": "the capture cycle's child processes: rewritten each cycle (capture alarms)"
+  },
+  {
+   "kind": "file",
+   "target": "ai-watcher/watcher.sqlite",
+   "watch": false,
+   "why": "the AI watcher's items: its timer alarms as timer_late (hourly)"
+  },
+  {
+   "kind": "file",
+   "target": "ai-watcher/switch.json",
+   "watch": false,
+   "why": "the owner's on/off switch: changes only when the owner flips it"
+  },
+  {
+   "kind": "file",
+   "target": "actions.sqlite",
+   "watch": false,
+   "why": "case console action records: written when a person acts"
+  },
+  {
+   "kind": "file",
+   "target": "actions/journal.jsonl",
+   "watch": false,
+   "why": "card actions' journal: written when a person acts"
+  },
+  {
+   "kind": "file",
+   "target": "feedback/feedback.sqlite",
+   "watch": false,
+   "why": "readers' feedback: written when someone gives it"
+  },
+  {
+   "kind": "file",
+   "target": "work-log/work-log.sqlite",
+   "watch": false,
+   "why": "the work log: written when work is done"
+  },
+  {
+   "kind": "file",
+   "target": "view-as/audit.jsonl",
+   "watch": false,
+   "why": "the owner's view-as audit: written when the owner views as someone"
+  },
+  {
+   "kind": "file",
+   "target": "record-door/keys.sqlite",
+   "watch": false,
+   "why": "the record door's wrapped keys: written when keys change"
+  },
+  {
+   "kind": "file",
+   "target": "record-door/state.sqlite",
+   "watch": false,
+   "why": "the record door's state: written on freezes and grants"
+  },
+  {
+   "kind": "file",
+   "target": "record-door/audit.jsonl",
+   "watch": false,
+   "why": "the record door's audit: written on each door event"
+  },
+  {
+   "kind": "file",
+   "target": "instruct",
+   "watch": false,
+   "why": "files Ask wrote and uploads: written when people use Ask"
+  },
+  {
+   "kind": "file",
+   "target": "ask_docs",
+   "watch": false,
+   "why": "living docs: written when people edit them"
+  },
+  {
+   "kind": "file",
+   "target": "assist-docs",
+   "watch": false,
+   "why": "Assist documents: written when Assist prepares one"
+  },
+  {
+   "kind": "file",
+   "target": "shared-items",
+   "watch": false,
+   "why": "shared items and their co-editing: written when people edit"
+  },
+  {
+   "kind": "file",
+   "target": "notebook/notebook.sqlite",
+   "watch": false,
+   "why": "the data notebook; the people map's notes in it are watched as people_map"
+  },
+  {
+   "producer": "storage_hygiene",
+   "kind": "json_field",
+   "target": "storage-hygiene/last.json",
+   "time_field": "finished_at",
+   "expect": {
+    "ok": true
+   },
+   "late_h": 28,
+   "why": "the daily storage hygiene (plx-storage-hygiene, 04:15 ET: usage logs, source-mirror history, stale scratch, cold home and /data entries moved to /data2): written every run; late or not ok means a retention /data's year of headroom counts on stopped (owner 12-15)"
+  }
+ ]
+}

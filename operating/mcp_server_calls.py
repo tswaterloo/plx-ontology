@@ -12,7 +12,7 @@ from ontology.core import Actor
 
 from . import (
     action_tools, agent_definitions, answer_gate, ask_shell, capability_guards, case_context_tools,
-    host_peers, kind_confirmation, mcp_portfolio, ontology_tools, ontology_tools_packages,
+    host_peers, kind_confirmation, mcp_portfolio, ontology_tools,
     ontology_tools_search, open_refs, search_whole, session_identity, source_live, source_rows,
     tool_results
 )
@@ -455,8 +455,6 @@ class CallsMixin:
             result = self._generic_call(name, arguments)
             if name == SQL_TOOL:
                 return self._refs().sql(result)
-            if name in ontology_tools_packages.TOOL_NAMES:
-                return self._refs().package(result)
             return result
         known = (_HOST_READ_ARGUMENTS if name in HOST_READS else
                  next(tool["inputSchema"] for tool in self.tools
@@ -508,9 +506,13 @@ class CallsMixin:
         got = self._local_call(local_channel.GIVE_TOOL, {"files": files})
         if isinstance(got, Mapping) and got.get("ok") is False:
             # not reached: said, with the way that does reach them
+            why = got.get("message") or got.get("error")
+            if all(f.get("look") for f in files):   # only pages to look at (plx-look)
+                return {"not_kept": f"pages can't be run from this workspace in this session "
+                        f"({why}); give the page's code to plx.build_file, which runs it "
+                        "and shows it"}
             return {"kept": [], "not_kept": "files can't be given from this workspace in "
-                    f"this session ({got.get('message') or got.get('error')}); make the file "
-                    "with plx.build_file instead"}
+                    f"this session ({why}); make the file with plx.build_file instead"}
         return got
 
     def _told_local(self, params: Any) -> None:

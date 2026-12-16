@@ -31,7 +31,11 @@ CONTEXT_KEYS = sorted(wrap_context(DataClass.COMMS, "s", "p", b"\0" * 16))
 # The v1 per-class keys. The Restricted class (K2, opened only by the per-grant Restricted role
 # with a grant_id session tag: operating/crypto_service/grants.py) is not in this template: its
 # key policy is written with the v3 K1/K2/K3 policies and needs a named human's approval.
-TEMPLATE_CLASSES = [c for c in DataClass if c is not DataClass.RESTRICTED]
+# Restricted (K2) and Confidential (the record door's K1 class, security plan v4) are not in
+# this one-account v1 template: their keys are in the v4 Crypto account's template
+# (deploy/aws/org, ``crypto.cfn.json``)
+TEMPLATE_CLASSES = [c for c in DataClass if c not in (DataClass.RESTRICTED,
+                                                        DataClass.CONFIDENTIAL)]
 SYMMETRIC = [c for c in TEMPLATE_CLASSES if c is not DataClass.BACKUP]
 ROLE_NAMES = {"app": "plx-workbench-app", "operator": "plx-operator-door", "restore": "plx-restore"}
 # key administration without any use of the key: administrators manage, never decrypt

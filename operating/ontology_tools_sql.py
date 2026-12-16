@@ -55,6 +55,8 @@ from typing import AbstractSet, Any, Mapping, Optional, Sequence
 
 from operating.ontology_tools_identity import ToolError
 from operating import read_ceiling
+from operating.taint import LINEAGE_KEY
+from operating.pg import read_lineage
 from operating import result_profile
 from operating.ontology_tools_sql_rows import (  # noqa: F401  (re-exported)
     MAX_BYTES, SHOWN_ROWS, CELL_PAGE, cell_text, _piece, RESULTS_KEPT, RESULTS_BYTES, CELL_PATTERN,
@@ -432,7 +434,8 @@ class SqlTool:
                 # answered, never refused for it)
                 from operating import gap_list
                 error["gap"] = gap_list.said(*exc.gap, gap_list.record(*exc.gap))
-            return {"error": error}
+            said = getattr(exc, "read_lineage", None)
+            return {"error": error, **({LINEAGE_KEY: said} if said else {})}
 
     def _call(self, args: dict[str, Any], actor: Any, internal: bool = False) -> dict[str, Any]:
         """One call; ``internal``: a statement this module made itself (``names``), never
@@ -566,8 +569,22 @@ class SqlTool:
                                                                      actor)
         if SOURCES_ONLY.get() and not internal:
             self._offered(said)
-        out = self._query(conn, scope, self._statement(conn, said, wide=self._owner(actor)),
-                          actor, said=said)
+        # the main read states its lineage (``read_lineage``); an over read, or one this
+        # module made (``names``), does not yet: it taints as before
+        measured = not internal and "over" not in args
+        main: dict[str, bool] = {"began": False}
+        held = _MAIN_READ.set(main if measured else None)
+        try:
+            out = self._query(conn, scope, self._statement(conn, said, wide=self._owner(actor)),
+                              actor, said=said, lineage=measured)
+        except ToolError as exc:
+            if measured and not main["began"]:
+                # refused before the statement read a row: its message is the statement's
+                # and the host's own words (``call`` adds it to the error result)
+                exc.read_lineage = dict(read_lineage.NOTHING_READ)
+            raise
+        finally:
+            _MAIN_READ.reset(held)
         if "over" in args:
             # ``statement``: the whole statement read (the earlier one as the CTE ``result``),
             # so the answer keeps a statement that reads alone: its source opens and a kept
@@ -638,44 +655,6 @@ class SqlTool:
         with _RAW_CATALOG_LOCK:
             _RAW_CATALOG[:] = [got, now]
         return got
-
-    def raw_door(self, relations: Sequence[str], actor: Any) -> dict[str, dict[str, Any]]:
-        """The raw door of ``actor`` over each of ``relations`` (catalog names,
-        ``schema.relation``) as ``plx.sql`` reads it (``_raw_settings``, the one definition):
-        ``{relation: {"settings", "masked"}}`` for a relation the reader may read,
-        ``{relation: {"refused": why}}`` for one it may not (never an empty read). For this
-        repository's own fixed statements (``quote_api``), which set the settings themselves."""
-        conn = self._reader(actor)[0]
-        out: dict[str, dict[str, Any]] = {}
-        for rel in relations:
-            schema, _, name = rel.partition(".")
-            sql = f'SELECT 1 FROM {schema}."{name}"'
-            try:
-                settings, masked, _allowed = self._raw_settings(conn, sql, actor)
-            except ToolError as exc:
-                out[rel] = {"refused": exc.message}
-                continue
-            if not settings:   # not in the catalog: nothing is read (said, never empty)
-                out[rel] = {"refused": f"{rel} is not a copy this host holds"}
-                continue
-            out[rel] = {"settings": settings,
-                        "masked": self._raw_hidden(conn, rel, settings, masked.get(rel, []))}
-        return out
-
-    def _raw_hidden(self, conn: Any, rel: str, settings: Mapping[str, str],
-                    masked: Sequence[str]) -> list[str]:
-        """The ``masked`` columns of copy ``rel`` this reader's held markings really hide: the
-        same markings call that wrote the copy's hide sets (``raw_sources.Marks.hide``) for
-        the reader's variant (``raw_store.variant``: the held markings of the copy's own
-        universe), never every column the relation masks for someone. A whole reader: none."""
-        if not masked or settings.get("plx.raw_whole") == "on":
-            return []
-        entry = self._raw_catalog(conn)[rel]
-        marks = raw_sources.marks_of(entry["relation"], entry["columns"], self.raw_state_dirs)
-        held = set(json.loads(settings.get("plx.raw_held") or "[]"))
-        got = marks.hide({c: None for c in masked}) or {}
-        _row_hidden, cols = got.get(",".join(sorted(held & set(marks.universe))), (False, ()))
-        return sorted(cols)
 
     def _raw_door(self, actor: Any, catalog: Mapping[str, Mapping[str, Any]]) -> Any:
         """``actor``'s door over the source systems' rows: ``source_rows.door_for`` (the one
@@ -781,7 +760,10 @@ class SqlTool:
                                   if kept.get("withheld") else {}),
                                **({"total_rows": total_rows, "shown_rows": len(shown)}
                                   if is_truncated else {}),
-                               "views": kept.get("views", [])}
+                               "views": kept.get("views", []),
+                               # a page holds rows of the read it pages: its lineage
+                               **({LINEAGE_KEY: kept[LINEAGE_KEY]} if LINEAGE_KEY in kept
+                                  else {})}
         if cut_cells:
             out["cells_cut"] = cut_cells
         fitted = fit_sql_rows(out, _fits_response)
@@ -805,7 +787,8 @@ class SqlTool:
             return {"result": result, "cite": f"{result}#row={row}", "column": cols[column],
                     "cell": None, "chars": 0, "from": 0, "next": None,
                     **({"partial": True, "withheld": kept["withheld"]}
-                       if kept.get("withheld") else {})}
+                       if kept.get("withheld") else {}),
+                    **({LINEAGE_KEY: kept[LINEAGE_KEY]} if LINEAGE_KEY in kept else {})}
         text = cell_text(value)
         if start > len(text):
             raise ToolError("invalid_request", f"the cell holds {len(text)} characters")
@@ -813,7 +796,8 @@ class SqlTool:
         end = start + len(env["untrusted_text"])
         return {"result": result, "cite": f"{result}#row={row}", "column": cols[column],
                 "cell": env, "chars": len(text), "from": start,
-                "next": end if end < len(text) else None}
+                "next": end if end < len(text) else None,
+                **({LINEAGE_KEY: kept[LINEAGE_KEY]} if LINEAGE_KEY in kept else {})}
 
     # ------------------------------------------------------------------ reader
 
@@ -3009,11 +2993,14 @@ class SqlTool:
 
     # ------------------------------------------------------------------ query
 
-    def _read(self, conn: Any, scope: Any, sql: str, actor: Any, raw: bool = False
-              ) -> dict[str, Any]:
+    def _read(self, conn: Any, scope: Any, sql: str, actor: Any, raw: bool = False,
+              lineage: bool = False) -> dict[str, Any]:
         """One checked statement read as ``actor`` through the door (the one read of
         ``plx.sql``: ``_query`` shows it, ``chain`` walks with it): its columns, every row,
-        the profile, the sources and what the reader's door withheld."""
+        the profile, the sources and what the reader's door withheld. ``lineage``: also what
+        the read really read (``read_lineage``: the relations its transaction opened, and
+        whether all are the company's own records), under ``read_lineage`` (the main read
+        only)."""
         known = set(bv.VIEWS) | set(GENERIC) | set(COMMS_DERIVED) | set(_SNAPSHOT_VIEWS) \
             | set(sql_views.RAW)
         referenced = _referenced_views(sql, known)
@@ -3072,6 +3059,14 @@ class SqlTool:
         wide = self._owner(actor) and bool(qualified_schemas(sql, sql_views.FULL_SCHEMAS))
 
         def work(pg: Any) -> Any:
+            main = _MAIN_READ.get()
+            if main is not None:
+                main["began"] = True   # from here a refusal may quote what was read
+            if lineage:
+                # what the transaction opened before the statement (its door's decision):
+                # judged with the read, never listed as the statement's (``read_lineage``)
+                with phase("sql.read_lineage"):
+                    counted["before"] = read_lineage.read_so_far(pg)
             refused = [v for v in views if v in door.decided["refused"]]
             if refused:
                 # a view whose rows carry a mark it does not mask: no wait ends that
@@ -3097,6 +3092,7 @@ class SqlTool:
             # box's few slots for those (``_costly_slot``)
             if cost > MAX_COST:
                 _costly_slot(pg)
+            uncounted = read_lineage.unmeasured(plan) if lineage else None
             with phase("sql.fetch"):
                 cols, rows, stopped, profile = _fetch(pg, run, said=sql)
             with phase("sql.visible"):
@@ -3104,24 +3100,41 @@ class SqlTool:
             if docs_rel is not None:
                 with phase("sql.linked_documents"):
                     found_docs["rows"] = _linked_rows(pg, docs_rel, cols, rows, docs_sp)
+            if lineage:
+                # what the statement opened since, by the locks the transaction holds
+                # (``read_lineage``): its narrowing lookups, its fetch, the handles' check and
+                # the files counted beside its rows
+                with phase("sql.read_lineage"):
+                    held = read_lineage.read_so_far(pg)
+                counted["read"] = sorted(set(held) - set(counted["before"]))
+                if uncounted is None and profile.get("text_source"):
+                    # mail and Teams text read live from Microsoft 365 (``comms_live_text``)
+                    uncounted = "cells were read live from mail or Teams"
+                counted["why_not"] = uncounted
             return (cols, rows, stopped, None, seen, profile, data_as_of(pg))
 
-        def lineage(pg: Any, got: Any) -> Any:
+        def after(pg: Any, got: Any) -> Any:
             # the build stamps are no view the statement's role reads (``sql_views.RAW``)
             with phase("sql.lineage"):
                 if allowed_sources:
                     stamps = _source_times(pg, allowed_sources)
                     if stamps:
                         got[6]["source_times"] = stamps
+                if lineage and "read" in counted:
+                    with phase("sql.read_lineage"):
+                        counted["verdict"] = _read_verdict(pg, counted["read"],
+                                                           counted.get("why_not"),
+                                                           counted.get("before", ()))
                 return _sources(pg, got[4]), _built(pg, views)
 
         from operating.call_phases import phase
+        counted: dict[str, Any] = {}   # the fetch's scan counts and lineage (``lineage``)
         read_timeout_ms = _sql_read_timeout_ms()
         read_timeout_s = (read_timeout_ms / 1000.0) if read_timeout_ms > 0 else 0.0
         while True:
             try:
                 (cols, rows, stopped, _b, _seen, profile, read_at), (sources, built) = \
-                    self._scoped(conn, door, work, extra=extra, after=lineage, full=True,
+                    self._scoped(conn, door, work, extra=extra, after=after, full=True,
                                  seconds=read_timeout_s, raw=raw, wide=wide)
                 break
             except _NoSlot:
@@ -3136,13 +3149,15 @@ class SqlTool:
                 "profile": profile, "sources": sources, "read_at": read_at, "views": views,
                 "withheld": withheld, "sp_sql_gated": sp_sql_gated, "raw_masked": raw_masked,
                 "linked_documents": ({**docs_said, docs_rel: found_docs["rows"]}
-                                     if found_docs.get("rows") else docs_said) or None}
+                                     if found_docs.get("rows") else docs_said) or None,
+                **({"read_lineage": counted.get("verdict") or read_lineage.unknown(
+                    "the read's lineage was not taken")} if lineage else {})}
 
     def _query(self, conn: Any, scope: Any, sql: str, actor: Any,
-               said: Optional[str] = None) -> dict[str, Any]:
+               said: Optional[str] = None, lineage: bool = False) -> dict[str, Any]:
         started = time.monotonic()
-        return self._present(sql, self._read(conn, scope, sql, actor), actor, started,
-                             said=said)
+        return self._present(sql, self._read(conn, scope, sql, actor, lineage=lineage),
+                             actor, started, said=said)
 
     def _present(self, sql: str, got: dict[str, Any], actor: Any, started: float,
                  said: Optional[str] = None) -> dict[str, Any]:
@@ -3172,7 +3187,8 @@ class SqlTool:
         RESULTS.put(rid, {"actor": _actor_key(actor), "sql": sql, "said": said, "columns": cols,
                           "rows": rows, "withheld": withheld,
                           "complete": not truncated and not withheld, "views": views,
-                          "built": built, "sources": sources, "profile": profile})
+                          "built": built, "sources": sources, "profile": profile,
+                          **({LINEAGE_KEY: got[LINEAGE_KEY]} if LINEAGE_KEY in got else {})})
         profile = {**profile, "shown": len(shown)}
         if len(shown) < len(rows):
             profile["page"] = (f"rows {len(shown)} to {len(rows) - 1} are held: read them "
@@ -3198,7 +3214,10 @@ class SqlTool:
             # (they read NULL on those rows: decided per row by the reader's markings)
             **({"source_withheld": raw_masked} if raw_masked else {}),
             # A historical replay must not reveal the live server or copy clocks.
-            **({"data_as_of": read_at} if moment is None else {})}
+            **({"data_as_of": read_at} if moment is None else {}),
+            # what the read really read and whether it is all the company's own records
+            # (``read_lineage``; the taint reads it: ``taint.outside_origin``)
+            **({LINEAGE_KEY: got[LINEAGE_KEY]} if LINEAGE_KEY in got else {})}
         told = self._meanings(views, cols, actor)
         if told:
             out["meanings"] = told
@@ -4470,8 +4489,8 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
             psycopg.errors.InvalidTextRepresentation,
             psycopg.errors.InvalidDatetimeFormat,
             psycopg.errors.DivisionByZero) as exc:
-        raise ToolError("sql_error", _first_line(exc),
-                        "fix the statement and send it again") from None
+        raise ToolError("sql_error", _first_line(exc), _sql_error_hint(
+            exc, unknown_column=isinstance(exc, psycopg.errors.UndefinedColumn))) from None
     except psycopg.errors.ReadOnlySqlTransaction:
         raise _bad("plx.sql only reads") from None
     except (psycopg.errors.LockNotAvailable, psycopg.errors.InternalError_) as exc:
@@ -4506,6 +4525,21 @@ _MISSING_RELATION = re.compile(r'relation "([^"]+)" does not exist')
 
 def _first_line(exc: Exception) -> str:
     return (str(exc).strip().splitlines() or [type(exc).__name__])[0][:300]
+
+
+def _sql_error_hint(exc: Exception, *, unknown_column: bool = False) -> str:
+    """What a statement error tells the model to do: Postgres's own hint first when it gave
+    one (``Perhaps you meant to reference the column "o.total"``, the candidate function
+    signatures), so a misnamed column or a wrong cast is fixed in the next statement rather
+    than after a describe of its own (live 12-12..15: 212 failed reads in 201 Asks, each a
+    model turn); an undefined column also names the describe that lists a view's columns."""
+    diag = getattr(exc, "diag", None)
+    told = getattr(diag, "message_hint", None) if diag is not None else None
+    told = " ".join(str(told).split())[:300] if told else ""
+    columns = unknown_column and not told
+    return ((told + "; " if told else "") + "fix the statement and send it again"
+            + ("; plx.sql {\"describe\": \"<view>\"} lists a view's columns"
+               if columns else ""))
 
 
 DOORS_KEPT = 256
@@ -4575,6 +4609,27 @@ def _live_snippets(result: Any, args: Mapping[str, Any]) -> Any:
     query = args.get("query") if isinstance(args, Mapping) else None
     words = cs.terms(query) if isinstance(query, str) and query.strip() else []
     return comms_live_text.snippets(result, words, snippet=cs.snippet_text)
+
+
+def _read_verdict(pg: Any, read: Sequence[str], why_not: Optional[str],
+                  before: Sequence[str] = ()) -> dict[str, Any]:
+    """The lineage of a main read (``read_lineage.verdict``), read as the store's own role in
+    the read's snapshot (``scoped_read``'s ``after``). The own list unreadable: an unknown
+    lineage (never own), said in the log and in the result."""
+    import psycopg
+    try:
+        with pg.transaction():   # a savepoint: the read itself stands
+            return read_lineage.verdict(read, read_lineage.own_relations(pg), why_not, before)
+    except (psycopg.Error, RuntimeError) as exc:
+        logging.getLogger(__name__).warning(json.dumps({
+            "read_lineage_unknown": type(exc).__name__, "why": _first_line(exc)[:200]}))
+        return read_lineage.unknown(f"the own list could not be read ({type(exc).__name__})")
+
+
+# the main read of this call (``SqlTool._call``): whether its statement reached the store's
+# rows (``work`` began); a refusal before that read nothing (``read_lineage.NOTHING_READ``)
+_MAIN_READ: contextvars.ContextVar[Optional[dict[str, bool]]] = contextvars.ContextVar(
+    "plx_sql_main_read", default=None)
 
 
 def _fetch(pg: Any, sql: str, said: str | None = None

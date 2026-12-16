@@ -12,6 +12,9 @@ class DataClass(str, enum.Enum):
     BACKUP = "backup"        # backup and export archives
     RESTRICTED = "restricted"  # payroll / HR / legal content: its own KMS key (K2), opened
                                # only under a time-boxed grant (operating.crypto_service.grants)
+    CONFIDENTIAL = "confidential"  # what the Workbench keeps of its own (Ask history and kept
+                                   # answers, Assist summaries, notes): K1, opened only by the
+                                   # record door (operating.record_door), security plan v4
 
     @property
     def code(self) -> int:
@@ -26,4 +29,4 @@ class DataClass(str, enum.Enum):
 
 
 CLASS_CODES = {DataClass.COMMS: 1, DataClass.IDENTITY: 2, DataClass.SEARCH: 3, DataClass.BACKUP: 4,
-               DataClass.RESTRICTED: 5}
+               DataClass.RESTRICTED: 5, DataClass.CONFIDENTIAL: 6}

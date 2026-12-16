@@ -77,7 +77,7 @@ describe("Home late purchase orders: the model's answer", () => {
     api.late = { items: [], total: 0, offset: 0, more: false, next_offset: 0, answer: answer("not_asked", { note: "Not asked yet. Press Ask to have it worked out from the data." }) };
     render(<WHome />);
     const line = await screen.findByTestId("panel-ask-late_purchase_orders");
-    expect(line).toHaveTextContent("Not asked yet");
+    expect(line).toHaveTextContent("Worked out from the data when you ask.");
     expect(screen.queryByText(/No purchase orders are late/)).toBeNull();
     expect(api.asked).toEqual([]);
     fireEvent.click(within(line).getByRole("button", { name: "Ask" }));
@@ -107,7 +107,7 @@ describe("Home lists that are the model's panels", () => {
     api.read = [];
     render(<WHome />);
     const line = await screen.findByTestId("panel-ask-supplier_lead_time");
-    expect(line).toHaveTextContent("Not asked yet");
+    expect(line).toHaveTextContent("Worked out from the data when you ask.");
     expect(screen.getByText("Supplier lead time")).toBeTruthy();
     expect(api.read).not.toContain("supplier_lead_time");
     fireEvent.click(within(line).getByRole("button", { name: "Ask" }));

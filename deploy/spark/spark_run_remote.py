@@ -12,7 +12,14 @@ environment), checks out the sha, then execs ``bwrap`` with:
   ``plx_eval``, read-only by being a standby, once standby_guard.py's check passed (in
   recovery, last replayed commit within 10 min). Spark runs never read the box's Postgres
   (every byte back is AWS egress): no usable standby fails the run, said on stderr; a run
-  that needs to write uses the Spark's own scratch Postgres (~/plx-tests, port 5433);
+  that needs to write uses the Spark's own scratch Postgres (~/plx-tests, port 5433).
+  The folder the job sees is the run's own session gate (``session_gate``): at most
+  ``pg_sessions`` (spark_run.sh ``--pg-sessions``, default 32) of the run's Postgres sessions
+  are open at once, over every process of the run, so one run cannot take the reader role's
+  whole connection limit from every other run on both Sparks (12-15: 80 of 80 held, ~19,000
+  logins refused in 3 h). A login past the cap waits for a session to close
+  (``SESSION_WAIT_S``), then gets Postgres's own "too many connections" (53300), which
+  operating/pg/pool.py's ``when_free`` already waits out;
 * ``/usr/local/bin/claude``: the same Claude Code version as the box, for this CPU;
   ``/var/lib/plx-workbench`` and ``/var/lib/plx-autopilot/claude-home``: their Spark copies,
   holding only the access token the box syncs (deploy/spark/spark_cred_sync.sh);
@@ -199,6 +206,160 @@ def run_tmp(spec: dict) -> str:
 
 
 NO_STANDBY_EXIT = 94   # spark_run.sh: the run did not start, the Spark has no usable standby
+PG_SESSIONS_DEFAULT = 32   # per run; the reader role's limit is shared by every run on both Sparks
+PG_SESSIONS_MAX = 128
+SESSION_WAIT_S = 120.0
+_SOCKET = ".s.PGSQL.5432"
+_CANCEL_CODE = 80877102   # a CancelRequest: never gated (it ends a query, it holds no session)
+
+
+def pg_sessions(spec: dict) -> int:
+    """The run's session cap: ``pg_sessions`` from the spec, an integer 1..PG_SESSIONS_MAX;
+    anything else fails the run (never a silent default for a value someone set)."""
+    raw = spec.get("pg_sessions", PG_SESSIONS_DEFAULT)
+    if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= PG_SESSIONS_MAX:
+        _fail(f"pg_sessions must be an integer 1..{PG_SESSIONS_MAX}, got {raw!r}")
+    return raw
+
+
+def _read_exact(sock, n: int) -> bytes:
+    data = b""
+    while len(data) < n:
+        got = sock.recv(n - len(data))
+        if not got:
+            raise ConnectionError("client closed during startup")
+        data += got
+    return data
+
+
+def _too_many(most: int) -> bytes:
+    msg = (f"too many connections for this Spark run ({most}, spark_run --pg-sessions); "
+           "waited %.0f s" % SESSION_WAIT_S)
+    fields = b"".join(k + v.encode() + b"\0" for k, v in
+                      ((b"S", "FATAL"), (b"V", "FATAL"), (b"C", "53300"), (b"M", msg)))
+    body = fields + b"\0"
+    return b"E" + (len(body) + 4).to_bytes(4, "big") + body
+
+
+def _pump(a, b) -> None:
+    import socket as _s
+    try:
+        while True:
+            data = a.recv(65536)
+            if not data:
+                break
+            b.sendall(data)
+    except OSError:
+        pass
+    for x in (b, a):
+        try:
+            x.shutdown(_s.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def _serve_one(client, upstream: str, slots, most: int, wait: float) -> None:
+    import socket as _s
+    held = False
+    server = None
+    try:
+        head = _read_exact(client, 8)
+        length = int.from_bytes(head[:4], "big")
+        if not 8 <= length <= 10000:
+            return
+        first = head + _read_exact(client, length - 8)
+        cancel = int.from_bytes(head[4:8], "big") == _CANCEL_CODE
+        if not cancel:
+            held = slots.acquire(timeout=wait)
+            if not held:
+                client.sendall(_too_many(most))
+                return
+        server = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
+        server.connect(upstream)
+        server.sendall(first)
+        import threading
+        back = threading.Thread(target=_pump, args=(server, client), daemon=True)
+        back.start()
+        _pump(client, server)
+        back.join()
+    except OSError:
+        pass
+    finally:
+        for x in (server, client):
+            if x is not None:
+                try:
+                    x.close()
+                except OSError:
+                    pass
+        if held:
+            slots.release()
+
+
+def session_gate(upstream_dir: Path, gate_dir: Path, most: int, wait: float = SESSION_WAIT_S,
+                 alive: Callable[[], bool] | None = None) -> None:
+    """Serve ``gate_dir/.s.PGSQL.5432`` until ``alive()`` is false: each connection is passed
+    byte for byte to ``upstream_dir``'s socket (the standby; same login, so the same peer
+    map) once one of ``most`` slots is free; a CancelRequest goes through at once. Blocks."""
+    import socket as _s
+    import threading
+    gate_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = gate_dir / _SOCKET
+    path.unlink(missing_ok=True)
+    listener = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
+    listener.bind(str(path))
+    os.chmod(path, 0o700)
+    listener.listen(256)
+    listener.settimeout(1.0)
+    slots = threading.BoundedSemaphore(most)
+    upstream = str(upstream_dir / _SOCKET)
+    alive = alive or (lambda: True)
+    try:
+        while alive():
+            try:
+                client, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                if not alive():
+                    break
+                continue
+            client.settimeout(None)
+            threading.Thread(target=_serve_one, args=(client, upstream, slots, most, wait),
+                             daemon=True).start()
+    finally:
+        listener.close()
+        path.unlink(missing_ok=True)
+        try:
+            gate_dir.rmdir()
+        except OSError:
+            pass
+
+
+def start_session_gate(upstream_dir: Path, gate_dir: Path, most: int) -> Path:
+    """Fork the run's session gate (``session_gate``) and return its folder once its socket
+    is there. It lives while this process (about to exec the job) does: when the job ends
+    the gate's parent changes and it stops; the run's scope ends it in any case."""
+    job = os.getpid()
+    gate_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (gate_dir / _SOCKET).unlink(missing_ok=True)
+    child = os.fork()
+    if child == 0:
+        try:
+            os.setpgid(0, 0)      # a job's own process-group signals do not reach it
+        except OSError:
+            pass
+        code = 0
+        try:
+            session_gate(upstream_dir, gate_dir, most, alive=lambda: os.getppid() == job)
+        except BaseException:  # noqa: BLE001 - the gate's end is the job's Postgres error
+            code = 1
+        os._exit(code)
+    for _ in range(200):
+        if (gate_dir / _SOCKET).exists():
+            return gate_dir
+        time.sleep(0.01)
+    _fail("the run's Postgres session gate did not start")
+    return gate_dir
 
 
 def database(spec: dict, pick: Callable[[], tuple[bool, str]] | None = None
@@ -465,7 +626,10 @@ def main() -> int:
     if not sandboxed and spec.get("sandbox") == "always":
         _fail("the sandbox is required (--sandbox) but bwrap cannot start on this Spark")
     pg, pg_env = database(spec)
+    most = pg_sessions(spec)
     state_copy_checked(spec, STATE_COPY)
+    pg = start_session_gate(pg, RUN / "pg" / str(os.getpid()), most)
+    print(f"spark_run: postgres sessions: at most {most} at once for this run", file=sys.stderr)
     binds = mounts(spec, wt, pg, sandbox=sandboxed)
     env = {k: v for k, v in os.environ.items()
            if k in ("HOME", "USER", "LOGNAME", "LANG", "TERM", "SHELL", "XDG_RUNTIME_DIR",

@@ -11,6 +11,8 @@ import { useRead } from "@/lib/use-read";
 import { StoredAge } from "@/components/ui/stored-age";
 import { deleteTemplate, fillTemplate, getAnswerBank, getLearnedTemplates, getTemplates } from "@/lib/api";
 import { OneList } from "@/components/record/document-lists";
+import { BrandSettingsTab } from "@/components/templates/templates-skills-studio";
+import { TemplateEditorModal } from "@/components/templates/template-editor-modal";
 import { eastern, formatDate } from "@/lib/format";
 import { plainError } from "@/lib/errors";
 import { onViewingAs, viewingAs, type ViewingAs } from "@/lib/view-as";
@@ -256,8 +258,13 @@ export default function TemplatesPage() {
   }, []);
   const { data: list, error: problem, retry: load, at } = useRead<TemplateList>("/api/templates", (s) => getTemplates(s));
   const [adding, setAdding] = useState(false);
+  // a template from one of their own files, or a skill (a playbook Ask follows when asked)
+  const [making, setMaking] = useState<null | { mode: "upload" | "create"; kind: "template" | "skill" }>(null);
   useEffect(() => {
-    if (va) setAdding(false);
+    if (va) {
+      setAdding(false);
+      setMaking(null);
+    }
   }, [va]);
   const [filterText, setFilterText] = useState("");
   const needle = filterText.trim().toLowerCase();
@@ -274,9 +281,17 @@ export default function TemplatesPage() {
         title="Templates"
         actions={
           list?.available && !readOnly ? (
-            <button type="button" className="inline-flex h-8 items-center rounded-lg bg-[color-mix(in_srgb,var(--fg)_6%,transparent)] px-3 text-[13px] font-medium hover:bg-[color-mix(in_srgb,var(--fg)_10%,transparent)] cursor-pointer" onClick={() => setAdding(true)} data-testid="template-new">
-              New template
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button type="button" className="inline-flex h-8 items-center rounded-lg px-3 text-[13px] text-muted hover:bg-[color-mix(in_srgb,var(--fg)_6%,transparent)] hover:text-fg cursor-pointer" onClick={() => setMaking({ mode: "upload", kind: "template" })} data-testid="template-from-file">
+                From a file
+              </button>
+              <button type="button" className="inline-flex h-8 items-center rounded-lg px-3 text-[13px] text-muted hover:bg-[color-mix(in_srgb,var(--fg)_6%,transparent)] hover:text-fg cursor-pointer" onClick={() => setMaking({ mode: "create", kind: "skill" })} data-testid="template-new-skill">
+                New skill
+              </button>
+              <button type="button" className="inline-flex h-8 items-center rounded-lg bg-[color-mix(in_srgb,var(--fg)_6%,transparent)] px-3 text-[13px] font-medium hover:bg-[color-mix(in_srgb,var(--fg)_10%,transparent)] cursor-pointer" onClick={() => setAdding(true)} data-testid="template-new">
+                New template
+              </button>
+            </div>
           ) : null
         }
       />
@@ -340,7 +355,23 @@ export default function TemplatesPage() {
           </>
         )}
         <AnswerBank />
+        <section id="company-logo" className="scroll-mt-4 rounded-[14px] border border-border/70 bg-bg/95 p-5 shadow-xs" data-testid="templates-company-logo">
+          <BrandSettingsTab />
+        </section>
       </div>
+      {making && list && (
+        <TemplateEditorModal
+          key={`${making.mode}:${making.kind}`}
+          list={list}
+          initialMode={making.mode}
+          initialKind={making.kind}
+          onClose={() => setMaking(null)}
+          onSaved={() => {
+            setMaking(null);
+            load();
+          }}
+        />
+      )}
     </div>
   );
 }

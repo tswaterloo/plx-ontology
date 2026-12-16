@@ -84,6 +84,54 @@ describe("W1: the page's reads do not wait for the sign-in check", () => {
     expect(sent).toHaveLength(3);
   });
 
+  it("Microsoft mode: a page's first read, started before the provider's own effects, is sent again with the token", async () => {
+    // 12-15: reopening /ask?c=<chat> read the chat in the page's first effect, before the
+    // provider opened its check, so the 401 was final: "Your session has ended"
+    settleAuth();
+    const sent: Array<string | null> = [];
+    vi.stubGlobal("fetch", vi.fn((u: string, init?: RequestInit) => {
+      if (String(u) === "/api/auth/config") return new Promise<Response>(() => undefined);   // still asking
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization ?? null;
+      sent.push(auth);
+      return auth ? json(200, { items: [] }) : json(401, { error: { code: "sign_in_required" } });
+    }));
+    const got: unknown[] = [];
+    function FirstRead() {
+      useEffect(() => {
+        getRecurring().then((r) => got.push(r), (e) => got.push(e));
+      }, []);
+      return <div>reader</div>;
+    }
+    render(<AuthProvider><FirstRead /></AuthProvider>);
+    await waitFor(() => expect(sent).toHaveLength(1));
+    setTokenProvider(async () => "tok");
+    settleAuth();
+    await waitFor(() => expect(got).toHaveLength(1));
+    expect(got[0]).toEqual({ items: [] });
+    expect(sent).toEqual([null, "Bearer tok"]);
+  });
+
+  it("Microsoft mode: a first read whose 401 arrives after the sign-in check settled is still sent again with the token", async () => {
+    // 12-15 phone walk of /artifacts: the check settled while the read was in flight, so the
+    // tokenless 401 was taken as the end of the session
+    beginAuthCheck();
+    const sent: Array<string | null> = [];
+    let answer: (r: Response) => void = () => undefined;
+    vi.stubGlobal("fetch", vi.fn((_u: string, init?: RequestInit) => {
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization ?? null;
+      sent.push(auth);
+      if (auth) return json(200, { items: [] });
+      return new Promise<Response>((r) => (answer = r));
+    }));
+    const got = getRecurring();
+    await waitFor(() => expect(sent).toHaveLength(1));
+    setTokenProvider(async () => "tok");
+    settleAuth();                                                    // settled mid-flight
+    answer(new Response(JSON.stringify({ error: { code: "sign_in_required" } }), { status: 401, headers: { "Content-Type": "application/json" } }));
+    await expect(got).resolves.toEqual({ items: [] });
+    expect(sent).toEqual([null, "Bearer tok"]);
+  });
+
   it("ticket sign-in redeems the ticket before calling /api/me so no 401 occurs", async () => {
     window.history.replaceState(null, "", "/?ticket=secret-123");
     const order: string[] = [];

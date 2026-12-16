@@ -12,13 +12,14 @@ const parse = (s: string): V => {
   return [Number(a), Number(b), Number(c)];
 };
 const ge = (a: V, b: V) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
-/** Does `v` meet one alternative: `^x.y.z` (same major, at least), `>= x[.y.z]` or a bare major `N`? */
+/** Does `v` meet one alternative: `^x.y.z` (same major, at least), `>= x[.y.z]` (a trailing
+ *  `.*` is the same as leaving it out) or a bare major `N` / `N.*`? Any other form fails. */
 function meets(v: V, alt: string): boolean {
   const caret = alt.match(/^\^v?(\d+(?:\.\d+){0,2})$/);
   if (caret) return v[0] === parse(caret[1])[0] && ge(v, parse(caret[1])) >= 0;
-  const gte = alt.match(/^>=\s*v?(\d+(?:\.\d+){0,2})$/);
+  const gte = alt.match(/^>=\s*v?(\d+(?:\.\d+){0,2})(?:\.\*)?$/);
   if (gte) return ge(v, parse(gte[1])) >= 0;
-  const major = alt.match(/^(\d+)$/);
+  const major = alt.match(/^(\d+)(?:\.\*)?$/);
   if (major) return v[0] === Number(major[1]);
   throw new Error(`engine range not understood: ${alt}`);
 }

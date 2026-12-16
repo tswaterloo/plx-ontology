@@ -294,10 +294,10 @@ class ModelExtractor:
     def __call__(self, transcript: Mapping[str, Any]) -> list[dict[str, Any]]:
         from .query_understanding import ClaudeUnderstander
         understander = ClaudeUnderstander(spawn=self.spawn)
-        from .card_text import mask_served
+        from .card_text import mask_model
         # the model reads the lines masked (no card number or credential reaches it), and
         # a quote it gives back is checked against, and kept as, that masked line
-        said = [{**c, "text": mask_served(c["text"])} for c in transcript.get("cues") or ()]
+        said = [{**c, "text": mask_model(c["text"])} for c in transcript.get("cues") or ()]
         lines = [{"i": c["i"], "speaker": c.get("speaker"), "text": c["text"]} for c in said]
         cues = {c["i"]: c for c in said}
         found = understander(self.RULES, {"lines": lines[:2000]}, self.timeout)  # guard-ok: model context budget — a typed resource bound on the understander input

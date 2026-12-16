@@ -10,9 +10,12 @@ named) to the model as images when the command ends. ``plx-show <picture>... [--
 1-4]`` shows any picture in /work (a chart you drew, a page rendered your own way). A
 picture larger than one image is shown in parts (row bands by column bands, reading order;
 the first 4 unless ``--parts`` names others), each part's count said in the result. An HTML
-page is not drawn here: a browser does not run under this workspace's memory bounds; it is
-said, with where it can be seen run (plx.build_file, plx.look). Standard library only; the
-rendering runs here, in the sandbox."""
+page is not drawn here (a browser does not run under this workspace's memory bounds and the
+workspace has no network for its libraries): it is named in ``GIVE`` as a page to look at,
+and when the command ends the session's host reads it out and the app runs and uses it under
+the policy it is shown with, exactly as a page given is checked (``operator_api.file_build.
+give``), and shows it to the model with what it reports going wrong; nothing is kept.
+Standard library only; the rest of the rendering runs here, in the sandbox."""
 from __future__ import annotations
 
 import json
@@ -23,6 +26,8 @@ import subprocess
 import sys
 
 SHOW = "/work/.plx/show.jsonl"   # what the runner shows the model when the command ends
+GIVE = "/work/.plx/give.jsonl"   # a page to look at goes the way a given file goes (plx_give)
+PAGES = ("html", "htm")
 LOOK_DIR = "/work/.plx/look"
 LOOK = 4
 # one drawn page's pixels at most (the host decodes up to 100,000,000: page_images): a larger
@@ -80,10 +85,6 @@ def render(src: str, dpi: int, pages: list) -> tuple:
               "-env:UserInstallation=file:///work/.plx/lo", "--convert-to",
               SHEET_FILTER if ext in SHEETS else "pdf", "--outdir", out, src], "LibreOffice")
         pdf = os.path.join(out, stem + ".pdf")
-    elif ext in ("html", "htm"):
-        raise Failed("an HTML page can't be drawn in this workspace (a browser does not run "
-                     "under its memory bounds): give its code to plx.build_file, which runs "
-                     "it and shows it, or plx.look a kept page")
     elif ext != "pdf":
         raise Failed(f"can't draw a .{ext or '?'} file: render it yourself to PNG or PDF "
                      "and look at that")
@@ -129,6 +130,8 @@ def look_main(argv: list[str]) -> int:
     if not os.path.isfile(files[0]):
         raise Failed(f"no such file: {files[0]}")
     ext = files[0].rsplit(".", 1)[-1].lower()
+    if ext in PAGES:
+        return look_page(files[0])
     dpi = int(opts.get("--dpi") or (96 if ext in SHEETS else 70))
     if not 30 <= dpi <= 300:
         raise Failed("--dpi is from 30 to 300")
@@ -144,6 +147,20 @@ def look_main(argv: list[str]) -> int:
                           "why": f"a page is drawn at most {MOST_PIXELS:,} pixels; for detail "
                                  "crop it: pdftoppm -r <dpi> -f <p> -l <p> -x -y -W -H"}
                          if lower else {})}, indent=1))
+    return 0
+
+
+def look_page(path: str) -> int:
+    """An HTML page named to be run and shown by the app when the command ends (module doc)."""
+    real = os.path.realpath(path)
+    if not real.startswith("/work/") or real.startswith("/work/.plx/"):
+        raise Failed(f"{path}: only a page you made in /work is looked at")
+    os.makedirs(os.path.dirname(GIVE), exist_ok=True)
+    with open(GIVE, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"path": real, "look": True}) + "\n")
+    print(json.dumps({"file": path, "page": "run and used by the app when this command ends, "
+                      "as the person will see it: its screenshot and what it reports going "
+                      "wrong come with the result (nothing is given)"}, indent=1))
     return 0
 
 

@@ -14,7 +14,7 @@ Rules the shapes carry:
 
 from __future__ import annotations
 
-from typing import Any, Literal, Optional, Union
+from typing import Any, Literal, Mapping, Optional, Union
 
 from operating.value import VALUE_STATUSES
 
@@ -139,6 +139,9 @@ class Me(_Model):
                               description="The owner-open reader or a reader PLX_TEAM_LEADERS "
                                           "names: opens the Team page (every Team read is 403 "
                                           "for anyone else).")
+    raci_editor: bool = Field(False, json_schema_extra=_optional,
+                              description="May edit the company's RACI matrix on the Team page "
+                                          "(full readers and PLX_RACI_EDITORS).")
     ops_reader: bool = Field(False, json_schema_extra=_optional,
                              description="The owner or a named Team reader "
                                          "(PLX_TEAM_VIEW_READERS): sees the reliability "
@@ -749,9 +752,14 @@ class FilterEdits(_Model):
     edits: list[FilterEdit] = Field(min_length=1, max_length=12)
 
 
-class StatementEdit(FilterEdits):
+class StatementEdit(_Model):
+    """An answer's statement read now, with the filters you changed (none: read as it is;
+    12-15 the chart's "How this was worked out" sends none on open and was refused 422)."""
     sql: str = Field(min_length=1, max_length=8000, description="The statement an answer "
                      "showed (its source's query).")
+    edits: list[FilterEdit] = Field(default_factory=list, max_length=12,
+                                    description="Changed filters, each by its place in the "
+                                                "statement's own list; empty reads it as it is.")
 
 
 class StatementRead(_Model):
@@ -1329,6 +1337,10 @@ class AskOptionalityCatalog(_Model):
 class AskRequest(_Model):
     question: str = Field(min_length=1)
     conversation_id: Optional[str] = Field(None, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
+    client_run: Optional[str] = Field(
+        None, max_length=64, pattern=r"^[A-Za-z0-9_-]{8,64}$",
+        description="The app's own id for this ask, so a Stop sent before the run is under "
+                    "way still stops it when it starts (POST .../stop?client_run=).")
     history: list[HistoryTurn] = Field(default_factory=list)
     object_id: Optional[str] = Field(None, max_length=700,
                                      description="Ask about this record (object page).")
@@ -1415,6 +1427,12 @@ class StatusEvent(_Model):
     step: Literal["understanding", "searching", "reading", "checking", "answering"]
     message: str
     elapsed_ms: int
+    ordinal: Optional[int] = Field(None, json_schema_extra=_optional,
+                                   description="This step's number in its run, from 1 (the "
+                                               "same words said again keep their number): a "
+                                               "reader sent the steps again on reattach "
+                                               "places each once. Set by the run "
+                                               "(``ask_runs.AskRun.emit``).")
 
 
 class SourcesEvent(_Model):
@@ -1446,10 +1464,18 @@ class ChartsEvent(_Model):
     charts: list["AskChart"] = Field(default_factory=list)
 
 
+class DocumentsEvent(_Model):
+    """The files the answer made so far, sent each time one is kept while it still works
+    (a page shown as it lands, before the answer's words): the answer's own ``documents``
+    as they stand, each file once at its latest version (``AskDocument.versions``)."""
+    documents: list["AskDocument"] = Field(default_factory=list)
+
+
 ASK_EVENTS: dict[str, type[_Model]] = {
     "understanding": UnderstandingEvent, "status": StatusEvent, "sources": SourcesEvent,
-    "verdict": VerdictEvent, "charts": ChartsEvent, "token": TokenEvent,
-    "ask_person": AskPersonEvent, "answer": AnswerPayload, "error": ErrorBody}
+    "verdict": VerdictEvent, "charts": ChartsEvent, "documents": DocumentsEvent,
+    "token": TokenEvent, "ask_person": AskPersonEvent, "answer": AnswerPayload,
+    "error": ErrorBody}
 
 
 # ---- events ------------------------------------------------------------------------------
@@ -1723,6 +1749,147 @@ class HomeNeedLink(_Model):
     href: str
 
 
+class WhoRole(_Model):
+    """One RACI letter of an activity: the role cell as the matrix writes it and who holds it."""
+    letter: Literal["R", "A", "C", "I"]
+    role: str
+    people: list[str] = Field(default_factory=list, description="The people the cell names "
+                              "(matched by the model to the org chart, or set by a person).")
+    unknown: Optional[str] = Field(None, description="Why nobody is named: the matrix leaves it "
+                                   "Open or marks it ?, or no one holds it.")
+
+
+class WhoActivity(_Model):
+    """The company's RACI activity an item is about (``operating.org_raci``): who does it,
+    decides it, is asked and is told, with the matrix's status and source."""
+    key: str
+    area: str
+    screen: str
+    action: str
+    status: str = Field(description="The matrix's own status: Stated, Confirmed, Proposed, "
+                                    "Open (or blank).")
+    source: str = Field("", description="Where the matrix's author took the row from.")
+    document: str
+    version: int
+    as_of: str
+    roles: list[WhoRole] = Field(default_factory=list)
+    line: str = Field(description="One line: 'R: IQC Technician (name); A: ...; per the "
+                                  "company's RACI matrix, Stated'.")
+
+
+class WhoHolder(_Model):
+    """A person a role cell names, and how: matched by the model (``model``, ``carried`` from
+    an earlier version) with its why, or set by a person (``person``: who, from what source)."""
+    key: Optional[str] = None
+    name: str
+    basis: Literal["model", "carried", "person"]
+    why: str
+    by: str = ""
+
+
+class WhoCell(_Model):
+    text: str
+    people: list[WhoHolder] = Field(default_factory=list)
+    unknown: Optional[str] = None
+    unsettled: bool = Field(False, description="The matrix itself leaves it open (an Open row, "
+                                               "a cell marked ?): never matched to anyone.")
+    edited: Optional[dict[str, Any]] = None
+
+
+class WhoEdit(_Model):
+    id: int
+    field: Optional[str] = None
+    before: Optional[str] = None
+    after: Any = None
+    author: str
+    source: str
+    at: str
+    applied: bool = True
+    overtaken: Optional[str] = None
+
+
+class WhoRow(_Model):
+    key: str
+    row_no: int
+    area: str
+    screen: str
+    action: str
+    status: str
+    source: str
+    notes: str
+    R: WhoCell
+    A: WhoCell
+    C: WhoCell
+    I: WhoCell
+    edits: list[WhoEdit] = Field(default_factory=list)
+
+
+class WhoArea(_Model):
+    area: str
+    rows: list[WhoRow] = Field(default_factory=list)
+
+
+class WhoQuestion(_Model):
+    """What the matrix leaves open, to ask its author (an Open row, a "?", R or A not stated)."""
+    key: str
+    area: str
+    screen: str
+    action: str
+    status: str
+    notes: str
+    why: str
+
+
+class WhoDoesWhat(_Model):
+    """The Team page's "Who does what": the company's RACI matrix by area with the people in
+    each role, its status and source, the edits people made and the open questions."""
+    state: Literal["ready", "not_loaded", "unavailable"]
+    said: Optional[str] = None
+    document: Optional[str] = None
+    as_of: Optional[str] = None
+    version: Optional[int] = None
+    loaded_at: Optional[str] = None
+    loaded_by: Optional[str] = None
+    edits: int = 0
+    meaning: dict[str, str] = Field(default_factory=dict)
+    areas: list[WhoArea] = Field(default_factory=list)
+    questions: list[WhoQuestion] = Field(default_factory=list)
+    can_edit: bool = Field(False, description="Whether this reader may edit the matrix (full "
+                                              "readers and the named editors).")
+
+
+class WhoEditRequest(_Model):
+    """One edit: a row's R, A, C, I, status or notes (``row_key``, ``field``, ``value``), or who
+    holds a role cell (``cell``, ``people``: directory ids, empty for nobody); ``source`` says
+    where it comes from."""
+    source: str = Field(min_length=1, max_length=500)
+    row_key: Optional[str] = Field(None, max_length=40)
+    field: Optional[Literal["r", "a", "c", "i", "status", "notes"]] = None
+    value: Optional[str] = Field(None, max_length=2000)
+    cell: Optional[str] = Field(None, max_length=500)
+    people: Optional[list[str]] = Field(None, max_length=60)
+
+
+class WhoEditDone(_Model):
+    ok: bool
+    edit: int
+
+
+def who_activity(got: Optional[Mapping[str, Any]]) -> Optional["WhoActivity"]:
+    """``org_raci.Matrix.who`` as the API's model (None: no such activity)."""
+    if not got:
+        return None
+    roles = [WhoRole(letter=letter, role=cell["text"],
+                     people=[str(h.get("name") or "") for h in cell.get("people") or ()],
+                     unknown=cell.get("unknown"))
+             for letter in ("R", "A", "C", "I") for cell in [got.get(letter) or {}]
+             if cell.get("text")]
+    return WhoActivity(key=got["key"], area=got["area"], screen=got["screen"],
+                       action=got["action"], status=got["status"], source=got.get("source") or "",
+                       document=got["document"], version=int(got["version"]),
+                       as_of=got["as_of"], roles=roles, line=got["line"])
+
+
 class HomeNeedItem(_Model):
     """One thing that needs this person in Home's unified Needs-you list. Every field is typed
     data from its source: due date, last activity, quiet state, and cited amount."""
@@ -1791,6 +1958,10 @@ class HomeNeedItem(_Model):
     score: Optional[float] = Field(
         None, json_schema_extra=_optional,
         description="The learned weight a matter in 'now' is ranked by (needs_rank.place).")
+    who: Optional[WhoActivity] = Field(
+        None, json_schema_extra=_optional,
+        description="The company RACI activity the model matched this item to: who does it, "
+                    "who decides, who is asked and who should know (operating.org_raci).")
 
 
 class HomeNeedFacet(_Model):
@@ -3085,39 +3256,6 @@ class SourceView(_Model):
         description="Why the record's summary is not shown when it could not be read.")
 
 
-class ConversationMessage(_Model):
-    """One message of a conversation as the reader may read it (``/api/source/conversation``):
-    its header and the text the records hold of it (``preview``: an email's opening lines; a
-    Teams message's text); an email's full body opens from ``/api/source`` by its handle."""
-    handle: str
-    at: str = ""
-    sender: str = ""
-    to: list[str] = Field(default_factory=list)
-    cc: list[str] = Field(default_factory=list)
-    subject: str = ""
-    preview: str = ""
-    attachments: int = 0
-    mailbox: str = ""
-    kind: Optional[str] = None
-    cited: bool = False
-
-
-class SourceConversation(_Model):
-    """The conversation a cited email or Teams message sits in (``source_viewer``): an
-    email's every message in order, one per message; a Teams chat around the message,
-    ``earlier``/``later`` the cursors of the next pages (None: none left that side).
-    ``complete`` False with ``note``: the rest could not be listed (said, never empty)."""
-    handle: str
-    kind: Literal["email", "teams"]
-    messages: list[ConversationMessage] = Field(default_factory=list)
-    complete: bool = True
-    note: Optional[str] = None
-    title: Optional[str] = None
-    chat_type: Optional[str] = None
-    earlier: Optional[str] = None
-    later: Optional[str] = None
-
-
 class SourceRecord(_Model):
     """One record citing a source: one projected from it (``from``) or linked to such a
     record (``linked``, by ``link``: the link's kind in words)."""
@@ -3200,6 +3338,9 @@ class NotebookNote(_Model):
     read it: the fact, its evidence, who wrote and who confirmed it, and every check."""
     id: str
     text: str
+    # set when the text is sealed (record door) and was not opened for this reader: why
+    # (withheld, refused:<code>, unreadable:<reason>, no_reader); ``text`` is then ""
+    not_opened: Optional[str] = None
     status: NoteStatus
     source: Literal["ask", "correction", "seed", "person", "activity"]
     at: str
@@ -3239,40 +3380,6 @@ class NotebookNote(_Model):
 class NotebookList(_Model):
     notes: list[NotebookNote]
     total: int
-
-
-class PersonQuestion(_Model):
-    id: str
-    question: str
-    why: Optional[str] = None
-
-
-class PersonAlertPick(_Model):
-    """An alert type the model picked from a person's notes as theirs, with its reason."""
-    event_type: str
-    why: Optional[str] = None
-
-
-class PersonNotes(_Model):
-    """What the Workbench noted about one person from what they do, as this reader may read
-    it; ``hidden``: notes about them this reader may not read (counted, not shown)."""
-    about: str
-    name: Optional[str] = None
-    read_through: Optional[str] = None
-    notes: list[NotebookNote]
-    hidden: int = 0
-    questions: list[PersonQuestion] = Field(default_factory=list)
-    alerts: list[PersonAlertPick] = Field(
-        default_factory=list, json_schema_extra=_optional,
-        description="The alert types the model picked from these notes as this person's, "
-                    "each with its reason (only those whose every note this reader may read).")
-
-
-class PersonCorrectionRequest(_Model):
-    """A person's correction of what was noted about them, in their words, and the notes of
-    theirs it replaces."""
-    text: str = Field(min_length=1, max_length=4000)
-    replaces: list[str] = Field(default_factory=list, max_length=200)
 
 
 class NotebookAddRequest(_Model):
@@ -4177,6 +4284,11 @@ class EmailDraftRequest(_Model):
     citations: list[dict[str, Any]] = Field(default_factory=list)
     format: Literal["xlsx", "docx", "pptx", "pdf"] = "xlsx"
     attach_file: bool = False
+    attachment_file_id: Optional[str] = Field(
+        None, pattern=r"^f_[0-9a-f]{24}$", json_schema_extra=_optional,
+        description="A file of yours to attach (one the model made for this brief, "
+                    "``POST /api/model-files``): a Word, PowerPoint or PDF attachment is made "
+                    "that way, then attached here.")
 
 
 class EmailDraftPrepared(_Model):
@@ -6458,6 +6570,16 @@ class Template(_Model):
     updated_at: str
     last_used_at: Optional[str] = None
     source_ref: Optional[str] = Field(None, description="What it was saved from (yours only).")
+    file: Optional["TemplateFile"] = Field(None, json_schema_extra=_optional,
+                                           description="A file template: the person's own "
+                                           ".docx/.xlsx/.pptx kept whole (formatting kept); "
+                                           "``body`` is its words.")
+
+
+class TemplateFile(_Model):
+    """The kept file of a file template."""
+    kind: Literal["docx", "xlsx", "pptx"]
+    file_id: str
 
 
 class LearnedTemplate(_Model):
@@ -6752,6 +6874,18 @@ class TimeSaved(_Model):
     method: str = ""
 
 
+class AskTurnEnded(_Model):
+    """How a turn ended before its answer: the person stopped it (``stopped``: Stop, or a
+    follow-up sent over it), a restart of the Workbench cut it (``restart``), it went
+    silent (``stalled``) or it failed (``error``, with what the person was told)."""
+    reason: Literal["stopped", "restart", "stalled", "error"]
+    message: Optional[str] = None
+    steps: list[str] = Field(default_factory=list, description="The steps it had said by "
+                             "then, in order.")
+    documents: list["AskDocument"] = Field(default_factory=list, description="The files "
+                                           "it had made by then.")
+
+
 class WorkLogTurn(_Model):
     question: str
     answer: Optional[dict[str, Any]] = Field(description="The answer as you saw it; null "
@@ -6763,6 +6897,8 @@ class WorkLogTurn(_Model):
     rechecked: Optional[str] = Field(None, description="Set when a result the answer read "
                                      "was read again under your access now and still "
                                      "returned what the answer showed: the quiet note.")
+    ended: Optional[AskTurnEnded] = Field(None, description="Set when the turn ended "
+                                          "before its answer: how (``answer`` is null).")
     at: str
 
 
@@ -6789,6 +6925,9 @@ class AskInterruptedRun(_Model):
     the question as asked, to ask again (nothing of its answer was kept)."""
     question: str
     started_at: str
+    still_running: bool = Field(False, description="True while the Workbench's previous "
+                                "process (an update under way) is still finishing it: "
+                                "its answer is kept when it lands.")
 
 
 class WorkLogResume(_Model):
@@ -6967,80 +7106,6 @@ class WorkbookGrid(_Model):
     font: dict[str, Any]
     styles: list[dict[str, Any]]
     sheets: list[GridSheet]
-
-
-class ReportColumn(_Model):
-    """One column of a report table: its name and type (``report_model.TYPES``)."""
-    name: str
-    type: Literal["text", "id", "integer", "number", "money", "percent", "date", "link"]
-    currency: Optional[str] = None
-    symbol: Optional[str] = None
-    total: Optional[bool] = None
-
-
-class ReportSection(_Model):
-    """One table of a report: every row, typed by its columns (a number as its exact
-    decimal text, a date as ISO, a link as {text, url}); totals by column index."""
-    name: str = ""
-    title: str = ""
-    note: str = ""
-    columns: list[ReportColumn] = Field(default_factory=list)
-    rows: list[list[Any]] = Field(default_factory=list)
-    totals: dict[str, str] = Field(default_factory=dict)
-    totals_note: str = ""
-
-
-class ReportFigure(_Model):
-    label: str
-    value: Any = None
-    type: str = "text"
-    currency: Optional[str] = None
-    note: Optional[str] = None
-    basis: Optional[str] = Field(None, description="Where the file's own tables hold the "
-                                 "figure; None: as the answer states it.")
-    of: Optional[dict[str, str]] = Field(None, description="Where its writer said the file's "
-                                         "tables hold it: {table, column, how}.")
-
-
-class ReportNote(_Model):
-    text: str
-    heading: bool = False
-
-
-class ReportSource(_Model):
-    item: str = ""
-    records: str = ""
-    as_of: str = ""
-    measure: str = ""
-    statement: str = ""
-
-
-class InstructReport(_Model):
-    """A made document as a report page (``report_model``): the same tables, charts, key
-    figures and sources as the file, from one model."""
-    file_id: str
-    name: str
-    kind: str
-    download_url: str
-    version: int = 1
-    title: str = ""
-    subtitle: str = ""
-    as_of: Optional[str] = None
-    figures: list[ReportFigure] = Field(default_factory=list)
-    notes: list[ReportNote] = Field(default_factory=list)
-    sections: list[ReportSection] = Field(default_factory=list)
-    charts: list[dict[str, Any]] = Field(default_factory=list)
-    sources: list[ReportSource] = Field(default_factory=list)
-    summary: list[str] = Field(default_factory=list)
-    next_steps: list[str] = Field(default_factory=list)
-    page_url: Optional[str] = Field(None, json_schema_extra=_optional, description=(
-        "Where the designed report page is (``report.html``: no script, its own content "
-        "policy), when the file was made from a layout; ``pdf_url`` and ``workbook_url`` "
-        "are its PDF and its workbook with every table whole."))
-    pdf_url: Optional[str] = Field(None, json_schema_extra=_optional)
-    workbook_url: Optional[str] = Field(None, json_schema_extra=_optional)
-    deck_url: Optional[str] = Field(None, json_schema_extra=_optional)
-    word_url: Optional[str] = Field(None, json_schema_extra=_optional)
 
 
 class WorkLogSave(_Model):
@@ -7329,13 +7394,13 @@ class AskChart(_Model):
 
 
 class ChartFile(_Model):
-    """A chart you were shown, to download as a file."""
+    """A chart you were shown, to download as a plain Excel workbook of its rows."""
     chart: AskChart
-    format: Literal["xlsx", "pptx", "docx", "pdf"]
+    format: Literal["xlsx"]
 
 
 class ExportTable(_Model):
-    """One table to include as a formatted worksheet in an Excel export."""
+    """One table to include as a sheet of a plain Excel export (its header and rows)."""
     title: str = Field("", max_length=200)
     columns: list[str] = Field(default_factory=list)
     rows: list[list[Optional[str]]] = Field(default_factory=list)
@@ -7347,7 +7412,7 @@ class ExportTable(_Model):
 
 
 class ExportXlsxRequest(_Model):
-    """Export any chart, table or answer into one formatted Excel workbook."""
+    """Export any chart, table or answer into one plain Excel workbook."""
     title: str = Field("Export", max_length=200)
     summary: str = Field("", max_length=20000)
     tables: list[ExportTable] = Field(default_factory=list)
@@ -7363,6 +7428,10 @@ class InsightInfo(_Model):
                        "question it answers).")
     group: str
     saved: bool
+    asked: bool = Field(False, json_schema_extra=_optional,
+                        description="A tile: the person's own question, its answer kept "
+                        "from when they last asked (never asked again ahead of them), so its "
+                        "figure is as of that answer until they ask again.")
     question: Optional[str] = None
     chart: Optional[ChartSpec] = None
     schedule: Literal["", "hourly", "daily", "weekly"] = ""
@@ -7704,6 +7773,20 @@ class AskDocument(_Model):
         default_factory=list, json_schema_extra=_optional,
         description="An edited copy's or a redline's changes, in order (empty for a new "
                     "file).")
+    versions: list["AskDocumentVersion"] = Field(
+        default_factory=list, json_schema_extra=_optional,
+        description="The file's earlier versions, oldest first (a page fixed or edited "
+                    "again is this file's next version, never a second file): each still "
+                    "kept and shown on request; this entry is the latest.")
+
+
+class AskDocumentVersion(_Model):
+    """An earlier version of a file the Ask made: its own download link (and, for a page,
+    its own frame), kept as it was."""
+    download_url: str
+    artifact_url: Optional[str] = Field(default=None, json_schema_extra=_optional)
+    name: Optional[str] = Field(default=None, json_schema_extra=_optional)
+    size: Optional[int] = Field(default=None, json_schema_extra=_optional)
 
 
 class InstructDocument(_Model):
@@ -7757,6 +7840,13 @@ class FillReply(_Model):
     card_id: Optional[str] = Field(None, max_length=200, json_schema_extra=_optional)
     actions: list[CardActionOffer] = Field(default_factory=list, json_schema_extra=_optional,
                                            description="The sends that carry the file.")
+
+
+class ArtifactView(_Model):
+    """A one-time view of an interactive page, for the frame the app shows it in (a frame
+    carries no sign-in header; ``operator_api.artifact_views``)."""
+    url: str = Field(description="The page's own route with the view: framed once, within "
+                                 "a minute of being made.")
 
 
 class InstructFill(_Model):
@@ -7955,6 +8045,12 @@ AutopilotCountdown.model_rebuild()
 AutopilotPrepared.model_rebuild()
 AnswerPayload.model_rebuild()
 ChartsEvent.model_rebuild()
+AskDocument.model_rebuild()
+DocumentsEvent.model_rebuild()
+AskTurnEnded.model_rebuild()
+WorkLogTurn.model_rebuild()
+WorkLogResume.model_rebuild()
+WorkLogThread.model_rebuild()
 AskRequest.model_rebuild()
 TemplateFillField.model_rebuild()
 TemplateFilled.model_rebuild()
@@ -7983,29 +8079,6 @@ class RecurringInstructions(_Model):
     instructions: list[RecurringInstruction] = Field(default_factory=list)
 
 
-class Digest(_Model):
-    """One digest on offer: off until you switch it on; its latest report is yours alone."""
-    id: str
-    title: str
-    when: str
-    on: bool
-    hour: int
-    last_run: Optional[float] = None
-    next_run: Optional[float] = None
-    last_result: Optional[str] = None
-    report: Optional[str] = None
-    report_at: Optional[float] = None
-
-
-class Digests(_Model):
-    digests: list[Digest] = Field(default_factory=list)
-
-
-class DigestSet(_Model):
-    on: bool
-    hour: Optional[int] = Field(None, ge=0, le=23)
-
-
 class RecurringKeep(_Model):
     text: str = Field(min_length=1, max_length=1000)
     sender: Optional[str] = Field(None, max_length=120, description="A \"whenever\" line: "
@@ -8028,51 +8101,6 @@ class AskWarmStatus(_Model):
     """Whether a warm Ask session is ready or starting for this reader (Ask spec 19 S3)."""
     ready: bool
     warming: bool
-
-
-class AdoptionTotals(_Model):
-    page_opens: int = 0
-    questions_asked: int = 0
-    answers_used: int = 0
-    answers_saved: int = 0
-
-
-class AdoptionPerson(_Model):
-    """One person's Workbench usage counts and times (never question or answer content)."""
-    reader_key: str
-    name: str
-    first_seen_at: str
-    last_seen_at: str
-    active_days: int
-    page_opens: int
-    pages: dict[str, int] = Field(default_factory=dict)
-    questions_asked: int
-    questions_today: int
-    answers_used: int
-    answers_saved: int
-
-
-class AdoptionDay(_Model):
-    day: str
-    active_people: int
-    page_opens: int
-    questions_asked: int
-    answers_used: int
-    answers_saved: int
-
-
-class AdoptionSummary(_Model):
-    """Per-person and per-day Workbench adoption log (counts, kinds and times only; owner only)."""
-    today: str
-    days: int
-    since_day: str
-    until_day: str
-    anyone_queried_today: bool
-    people_active_today: int
-    questions_today: int
-    totals: AdoptionTotals
-    people: list[AdoptionPerson] = Field(default_factory=list)
-    by_day: list[AdoptionDay] = Field(default_factory=list)
 
 
 MeasureInfo.model_rebuild()

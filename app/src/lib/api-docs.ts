@@ -1,4 +1,5 @@
 import { call, getFresh, getJson, getSessionFresh } from "./api-core";
+import { ApiError } from "./errors";
 
 // ---- SharePoint folders & artifact upload ----
 
@@ -67,6 +68,11 @@ export interface SharePointBrowse {
   library?: SharePointLibrary;
   folder?: SharePointBrowseFolder;
   trail?: { folder_id: string; name: string }[];
+  /** A folder page: its sub-folders read live from SharePoint beside the walked index
+   *  ("ok"; "partial" past the read's 5,000-item ceiling; "unreachable"; "not_run"). */
+  live?: { status: string; read_at?: string };
+  /** The libraries page only: the folders the person saved files into, the latest first. */
+  recent?: SharePointBrowseFolder[];
 }
 
 /** One answer of the save routes: ``status`` "ok"/"saved" or the reason's code. */
@@ -125,82 +131,41 @@ export async function uploadArtifactToSharePoint(
   return (await res.json()) as SharePointUploadResponse;
 }
 
+/** A file the model makes for you outside a chat (``POST /api/model-files``): a chart as Word,
+ * PowerPoint or PDF, a brief's attachment, an answer to save. It runs in the background: while it
+ * runs ``onRunning`` gets the server's words; the made file is returned, or its why is thrown. */
+export type ModelFileRequest = {
+  kind: "docx" | "pptx" | "pdf" | "xlsx" | "csv";
+  name: string;
+  text?: string;
+  chart?: unknown;
+  chat?: string;
+};
+export type ModelFile = { file_id: string; name: string; kind: string; size?: number; download_url: string };
+type ModelFileState = Partial<ModelFile> & { status: "running" | "made" | "not_made"; job_id: string; message?: string; why?: string };
+
+export async function makeFileByModel(
+  req: ModelFileRequest,
+  onRunning?: (message: string) => void,
+  wait: (ms: number) => Promise<void> = (ms) => new Promise((ok) => setTimeout(ok, ms)),
+): Promise<ModelFile> {
+  let got = (await (await call("/api/model-files", { method: "POST", json: req })).json()) as ModelFileState;
+  while (got.status === "running") {
+    onRunning?.(got.message || "Still making the file.");
+    await wait(4000);
+    got = (await (await call(`/api/model-files/${encodeURIComponent(got.job_id)}`)).json()) as ModelFileState;
+  }
+  if (got.status !== "made" || !got.file_id || !got.download_url) {
+    throw new ApiError(422, "not_made", undefined, got.why || "The file was not made; try again.");
+  }
+  return { file_id: got.file_id, name: got.name || req.name, kind: got.kind || req.kind, size: got.size, download_url: got.download_url };
+}
+
 /** A made file's bytes through the signed-in call (a refusal throws, never saved as a file). */
 export async function fetchMadeFile(url: string): Promise<Blob> {
   const res = await call(url);
   return await res.blob();
 }
-
-export type ReportColumnType = "text" | "id" | "integer" | "number" | "money" | "percent" | "date" | "link";
-
-export interface ReportColumn {
-  name: string;
-  type: ReportColumnType;
-  currency?: string | null;
-  symbol?: string | null;
-  total?: boolean | null;
-}
-
-/** A cell: blank, its words (a number as exact decimal text, a date as ISO) or a link. */
-export type ReportCell = string | null | { text: string; url: string };
-
-export interface ReportSection {
-  name: string;
-  title: string;
-  note: string;
-  columns: ReportColumn[];
-  rows: ReportCell[][];
-  totals: Record<string, string>;
-  totals_note: string;
-}
-
-export interface ReportFigure {
-  label: string;
-  value: ReportCell | number;
-  type: string;
-  currency?: string | null;
-  note?: string | null;
-  /** Where the file's own tables hold it ("sum of Amount in Invoices"); absent: as the answer states it. */
-  basis?: string | null;
-}
-
-export interface InstructReport {
-  file_id: string;
-  name: string;
-  kind: string;
-  download_url: string;
-  title: string;
-  subtitle: string;
-  as_of?: string | null;
-  figures: ReportFigure[];
-  notes: { text: string; heading: boolean }[];
-  sections: ReportSection[];
-  charts: Record<string, unknown>[];
-  sources: { item: string; records: string; as_of: string; measure: string; statement: string }[];
-  summary?: string[];
-  next_steps?: string[];
-  /** Where the designed report is (``report_html``: one self-contained page, no script, its
-   *  own content policy), when the file was made from a layout; the page frames it as it is
-   *  and prints it as the PDF. */
-  page_url?: string | null;
-  /** The designed report as an A4 PDF, and its tables whole as a workbook. */
-  pdf_url?: string | null;
-  workbook_url?: string | null;
-  deck_url?: string | null;
-  word_url?: string | null;
-}
-
-/** The report page of a made file (its tables, charts and figures in the app, printable as PDF). */
-export function reportHref(downloadUrl: string): string | null {
-  const m = /^\/api\/instruct\/files\/(f_[0-9a-f]{24})$/.exec(downloadUrl || "");
-  return m ? `/ask/report/${m[1]}` : null;
-}
-
-/** A document made for you as a report page: the same tables, charts, key figures and sources as the file. */
-export function getInstructReport(fileId: string, signal?: AbortSignal): Promise<InstructReport> {
-  return getJson<InstructReport>(`/api/instruct/files/${encodeURIComponent(fileId)}/report`, signal);
-}
-
 
 /** Prepare the record updates a PO's mail supports (by key, as `/api/po/mine` or `/api/po/lifecycle`
  * listed them): each becomes a prepared change you confirm on its card. Nothing is written here. */
@@ -210,76 +175,13 @@ export async function preparePoUpdates(keys: string[]): Promise<{ results: { key
   };
 }
 
-// ---- Draft quotes (operator_api/quote_api.py): the person's own working quotes ----------------
+// ---- The layout kept for a kind of document (operator_api/layout_choices.py) --------------------
 
-/** One tier of a quote option as the server figured it (Decimal strings, never re-computed here). */
-export type QuoteTier = {
-  quantity: string; price: string | null; price_basis?: string | null;
-  revenue_cad?: string | null; cost_cad?: string | null; margin_cad?: string | null;
-  revenue_usd?: string | null; cost_usd?: string | null; margin_usd?: string | null;
-  margin_pct?: string | null; making_money?: boolean | null;
-  source?: { invoice?: string | null; date?: string | null; handle?: string | null } | null;
-  /** The same tier at the other stated exchange rates (each named), as the server figured it. */
-  at_other_rates?: { rate?: string | null; label?: string | null; margin_pct?: string | null; margin_cad?: string | null; margin_usd?: string | null; making_money?: boolean | null }[];
-};
-export type QuoteOptionFigures = {
-  id: string; label: string; unit: string; item_code?: string | null; unit_cost_cad?: string | null;
-  gaps: string[]; tiers: QuoteTier[];
-};
-export type QuoteFigures = {
-  currency: string; rate?: string | null; selected: string; options: QuoteOptionFigures[];
-  recommendation?: { option?: string | null; why?: string[] } | null;
-};
-export type QuoteHeadline = {
-  option?: string | null; quantity?: string | null; unit?: string | null; price?: string | null;
-  margin_cad?: string | null; margin_usd?: string | null; margin_pct?: string | null;
-  making_money?: boolean | null; status?: string | null;
-};
-export type QuoteDraft = {
-  id: string; status: string; version: number; updated_at?: string | null; created_at?: string | null;
-  customer?: { name?: string | null; customer_code?: string | null; email?: string | null; currency?: string | null } | null;
-  product?: { name?: string | null; item_code?: string | null } | null;
-  assumptions: string[]; target_margin_pct?: string | number | null; selected: string;
-  fx?: { rate?: string | null; label?: string | null; as_of?: string | null; basis?: string | null } | null;
-  fx_other?: { rate?: string | null; label?: string | null; as_of?: string | null; basis?: string | null }[];
-  evidence?: { variants_available?: { item_code?: string | null; fm_code?: string | null; name?: string | null }[] } | null;
-  options: { id: string; label: string }[];
-  finish?: Record<string, unknown> | null;
-};
-export type QuoteView = { status: string; draft: QuoteDraft; figures: QuoteFigures; headline: QuoteHeadline; change?: Record<string, unknown> | null };
-export type QuoteListItem = { id: string; customer?: string | null; product?: string | null; status?: string | null; version?: number | null; updated_at?: string | null; headline?: QuoteHeadline | null };
-export type QuoteList = { status: string; total: number; items: QuoteListItem[] };
-/** One structured change (``quote_draft.OPS``): the server applies it and says what moved. */
-export type QuoteChange = { op: string } & Record<string, unknown>;
-
-/** Your draft quotes, newest first. */
-export function getQuotes(signal?: AbortSignal): Promise<QuoteList> {
-  return getFresh<QuoteList>("/api/quotes", 15_000, signal);
-}
-
-/** One draft quote with its figures now. */
-export function getQuote(id: string, signal?: AbortSignal): Promise<QuoteView> {
-  return getJson<QuoteView>(`/api/quotes/${encodeURIComponent(id)}`, signal);
-}
-
-/** Change a draft quote; the answer says what moved and the margin before and after. Nothing is sent. */
-export async function changeQuote(id: string, changes: QuoteChange[]): Promise<QuoteView> {
-  return (await (await call(`/api/quotes/${encodeURIComponent(id)}/changes`, { method: "POST", json: { changes } })).json()) as QuoteView;
-}
-
-/** What finishing a draft quote prepared: the customer's document, the email and the Business
- *  Central sales quote as prepared changes (each confirmed on its own card), the Sage lines. */
-export type QuoteFinished = {
-  status: string; quote_number?: string | null; valid_until?: string | null; draft_id?: string | null;
-  document?: { made?: boolean; why?: string | null; name?: string | null; download_url?: string | null } | null;
-  email?: { prepared?: boolean; prepared_id?: string | null; why?: string | null } | null;
-  bc?: { prepared?: boolean; prepared_id?: string | null; why?: string | null } | null;
-  record?: string | null;
-};
-
-/** Make the quote document and prepare the email and the BC sales quote for your confirm. Nothing is sent or written. */
-export async function finishQuote(id: string, body: { to?: string[]; bc_customer?: string } = {}): Promise<QuoteFinished> {
-  return (await (await call(`/api/quotes/${encodeURIComponent(id)}/finish`, { method: "POST", json: body })).json()) as QuoteFinished;
+/** Keep a document you can open as the layout to follow for a kind of document, yours (`me`) or
+ *  the company's default (the owner only, `confirm`: their second step); the server says what
+ *  it kept or why not. Each person opens a company default only if they may open the document. */
+export async function keepLayout(kind: string, file: string, scope: "me" | "company" = "me", confirm = false): Promise<{ kept?: boolean; kind?: string; name?: string }> {
+  return (await (await call("/api/layouts", { method: "POST", json: { kind, file, scope, confirm } })).json()) as { kept?: boolean; kind?: string; name?: string };
 }
 
 /** The Work focus view's words for some items: a short title, why it needs you, the choices and

@@ -1385,7 +1385,8 @@ class ClaudeUnderstander:
         if not hit:
             started = time.monotonic()
             try:
-                out = self.spawn(argv, agent_environment(os.environ), timeout, prompt)
+                from operating.card_text import spawn_model   # the one masked model entry
+                out = spawn_model(self.spawn, argv, agent_environment(os.environ), timeout, prompt)
             except Exception as exc:
                 model_ledger.record("query_understanding", prompt=asked, ok=False,
                                     seconds=time.monotonic() - started,

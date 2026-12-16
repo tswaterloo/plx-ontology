@@ -181,6 +181,9 @@ export function PoDocument({ door, lifecycle, read, custody, number, linesVsHead
   const moneyFacts = door.facts.filter((x) => MONEY_FACT.test(x.label));
   const total = moneyFacts[0]?.value ?? fact(door, "Total");
   const words = door.facts.filter((x) => SYSTEM_WORD.test(x.label));
+  const beside = moneyFacts[0] && !moneyFacts[0].value.money && moneyFacts[0].value.text
+    ? moneyFacts.slice(1).find((x) => /^Lines total\b/.test(x.label) && x.value.money) ?? null : null;
+  const rest = moneyFacts.slice(1).filter((x) => x !== beside);
   return (
     <div className="space-y-8 py-5" data-testid="po-document">
       <section aria-label="Order header">
@@ -194,6 +197,10 @@ export function PoDocument({ door, lifecycle, read, custody, number, linesVsHead
                 {w.label} {w.value.text ?? ""}
               </dd>
             ))}
+            {/* systems that state the same word: one line (the server's Status why), never a line each */}
+            {words.length === 0 && fact(door, "Status")?.why && (
+              <dd className="mt-1 text-[14px] leading-5 text-muted" data-testid="system-status">{fact(door, "Status")!.why}</dd>
+            )}
           </div>
           <Field label="Ordered" value={fact(door, "Ordered", "Order date")} />
           <Field label="Needed by" value={fact(door, "Needed by")} />
@@ -202,8 +209,18 @@ export function PoDocument({ door, lifecycle, read, custody, number, linesVsHead
           {fact(door, "Days late") && <Field label="Days late" value={fact(door, "Days late")} />}
           <div>
             <dt className="text-[14px] leading-5 text-muted">{moneyFacts[0]?.label ?? door.facts.find((x) => x.label.startsWith("Total"))?.label ?? "Total"}</dt>
-            <dd className="mt-0.5 text-[20px] leading-7 font-semibold tabular-nums text-fg">{empty(total) ? <span className="text-[16px] font-normal text-muted">{NONE}</span> : <Cell c={total as BizCell} />}</dd>
-            {moneyFacts.slice(1).map((m) => (
+            <dd className="mt-0.5 text-[20px] leading-7 font-semibold tabular-nums text-fg" data-testid="po-total">{empty(total) ? <span className="text-[16px] font-normal text-muted">{NONE}</span> : total && !total.money && total.text ? <span className="text-[16px] font-medium">{total.text}</span> : <Cell c={total as BizCell} />}</dd>
+          </div>
+          {beside && (
+            // the header holds no total: the lines' sum stands beside it as its own figure at the
+            // same weight, never promoted to the order's total (rule 12-14; 12-15 walk, PO5482)
+            <div data-testid="po-lines-beside">
+              <dt className="text-[14px] leading-5 text-muted">{beside.label}</dt>
+              <dd className="mt-0.5 text-[20px] leading-7 font-semibold tabular-nums text-fg"><Cell c={beside.value} /></dd>
+            </div>
+          )}
+          <div>
+            {rest.map((m) => (
               <dd key={m.label} className="mt-1 text-[14px] leading-5 text-muted tabular-nums" data-testid="po-money">
                 {m.label}: <Cell c={m.value} />
               </dd>
@@ -221,6 +238,24 @@ export function PoDocument({ door, lifecycle, read, custody, number, linesVsHead
         <LinesTable door={door} />
       </section>
       <Documents title="Receipts" step={stepOf("received")} read={read} cols={["Receipt", "Date", "Quantity received"]} row={receiptRow} emptyText="No receipt is posted for this order." />
+      {(() => {
+        // two documents that do not fit together, stated as the facts they hold with links to
+        // each, never a guessed cause or advice (prepaid, service, dropship and part receipts
+        // fit the same facts; 12-15 review)
+        const received = stepOf("received");
+        const paid = (stepOf("invoiced")?.citations ?? []).filter((c) => c.values?.payment === "paid");
+        if (read.loading || read.error || !received || (received.citations?.length ?? 0) > 0 || paid.length === 0) return null;
+        return (
+          <p data-testid="po-records-disagree" className="-mt-5 text-[14px] leading-5 text-fg">
+            {paid.map((c, i) => (
+              <span key={`${c.handle}-${i}`}>
+                {i > 0 ? "; " : ""}Invoice <DocLink c={c} name={c.values?.number ?? c.label} />{c.date ? ` (${formatDate(c.date)})` : ""} is paid in full
+              </span>
+            ))}
+            ; no receipt is posted for this order.
+          </p>
+        );
+      })()}
       <Documents title="Invoices" step={stepOf("invoiced")} read={read} cols={["Invoice", "Date", "Amount", "Paid / amount due"]} row={invoiceRow} emptyText="No supplier invoice is on record for this order." />
       <p className="text-[14px] text-muted" data-testid="po-sources">
         {door.sources}

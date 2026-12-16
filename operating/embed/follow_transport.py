@@ -131,11 +131,15 @@ def _embed_gate_state(args: Any, state: Path, values: dict[str, str]
         status = wb.status()
         budget_info = {"bytes_left": status["bytes_left"],
                        "bytes_spent": status["bytes_spent"],
-                       "bytes_per_hour": status["bytes_per_hour"]}
+                       "bytes_per_hour": status["bytes_per_hour"],
+                       "bytes_per_hash": status["bytes_per_hash"],
+                       "seconds_per_hash": status["seconds_per_hash"]}
         if wb.blocked():
             return "write_budget_exhausted", budget_info
-    if fl.delta_running(state):
-        return "delta_running", budget_info
+    # No wait on a running delta cycle here (PERF-16 is the box-CPU follower's rule): the
+    # model runs on the Spark and the box only appends vectors under the WAL budget and
+    # the standby-lag pause. 12-14/15 the delta cycle held its lock 18.5 h of 30 and the
+    # wait skipped 66 runs' embedding while the backlog grew.
     if backfill.running(state):
         return "backfill_running", budget_info
     paused = fl._wal_paused(values)
@@ -171,7 +175,9 @@ def prepare(args: Any, state: Path) -> dict[str, Any]:
     cursor, layers, indexed, partial, pass_done = _effective_cursor(state, cursor_path, now_served)
     pending_layers = [p for p in layers if p not in indexed and Path(p).is_file()]
     embed_skip, budget_info = _embed_gate_state(args, state, values)
-    if not pending_layers and (embed_skip is not None or cursor.get("pending_after") == 0):
+    gate_due = fl.gate_due(state)
+    if not pending_layers and not gate_due and (
+            embed_skip is not None or cursor.get("pending_after") == 0):
         report["layers"] = {}
         report["layers_behind"] = 0
         report["skipped"] = embed_skip or "idle"
@@ -210,10 +216,12 @@ def prepare(args: Any, state: Path) -> dict[str, Any]:
         "pending_layers": pending_layers,
         "embed_skip": embed_skip,
         "write_budget": budget_info,
+        "gate_due": gate_due,
     }
     _write_json_atomic(out_dir / "manifest.json", manifest)
     report["pending_layers"] = len(pending_layers)
     report["embed_skip"] = embed_skip
+    report["gate_due"] = gate_due
     return report
 
 
@@ -482,6 +490,23 @@ def _compute_layer(conn: Any, source: Any, projection_arg: str | Path, state: Pa
     return report, partial_out
 
 
+# Memory (GB, MemAvailable) a Spark must have before the bge-m3 worker starts there: the
+# fp16 model (~1.1 GB), CUDA's context and a 64-text batch's activations, with room left.
+EMBED_MIN_FREE_GB = 8.0
+
+
+def _available_gb(meminfo: Path = Path("/proc/meminfo")) -> float | None:
+    """MemAvailable in GB; None when this system does not say (the check is then not made,
+    and the report of a worker that fails says why it ended)."""
+    try:
+        for line in meminfo.read_text(encoding="ascii").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / (1024 * 1024)
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
 @contextlib.contextmanager
 def _spark_embedder(model: str, column_dim: int, values: Mapping[str, str], *,
                     conn: Any = None):
@@ -504,6 +529,14 @@ def _spark_embedder(model: str, column_dim: int, values: Mapping[str, str], *,
             argv = shlex.split(cmd_override)
             host_env = None
         else:
+            # The Spark's GPU shares its memory with the CPU (GB10) and with vLLM: a worker
+            # started without room dies in CUDA's context set-up (12-15: 5 runs). Not
+            # started below the floor, said as the failure it is.
+            free = _available_gb()
+            floor = float(values.get("PLX_EMBED_MIN_FREE_GB") or EMBED_MIN_FREE_GB)
+            if free is not None and free < floor:
+                raise remote.HostFailed(
+                    f"spark_local:memory_low:{free:.1f}GB_available_under_{floor:g}GB")
             precision = values.get("PLX_EMBED_PRECISION") or "fp16"
             if precision not in ("fp32", "fp16", "bf16"):
                 precision = "fp16"
@@ -614,9 +647,13 @@ def _already_embedded(conn: Any, model: str, shas: Sequence[str]) -> set[str]:
 
 
 def _collect_pending_texts(conn: Any, model: str, chunks_rows: Sequence[Sequence[Any]],
-                           max_hashes: int | None) -> list[tuple[str, str]]:
+                           max_hashes: int | None, stored_pending: Sequence[str]
+                           ) -> tuple[list[tuple[str, str]], int, int]:
     """Collect distinct ``(content_sha, text)`` needing embeddings: newly chunked texts
-    plus already-stored pending rows in ``recent`` order."""
+    first, then ``stored_pending`` (the standby's pending hashes in the follower's order,
+    ``pending_scan``); how many of the newly chunked hashes need one (they are not in the
+    database yet); and how many distinct hashes are pending in all, this run's new ones
+    included (exact: the scan read every chunk)."""
     new_texts: dict[str, tuple[str, str, int]] = {}
     for r in chunks_rows:
         kind = str(r[3])
@@ -640,17 +677,20 @@ def _collect_pending_texts(conn: Any, model: str, chunks_rows: Sequence[Sequence
     new_items.sort(key=lambda item: item[2] == "")
     ordered: list[tuple[str, str]] = [(sha, text) for sha, text, _, _ in new_items]
     seen_shas = {sha for sha, _ in ordered}
+    stored = [sha for sha in stored_pending if sha not in seen_shas]
+    total = len(ordered) + len(stored)
     remaining = None if max_hashes is None else max(0, max_hashes - len(ordered))
-    if remaining is None or remaining > 0:
-        db_shas = [s for s in st.pending(conn, model, None, remaining, "recent")
-                   if s not in seen_shas]
-        if db_shas:
-            by_sha = dict(st.texts_for(conn, db_shas))
-            for sha in db_shas:
-                if sha in by_sha:
-                    ordered.append((sha, by_sha[sha]))
-        conn.commit()
-    return ordered[:max_hashes] if max_hashes is not None else ordered
+    db_shas = stored if remaining is None else stored[:remaining]
+    if db_shas:
+        by_sha: dict[str, str] = {}
+        for start in range(0, len(db_shas), 5000):
+            by_sha.update(st.texts_for(conn, db_shas[start:start + 5000]))
+            conn.commit()
+        for sha in db_shas:
+            if sha in by_sha:
+                ordered.append((sha, by_sha[sha]))
+    conn.commit()
+    return (ordered[:max_hashes] if max_hashes is not None else ordered), len(new_items), total
 
 
 def _standby_conflict(exc: BaseException) -> bool:
@@ -689,6 +729,56 @@ def _layer_attempt(*args: Any, **kw: Any) -> Any:
         else:
             dest.update(local[key])
     return result
+
+
+# The cap of a run whose budget has no measured apply yet (the cap before measurement).
+UNMEASURED_CAP = 2048
+
+
+def embed_cap(write_budget: Mapping[str, Any] | None, embed_seconds: float,
+              batch_size: int) -> tuple[int | None, dict[str, Any]]:
+    """How many hashes one Spark run encodes: what the box can apply in this run, from the
+    WAL left in the rolling hour and the apply window, each divided by what one hash
+    measured in the recent applies (``RollingWriteBudget.measured``). No budget: no cap
+    (the encode window alone bounds the run). No measurement yet: ``UNMEASURED_CAP``. The
+    basis is returned for the report: a limit is always said, with its numbers."""
+    if not isinstance(write_budget, Mapping) or "bytes_left" not in write_budget:
+        return None, {"basis": "no_write_budget"}
+    left = int(write_budget["bytes_left"])
+    per_byte = write_budget.get("bytes_per_hash")
+    per_second = write_budget.get("seconds_per_hash")
+    if not per_byte:
+        return UNMEASURED_CAP, {"basis": "unmeasured", "cap": UNMEASURED_CAP,
+                                "bytes_left": left}
+    by_budget = left // int(per_byte)
+    by_window = int(float(embed_seconds) / float(per_second)) if per_second else None
+    cap = by_budget if by_window is None else min(by_budget, by_window)
+    cap = max(int(batch_size), int(cap))
+    return cap, {"basis": "measured", "cap": cap, "by_budget": int(by_budget),
+                 "by_window": by_window, "bytes_left": left,
+                 "bytes_per_hash": int(per_byte), "seconds_per_hash": per_second}
+
+
+def _wait_for_last_apply(conn: Any, lsn: Any, seconds: float) -> dict[str, Any]:
+    """Wait (up to ``seconds``) until this standby has replayed the box's last vector apply
+    (``lsn``, recorded by the apply), so hashes that apply stored are not read as pending
+    and encoded twice. Behind at the end: said, and the run goes on (a hash stored twice
+    is kept once: ``ON CONFLICT DO NOTHING``)."""
+    if not isinstance(lsn, str) or not lsn:
+        return {"status": "no_apply_recorded"}
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while True:
+        row = conn.execute(
+            "SELECT pg_is_in_recovery(), pg_wal_lsn_diff(%s::pg_lsn, "
+            "coalesce(pg_last_wal_replay_lsn(), pg_current_wal_insert_lsn()))::bigint",
+            (lsn,)).fetchone()
+        conn.commit()
+        behind = int(row[1] or 0)
+        if behind <= 0:
+            return {"status": "replayed"}
+        if time.monotonic() >= deadline:
+            return {"status": "behind_last_apply", "bytes_behind": behind}
+        time.sleep(5.0)
 
 
 def compute(args: Any, state: Path) -> dict[str, Any]:
@@ -817,42 +907,78 @@ def compute(args: Any, state: Path) -> dict[str, Any]:
         pending_after_est: int | None = None
 
         wrote = len(chunks_out) > 0
+        model = values.get("PLX_EMBED_MODEL") or config.DEFAULT_MODEL
+        want_embed = (manifest.get("embed_skip") is None and bool(args.embed_seconds)
+                      and (wrote or manifest["follow_cursor"].get("pending_after") != 0))
+        dim = st.column_dim(conn) if want_embed else None
+        conn.commit()
+        if want_embed and dim is not None:
+            # the standby first replays the last apply: its hashes are not read as pending
+            report["standby_vs_last_apply"] = _wait_for_last_apply(
+                conn, manifest["follow_cursor"].get("embed_applied_lsn"),
+                float(getattr(args, "wait_seconds", 0) or 0))
+        scanned: Any = None
+        gate_out: dict[str, Any] | None = None
+        if (want_embed and dim is not None) or manifest.get("gate_due"):
+            from . import pending_scan
+            try:
+                first = [k for k in (getattr(args, "embed_first", "") or "").split(",")
+                         if k.strip()]
+                scanned = pending_scan.scan(
+                    dsn, model, workers=int(getattr(args, "pending_workers", 0)
+                                            or pending_scan.WORKERS),
+                    first=[k.strip() for k in first])
+                gate_out = dict(fl.gate_from_counts(pending_scan.counts_rows(scanned.counts)),
+                                pending_hashes=len(scanned.pending), as_of=scanned.as_of,
+                                model=model, scan=scanned.status())
+                report["pending_scan"] = scanned.status()
+            except pending_scan.ScanFailed as exc:
+                report["pending_scan_failed"] = str(exc)
+                gate_out = {"status": "unknown", "error": f"pending_scan_failed:{exc}"}
+
         if manifest.get("embed_skip") is not None:
             embed_report = {"skipped": manifest["embed_skip"]}
-        elif args.embed_seconds and (wrote or manifest["follow_cursor"].get("pending_after") != 0):
-            dim = st.column_dim(conn)
-            model = values.get("PLX_EMBED_MODEL") or config.DEFAULT_MODEL
-            if dim is None:
-                embed_report = {"refused": "embedding_column_absent"}
-            else:
-                batch_size = max(1, int(getattr(args, "embed_batch", 0) or 16))
-                wb = manifest.get("write_budget")
-                max_hashes: int | None = None
-                if isinstance(wb, dict) and "bytes_left" in wb:
-                    max_hashes = max(batch_size * 4, min(2048, int(wb["bytes_left"] // 2048)))
-                from psycopg.errors import SerializationFailure
+        elif not want_embed:
+            embed_report = {"skipped": "nothing_pending"}
+        elif dim is None:
+            embed_report = {"refused": "embedding_column_absent"}
+        elif scanned is None:
+            # said, and the run fails after its layers are applied (exit 1)
+            embed_report = {"skipped": "pending_scan_failed"}
+        else:
+            batch_size = max(1, int(getattr(args, "embed_batch", 0) or 16))
+            max_hashes, cap_basis = embed_cap(manifest.get("write_budget"),
+                                              float(args.embed_seconds), batch_size)
+            report["embed_cap"] = cap_basis
+            from psycopg.errors import SerializationFailure
 
+            try:
+                todo, n_new, total = _collect_pending_texts(
+                    conn, model, chunks_out, max_hashes, scanned.pending)
+            except SerializationFailure:
+                # WAL replay can cancel this read after chunking has finished.
+                # Start a fresh read-only snapshot, keeping the in-memory layers.
+                # A second conflict aborts before writing an export or advancing the cursor.
+                # A recovery conflict may also terminate the session. Reconnect
+                # instead of attempting ROLLBACK on a dead connection.
+                conn.close()
+                conn = _read_connection(dsn)
+                if st.column_dim(conn) != dim:
+                    raise ValueError("embedding_dimension_changed_during_retry")
+                report["pending_read_retries"] = 1
+                todo, n_new, total = _collect_pending_texts(
+                    conn, model, chunks_out, max_hashes, scanned.pending)
+            if not todo:
+                embed_report = {"on": "spark", "model": model, "dim": dim,
+                                "texts_encoded": 0}
+                pending_after_est = 0
+                report["pending_after_basis"] = "none_pending"
+            else:
+                from . import remote
+                t0 = fl._clock()
+                encoded_vecs: list[np.ndarray] = []
+                failed: str | None = None
                 try:
-                    todo = _collect_pending_texts(conn, model, chunks_out, max_hashes)
-                except SerializationFailure:
-                    # WAL replay can cancel this read after chunking has finished.
-                    # Start a fresh read-only snapshot, keeping the in-memory layers.
-                    # A second conflict aborts before writing an export or advancing the cursor.
-                    # A recovery conflict may also terminate the session. Reconnect
-                    # instead of attempting ROLLBACK on a dead connection.
-                    conn.close()
-                    conn = _read_connection(dsn)
-                    if st.column_dim(conn) != dim:
-                        raise ValueError("embedding_dimension_changed_during_retry")
-                    report["pending_read_retries"] = 1
-                    todo = _collect_pending_texts(conn, model, chunks_out, max_hashes)
-                if not todo:
-                    embed_report = {"on": "spark", "model": model, "dim": dim,
-                                    "texts_encoded": 0}
-                    pending_after_est = 0
-                else:
-                    t0 = fl._clock()
-                    encoded_vecs: list[np.ndarray] = []
                     with _spark_embedder(model, dim, values, conn=conn) as embedder:
                         embed_model = embedder.name
                         embed_dim = embedder.dim
@@ -864,15 +990,22 @@ def compute(args: Any, state: Path) -> dict[str, Any]:
                             vecs = embedder.encode([t for _, t in part])
                             encoded_vecs.append(np.asarray(vecs, dtype=np.float32))
                             embed_shas.extend(s for s, _ in part)
-                    if encoded_vecs:
-                        vectors_arr = np.vstack(encoded_vecs)
-                    embed_report = {
-                        "on": "spark", "model": embed_model, "dim": embed_dim,
-                        "texts_encoded": len(embed_shas),
-                        "seconds": round(fl._clock() - t0, 1),
-                    }
-        else:
-            embed_report = {"skipped": "nothing_pending"}
+                except remote.HostFailed as exc:
+                    # the layers chunked in this run are still exported and applied; the
+                    # vectors encoded before the failure too; the run then fails (exit 1)
+                    failed = str(exc)[:400]
+                    report["embed_failed"] = failed
+                if encoded_vecs:
+                    vectors_arr = np.vstack(encoded_vecs)
+                embed_report = {
+                    "on": "spark", "model": embed_model, "dim": embed_dim,
+                    "texts_encoded": len(embed_shas),
+                    "seconds": round(fl._clock() - t0, 1),
+                    **({"failed": failed} if failed else {}),
+                }
+                pending_after_est = max(0, total - len(embed_shas))
+                report["pending_after_basis"] = "standby_block_slices"
+            report["new_hashes"] = n_new
 
         chunks_file: str | None = None
         if chunks_out:
@@ -932,6 +1065,7 @@ def compute(args: Any, state: Path) -> dict[str, Any]:
                 "pending_after_est": pending_after_est,
                 "report": embed_report,
             },
+            "gate": gate_out,
         }
         _write_json_atomic(out_dir / "export.json", export)
         report["layers"] = layer_reports
@@ -940,6 +1074,10 @@ def compute(args: Any, state: Path) -> dict[str, Any]:
         report["embed"] = embed_report
         if layer_failed:
             report["layer_failed"] = layer_failed
+        if gate_out is not None:
+            report["embedded_gate"] = {k: gate_out.get(k) for k in (
+                "status", "overall_share", "failing", "pending_hashes", "error")
+                if k in gate_out}
         return report
     finally:
         if pg_proj is not None:
@@ -1231,8 +1369,19 @@ def apply(args: Any, state: Path, *,
             _unlink_applied(apply_dir, export)
         finally:
             conn.close()
-    report["embedded_gate"] = fl._embedded_gate(
-        values, state, force=getattr(args, "embedded_gate_now", False))
+    # the gate the Spark pass measured on its standby, recorded for the alarms; when the
+    # pass did not measure it (not due), the recorded one is reported as it stands
+    if isinstance(export.get("gate"), dict):
+        try:
+            report["embedded_gate"] = fl.write_gate_state(
+                state, export["gate"], basis="standby_block_slices")
+        except OSError as exc:
+            report["embedded_gate"] = dict(export["gate"],
+                                           state_unwritable=type(exc).__name__)
+    else:
+        report["embedded_gate"] = dict(fl.read_gate_state(state) or {"status": "unknown",
+                                                                     "error": "never_measured"},
+                                       cached=True)
     return report
 
 
@@ -1249,8 +1398,7 @@ def _apply_embeddings(args: Any, state: Path, conn: Any, values: dict[str, str],
         return {"skipped": "disk_below_min_free"}
     if paused:
         return {"skipped": paused}
-    if fl.delta_running(state):
-        return {"skipped": "delta_running"}
+    # no wait on a running delta cycle: see _embed_gate_state
     if backfill.running(state):
         return {"skipped": "backfill_running"}
     if not args.embed_seconds:
@@ -1297,43 +1445,74 @@ def _apply_embeddings(args: Any, state: Path, conn: Any, values: dict[str, str],
     started = fl._clock()
     budget_seconds = float(args.embed_seconds)
     texts_done = rows = 0
-    wal_written = 0
+    wal_written = cluster_wal = 0
+    stopped: str | None = None
     for start in range(0, len(shas), batch_size):
         if fl._clock() - started > budget_seconds:
+            stopped = "apply_window"
             break
         if args.min_free_gb and fl._free_gb(state) < args.min_free_gb:
+            stopped = "disk_below_min_free"
             break
         if write_budget is not None and write_budget.blocked():
+            stopped = "write_budget_exhausted"
+            break
+        lag = fl._wal_paused(values)
+        if lag:
+            stopped = lag
             break
         batch_shas = shas[start:start + batch_size]
         batch_vecs = vectors[start:start + batch_size]
         before = meter.position() if meter is not None else None
         if meter is not None and before is None:
             raise RuntimeError("wal_position_lost_before_embed_batch")
+        own: list[int] | None = [] if write_budget is not None else None
         rows += st.store_embeddings(conn, model, col_dim, batch_shas, batch_vecs,
-                                    row_cap=row_cap)
-        if meter is not None and write_budget is not None:
-            written = meter.since(before)
-            if written is None:
+                                    row_cap=row_cap, wal=own)
+        if meter is not None and write_budget is not None and own is not None:
+            # the budget is charged this write's own WAL; the cluster's (every writer
+            # between the two positions) is reported beside it, never charged
+            cluster = meter.since(before)
+            if cluster is None:
                 raise RuntimeError("wal_position_lost_during_embed")
-            wal_written += written
-            write_budget.record(written)
+            cluster_wal += cluster
+            wal_written += sum(own)
+            write_budget.record(sum(own))
         texts_done += len(batch_shas)
 
-    remaining = len(st.pending(conn, model, None, None))
-    conn.commit()
-    cursor["pending_after"] = remaining
+    seconds = fl._clock() - started
+    unapplied = len(shas) - texts_done
+    if write_budget is not None:
+        write_budget.record_apply(texts_done, wal_written, seconds)
+    # The pending count comes from the Spark's standby (compute), never a scan of every
+    # chunk here: the hashes shipped but not stored are pending still.
+    est = embed_meta.get("pending_after_est")
+    remaining = None if est is None else int(est) + unapplied
+    if texts_done:
+        lsn = WalMeter(conn).position()
+        if lsn is not None:
+            cursor["embed_applied_lsn"] = lsn
+    if remaining is None:
+        cursor.pop("pending_after", None)
+    else:
+        cursor["pending_after"] = remaining
     fl.save_cursor(cursor_path, cursor)
     out: dict[str, Any] = {
         "on": "spark", "model": model, "dim": dim, "column_dim": col_dim,
         "texts_embedded": texts_done, "rows_updated": rows,
         "pending_after": remaining, "batch_size": batch_size,
-        "seconds": round(fl._clock() - started, 1),
+        "seconds": round(seconds, 1),
+        "hashes_per_hour": int(texts_done * 3600 / seconds) if seconds > 0 else None,
     }
+    if unapplied:
+        out["unapplied"] = unapplied
+        out["stopped"] = stopped
     if row_cap is not None:
         out["row_cap"] = row_cap
     if write_budget is not None:
         out["write_budget"] = write_budget.status()
         out["wal_bytes"] = wal_written
+        out["wal_basis"] = "own_statements"
+        out["cluster_wal_bytes"] = cluster_wal
         out["wal_bytes_per_row"] = int(wal_written / rows) if rows else None
     return out

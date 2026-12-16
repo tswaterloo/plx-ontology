@@ -408,8 +408,8 @@ def _translate(sql: str, functions: tuple[str, ...] = (),
     ``X MATCH :q`` as ``X.words @@ CAST(:q AS tsquery)``, the parameter
     turned into tsquery text by the connection: ``match_parameters``); without them a
     word-index query raises ``Untranslatable``. ``recorded``: the functions (item gates)
-    called as ``ontology.sq_item_gate``, which answers from the recorded item audiences
-    (migration 0027, ``operating.pg.item_audiences``) where it may, else as ``sq_call``."""
+    called as ``ontology.sq_item_gate``, which decides a full reader's or the owner's
+    covered handles from the people exclusion's set, else as ``sq_call``."""
     stripped = sql.strip().rstrip(";").strip()
     head = stripped[:20].upper()
     if head.startswith("PRAGMA"):
@@ -1279,14 +1279,13 @@ class PgCompatConnection:
             # sessions an hour on the box (12-05), all of it sent to the standbys.
             self._temps_made: set[str] = set()
             if not self.stateless:
-                # the recorded item audiences (migration 0027): a gate carrying its
-                # reader's keys (``create_function``) is answered from them where a
-                # decision is recorded
+                # ``ontology.sq_item_gate`` (migrations 0027/0054/0145): a gate carrying a
+                # full reader's or the owner's key (``create_function``) is decided by it
                 cur.execute("SELECT to_regproc('ontology.sq_item_gate') IS NOT NULL")
                 self.item_audiences = bool(cur.fetchone()[0])
             recorded = getattr(self, "_recorded", None) or {}
             for name, keys in list(recorded.items()):
-                # a new session holds the gates registered before (their rosters re-read)
+                # a new session holds the gates registered before
                 if not (self.item_audiences and self._register_recorded(cur, name, keys)):
                     del recorded[name]
         self._kept: dict[str, str] = {}
@@ -1893,35 +1892,22 @@ class PgCompatConnection:
         return tuple(sorted(getattr(self, "_recorded", None) or ()))
 
     def _register_recorded(self, cur: Any, name: str, keys: tuple[str, ...]) -> bool:
-        """Hold gate ``name``'s reader keys and the rosters recorded for them in the
-        session's ``sq_gates`` (``ontology.sq_item_gate``); False (and nothing held) when
-        no roster holds them: the gate is then called as ``sq_call``, as before. A full
-        reader's key (``full:<exclusion tag>``, ``people_excluded.reader_key``) is held
-        with no roster: ``sq_item_gate`` decides its mail, Teams and meetings handles from
-        the people exclusion's set while that set is of this very list, else as before."""
-        if len(keys) == 1 and keys[0].startswith(("full:", "owner:")):
-            if self.stateless:
-                reader_settings.hold_gate(cur, self._sq_gates, name, keys, ())
-                return True
-            self._temps(cur.connection, "sq_gates")
-            cur.execute("INSERT INTO sq_gates (fn, keys, rosters) VALUES (%s, %s::text[], "
-                        "ARRAY['full']::text[]) ON CONFLICT (fn) DO UPDATE SET "
-                        "keys = excluded.keys, rosters = excluded.rosters",
-                        (name, list(keys)))
-            return True
-        cur.execute("SELECT coalesce(array_agg(DISTINCT roster), '{}') FROM "
-                    "ontology.item_audience_rosters WHERE audience_key = ANY(%s::text[])",
-                    (list(keys),))
-        rosters = list(cur.fetchone()[0] or [])
-        if not rosters:
+        """Hold gate ``name``'s key in the session's ``sq_gates`` (``ontology.sq_item_gate``)
+        when it is a full reader's or the owner's (``full:<tag>`` / ``owner:<tag>``,
+        ``people_excluded.reader_key``): ``sq_item_gate`` decides their mail, Teams and
+        meetings handles from the people exclusion's set while that set is of this very
+        list, else as ``sq_call``. Any other key: False, nothing held, the gate is called
+        as ``sq_call`` (the recorded item audiences were removed 12-15, migration 0145)."""
+        if len(keys) != 1 or not keys[0].startswith(("full:", "owner:")):
             return False
         if self.stateless:
-            reader_settings.hold_gate(cur, self._sq_gates, name, keys, rosters)
+            reader_settings.hold_gate(cur, self._sq_gates, name, keys, ())
             return True
         self._temps(cur.connection, "sq_gates")
         cur.execute("INSERT INTO sq_gates (fn, keys, rosters) VALUES (%s, %s::text[], "
-                    "%s::text[]) ON CONFLICT (fn) DO UPDATE SET keys = excluded.keys, "
-                    "rosters = excluded.rosters", (name, list(keys), rosters))
+                    "ARRAY['full']::text[]) ON CONFLICT (fn) DO UPDATE SET "
+                    "keys = excluded.keys, rosters = excluded.rosters",
+                    (name, list(keys)))
         return True
 
     def set_progress_handler(self, *_: Any) -> None:
@@ -2191,8 +2177,8 @@ class PgCompatConnection:
 
 
 def _item_keys(func: Any) -> tuple[str, ...]:
-    """The reader keys an item gate carries (``item_keys``: ``operating.pg.item_audiences``
-    reader keys), only when a non-empty tuple of non-empty texts; else none."""
+    """The reader keys an item gate carries (``item_keys``: ``people_excluded.gate_keys``),
+    only when a non-empty tuple of non-empty texts; else none."""
     keys = getattr(func, "item_keys", None)
     if not isinstance(keys, tuple) or not keys:
         return ()

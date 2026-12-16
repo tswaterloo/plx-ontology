@@ -19,3 +19,10 @@ DO $$ DECLARE u text; BEGIN
   END LOOP; END $$;
 GRANT plx_svc_reader TO "plx-ops";
 GRANT plx_svc_reader TO "plx-jobs";
+-- mail layout pictures (operating/mail_layout.py, a step of plx-mail-links): the job reads and
+-- writes only its three tables, made by migration 0139 (never by the job); nothing else in biz.
+GRANT USAGE ON SCHEMA biz TO plx_jobs_writer;
+DO $$ BEGIN IF to_regclass('biz.mail_layout_images') IS NOT NULL THEN
+  GRANT SELECT, INSERT, UPDATE ON biz.mail_layout_images, biz.mail_layout_attached,
+    biz.mail_layout_state TO plx_jobs_writer;
+END IF; END $$;

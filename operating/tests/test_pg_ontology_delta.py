@@ -16,6 +16,7 @@ import tempfile
 from typing import Any
 import unittest
 from unittest import mock
+import zlib
 
 from operating import call_limits
 from operating.tests import pg_testdb
@@ -189,6 +190,14 @@ class DeltaToPostgresTests(unittest.TestCase):
         with sqlite3.connect(report["store"]) as layer:
             owned = [r[0] for r in layer.execute("SELECT object_id FROM delta_owned")]
         self.assertGreaterEqual(len(owned), 3)
+        # its cost: every part timed, the rows it compared are every copied row of the owned
+        # objects (one object row each, their versions, values and links besides)
+        self.assertEqual(set(applied["seconds"]), set(ontology_delta.APPLY_STAGES))
+        self.assertTrue(all(v >= 0 for v in applied["seconds"].values()), applied["seconds"])
+        self.assertEqual(applied["rows"], sum(v for k, v in applied.items()
+                                              if k.startswith("copied.")))
+        self.assertEqual(applied["copied.objects"], len(owned))
+        self.assertGreater(applied["rows"], len(owned))
         conn = sqlite3.connect(f"file:{full}?mode=ro", uri=True)
         self.addCleanup(conn.close)
         with psycopg.connect(self.dsn) as pg, pg.cursor() as cur:
@@ -394,6 +403,21 @@ class DeltaToPostgresTests(unittest.TestCase):
         # served links as they were, row numbers included; only the newest layer's
         from operating.pg.step_staging import StageRefused
         self.assertGreater(applied["written.link_rows"], 0)
+        # the transaction kept for this layer's step is the one every link it inserted
+        # carries (no later transaction has rewritten them yet)
+        with sqlite3.connect(report["store"]) as layer:
+            digest = layer.execute("SELECT value FROM store_meta WHERE key = "
+                                   "'content_digest'").fetchone()[0]
+        step = ontology_delta._link_step(digest, Path(report["store"]).name)
+        with psycopg.connect(self.dsn) as pg:
+            kept_xmin = pg.execute("SELECT value FROM delta_stage.meta WHERE key = %s",
+                                   (f"xmin:{step}",)).fetchone()[0]
+            wrote = {r[0] for r in pg.execute(
+                "SELECT DISTINCT l.xmin::text FROM ontology.link_rows l JOIN "
+                "delta_stage.undo_inserted u ON u.link_id = l.link_id WHERE u.step = %s",
+                (step,))}
+        self.assertTrue(wrote)
+        self.assertEqual(set(json.loads(kept_xmin)), wrote)
         with self.assertRaises(StageRefused):
             ontology_delta.undo_layer(self.dsn, "never-applied.sqlite")
         undone = ontology_delta.undo_layer(self.dsn, Path(report["store"]).name)
@@ -626,12 +650,14 @@ class DeltaToPostgresTests(unittest.TestCase):
             cur.execute("SELECT 1")
             self.assertEqual(cur.fetchone(), (1,))
 
-    def test_a_cycle_keeps_the_facts_of_its_version_when_no_earlier_ones_fold(self):
-        """A delta cycle over the Postgres base keeps the traverse facts of the version it
-        made even when no earlier version's facts were kept for this fact code (a deploy
-        that changed it, a fresh facts folder), so no layer could be folded: read in full
-        by the cycle, never left for a host's first request (measured 11-12: every record
-        page and Home after such a cycle waited 70-150 s per process on them)."""
+    def test_a_version_no_fold_can_keep_is_read_by_the_follower_never_by_the_cycle(self):
+        """No earlier version's facts kept for this fact code (a deploy that changed it, a
+        fresh facts folder), so no layer could be folded: the cycle says why and leaves
+        the full read to the follower, which keeps them before any host's first request
+        (11-12: pages waited 70-150 s per process on them). The cycle never reads them in
+        full (12-14: hours under the unit's memory bound while the next cycle waited),
+        never waits on another process's read, and a newer version another writer kept
+        meanwhile counts as kept."""
         from unittest import mock
         from ontology import delta
         from ontology.tests.test_delta import DeltaEquivalenceTests, normalizer
@@ -660,12 +686,40 @@ class DeltaToPostgresTests(unittest.TestCase):
                                    normalizer=normalizer,
                                    environ={"PLX_DELTA_BASE_PG": "1", "PLX_PG_DSN": self.dsn})
         self.assertEqual(report["postgres"]["applied_now"], 1, report)
-        self.assertTrue(report["postgres"].get("facts_kept"), report["postgres"])
+        said = report["postgres"]
+        self.assertEqual((said.get("facts_kept"), said.get("facts_left_to"),
+                          said.get("facts_catch_up")),
+                         (False, "follower", "none_kept_for_this_store_and_code"), said)
         now = tt._store_identity_of(self.dsn)
+        self.assertIsNone(tt._read_facts(*now))
+        # the follower's pass (``follow``: the same call after its apply) reads them
+        from operating.pg import ontology_delta
+        followed: dict = {}
+        self.assertTrue(ontology_delta._keep_facts(self.dsn, followed))
         kept = tt._read_facts(*now)
         self.assertIsNotNone(kept, "the version the cycle made has no facts kept")
         # every fact a host's prime reads: none is read on its first request
         self.assertLessEqual(set(tt._fact_keys(ev.STORE_DOCUMENT_FAMILIES)), set(kept))
+        # facts kept for this very version meanwhile: kept, nothing folded or read
+        marker, identity = now
+        with mock.patch.object(tt, "_owned_facts", side_effect=AssertionError("folded")):
+            self.assertTrue(tt.catch_up_pg_facts(self.dsn))
+        # facts of a later version than Postgres holds (a restore went back): never
+        # taken for this version's, refused and said
+        tt._save_facts(marker, {**identity, "data_version": str(int(
+            identity["data_version"]) + 1)}, kept)
+        later: dict = {}
+        self.assertFalse(tt.catch_up_pg_facts(self.dsn, why=later))
+        self.assertEqual(later, {"catch_up": "kept_for_a_later_version"})
+        # a fold never waits on another process holding the facts lock: refused, said
+        import fcntl
+        holder = os.open(f"{marker}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        busy: dict = {}   # flock: a second open file conflicts, in this process too
+        ontology_delta._keep_facts(self.dsn, busy, whole=False)
+        self.assertEqual((busy.get("facts_kept"), busy.get("facts_catch_up", "")[:5]),
+                         (False, "busy:"), busy)
 
     def test_a_host_reads_the_facts_whole_in_a_process_of_its_own(self):
         """A host over a version with no facts kept reads them off the request path in a
@@ -1163,7 +1217,7 @@ class DeltaToPostgresTests(unittest.TestCase):
         from ontology import delta
         from ontology.tests.test_delta import DeltaEquivalenceTests, normalizer
         from ontology.tests.test_projection import T1, T2
-        from operating.pg import ontology_load
+        from operating.pg import ontology_delta, ontology_load
         from operating.pg.ontology_parity import _BY_OBJECT, _pg_rows, _sqlite_rows
         import psycopg
 
@@ -1200,6 +1254,17 @@ class DeltaToPostgresTests(unittest.TestCase):
         first = cycle()
         self.assertEqual((first["layer"], first["postgres"]["applied_now"]), ("added", 1),
                          first)
+        # the cycle record carries what its apply cost, per part and per row compared (the
+        # delta_apply_cost alarm reads it: 12-15 it compared cost per record across mixes)
+        measure = first["postgres"]["apply"]
+        self.assertTrue(measure["measured"], measure)
+        self.assertGreater(measure["rows"], first["postgres"]["owned"])
+        self.assertEqual(set(measure["seconds"]), set(ontology_delta.APPLY_STAGES))
+        # and where its rows went, per table (kept, deleted, copied, ...)
+        self.assertTrue(any(k.startswith("copied.") for k in measure["tables"]), measure)
+        self.assertTrue(all(isinstance(v, int) for v in measure["tables"].values()))
+        self.assertAlmostEqual(measure["row_seconds"], sum(
+            measure["seconds"][s] for s in ontology_delta.ROW_STAGES), places=2)
         fixture.fake.set("public.app_purchase_order_line", "l1", purchase_order_id="po-b")
         fixture.capture(T2 + timedelta(hours=1))
         second = retired()
@@ -1221,6 +1286,177 @@ class DeltaToPostgresTests(unittest.TestCase):
                     self.assertEqual(_sqlite_rows(conn, part, oid), _pg_rows(cur, part, oid),
                                      f"{part}:{oid}")
 
+
+    def _kept_pair(self):
+        """Two Postgres copies of one generation (keep on, keep off) and a fixture whose
+        generated orders carry a write stamp no binding reads (``updated_at``):
+        :meth:`_restamp` points po-b at generated order 1 (po-a's) and restamps that order,
+        which the back-link opens with nothing but a restamp since its served version, a
+        record that keeps its links (``ontology.delta_kept``: its binding reads its own
+        records alone)."""
+        from ontology.tests import test_projection
+        from ontology.tests.test_delta import DeltaEquivalenceTests
+        from ontology.tests.test_projection import T1
+        from operating.pg import ontology_load
+        import psycopg
+        stamped = mock.patch.dict(test_projection.CATALOG, {
+            "public.generated_purchase_order": [
+                *test_projection.CATALOG["public.generated_purchase_order"], "updated_at"]})
+        stamped.start()
+        self.addCleanup(stamped.stop)
+        fixture = DeltaEquivalenceTests("test_changed_records_equal_a_full_build_and_nothing_"
+                                        "else_is_owned")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.capture(T1)
+        base = fixture.full("gen1.sqlite")
+        name, other = pg_testdb.create_db()
+        self.addCleanup(pg_testdb.drop_db, name)
+        with psycopg.connect(other, autocommit=True) as pg:
+            for migration in MIGRATIONS:
+                pg.execute(migration.read_text(encoding="utf-8"))
+        for dsn in (self.dsn, other):
+            ontology_load.load(base, dsn, workers=1, replace=True, log=io.StringIO())
+            with psycopg.connect(dsn, autocommit=True) as pg:   # no other test's queue
+                pg.execute("DELETE FROM ontology.reproject")
+        return fixture, base, other
+
+    @staticmethod
+    def _restamp(fixture, at):
+        fixture.fake.set("public.app_purchase_order", "po-b",
+                         custom_fields={"source": "portal", "fmGeneratedPoId": 1})
+        fixture.fake.set("public.generated_purchase_order", 1, updated_at=at.isoformat())
+        fixture.capture(at)
+
+    def _kept_cycle(self, fixture, base, dsn, keep=True):
+        from ontology import delta, delta_kept
+        from ontology.tests.test_delta import normalizer
+        root = fixture.root / ("delta-keep" if keep else "delta-all")
+        with contextlib.ExitStack() as stack:
+            if not keep:
+                stack.enter_context(mock.patch.object(delta_kept, "own_rows_bindings",
+                                                      return_value=frozenset()))
+            state = fixture.state if keep else fixture.root / "state-all"
+            if not keep and not state.exists():
+                import shutil
+                shutil.copytree(fixture.state, state, symlinks=True)
+            return delta.build_delta(state, fixture.mirror_path, root, base_path=base,
+                                     schema=fixture.schema, normalizer=normalizer,
+                                     environ={"PLX_DELTA_BASE_PG": "1", "PLX_PG_DSN": dsn})
+
+    def _served(self, dsn):
+        """What the business views read (``business_views.Reader._link_rows`` of every
+        link type) and every object, version and value row."""
+        from operating.pg import business_views as bv
+        from operating.pg.sqlite_compat import PgCompatConnection
+        import psycopg
+        conn = PgCompatConnection(dsn)
+        self.addCleanup(conn.close)
+        reader = bv.Reader(conn, None)
+        with psycopg.connect(dsn) as pg:
+            types = [r[0] for r in pg.execute(
+                "SELECT DISTINCT link_type FROM ontology.link_rows ORDER BY 1")]
+            # every column but the ones a database numbers rows by (``row_no``, ``ver``)
+            rows = {}
+            for t in ("objects", "object_removals", "identifiers", "object_versions",
+                      "object_values"):
+                cols = [r[0] for r in pg.execute(
+                    "SELECT column_name FROM information_schema.columns WHERE table_schema "
+                    "= 'ontology' AND table_name = %s AND column_name NOT IN ('row_no', "
+                    "'ver') ORDER BY ordinal_position", (t,))]
+                rows[t] = sorted(map(tuple, pg.execute(
+                    f"SELECT {', '.join(cols)} FROM ontology.{t}").fetchall()), key=repr)
+        return sorted(map(tuple, reader._link_rows(types, None)), key=repr), rows
+
+    def test_a_restamped_hub_keeps_its_links_and_every_business_view_read_is_unchanged(self):
+        """An owned record whose content did not change keeps its
+        served links to records the cycle does not own; its partners are not projected.
+        What the business views read is a whole projection's, row for row."""
+        from datetime import timedelta
+        from ontology.tests.test_projection import T2
+        import psycopg
+        fixture, base, other = self._kept_pair()
+        with psycopg.connect(self.dsn) as pg:
+            before = {r[0] for r in pg.execute(
+                "SELECT link_id FROM ontology.link_rows WHERE (from_object LIKE %s OR "
+                "to_object LIKE %s) AND superseded_at IS NULL",
+                ('%t.fm_po:{"id":1}%', '%t.fm_po:{"id":1}%'))}
+        self._restamp(fixture, T2)
+        kept = self._kept_cycle(fixture, base, self.dsn)
+        whole = self._kept_cycle(fixture, base, other, keep=False)
+        self.assertGreaterEqual(kept["links_kept"]["kept"], 1, kept.get("links_kept"))
+        self.assertGreaterEqual(kept["links_kept"]["objects"], 1)
+        self.assertEqual(kept["postgres"]["applied_now"], 1, kept["postgres"])
+        self.assertEqual(whole["links_kept"]["kept"], 0)
+        # the kept cycle left the hub's links to unowned records as served, the whole
+        # one wrote them all again; the same business reads
+        self.assertGreater(kept["postgres"]["apply"]["tables"]["kept.layer_rows_left_out"], 0)
+        self.assertEqual(whole["postgres"]["apply"]["tables"]["kept.layer_rows_left_out"], 0)
+        self.assertEqual(kept["postgres"]["apply"]["kept"],
+                         {"objects": 1, "access_or_markings_moved": 0})
+        self.assertEqual(self._served(self.dsn), self._served(other))
+        # generated order 1's served links to the records the cycle did not own stay as written
+        with psycopg.connect(self.dsn) as pg:
+            after = {r[0] for r in pg.execute(
+                "SELECT link_id FROM ontology.link_rows WHERE (from_object LIKE %s OR "
+                "to_object LIKE %s) AND superseded_at IS NULL AND from_object NOT LIKE %s",
+                ('%t.fm_po:{"id":1}%', '%t.fm_po:{"id":1}%', '%"po-b"%'))}
+        self.assertTrue(after)
+        self.assertLessEqual(after, before)
+        # a later cycle with nothing new changes nothing
+        fixture.capture(T2 + timedelta(minutes=5))
+        self.assertEqual(self._kept_cycle(fixture, base, self.dsn)["layer"],
+                         "none: nothing new")
+
+    def test_a_kept_hub_whose_access_moved_is_projected_again_whole_next_cycle(self):
+        """A link may read either end's access or markings: a kept record whose projected
+        ones differ from the served keeps its links that cycle and is queued; the next
+        cycle projects it with its partners, as a whole projection does."""
+        from datetime import timedelta
+        from ontology.tests.test_projection import T2
+        import psycopg
+        fixture, base, other = self._kept_pair()
+        with psycopg.connect(self.dsn, autocommit=True) as pg:   # the served access moved
+            pg.execute("UPDATE ontology.objects SET audience_key = 'moved' WHERE "
+                       "object_id LIKE %s", ('%t.fm_po:{"id":1}%',))
+        self._restamp(fixture, T2)
+        first = self._kept_cycle(fixture, base, self.dsn)
+        self.assertGreaterEqual(first["postgres"]["layers"], 1)
+        with psycopg.connect(self.dsn) as pg:
+            queued = [r[0] for r in pg.execute("SELECT object_id FROM ontology.reproject")]
+        self.assertTrue(any('t.fm_po:{"id":1}' in q for q in queued), queued)
+        self.assertEqual(first["postgres"]["apply"]["kept"],
+                         {"objects": 1, "access_or_markings_moved": 1}, first["postgres"])
+        fixture.capture(T2 + timedelta(minutes=5))
+        again = self._kept_cycle(fixture, base, self.dsn)
+        self.assertEqual(again["layer"], "added", again)
+        self._kept_cycle(fixture, base, other, keep=False)
+        self.assertEqual(self._served(self.dsn), self._served(other))
+        with psycopg.connect(self.dsn) as pg:
+            self.assertEqual(pg.execute("SELECT count(*) FROM ontology.reproject WHERE "
+                                        "object_id LIKE %s", ('%t.fm_po:{"id":1}%',)).fetchone()[0], 0)
+
+    def test_a_link_purged_from_a_kept_hub_stays_purged(self):
+        """An exclusion purge deletes rows in Postgres itself
+        (``operating.mail_exclusion_purge``): a later cycle keeping the record's links
+        never writes the purged one back."""
+        from ontology.tests.test_projection import T2
+        import psycopg
+        fixture, base, _other = self._kept_pair()
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            purged = pg.execute(
+                "DELETE FROM ontology.link_rows WHERE (to_object LIKE %s AND from_object "
+                "LIKE %s) OR (from_object LIKE %s AND to_object LIKE %s) RETURNING link_id",
+                ('%t.fm_po:{"id":1}%', '%"po-a"%', '%t.fm_po:{"id":1}%', '%"po-a"%')).fetchall()
+        self.assertTrue(purged)
+        self._restamp(fixture, T2)
+        report = self._kept_cycle(fixture, base, self.dsn)
+        self.assertGreaterEqual(report["links_kept"]["kept"], 1)
+        with psycopg.connect(self.dsn) as pg:
+            self.assertEqual(pg.execute(
+                "SELECT count(*) FROM ontology.link_rows WHERE (to_object LIKE %s AND "
+                "from_object LIKE %s) OR (from_object LIKE %s AND to_object LIKE %s)",
+                ('%t.fm_po:{"id":1}%', '%"po-a"%', '%t.fm_po:{"id":1}%', '%"po-a"%')).fetchone()[0], 0)
 
     def test_a_cycle_that_fails_after_its_closure_resumes_from_it_while_it_holds(self):
         """Over the Postgres base a cycle keeps its closure and mention listing until it
@@ -1774,11 +2010,13 @@ class DeltaToPostgresTests(unittest.TestCase):
                                          "'ontology_next'").fetchone())
             self.assertGreater(pg.execute("SELECT count(*) FROM ontology.links").fetchone()[0], 0)
             self.assertGreater(pg.execute("SELECT ontology.sq_data_version()").fetchone()[0], 0)
-            # the steps' per-object reads keep their partial indexes (migration 0013)
+            # the steps' per-object contradicted read keeps its partial index (migration
+            # 0013); the unread lead one is gone (0148)
             held = {r[0] for r in pg.execute(
                 "SELECT indexname FROM pg_indexes WHERE schemaname = 'ontology' "
                 "AND tablename = 'link_rows'")}
-            self.assertLessEqual({"link_rows_lead_from", "link_rows_contra_from"}, held)
+            self.assertIn("link_rows_contra_from", held)
+            self.assertNotIn("link_rows_lead_from", held)
             # and the big tables their autovacuum options (migration 0014)
             options = dict(pg.execute(
                 "SELECT relname, reloptions FROM pg_class WHERE relnamespace = "
@@ -1993,3 +2231,121 @@ class ServedReadsTests(unittest.TestCase):
             ontology_delta.apply_listed(["b", "c"], "dsn")
             # one below already applied: settled
             self.assertEqual(calls, [("c", True), ("b", True)])
+
+
+class TextInPlaceTests(unittest.TestCase):
+    """The text step (``ontology_delta._diff_text``): a field whose newer capture holds the
+    same text takes its new handle and citation in place; its chunks and words are not
+    deleted and written again. What search reads is a full rewrite's, row for row."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.name, cls.dsn = pg_testdb.create_db()
+        cls.addClassCleanup(pg_testdb.drop_db, cls.name)
+        import psycopg
+        with psycopg.connect(cls.dsn, autocommit=True) as pg:
+            for migration in MIGRATIONS:
+                pg.execute(migration.read_text(encoding="utf-8"))
+
+    FIELD = ("document_kind", "sender_class", "markings")
+
+    def _layer(self, fields):
+        """A layer file holding ``fields``: (object, handle, citation, path, digest, chunks)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "layer.sqlite"
+        with closing_sqlite(path) as conn:
+            conn.execute("CREATE TABLE text_fields (field_id INTEGER PRIMARY KEY, object_id TEXT, "
+                         "version_handle TEXT, citation TEXT, field_path TEXT, document_kind TEXT, "
+                         "sender_class TEXT, markings TEXT, text_digest TEXT)")
+            conn.execute("CREATE TABLE text_chunks (field_id INTEGER, start INTEGER, body BLOB)")
+            for n, (obj, handle, cite, fpath, digest, chunks) in enumerate(fields, 1):
+                conn.execute("INSERT INTO text_fields VALUES (?, ?, ?, ?, ?, 'mail', 'internal', "
+                             "'[]', ?)", (n, obj, handle, cite, fpath, digest))
+                for start, body in chunks:
+                    conn.execute("INSERT INTO text_chunks VALUES (?, ?, ?)",
+                                 (n, start, zlib.compress(body.encode("utf-8"))))
+            conn.commit()
+        return sqlite3.connect(path)
+
+    def _apply(self, cur, layer, owned, *, in_place=True):
+        from operating.pg import ontology_delta
+        cur.execute("CREATE TEMP TABLE owned (object_id text PRIMARY KEY) ON COMMIT DROP")
+        for oid in owned:
+            cur.execute("INSERT INTO owned VALUES (%s)", (oid,))
+        with contextlib.ExitStack() as stack:
+            if not in_place:   # the old path: every moved field written again
+                stack.enter_context(mock.patch.object(
+                    ontology_delta.comms, "sealing", return_value=True))
+                stack.enter_context(mock.patch.object(
+                    ontology_delta, "_chunk_sealer", return_value=lambda n, f, body: body))
+            return ontology_delta._diff_text(layer, cur, json.dumps(sorted(owned)))
+
+    def _search_rows(self, cur):
+        """What search reads, without the row numbers a writer mints: each field, each of its
+        chunks, each chunk's words."""
+        cur.execute("SELECT object_id, version_handle, citation, field_path, document_kind, "
+                    "sender_class, markings, text_digest FROM ontology.text_fields")
+        fields = sorted(cur.fetchall())
+        cur.execute("SELECT f.object_id, f.field_path, c.start, c.body FROM ontology.text_chunks c "
+                    "JOIN ontology.text_fields f ON f.field_id = c.field_id")
+        chunks = sorted((r[0], r[1], r[2], bytes(r[3])) for r in cur.fetchall())
+        cur.execute("SELECT f.object_id, f.field_path, c.start, w.words::text FROM "
+                    "ontology.chunk_words w JOIN ontology.text_chunks c ON c.chunk_id = "
+                    "w.chunk_id JOIN ontology.text_fields f ON f.field_id = c.field_id")
+        words = sorted(cur.fetchall())
+        return fields, chunks, words
+
+    def test_a_restamped_field_keeps_its_chunks_and_words_and_search_reads_the_same(self):
+        import psycopg
+        served = [("O:1", "h:1@a-1", "c1", "body", "d1",
+                   [(0, "purchase order PO-1001 for Croda"), (33, "delivery next week")]),
+                  ("O:2", "h:2@a-1", "c2", "body", "d2", [(0, "old text of two")]),
+                  ("O:3", "h:3@a-1", "c3", "body", "d3", [(0, "a gone field")])]
+        newer = [("O:1", "h:1@a-9", "c1b", "body", "d1",            # restamp: same text
+                  [(0, "purchase order PO-1001 for Croda"), (33, "delivery next week")]),
+                 ("O:2", "h:2@a-9", "c2b", "body", "d2b", [(0, "new text of two")]),
+                 ("O:4", "h:4@a-9", "c4", "body", "d4", [(0, "a new object")])]
+        owned = ["O:1", "O:2", "O:3", "O:4"]
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            for table in ("chunk_words", "text_chunks", "text_fields"):
+                pg.execute(f"DELETE FROM ontology.{table}")
+            with pg.transaction(), pg.cursor() as cur:
+                self._apply(cur, self._layer(served), owned)
+            before = pg.execute(
+                "SELECT c.chunk_id, w.xmin::text FROM ontology.chunk_words w JOIN "
+                "ontology.text_chunks c ON c.chunk_id = w.chunk_id JOIN ontology.text_fields f "
+                "ON f.field_id = c.field_id WHERE f.object_id = 'O:1' ORDER BY 1").fetchall()
+            self.assertEqual(len(before), 2)
+            results = {}
+            for in_place in (True, False):
+                tx = pg.transaction()
+                tx.__enter__()
+                try:
+                    with pg.cursor() as cur:
+                        report = self._apply(cur, self._layer(newer), owned, in_place=in_place)
+                        results[in_place] = (report, self._search_rows(cur), cur.execute(
+                            "SELECT c.chunk_id, w.xmin::text FROM ontology.chunk_words w JOIN "
+                            "ontology.text_chunks c ON c.chunk_id = w.chunk_id JOIN "
+                            "ontology.text_fields f ON f.field_id = c.field_id WHERE "
+                            "f.object_id = 'O:1' ORDER BY 1").fetchall())
+                finally:
+                    tx.__exit__(psycopg.Rollback, psycopg.Rollback(), None)
+        (moved, rows_in_place, o1_in_place) = results[True]
+        (whole, rows_whole, o1_whole) = results[False]
+        # search reads the same fields, chunks and words either way
+        self.assertEqual(rows_in_place, rows_whole)
+        fields = rows_in_place[0]
+        self.assertIn(("O:1", "h:1@a-9", "c1b", "body", "mail", "internal", "[]", "d1"), fields)
+        self.assertEqual(sorted(f[0] for f in fields), ["O:1", "O:2", "O:4"])
+        # in place: O:1's chunk and word rows are the very rows served before (not rewritten)
+        self.assertEqual(o1_in_place, before)
+        self.assertEqual((moved["moved.text_fields"], moved["deleted.chunk_words"]), (1, 2))
+        # the old path deleted and wrote O:1 again
+        self.assertNotEqual([r[0] for r in o1_whole], [r[0] for r in before])
+        self.assertEqual((whole["moved.text_fields"], whole["deleted.chunk_words"]), (0, 4))
+        self.assertEqual(whole["text_in_place"], "off_while_sealing")
+
+
+def closing_sqlite(path):
+    return contextlib.closing(sqlite3.connect(path))

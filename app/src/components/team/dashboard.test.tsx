@@ -54,7 +54,8 @@ describe("Team dashboard", () => {
     // the page title line says what the table is for: the dashboard does not say it again
     expect(screen.queryByTestId("team-intro")).toBeNull();
     fireEvent.click(within(table).getByText(/^Person/));
-    expect(names()).toEqual(["Cal Mendes", "Bea Okafor", "Avery Lindqvist"]);
+    // Cal has nothing in the last 7 days: below the active people in every order (12-15)
+    expect(names()).toEqual(["Bea Okafor", "Avery Lindqvist", "Cal Mendes"]);
     fireEvent.click(within(table).getByText("Median"));
     expect(names()[0]).toBe("Bea Okafor");
     fireEvent.click(screen.getByTestId("period-28"));
@@ -69,6 +70,16 @@ describe("Team dashboard", () => {
     expect(note.textContent?.length).toBeLessThan(40);
     expect(note.getAttribute("title")).toBeNull();
     expect(screen.queryByText(/What is counted/)).toBeNull();
+  });
+
+  it("keeps people with nothing in the period below everyone active, by name and in every order", () => {
+    // 12-15: the first rows by name were people with dashes in every column
+    const idle = person("k0", "Aaron Idle", { d7: {}, d28: {}, trend: Array(28).fill(0) });
+    render(<TeamDashboard data={{ ...view, people: [idle, ...view.people!] }} />);
+    // Cal has nothing in the last 7 days (the page's default period) either
+    expect(names()).toEqual(["Avery Lindqvist", "Bea Okafor", "Aaron Idle", "Cal Mendes"]);
+    fireEvent.click(within(screen.getByTestId("team-table")).getByText(/^Person/));
+    expect(names()).toEqual(["Bea Okafor", "Avery Lindqvist", "Cal Mendes", "Aaron Idle"]);
   });
 
   it("reads no fixed Planner built-in: no planner_open request and no Planner figure", async () => {
@@ -144,6 +155,23 @@ describe("Team dashboard", () => {
     fireEvent.change(screen.getByLabelText("Find a person"), { target: { value: "zzzz-no-match" } });
     expect(totals).toHaveTextContent("0 departments represented");
     expect(totals).not.toHaveTextContent("Calendar meetings not connected");
+  });
+
+  it("each tile's second line says what its number is made of", () => {
+    // 12-15: "Median reply 1.1h" sat over "261 meetings recorded"; "Backlog 5,661" in alarm orange
+    const rich: TeamView = { ...view, people: [
+      person("k1", "Avery Lindqvist", { d7: { mail_sent: 12 }, awaiting_reply: 20, alerts: 3, tasks: 2, reply_minutes_7: 45 }),
+      person("k2", "Bea Okafor", { d7: { mail_sent: 30 }, awaiting_reply: 1, reply_minutes_7: 200 }),
+    ] };
+    render(<TeamDashboard data={rich} />);
+    const totals = screen.getByTestId("team-totals");
+    expect(totals).toHaveTextContent("Open work");
+    expect(totals).toHaveTextContent("26");
+    expect(screen.getByTestId("team-open-parts")).toHaveTextContent("Replies owed 21");
+    expect(screen.getByTestId("team-open-parts")).toHaveTextContent("Alerts 5");
+    expect(totals.querySelector(".text-risk")).toBeNull();
+    expect(screen.getByTestId("team-reply-basis")).toHaveTextContent("The middle of 2 people's usual reply time, last 7 days");
+    expect(totals).not.toHaveTextContent("meetings recorded");
   });
 
   it("with no team or role on record for anyone, the Team column and the Team and Role filters are left out", () => {

@@ -50,7 +50,7 @@ CAPTURE_SCOPE = CLASS_WIDE_SCOPE + ":" + PURPOSE_CAPTURE + ":"   # + the batch i
 # KMS key per classification level (AWS guidance: at least one key per level, used by
 # different principals): K1 Confidential, K2 Restricted, K3 Backup.
 LEVELS = {DataClass.COMMS: "K1", DataClass.IDENTITY: "K1", DataClass.SEARCH: "K1",
-          DataClass.RESTRICTED: "K2", DataClass.BACKUP: "K3"}
+          DataClass.RESTRICTED: "K2", DataClass.BACKUP: "K3", DataClass.CONFIDENTIAL: "K1"}
 PROVIDERS = ("kms-emulator", "interim", "aws-kms")
 INTERIM_PREFIX, CAPTURE_PREFIX = "interim:", "interim-capture:"
 CAPTURE_CREDENTIAL = "capture-x25519"

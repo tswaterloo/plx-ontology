@@ -259,6 +259,31 @@ class TimerTest(unittest.TestCase):
                       late["detail"])
         self.assertEqual(found["timer_skipped:plx-views.timer"]["state"], "ok")  # in late's line
 
+    def test_a_success_whose_post_commands_take_time_is_a_success(self) -> None:
+        # plx-search-words-build 12-15: main exit 0, then ExecStartPost restarted the search
+        # service for 30 s before the unit went inactive; the alarm read "no successful run
+        # seen" for 29 h. The same activation (start <= main start <= exit <= inactive) counts.
+        start = T0 - timedelta(hours=1)
+        ended = start + timedelta(minutes=33)
+        run = show(Id="plx-daily.service", Type="oneshot", ActiveState="inactive",
+                   Result="success", ExecMainStatus="0", ConditionResult="yes",
+                   ConditionTimestamp=at(start), ExecMainStartTimestamp=at(start),
+                   ExecMainExitTimestamp=at(ended),
+                   InactiveEnterTimestamp=at(ended + timedelta(seconds=30)))
+        text = snapshot(timer("plx-daily.timer", "plx-daily.service") + run)
+        self.checks(text, T0 - timedelta(hours=28))   # watching began before the run
+        late = self.checks(text, T0)["timer_late:plx-daily.timer"]
+        self.assertEqual(late["state"], "ok")
+        self.assertEqual(self.runs["box:system:plx-daily.timer"]["ok_at"], timers._iso(ended))
+        # a main exit from an EARLIER activation (it started before this one's start) is not
+        # this activation's success: not read as one
+        stale = dict(ConditionTimestamp=at(ended + timedelta(minutes=5)),
+                     ExecMainStartTimestamp=at(start), ExecMainExitTimestamp=at(ended),
+                     InactiveEnterTimestamp=at(ended + timedelta(minutes=6)))
+        self.assertIsNone(timers.last_run(dict(Id="x.service", ActiveState="inactive",
+                                               Result="success", ExecMainStatus="0",
+                                               ConditionResult="yes", **stale)))
+
     def test_a_timer_never_seen_succeeding_is_late_from_when_watching_began(self) -> None:
         text = snapshot(timer("plx-daily.timer", "plx-daily.service") + show(
             Id="plx-daily.service", ActiveState="failed", Result="exit-code",
@@ -485,7 +510,9 @@ class FindingsTimerTest(unittest.TestCase):
             timers.load_table({timers.TABLE_ENV: str(path)})
 
     def test_transient_hourly_timer_monitored_only_while_loaded(self):
-        name = "plx-supervisor-1211-hourly"
+        name = "plx-transient-hourly"   # a transient user timer with its own row
+        self.table["timers"]["box"].setdefault("user", {})[name + ".timer"] = {
+            "late_h": 3, "why": "hourly while the transient user timer is active"}
         units = timers.parse_snapshot(snapshot(user=timer(name + ".timer", name + ".service")))
         runs = {}
         timers.timer_checks("box", units, self.table, runs, T0)
@@ -513,6 +540,8 @@ class SparkTest(unittest.TestCase):
         found = {c["name"]: c for c in timers.spark_checks(health, TABLE, {}, T0)}
         bad = sorted(k for k, c in found.items() if c["state"] == "breach")
         self.assertEqual(bad, ["spark_unreachable:sb4ec",
+                               # the table expects it on s7d3d; this reading lists no timers
+                               "timer_not_scheduled:s7d3d:system:plx-spark-refresh.timer",
                                "unit_failed:s7d3d:system:plx-spark-standby.service",
                                "unit_failed:s7d3d:user:cl1-pilot.service"])
         # no health file: nothing read, nothing recovers
@@ -560,6 +589,69 @@ class SparkTest(unittest.TestCase):
         self.assertIn("cut off", cut["units_error"])
 
 
+class SparkStandbyTest(unittest.TestCase):
+    """``spark_standby:<host>``: a Spark whose runs would refuse to start (exit 94) pages once
+    it has been so for two health readings; a short stall is unknown, never ok."""
+
+    def checks(self, standby):
+        health = {"hosts": {"s7d3d": {"reachable": True, "units": {"system": [], "user": []},
+                                      **({"standby": standby} if standby is not None else {})},
+                            "sb4ec": {"reachable": False, "problems": []}}}
+        return {c["name"]: c for c in timers.spark_checks(health, TABLE, {}, T0)}
+
+    def test_unusable_for_twenty_minutes_is_high_with_the_guards_reason(self):
+        why = ('no usable standby: could not read the standby (StandbyUnreadable: psql exit 2: '
+               'FATAL:  too many connections for role "plx_eval")')
+        cases = (({"usable": True, "since": None, "why": "ok"}, "ok", None),
+                 ({"usable": False, "since": (T0 - timedelta(minutes=10)).isoformat(), "why": why},
+                  "unknown", None),
+                 ({"usable": False, "since": (T0 - timedelta(minutes=25)).isoformat(), "why": why},
+                  "breach", "high"),
+                 ({"usable": False, "since": "not a time", "why": why}, "breach", "high"),
+                 ({"usable": "yes"}, "unknown", None),
+                 (None, "unknown", None))
+        for standby, state, level in cases:
+            found = self.checks(standby)
+            got = found["spark_standby:s7d3d"]
+            self.assertEqual((got["state"], got.get("level")), (state, level), standby)
+            self.assertEqual(found["spark_standby:sb4ec"]["state"], "unknown")   # unreachable
+        detail = self.checks(cases[2][0])["spark_standby:s7d3d"]["detail"]
+        self.assertIn("exit 94", detail)
+        self.assertIn('too many connections for role "plx_eval"', detail)
+        self.assertIn("25 min", detail)
+        # no health file: nothing read, an open one does not recover
+        none = {c["name"]: c for c in timers.spark_checks(None, TABLE, {}, T0)}
+        self.assertFalse(timers.covered("spark_standby:s7d3d", none))
+
+    def test_a_refused_wal_retention_is_a_warning_with_its_reason(self):
+        cases = (({"applied": True, "deleted": 3, "drop": 3}, "ok", None),
+                 ({"skipped": "no standby here"}, "ok", None),
+                 ({"refused": "base backup base-x: manifest unreadable"}, "breach", "warning"),
+                 ({"error": "exit 1: KeyError"}, "breach", "warning"),
+                 (None, "unknown", None))
+        for walarch, state, level in cases:
+            health = {"hosts": {"s7d3d": {"reachable": True, "units": {"system": [], "user": []},
+                                          **({"walarch": walarch} if walarch else {})}}}
+            got = {c["name"]: c for c in timers.spark_checks(health, TABLE, {}, T0)}["walarch_prune:s7d3d"]
+            self.assertEqual((got["state"], got.get("level")), (state, level), walarch)
+        self.assertIn("manifest unreadable", timers.walarch_check("s7d3d", cases[2][0])["detail"])
+
+    def test_the_alarm_pass_opens_it_and_names_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_state(Path(tmp), delta_built="2030-01-02T13:00:00Z",
+                              capture="2030-01-02T11:58:00Z")
+            fake = Fake(system=healthy_units())
+            fake.spark = {"hosts": {"s7d3d": {
+                "reachable": True, "units": {"system": [], "user": []},
+                "standby": {"usable": False, "since": "2030-01-02T11:00:00+00:00",
+                            "why": "no usable standby: standby's last replayed commit 2339 s old"}}}}
+            status = ops_alarms.run_pass(root, now=NOW, environ={}, probes=fake.probes(),
+                                         dsn="dbname=x")
+            opened = {i["key"]: i for i in status["open"]}
+            self.assertEqual(opened["spark_standby:s7d3d"]["level"], "high")
+            self.assertIn("2339 s old", json.dumps(opened["spark_standby:s7d3d"]))
+
+
 class StandbyTest(unittest.TestCase):
     def test_each_slot_is_judged_on_the_wal_budget_lines(self) -> None:
         gb = 1024 ** 3
@@ -597,9 +689,13 @@ class StandbyTest(unittest.TestCase):
         ))
         found = timers.box_checks(lambda: text, table, {}, T0)
         unlisted = [c["name"] for c in found if c["name"].startswith("timer_unlisted:")]
-        breaches = [c["name"] for c in found if c["state"] == "breach"]
+        breaches = [c["name"] for c in found if c["state"] == "breach"
+                    and ("plx-assist-workflows" in c["name"] or "plx-mail-links" in c["name"])]
         self.assertEqual(unlisted, [])
         self.assertEqual(breaches, [])
+        # the table's other rows name timers this reading does not list: not scheduled
+        self.assertIn("timer_not_scheduled:box:system:plx-backup.timer",
+                      {c["name"] for c in found if c["state"] == "breach"})
 
 
 if __name__ == "__main__":

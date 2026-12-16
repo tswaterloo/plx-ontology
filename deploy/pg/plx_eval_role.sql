@@ -12,7 +12,7 @@
 DO $$
 BEGIN
     CREATE ROLE plx_eval LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
-        NOINHERIT CONNECTION LIMIT 80;
+        NOINHERIT CONNECTION LIMIT 160;
 EXCEPTION WHEN duplicate_object THEN
     NULL;
 END $$;
@@ -20,9 +20,14 @@ ALTER ROLE plx_eval NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRL
 -- Two concurrent Ask hosts held ~15 connections each at their peak (each plx.sql/pages/search
 -- pool is max_size 4 and busy during a tool-call burst; pools close one idle past 60 s and keep
 -- at most 2, operating/pg/pool.py): a 32 cap failed 57 of 187 Ask tool calls with "too many
--- connections for role plx_eval". 80 leaves the served API (64 cap, ~16 used) and the loader
--- (64 cap) room under max_connections = 200.
-ALTER ROLE plx_eval CONNECTION LIMIT 80;
+-- connections for role plx_eval". 80 left the served API (64 cap, ~16 used) and the loader
+-- (64 cap) room under the box's max_connections = 200.
+-- 12-15: evals and harnesses read only the Spark standby now (spark_run), where plx_eval is the
+-- only reader of both Sparks' runs; at 80 it refused ~19,000 logins in 3 h and 10 Spark runs
+-- could not start. 160 = the standby's max_connections 200 less 20% for replication and
+-- superuser; each Spark run holds at most 32 (spark_run --pg-sessions). The limit is a role
+-- attribute, so it is set on the box and replicates.
+ALTER ROLE plx_eval CONNECTION LIMIT 160;
 ALTER ROLE plx_eval SET default_transaction_read_only = on;
 ALTER ROLE plx_eval SET statement_timeout = '300s';
 ALTER ROLE plx_eval SET lock_timeout = '30s';

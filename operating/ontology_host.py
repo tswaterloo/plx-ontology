@@ -68,7 +68,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 from ontology import private_tmp
 from . import audience_names as _audience_names
 from .kept_policy import KeptPolicies
-from .ontology_tools import OntologyTools, StoreReader, default_schema
+from .ontology_tools import OntologyTools, StoreReader, shared_schema
 from .ontology_tools_identity import _error
 from .ontology_tools_policy import (_ITEM_ACL_SCHEMES, TOOL_NAMES, ReadPolicy, _envelope_bytes,
                                     load_contracts)
@@ -138,7 +138,7 @@ def table_tool_names() -> frozenset[str]:
     """The tools ``tool_table`` serves (``CaseHostTools.table``): none may be registered
     over them (``CaseHostTools.register_tool``)."""
     from . import (meeting_agenda, ontology_query, ontology_tools_changes, page_reads,
-                   ontology_tools_business, ontology_tools_investigate, ontology_tools_packages,
+                   ontology_tools_business, ontology_tools_investigate,
                    ontology_tools_process, ontology_tools_sql, ontology_tools_table, ontology_tools_traverse,
                    source_live, source_rows)
     return (frozenset(TOOL_NAMES) | frozenset(ontology_tools_traverse.TOOL_NAMES)
@@ -146,7 +146,7 @@ def table_tool_names() -> frozenset[str]:
             | frozenset(meeting_agenda.TOOL_NAMES) | frozenset(ontology_tools_changes.TOOL_NAMES)
             | frozenset(ontology_query.TOOL_NAMES) | frozenset(ontology_tools_table.TOOL_NAMES)
             | frozenset(ontology_tools_business.TOOL_NAMES) | frozenset(ontology_tools_sql.TOOL_NAMES)
-            | frozenset(ontology_tools_packages.TOOL_NAMES) | frozenset({
+            | frozenset({
                 page_reads.TOOL_NAME, ontology_tools_sql.COMMS_SEARCH,
                 ontology_tools_sql.COMMS_OPEN, ontology_tools_sql.RECORDS_SEARCH,
                 source_rows.TOOL_NAME, source_live.TOOL_NAME}))
@@ -234,10 +234,9 @@ def tool_table(tools: OntologyTools, runtime: Any, *,
     # plx.business: one read over a curated business view (biz.<view>), each thing once.
     from . import ontology_tools_business
     ontology_tools_business.register(table, tools)
-    # plx.sql: read-only SELECT over reader-scoped business views; package tools: one-shot bundles.
-    from . import ontology_tools_packages, ontology_tools_sql
+    # plx.sql: read-only SELECT over reader-scoped business views.
+    from . import ontology_tools_sql
     sql_tool = ontology_tools_sql.register(table, tools, runtime)
-    ontology_tools_packages.register(table, tools)
     from . import page_reads   # plx.page: a page's named reads through plx.sql's door (API only)
     page_reads.register(table, tools, sql_tool)
     # plx.source: the captured source rows themselves, through the person's door (internal:
@@ -324,7 +323,7 @@ def prime_unbound(store_path: str | Path, *, tenant: str = "unbound",
     families = STORE_DOCUMENT_FAMILIES
     reader = overlay = None
     try:
-        schema = default_schema()
+        schema = shared_schema()
         if ontology_reader.serves(store_path):
             out["store"] = "postgres"   # its reader holds its facts itself: per process
             return out
@@ -983,6 +982,19 @@ def _each_layer(layers: Sequence[Any], read: Callable[[Any], Any]) -> list[Any]:
     return out
 
 
+_SCHEMA_LOCK = threading.Lock()   # ``CaseHostTools.schema``: one compile at a time
+
+
+def _schema_lock_after_fork() -> None:
+    # a child forked while another thread compiled would otherwise inherit it held
+    global _SCHEMA_LOCK
+    _SCHEMA_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_schema_lock_after_fork)
+
+
 class CaseHostTools:
     """``OntologyTools`` for one runtime with the live fallback, plus the temporary
     directory holding the empty store and the resolver's throw-away stores. ``tools`` is
@@ -1232,7 +1244,12 @@ class CaseHostTools:
     @property
     def schema(self) -> Any:
         if self._schema is None:
-            self._schema = default_schema()
+            # the process's one schema (``shared_schema``), never a copy per host: every
+            # reader's workspace on every worker built its own, ~24 MB each (live API 12-15:
+            # ~85 copies, ~2 GB of its main process). Under the lock, the workers' first
+            # hosts asking at once wait for one compile instead of each keeping its own.
+            with _SCHEMA_LOCK:
+                self._schema = shared_schema()
         return self._schema
 
     @property

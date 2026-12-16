@@ -569,21 +569,25 @@ class ScreensMixin:
         from .briefs import alerts_not_read
         raise alerts_not_read()
 
-    def sidebar(self, reader: Reader) -> m.Sidebar:
+    def sidebar(self, reader: Reader, *, ahead: bool = False) -> m.Sidebar:
         """The sidebar's numbers on every page (``m.Sidebar``): the late POs' count and the
         suppliers with the most of them, kept per reader as a screen is (``_serving``:
         a kept page served at once after a restart while the reader's access is the same),
         never Home's lists. With the read door (``page_sql``) one grouped read; with the
         old engine they come from Home's own kept page (only its longest late: ``partial``).
         Not read: no count (null), never 0. Reads ahead for the reader off the request path
-        so /api/sidebar never blocks synchronously on warm-up or Ask session prep."""
-        self._dispatch_sidebar_warm(reader)
+        so /api/sidebar never blocks synchronously on warm-up or Ask session prep.
+        ``ahead``: read ahead for the reader by the API itself (its warm-up's request): the
+        pages are read, no Ask session is made ready (``simple_ask.ready``)."""
+        self._dispatch_sidebar_warm(reader, ahead=ahead)
         return self._sidebar_served(reader)
 
-    def _dispatch_sidebar_warm(self, reader: Reader) -> None:
+    def _dispatch_sidebar_warm(self, reader: Reader, *, ahead: bool = False) -> None:
         """Run sidebar's warm + simple_ask.ready off the request path, deduplicated and
-        rate-limited per reader so repeated page loads never stall /api/sidebar."""
-        key = getattr(reader, "key", None) or id(reader)
+        rate-limited per reader (a read-ahead apart from the reader's own requests, so it
+        never holds back the session their own page makes ready) so repeated page loads
+        never stall /api/sidebar."""
+        key = (getattr(reader, "key", None) or id(reader), ahead)
         now = time.monotonic()
         lock = getattr(self, "_lock", None)
         if lock is None:
@@ -628,7 +632,7 @@ class ScreensMixin:
                 except Exception:  # noqa: BLE001 - best-effort warm-up so sidebar badge is ready
                     pass
                 try:
-                    simple_ask.ready(self, reader)
+                    simple_ask.ready(self, reader, ahead=ahead)
                 except Exception:  # noqa: BLE001 - best-effort warm-up
                     pass
             finally:
@@ -671,13 +675,9 @@ class ScreensMixin:
             try:
                 held_needs = held_fn((reader.key, reader.mode, ("home_needs",)))
                 if held_needs and hasattr(held_needs[1], "items"):
-                    # one rule with the app (app/src/app/_core/data.ts isDecision): a reply or a
-                    # task someone waits on you for (needs_you: the model's event needs); record
-                    # alerts and the owner's notices are their own Home sections
-                    home_decisions = sum(
-                        1 for it in held_needs[1].items
-                        if it.kind in ("reply", "task")
-                    )
+                    # one meaning with Home (12-15): the Needs you list's own count, the "N open"
+                    # its header says (the main list; the older and notice folds are not in it)
+                    home_decisions = len(held_needs[1].items)
             except Exception:  # noqa: BLE001
                 pass
             try:

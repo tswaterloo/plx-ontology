@@ -426,6 +426,47 @@ class EmailsThroughTheDoor(unittest.TestCase):
                 bc.refresh_changed(pg, "emails", {"ver": 0, "link": 0})
             self.assertEqual(self.flags(), before)
 
+    def test_a_refreshed_mails_thread_mates_are_not_written_again(self):
+        """12-15 storage: a refresh reads the flags of every message in the threads of the
+        mail it re-reads (a reply can answer an older message), and wrote every one of
+        them again, changed or not (a whole row and its index entries in WAL, a dead copy
+        each). A message read again leaves its thread mates' rows untouched while their
+        flags stay the same."""
+        import psycopg
+        rows_sql = (f"SELECT object_ids[1], mailbox, thread, xmin::text, row_to_json(t)::text "
+                    f"FROM {bv.SCHEMA}.emails t")
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            before = {r[0] + "|" + r[1]: r for r in pg.execute(rows_sql)}
+            threads: dict = {}
+            for key, row in before.items():
+                if row[2]:
+                    threads.setdefault((row[1], row[2]), []).append(row[0])
+            oid = next(oids[0] for oids in threads.values() if len(set(oids)) > 1)
+            mates = {k for k, r in before.items() if (r[1], r[2]) in {
+                (m, t) for (m, t), oids in threads.items() if oid in oids} and r[0] != oid}
+            self.assertTrue(mates)
+            marks = self.marks(pg)
+            old_ver = pg.execute("SELECT ver FROM ontology.object_versions WHERE object_id = "
+                                 "%s AND superseded_at IS NULL", (oid,)).fetchone()[0]
+            top = pg.execute("SELECT max(ver) FROM ontology.object_versions").fetchone()[0]
+            pg.execute("UPDATE ontology.object_versions SET ver = %s WHERE object_id = %s "
+                       "AND superseded_at IS NULL", (top + 1, oid))
+            pg.execute("UPDATE ontology.value_sources SET ver = %s WHERE ver = %s",
+                       (top + 1, old_ver))
+            try:
+                got = bc.refresh_changed(pg, "emails", marks)
+                self.assertGreaterEqual(got["read"], 1)   # the message was read again
+                after = {r[0] + "|" + r[1]: r for r in pg.execute(rows_sql)}
+            finally:   # the class's fixture as it was, for the tests after this one
+                pg.execute("UPDATE ontology.value_sources SET ver = %s WHERE ver = %s",
+                           (old_ver, top + 1))
+                pg.execute("UPDATE ontology.object_versions SET ver = %s WHERE ver = %s",
+                           (old_ver, top + 1))
+                bc.refresh_changed(pg, "emails", {"ver": 0, "link": 0})
+        self.assertEqual(set(after), set(before))
+        self.assertEqual({k: after[k][4] for k in mates}, {k: before[k][4] for k in mates})
+        self.assertEqual(sorted(k for k in mates if after[k][3] != before[k][3]), [])
+
     def test_an_in_place_refresh_never_stamps_a_code_fingerprint(self):
         """Rows a refresh keeps were built by the code the state row records: only a build
         stamps ``code`` (a refresh that stamped the current one would hide old rows)."""

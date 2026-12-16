@@ -126,6 +126,56 @@ class ServedFreshnessByCadenceTests(unittest.TestCase):
         self.assertFalse(aged(back, bounds, now)["stale"])
 
 
+class HeldRelationsTests(unittest.TestCase):
+    """12-15: the Portal's served freshness stayed at 12-05, "stale, lag 907,765 s": one
+    relation the Portal no longer offers held the oldest refresh, and an entry with a few
+    relations held from a failed refresh (``cached_mirror``) never moved."""
+
+    def test_a_table_the_portal_no_longer_offers_holds_nothing_back(self):
+        from ontology import delta
+
+        class Mirror:
+            def __init__(self):
+                self._conn = sqlite3.connect(":memory:")
+                self._conn.execute("CREATE TABLE upstream_catalog (id INTEGER, "
+                                   "relations_json TEXT)")
+                self._conn.execute("INSERT INTO upstream_catalog VALUES (1, ?)",
+                                   (json.dumps({"public.po": {}}),))
+
+            def describe(self):
+                return {"relations": {
+                    "public.po": {"last_refresh_at": ServedFreshnessByCadenceTests.ago(0.2)},
+                    "public.app_agent_access": {
+                        "last_refresh_at": ServedFreshnessByCadenceTests.ago(24 * 10)}}}
+
+            def close(self):
+                pass
+        refreshed, overdue = delta.capture_refresh_state("portal_api", Mirror, None)
+        self.assertFalse(overdue)
+        self.assertIsNotNone(refreshed)
+
+    def test_an_entry_with_relations_held_from_a_failed_refresh_moves(self):
+        import datetime as dt
+        from operating.pg import ontology_delta as od
+        now = dt.datetime(2026, 12, 15, 21, 0, tzinfo=dt.timezone.utc)
+        newest = (now - dt.timedelta(minutes=20)).isoformat()
+        held_rel = {"relation": "public.app_inventory_lot", "served_from": "cached_mirror",
+                    "captured_at": "2026-12-15T18:24:06Z", "label": "as of 18:24"}
+        read = {"state": "complete", "read_from": newest, "served_through": newest,
+                "captured_through": newest, "refresh_overdue": False}
+        for served_from, moves in (("cached_mirror", True), ("persisted_capture", False)):
+            with self.subTest(served_from=served_from):
+                held = json.dumps([{"source": "portal_api", "captured_at":
+                                    "2026-12-05T08:09:36Z", "lag_seconds": 907765,
+                                    "stale": True, "served_from": served_from,
+                                    "relations": [held_rel], "completeness": "complete"}])
+                moved = od.advance_freshness(held, {"portal_api": read}, now=now)
+                entry = json.loads(moved or held)[0]
+                self.assertEqual(entry["captured_at"] == newest, moves)
+                self.assertEqual(entry["stale"], not moves)
+                self.assertEqual(entry["relations"], [held_rel])   # still named, own time
+
+
 class LayerFreshnessTests(unittest.TestCase):
     """A layer's freshness reaches ``ontology.store_meta`` with its per-relation
     completeness: a family the layer read takes the layer's facts, or none, so a

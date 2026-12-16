@@ -695,7 +695,8 @@ class Writer:
             env = dict(agent_environment(os.environ))
             env["HOME"] = self.home
             env["CLAUDE_CONFIG_DIR"] = os.path.join(self.home, ".claude")
-            done = self.run(argv, input=prompt, capture_output=True, text=True,
+            from operating.card_text import run_model   # the one masked model entry
+            done = run_model(argv, runner=self.run, input=prompt, capture_output=True, text=True,
                             timeout=self.seconds, env=env, start_new_session=True)
             reply = json.loads(done.stdout or "{}")
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
@@ -728,7 +729,7 @@ class Writer:
         ``key``, ``draft_pending`` (running on the pool: ask again with the same key).
         ``tools``: the model may read the records as ``owner`` (every reader of the reply
         is the company's own: the caller decides)."""
-        from .card_text import mask_served
+        from .card_text import mask_model
         running = self._running.get(key) if key else None
         if running is not None:
             if not running.done():
@@ -739,11 +740,11 @@ class Writer:
             except Exception:  # noqa: BLE001 - a failed call is tried again
                 return None, "draft_failed"
             return self._finish(material, got, why, looked, people)
-        prompt = mask_served(prompt_of(material))
+        prompt = mask_model(prompt_of(material))
         why = self._screen(event, people, owner, prompt, material.all_text())
         if why:
             return None, why
-        tools_prompt = mask_served(prompt_of(material, tools=True)) if tools else ""
+        tools_prompt = mask_model(prompt_of(material, tools=True)) if tools else ""
         self.calls += 1
         if key is None:
             return self._finish(material, *self._ask(prompt, tools_prompt, owner, tools), people)
@@ -789,11 +790,11 @@ class Writer:
         """The full reply from the person's one ``line`` (a ``your_call`` card answered), or
         (None, why): ``empty_line``, a screen, ``figure_not_in_material`` (a figure neither
         the line nor the material states), ``draft_failed``. Sends nothing."""
-        from .card_text import mask_served
+        from .card_text import mask_model
         line = (line or "").strip()
         if not line:
             return None, "empty_line"
-        prompt = mask_served(line_prompt_of(material, line))
+        prompt = mask_model(line_prompt_of(material, line))
         why = self._screen(event, people, owner, prompt, material.all_text() + "\n" + line)
         if why:
             return None, why

@@ -1748,11 +1748,13 @@ def _blind(args: argparse.Namespace, environ: Mapping[str, str], world: keys.Wor
             "--tools", "", "--no-session-persistence"] + (
         ["--model", args.model] if args.model else [])
     if spawn is None:
-        out = subprocess.run(argv, env=agent_environment(dict(environ)), input=prompt,
+        from operating.card_text import run_model   # the one masked model entry
+        out = run_model(argv, env=agent_environment(dict(environ)), input=prompt,
                              capture_output=True, text=True, timeout=args.timeout,
                              check=False).stdout
     else:
-        out = spawn(argv, prompt)
+        from operating.card_text import spawn_model   # the one masked model entry
+        out = spawn_model(spawn, argv, prompt)
     try:
         text = json.loads(out).get("result") or ""
         reply = json.loads(re.search(r"\{.*\}", text, re.S).group(0))

@@ -790,6 +790,152 @@ class RepositoryOriginalTests(CapturedOriginalsCase):
                 self.assertFalse(audience.allows(QUALITY, resource))
 
 
+class ColdHostSearchTests(CapturedOriginalsCase):
+    """Every Ask session's tools run in fresh host processes (live 12-15: a cold host's
+    originals search 4.3 s p50 against 0.4 s warm). What a search reads of each original
+    it does not list costs no re-hash of the bytes, and an original's identifier mentions
+    are read back from the state's kept mentions by the next cold process; neither ever
+    serves a text whose bytes were not re-hashed, nor changes what is found."""
+
+    PO_ORIGINAL = "co-aaaaaaaaaaa8"
+    PO_TEXT = "Purchase order PO106093 for the bottle filler, freight included.\n"
+
+    def setUp(self):
+        super().setUp()
+        self.add(self.PO_ORIGINAL, "filler order.txt", self.PO_TEXT.encode(), drive=DRIVE,
+                 item="01FILEC")
+
+    def cold(self):
+        """A fresh host process: nothing remembered in memory."""
+        from operating import ontology_tools_evidence as ote
+        with ote._MENTIONS_LOCK:
+            ote._MENTIONS.clear()
+            ote._MENTIONS_HELD = 0
+        return self.runtime_server(QUALITY)
+
+    def rehashed(self, runtime):
+        seen = []
+        real = runtime.captured_originals._bytes_ok
+        runtime.captured_originals._bytes_ok = lambda receipt: (
+            seen.append(receipt["entry_id"]), real(receipt))[1]
+        return seen
+
+    def test_a_search_rehashes_only_the_originals_it_lists(self):
+        runtime, server = self.cold()
+        seen = self.rehashed(runtime)
+        _answer, found = self.documents(server, "PO106093")
+        self.assertEqual(found, [f"original://{self.PO_ORIGINAL}"])
+        self.assertEqual(seen, [self.PO_ORIGINAL])
+        del seen[:]
+        _answer, found = self.documents(server, "PO999999")
+        self.assertEqual(found, [])
+        self.assertEqual(seen, [])
+
+    def test_a_listed_original_whose_bytes_changed_is_decided_as_unreadable(self):
+        _runtime, server = self.cold()
+        before, found = self.documents(server, "PO106093")
+        self.assertEqual(found, [f"original://{self.PO_ORIGINAL}"])
+        self.assertTrue(before["documents"][0]["mentions"])
+        receipt = json.loads((self.store / "receipts" / VERSION
+                              / f"{self.PO_ORIGINAL}.json").read_text())
+        (self.case_state / receipt["stored"]).write_bytes(b"tampered")
+        runtime, server = self.cold()
+        answer, found = self.documents(server, "PO106093")
+        # its text read without the re-hash matched; the re-hash refused it, so nothing
+        # of that text is served: no mention, as when the text was never readable
+        self.assertNotIn(self.PO_TEXT.strip(), json.dumps(answer))
+        self.assertEqual([d for d in answer["documents"] if d.get("mentions")], [])
+
+    def test_a_cold_process_reads_the_kept_mentions_and_finds_the_same(self):
+        from ontology import mentions as om
+        from operating import mentions_disk
+        _runtime, server = self.cold()
+        warm, found = self.documents(server, "PO106093")
+        self.assertEqual(found, [f"original://{self.PO_ORIGINAL}"])
+        kept = list((self.case_state / mentions_disk.DIR).rglob("*.json"))
+        self.assertTrue(kept)
+        _runtime, server = self.cold()
+        with mock.patch.object(om, "extract", side_effect=AssertionError("extracted again")):
+            again, _found = self.documents(server, "PO106093")
+        self.assertEqual(again["documents"], warm["documents"])
+
+    def test_a_kept_file_that_does_not_read_back_is_derived_again_and_said(self):
+        from operating import mentions_disk
+        _runtime, server = self.cold()
+        warm, _found = self.documents(server, "PO106093")
+        for path in (self.case_state / mentions_disk.DIR).rglob("*.json"):
+            path.write_text('{"format": "other", "mentions": [{"start": 0}]}')
+        _runtime, server = self.cold()
+        with self.assertLogs("operating.mentions_disk", "WARNING") as said:
+            again, _found = self.documents(server, "PO106093")
+        self.assertEqual(again["documents"], warm["documents"])
+        self.assertIn("invalid_file", "".join(said.output))
+
+    def test_an_unwritable_state_still_finds_and_says_so_once(self):
+        from operating import mentions_disk
+        disk = mentions_disk.MentionsDisk(self.case_state / "missing" / "deeper")
+        with self.assertLogs("operating.mentions_disk", "WARNING") as said:
+            self.assertFalse(disk.put("a" * 64, [{"start": 0}]))
+            self.assertFalse(disk.put("b" * 64, [{"start": 0}]))
+        self.assertEqual(len(said.output), 1)
+        self.assertFalse(disk.writable)
+
+    def test_a_value_json_would_change_is_never_kept(self):
+        from operating import mentions_disk
+        disk = mentions_disk.MentionsDisk(self.case_state)
+        with self.assertLogs("operating.mentions_disk", "WARNING"):
+            self.assertFalse(disk.put("c" * 64, [{"span": (1, 2)}]))
+        self.assertIsNone(disk.get("c" * 64))
+
+
+class MentionsDiskTests(unittest.TestCase):
+    """The kept mentions: one code definition, owner-only per user, old codes swept."""
+
+    def setUp(self):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+
+    def test_the_code_is_the_extractor_code_which_covers_the_grammar_modules(self):
+        from ontology import mention_cache
+        from operating import mentions_disk
+        self.assertEqual(mentions_disk.code(), mention_cache.extractor_code()[:16])
+        real = Path.read_bytes
+        changed = lambda path: real(path) + (b"#" if path.name == "units.py" else b"")
+        with mock.patch.object(Path, "read_bytes", changed):
+            self.assertNotEqual(mention_cache.extractor_code()[:16], mentions_disk.code())
+
+    def test_each_user_keeps_its_own_owner_only_files(self):
+        from operating import mentions_disk
+        mine = mentions_disk.MentionsDisk(self.state, uid=1001)
+        other = mentions_disk.MentionsDisk(self.state, uid=1002)
+        self.assertTrue(mine.put("a" * 64, [{"start": 1}]))
+        self.assertIsNone(other.get("a" * 64))
+        self.assertTrue(other.put("a" * 64, [{"start": 2}]))
+        self.assertEqual(mine.get("a" * 64), ({"start": 1},))
+        kept = mine._path("a" * 64)
+        self.assertEqual(kept.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(kept.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(mine.root.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(mine.root.parent.stat().st_mode & 0o7777, 0o2770)
+
+    def test_a_new_code_sweeps_all_but_the_newest_two_of_this_users_folders(self):
+        from operating import mentions_disk
+        base = self.state / mentions_disk.DIR
+        for n, name in enumerate(("1" * 16, "2" * 16, "3" * 16)):
+            for uid in ("u1001", "u1002"):
+                (base / name / uid).mkdir(parents=True)
+            os.utime(base / name, ns=(n * 10**9, n * 10**9))
+        with self.assertLogs("operating.mentions_disk", "INFO"):
+            self.assertTrue(mentions_disk.MentionsDisk(self.state, uid=1001)
+                            .put("b" * 64, [{"start": 0}]))
+        left = sorted(str(p.relative_to(base)) for p in base.glob("*/u*"))
+        self.assertEqual(left, sorted([f"{'1' * 16}/u1002", f"{'2' * 16}/u1002",
+                                       f"{'3' * 16}/u1001", f"{'3' * 16}/u1002",
+                                       f"{mentions_disk.code()}/u1001"]))
+
+
 class CardinalityTests(CapturedOriginalsCase):
     def test_every_visible_member_is_listed_once_at_1_10_and_60(self):
         added: set[str] = set()

@@ -23,17 +23,21 @@ CLAIM_S=180
 scopes() { ls -d "$U"/*.scope "$U"/*/*.scope 2>/dev/null; }
 cmdlines() { local p; for p in $(cat "$1/cgroup.procs" 2>/dev/null); do { tr '\0' ' ' < "/proc/$p/cmdline"; } 2>/dev/null; echo; done; }
 # a test run or the test Postgres (their memory is the test runs' own, sized by the worker count)
+# 12-16: never "cmdlines | grep -q" under pipefail: grep -q leaves at the first match, the writer dies of SIGPIPE
+# (141) and the pipeline fails, so the test Postgres (six processes, memory.peak 33 GB since it started) was read as
+# another job's 32 GB of headroom on both Sparks: 1-5 test workers instead of 10-15, the nightly suite 2.6 h.
+# The whole command list is read first, then matched.
 is_test() {
   case "$(basename "$1")" in plx-test-*|plx-tests-pg-*) return 0 ;; esac
-  cmdlines "$1" | grep -qE 'plx-tests/pg/bin/postgres|tools/main_ci\.py|spark_test_remote' && return 0
-  return 1
+  local c; c=$(cmdlines "$1")
+  [[ "$c" =~ plx-tests/pg/bin/postgres|tools/main_ci\.py|spark_test_remote ]]
 }
 lane_runs() {
   local d
   for d in $(scopes); do
     case "$(basename "$d")" in
       plx-test-lane-*.scope) echo "$d" ;;
-      run-u*.scope) [ "$(cat "$d/cpu.weight" 2>/dev/null)" = 100 ] && cmdlines "$d" | grep -q 'spark_test_remote' && echo "$d" ;;
+      run-u*.scope) [ "$(cat "$d/cpu.weight" 2>/dev/null)" = 100 ] && [[ "$(cmdlines "$d")" == *spark_test_remote* ]] && echo "$d" ;;
     esac
   done
 }

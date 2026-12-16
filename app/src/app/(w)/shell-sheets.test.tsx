@@ -576,11 +576,11 @@ describe("RecordSheet Sage 300 executive cleanup & always-clickable exact links"
     expect(within(peek).queryByText("PO100414")).toBeNull();
   });
 
-  it("surfaces Quotes & Pricing, Quality Holds & Batches, and Meetings & Briefs in Cmd+K Browse Records, and hides Quotes/Quality/Artifacts in View-As", async () => {
+  it("surfaces Quality Holds & Batches and Meetings & Briefs in Cmd+K Browse Records (no Quotes page: quotes are made in Ask), and hides Quality/Artifacts in View-As", async () => {
     render(<SearchSheet open onOpen={vi.fn()} onRecord={vi.fn()} tell={vi.fn()} nav={NAV} />);
-    expect(await screen.findByText("Quotes & Pricing")).toBeInTheDocument();
-    expect(screen.getByText("Quality Holds & Batches")).toBeInTheDocument();
-    expect(screen.getByText("Deliverables & Form Fill")).toBeInTheDocument();
+    expect(await screen.findByText("Quality Holds & Batches")).toBeInTheDocument();
+    expect(screen.queryByText("Quotes & Pricing")).toBeNull();
+    expect(screen.getByText("Artifacts")).toBeInTheDocument();
     expect(screen.getByText("Meetings & Briefs")).toBeInTheDocument();
 
     const input = await screen.findByRole("combobox", { name: "Search or ask" });
@@ -588,14 +588,14 @@ describe("RecordSheet Sage 300 executive cleanup & always-clickable exact links"
     expect(await screen.findByText("Quality Holds & Batches")).toBeInTheDocument();
     cleanup();
 
-    // During View-As, /quotes, /quality and /artifacts are filtered out of Cmd+K Browse Records while /meetings stays
+    // During View-As, /quality and /artifacts are filtered out of Cmd+K Browse Records while /meetings stays
     setViewingAs({ key: "0123456789abcdef0123", name: "Vince" });
     try {
       render(<SearchSheet open onOpen={vi.fn()} onRecord={vi.fn()} tell={vi.fn()} nav={NAV} />);
       expect(await screen.findByText("Meetings & Briefs")).toBeInTheDocument();
       expect(screen.queryByText("Quotes & Pricing")).toBeNull();
       expect(screen.queryByText("Quality Holds & Batches")).toBeNull();
-      expect(screen.queryByText("Deliverables & Form Fill")).toBeNull();
+      expect(screen.queryByText("Artifacts")).toBeNull();
     } finally {
       setViewingAs(null);
     }

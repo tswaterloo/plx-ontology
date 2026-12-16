@@ -378,6 +378,19 @@ class CitationReader:
     def original_text(self, handle: str, actor: Actor) -> dict[str, Any] | None:
         return None
 
+    def original_search_text(self, handle: str, actor: Actor) -> dict[str, Any] | None:
+        """``original_text`` for matching a search against (the same gate, the same
+        stored text), allowed to skip the re-hash of the stored bytes: then its
+        ``bytes_checked`` is False and the caller reads ``original_text`` before it lists
+        or quotes the original (``EvidenceTools._original_documents_in``). By default
+        ``original_text`` itself."""
+        return self.original_text(handle, actor)
+
+    def derived_dir(self) -> Path | None:
+        """A directory where reader-independent derivations of texts this reader opened
+        may be kept between processes (``operating.mentions_disk``); None: none."""
+        return None
+
     def captured_originals(self, actor: Actor, words: Sequence[str], limit: int
                            ) -> dict[str, Any]:
         """The capture store's case originals ``actor`` may read now
@@ -1233,6 +1246,16 @@ class RuntimeCitations(CitationReader):
             return self.runtime.originals.text_document(handle, actor)
         except Exception:  # noqa: BLE001 - unreadable for this reader now
             return None
+
+    def original_search_text(self, handle: str, actor: Actor) -> dict[str, Any] | None:
+        try:
+            return self.runtime.originals.text_document(handle, actor, rehash=False)
+        except Exception:  # noqa: BLE001 - unreadable for this reader now
+            return None
+
+    def derived_dir(self) -> Path | None:
+        state = getattr(self.runtime, "state_dir", None)
+        return None if state is None else Path(state)
 
     def captured_originals(self, actor: Actor, words: Sequence[str], limit: int
                            ) -> dict[str, Any]:
@@ -3380,6 +3403,8 @@ class EvidenceTools:
         bare = info["bare"]
         query_wanted = set(info["query_keys"])
         out = []
+        from operating import mentions_disk
+        disk = mentions_disk.for_dir(self.reader.derived_dir())
         original_deadline = time.monotonic() + ORIGINAL_SCAN_SECONDS
         for scanned, summary in enumerate(listed):
             if time.monotonic() >= original_deadline:
@@ -3398,46 +3423,27 @@ class EvidenceTools:
             captured_match = summary.get("match", False)
             needs_text = bool(wanted) or (bool(query) and not name_hit and (
                 captured_match is False or captured_match == "text"))
-            text_view = self.reader.original_text(citation, actor) if needs_text else None
-            text_hit = captured_match == "text" if captured_match is not False else (
-                text_view is not None and holds_words(
-                    words, filename, vocabulary(str(text_view.get("text") or ""))))
-            mentions: list[dict[str, Any]] = []
-            if text_view is not None and wanted:
-                text = text_view.get("text") or ""
-                pages = text_view.get("pages") or []
-                for found in _text_mentions(text):
-                    pair = (found["identifier_kind"], found["normalized"])
-                    if found["normalized"] is None:
-                        continue
-                    read = bare is not None and (
-                        self._key_matches(pair, found, query_wanted)
-                        or self._twin_of(pair, bare["keys"]))
-                    if not (read or self._key_matches(pair, found, wanted)):
-                        continue
-                    if read:
-                        bare["readings"].setdefault(pair[0], set()).add(pair[1])
-                    page_handle = _page_citation(citation, pages, found["start"])
-                    mention: dict[str, Any] = _with_normalized({
-                        "identifier_kind": found["identifier_kind"],
-                        "span": _envelope(text[found["start"]:found["end"]], page_handle),
-                        "tier": "lead", "external_assertion": True},
-                        found["identifier_kind"], str(found["normalized"]), page_handle)
-                    if root is not None:
-                        mention["object_id"] = root
-                    mentions.append(mention)
-            if wanted and not mentions and text_view is not None:
-                # No match on the pages read is never absence from the pages not read.
-                skipped = extraction_skipped(
-                    (text_view.get("view") or {}).get("extraction") or {})
-                if skipped is not None:
-                    capped.append(skipped_gap(citation, skipped))
-            by_root = root is None or bool(mentions)
-            by_query = True
-            if query:
-                by_query = bool(mentions) if not tokens else (
-                    bool(mentions) or name_hit or text_hit)
-            if not (by_root and by_query):
+            # Matched first on the text read without the bytes' re-hash; an original that
+            # would be listed or named in a gap is read again with it, and decided again
+            # on that text (``CitationReader.original_search_text``): none is served from
+            # a text whose bytes were not re-hashed.
+            text_view = self.reader.original_search_text(citation, actor) \
+                if needs_text else None
+            asked = (query, tokens, words, name_hit, wanted, query_wanted, bare, root)
+            scan = self._original_scan(citation, filename, text_view, captured_match,
+                                       asked, disk)
+            if text_view is not None and text_view.get("bytes_checked") is False \
+                    and (scan["listed"] or scan["capped"] is not None):
+                # None (bytes gone or changed): decided with no text, as before
+                text_view = self.reader.original_text(citation, actor)
+                scan = self._original_scan(citation, filename, text_view, captured_match,
+                                           asked, disk)
+            mentions, text_hit = scan["mentions"], scan["text_hit"]
+            for kind, value in scan["readings"]:
+                bare["readings"].setdefault(kind, set()).add(value)
+            if scan["capped"] is not None:
+                capped.append(scan["capped"])
+            if not scan["listed"]:
                 continue
             snippet = mentions[0]["span"] if mentions else None
             if snippet is None and text_hit and not name_hit and text_view is not None:
@@ -3447,6 +3453,58 @@ class EvidenceTools:
                         "date": None, "snippet": snippet,
                         "mentions": mentions, "_order": (None, citation)})
         return out, gaps + capped_gaps(capped, "source:original", "original(s)")
+
+    def _original_scan(self, citation: str, filename: str, text_view: Any,
+                       captured_match: Any, asked: tuple, disk: Any) -> dict[str, Any]:
+        """One original's text matched against a documents search
+        (``_original_documents_in``; ``asked``: its query, tokens, content words, file-name
+        hit, wanted and query keys, bare reading and root): the identifier ``mentions`` of
+        the wanted keys, ``text_hit`` (the query's words), the bare-number ``readings`` it
+        would add, ``capped`` (the gap of pages its extraction skipped, when nothing
+        matched) and ``listed``. Changes nothing."""
+        query, tokens, words, name_hit, wanted, query_wanted, bare, root = asked
+        text_hit = captured_match == "text" if captured_match is not False else (
+            text_view is not None and holds_words(
+                words, filename, vocabulary(str(text_view.get("text") or ""))))
+        mentions: list[dict[str, Any]] = []
+        readings: list[tuple[str, str]] = []
+        if text_view is not None and wanted:
+            text = text_view.get("text") or ""
+            pages = text_view.get("pages") or []
+            for found in _text_mentions(text, disk):
+                pair = (found["identifier_kind"], found["normalized"])
+                if found["normalized"] is None:
+                    continue
+                read = bare is not None and (
+                    self._key_matches(pair, found, query_wanted)
+                    or self._twin_of(pair, bare["keys"]))
+                if not (read or self._key_matches(pair, found, wanted)):
+                    continue
+                if read:
+                    readings.append(pair)
+                page_handle = _page_citation(citation, pages, found["start"])
+                mention: dict[str, Any] = _with_normalized({
+                    "identifier_kind": found["identifier_kind"],
+                    "span": _envelope(text[found["start"]:found["end"]], page_handle),
+                    "tier": "lead", "external_assertion": True},
+                    found["identifier_kind"], str(found["normalized"]), page_handle)
+                if root is not None:
+                    mention["object_id"] = root
+                mentions.append(mention)
+        capped = None
+        if wanted and not mentions and text_view is not None:
+            # No match on the pages read is never absence from the pages not read.
+            skipped = extraction_skipped(
+                (text_view.get("view") or {}).get("extraction") or {})
+            if skipped is not None:
+                capped = skipped_gap(citation, skipped)
+        by_root = root is None or bool(mentions)
+        by_query = True
+        if query:
+            by_query = bool(mentions) if not tokens else (
+                bool(mentions) or name_hit or text_hit)
+        return {"mentions": mentions, "text_hit": text_hit, "readings": readings,
+                "capped": capped, "listed": by_root and by_query}
 
     def _twin_of(self, pair: tuple[str, str], readings: Sequence[tuple[str, str]]) -> bool:
         same = getattr(self.base.grammar, "same_number", None)
@@ -4067,26 +4125,31 @@ def kept_mentions(document: Mapping[str, Any], keep: int) -> dict[str, Any]:
                 mention_summary=dict(summary, next_mention_offset=summary["offset"] + keep))
 
 
-def _text_mentions(text: Any) -> Sequence[Mapping[str, Any]]:
+def _text_mentions(text: Any, disk: Any = None) -> Sequence[Mapping[str, Any]]:
     """``ontology.mentions.extract(text)``, remembered by the text's SHA-256 and the
     identifier grammar it ran with. A pure function of the text: a documents search
     reads the same originals' texts on every call, and the extraction was most of its
     cost. Nothing about a reader is in the key or the result (each call still opens
     the text through its own gate first). An extraction that raises is not remembered
     and raises to the caller as before. Least recently used out first past
-    ``TEXT_MENTIONS_BOUND`` mentions."""
+    ``TEXT_MENTIONS_BOUND`` mentions. ``disk`` (``operating.mentions_disk.MentionsDisk``):
+    also kept between processes, since every Ask session's hosts start cold."""
     global _MENTIONS_HELD
     from ontology.mentions import extract
     if not isinstance(text, str) or not text:
         return extract(text)
-    key = (id(identifiers.schema()), len(text),
-           hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest())
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    key = (id(identifiers.schema()), len(text), digest)
     with _MENTIONS_LOCK:
         found = _MENTIONS.get(key)
         if found is not None:
             _MENTIONS.move_to_end(key)
             return found
-    found = tuple(extract(text))
+    found = disk.get(digest) if disk is not None else None
+    if found is None:
+        found = tuple(extract(text))
+        if disk is not None:
+            disk.put(digest, found)
     with _MENTIONS_LOCK:
         if key not in _MENTIONS:
             _MENTIONS[key] = found

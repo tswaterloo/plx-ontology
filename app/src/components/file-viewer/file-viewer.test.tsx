@@ -4,11 +4,16 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { GridSheet, WorkbookGridData } from "@/lib/api";
 import { ApiError } from "@/lib/errors";
 
-const api = vi.hoisted(() => ({ getWorkbookGrid: vi.fn(), getGridRows: vi.fn(), getFilePages: vi.fn(), filePageImage: vi.fn() }));
+const api = vi.hoisted(() => ({
+  getWorkbookGrid: vi.fn(), getGridRows: vi.fn(), getFilePages: vi.fn(), filePageImage: vi.fn(),
+  browseSharePoint: vi.fn(), checkSharePointSave: vi.fn(), uploadArtifactToSharePoint: vi.fn(),
+}));
 vi.mock("@/lib/api", async (orig) => ({ ...(await orig<object>()), ...api }));
 
 import { FileViewer, viewOf } from "./file-viewer";
 import { dpiFor } from "./page-viewer";
+import { OpenInOffice, officeApp } from "./open-in-office";
+import { SheetChart, formatValue, niceTicks, textWidth } from "./sheet-chart";
 
 function sheet(rows: number, extra: Partial<GridSheet> = {}): GridSheet {
   const cells: GridSheet["cells"] = [
@@ -78,6 +83,24 @@ describe("FileViewer", () => {
     expect(within(table).getByText("MC449")).toBeTruthy();
     // a hidden sheet is listed as hidden
     expect(screen.getByTestId("workbook-tab-1").getAttribute("title")).toContain("hidden");
+  });
+
+  // 12-15 walk: an A1 title under frozen panes (2 columns, 4 rows) showed "10 mo": B1, frozen
+  // and opaque at the same level, was drawn over the text Excel lets run across it
+  it("lets a title in the frozen corner run over the empty frozen cells beside it, above them", async () => {
+    const corner = sheet(0, {
+      cells: [[0, 0, "10 most overdue customer invoices", 1, "s"], [4, 2, "x", 0, "s"]],
+      cols: [{ from: 0, to: 0, px: 40 }], merges: [], freeze: { rows: 4, cols: 2 }, max_row: 5, max_col: 3,
+    });
+    api.getWorkbookGrid.mockResolvedValue({ ...book(0), sheets: [corner] });
+    render(<FileViewer handle="file:f_000000000000000000000001" name="Lines.xlsx" />);
+    const table = await screen.findByTestId("workbook-grid-table");
+    const title = within(table).getByText("10 most overdue customer invoices");
+    const a1 = title.closest("td")!;
+    const b1 = a1.nextElementSibling as HTMLElement;
+    expect(a1.style.overflow).toBe("visible");
+    expect(parseFloat((title as HTMLElement).style.width)).toBeGreaterThan(40);   // runs past A's 40 px
+    expect(Number(a1.style.zIndex)).toBeGreaterThan(Number(b1.style.zIndex));
   });
 
   it("reads the complete flat sheet and keeps the filter and formula when switching to the original grid", async () => {
@@ -182,5 +205,131 @@ describe("FileViewer", () => {
     expect(dpiFor(612, 612, 1)).toBe(72);
     expect(dpiFor(612, 612, 2)).toBe(160);
     expect(dpiFor(5000, 612, 2)).toBe(288);
+  });
+});
+
+describe("SheetChart", () => {
+  const names = ["SIDIA INC (SIDIA01)", "DANDYLION PET INC (DLION01)", "Soapbox Soaps, LLC (SOAPB11)"];
+  const series = [{ name: "Net revenue", categories: names, values: ["279529.24", "69128.26", "325473.02"], kind: "bar", stacked: false }];
+
+  it("gives category names the room they need: whole names, never cut to a fixed length (12-14 'A INC (S')", () => {
+    render(<SheetChart title="Top customers" kind="bar" series={series} width={620} height={300} dress={{ reverse: true, value_format: "#,##0", data_labels: true, legend: null }} />);
+    const svg = screen.getByTestId("sheet-chart");
+    const shown = Array.from(svg.querySelectorAll("text")).map((t) => Array.from(t.querySelectorAll("tspan")).map((s) => s.textContent).join(" ") || t.lastChild?.textContent || "");
+    for (const n of names) expect(shown.join("|")).toContain(n);
+    // the value labels as the workbook formats them; no legend when the chart has none
+    expect(shown).toContain("279,529");
+    expect(svg.querySelectorAll("rect[rx]").length).toBe(0);
+  });
+
+  it("draws the first category on top only when the axis runs maxMin, as Excel does", () => {
+    const tops = (reverse: boolean) => {
+      const { unmount } = render(<SheetChart title="" kind="bar" series={series} width={500} height={240} dress={{ reverse }} />);
+      const bars = Array.from(screen.getByTestId("sheet-chart").querySelectorAll("rect")).map((r) => Number(r.getAttribute("y")));
+      unmount();
+      return bars;
+    };
+    expect(tops(true)[0]).toBeLessThan(tops(true)[2]);
+    expect(tops(false)[0]).toBeGreaterThan(tops(false)[2]);
+  });
+
+  // every label of a chart as shown (its lines joined), and what is drawn past the chart's edges
+  const labelsOf = (svg: Element) =>
+    Array.from(svg.querySelectorAll("text")).map((t) => {
+      const spans = Array.from(t.querySelectorAll("tspan")).map((x) => x.textContent ?? "");
+      return spans.length ? spans.join(" ") : (t.lastChild?.textContent ?? "");
+    });
+  const whole = (shown: string[], name: string) => shown.some((s) => s.replace(/\s+/g, "") === name.replace(/\s+/g, ""));
+  const long = ["LTF Club Operations Company Canada, Inc.", "No Pong Natural Products Ltd. C/O WIZMO", "Miracle 10/Plastic Surgery Clinic", "Dandylion Pet INC", "SIDIA"];
+  const vals = ["54425", "41718", "27296", "78490", "100000"];
+
+  it("shows every label whole in a small chart: names, title and legend wrapped or smaller, never cut (12-15 'dylion Pe')", () => {
+    for (const kind of ["bar", "column"]) {
+      const two = [
+        { name: "Invoiced revenue before tax (CAD)", categories: long, values: vals, kind, stacked: false },
+        { name: "Credit notes tied to orders (CAD)", categories: long, values: vals, kind, stacked: false },
+        { name: "Net revenue after all credit notes (CAD)", categories: long, values: vals, kind, stacked: false },
+      ];
+      const { unmount } = render(
+        <SheetChart title="Invoiced revenue, top 10 customers by net revenue after credit notes (CAD)" kind={kind} series={two} width={320} height={240} dress={{ legend: "b" }} />,
+      );
+      const svg = screen.getByTestId("sheet-chart");
+      const shown = labelsOf(svg);
+      expect(shown.join("|")).not.toContain("…");
+      for (const n of long) expect(whole(shown, n), `${kind}: ${n}`).toBe(true);
+      for (const s of two) expect(whole(shown, s.name), `${kind} legend: ${s.name}`).toBe(true);
+      expect(whole(shown, "Invoiced revenue, top 10 customers by net revenue after credit notes (CAD)")).toBe(true);
+      unmount();
+    }
+  });
+
+  it("keeps labels inside the chart: a turned name's start and the value axis's last tick", () => {
+    const { unmount } = render(<SheetChart title="" kind="column" series={[{ name: "", categories: long, values: vals, kind: "column", stacked: false }]} width={360} height={260} />);
+    const first = Array.from(screen.getByTestId("sheet-chart").querySelectorAll("text[transform]"))[0];
+    const lines = Array.from(first.querySelectorAll("tspan")).map((t) => textWidth(t.textContent ?? "", Number(first.getAttribute("font-size"))));
+    expect(Number(first.getAttribute("x")) - Math.max(...lines) * Math.SQRT1_2).toBeGreaterThanOrEqual(0);
+    unmount();
+    render(<SheetChart title="" kind="bar" series={[{ name: "", categories: long, values: vals, kind: "bar", stacked: false }]} width={360} height={260} />);
+    const ticks = Array.from(screen.getByTestId("sheet-chart").querySelectorAll("text[font-size='10'][text-anchor='middle']"));
+    const last = ticks[ticks.length - 1];
+    expect(Number(last.getAttribute("x")) + textWidth(last.textContent ?? "", 10) / 2).toBeLessThanOrEqual(360);
+  });
+
+  it("prints numbers by the chart's own Excel format, and rounds its axis", () => {
+    expect(formatValue(279529.24, "#,##0")).toBe("279,529");
+    expect(formatValue(279529.24, '#,##0,"K"')).toBe("280K");
+    expect(formatValue(0.356, "0.0%")).toBe("35.6%");
+    expect(formatValue(1234.5, '"$"#,##0.00')).toBe("$1,234.50");
+    expect(formatValue(125000, "", true)).toBe("125K");
+    expect(niceTicks(0, 325473, 8)).toEqual([0, 50000, 100000, 150000, 200000, 250000, 300000, 350000]);
+  });
+});
+
+describe("OpenInOffice", () => {
+  beforeEach(() => vi.clearAllMocks());
+  const doc = { name: "Revenue.xlsx", kind: "xlsx", download_url: "/api/instruct/files/f_000000000000000000000001" };
+
+  it("is offered only for files Office opens online", () => {
+    expect(officeApp("a.xlsx")).toBe("Excel");
+    expect(officeApp("Memo", "docx")).toBe("Word");
+    expect(officeApp("Deck.pptx")).toBe("PowerPoint");
+    expect(officeApp("a.csv")).toBeNull();
+    expect(officeApp("a.pdf")).toBeNull();
+  });
+
+  it("saves nothing until the person confirms, then saves to their own OneDrive and opens it there", async () => {
+    const tab = { opener: {}, document: { title: "", body: { textContent: "" } }, location: { href: "" }, close: vi.fn() };
+    const open = vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
+    api.browseSharePoint.mockResolvedValue({ kind: "libraries", total: 2, next_offset: null, libraries: [
+      { drive_id: "team", folder_id: "root1", site: "Sales", library: "Documents", personal: false, folders: 3 },
+      { drive_id: "mine", folder_id: "root2", site: "OneDrive", library: "Documents", personal: true, folders: 1 },
+    ] });
+    api.checkSharePointSave.mockResolvedValue({ status: "ok", reason: "", message: "", retry: false, taken: true, free_name: "Revenue (2).xlsx" });
+    api.uploadArtifactToSharePoint.mockResolvedValue({ status: "saved", reason: "", message: "", retry: false, web_url: "https://contoso-my.sharepoint.com/x/Revenue.xlsx" });
+    render(<OpenInOffice doc={doc} />);
+    await userEvent.click(screen.getByTestId("open-in-office"));
+    expect(api.uploadArtifactToSharePoint).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByTestId("open-in-office-go"));
+    await waitFor(() => expect(tab.location.href).toBe("https://contoso-my.sharepoint.com/x/Revenue.xlsx"));
+    expect(api.uploadArtifactToSharePoint).toHaveBeenCalledWith(expect.objectContaining({
+      drive_id: "mine", folder_id: "root2", name: "Revenue (2).xlsx", confirm: true, artifact_id: "f_000000000000000000000001",
+    }));
+    expect(tab.opener).toBeNull();
+    open.mockRestore();
+  });
+
+  it("with no OneDrive of their own, says so, writes nothing and closes the tab it opened", async () => {
+    const tab = { opener: {}, document: { title: "", body: { textContent: "" } }, location: { href: "" }, close: vi.fn() };
+    const open = vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
+    api.browseSharePoint.mockResolvedValue({ kind: "libraries", total: 1, next_offset: null, libraries: [
+      { drive_id: "team", folder_id: "root1", site: "Sales", library: "Documents", personal: false, folders: 3 },
+    ] });
+    render(<OpenInOffice doc={doc} />);
+    await userEvent.click(screen.getByTestId("open-in-office"));
+    await userEvent.click(screen.getByTestId("open-in-office-go"));
+    expect(await screen.findByTestId("open-in-office-failed")).toHaveTextContent("OneDrive isn't reachable");
+    expect(api.uploadArtifactToSharePoint).not.toHaveBeenCalled();
+    expect(tab.close).toHaveBeenCalled();
+    open.mockRestore();
   });
 });

@@ -121,16 +121,28 @@ def _ensure(conn: Any, schema: str, names: Iterable[str]) -> None:
 
 def ok(conn: Any, schema: str, views: Iterable[str], *, watermark: Any, at: dt.datetime,
        versions: Mapping[str, str] | None = None,
-       seconds: Mapping[str, Any] | None = None) -> None:
+       seconds: Mapping[str, Any] | None = None,
+       trains: Iterable[str] = ()) -> None:
     """``views`` hold every change up to ``watermark`` as of ``at``: the failure and any
-    hold end."""
+    hold end. A view of ``trains`` (its table built by other code, :func:`needs_train`) is
+    current but still waits for its train: its ``needs_train`` mark, ``failing_since`` and
+    the print it was built by stay, so the alarm counts from the first mark and never
+    reopens at every refresh (12-14: sharepoint_files' mark was cleared and set again on
+    every refresh, ``failing since`` reset each time, and the train never ran)."""
     views = list(views)
     if not views:
         return
     _ensure(conn, schema, views)
     mark = watermark if isinstance(watermark, int) and not isinstance(watermark, bool) else None
+    waiting = set(trains)
     for v in views:
         took = (seconds or {}).get(v)
+        if v in waiting:
+            conn.execute(
+                f"UPDATE {schema}.{TABLE} SET watermark = coalesce(%s, watermark), "
+                "last_ok_at = %s, last_seconds = coalesce(%s, last_seconds), phase = 'ok' "
+                "WHERE view = %s", (mark, at, took, v))
+            continue
         conn.execute(
             f"UPDATE {schema}.{TABLE} SET watermark = coalesce(%s, watermark), last_ok_at = %s, "
             "failing_since = NULL, reason = NULL, fail_class = NULL, fail_sig = NULL, "
@@ -164,7 +176,9 @@ def needs_train(conn: Any, schema: str, view: str, *, version: str | None = None
                 now: dt.datetime | None = None) -> None:
     """``view`` (a comms table) was built by other code than the code now deployed: its rows
     keep serving and keep their in-place updates, never a whole rebuild on the box; said in
-    ``reason`` (an alarm while it lasts), never held (speed specs P4)."""
+    ``reason`` (an alarm while it lasts, from its first mark: :func:`ok` keeps it), never
+    held (speed specs P4). ``version``: the print the table was built by (the stored one),
+    never the code's."""
     _ensure(conn, schema, [view])
     conn.execute(f"UPDATE {schema}.{TABLE} SET failing_since = coalesce(failing_since, %s), "
                  "reason = %s, fail_class = 'code', version = coalesce(%s, version) "
@@ -340,14 +354,19 @@ def alarm_checks(dsn: str | None, schema: str = "biz") -> list[dict[str, Any]]:
             if row["quarantined_until"] is not None and row["quarantined_until"] > now:
                 breach, detail = True, f"held ({row['fail_class']}): {row['reason']}"
             elif row["failing_since"] is not None:
-                breach, detail = True, (f"failing since {row['failing_since']:%H:%M} UTC "
-                                        f"({row['fail_class']}): {row['reason']}")
+                breach, detail = True, (f"failing since {row['failing_since']:%Y-%m-%d %H:%M} "
+                                        f"UTC ({row['fail_class']}): {row['reason']}")
             elif behind is None:
                 breach, detail = None, "never known current"
             else:
                 breach, detail = behind > BEHIND_MINUTES, f"{behind:.0f} min behind its inputs"
-            out.append(_check(f"view_behind:{row['view']}", behind, BEHIND_MINUTES, breach,
-                              "min", _said(detail or "")))
+            check = _check(f"view_behind:{row['view']}", behind, BEHIND_MINUTES, breach,
+                           "min", _said(detail or ""))
+            if breach and row["fail_class"] == "code":
+                # waits for a person to run its train (nothing runs one by itself): it pages
+                # like a stopped capture, not as a warning
+                check["level"] = "high"
+            out.append(check)
         from operating.pg import column_health, named_views   # named views; link shares
         return (out + named_views.alarm_checks(conn, schema)
                 + column_health.alarm_checks(conn, schema))

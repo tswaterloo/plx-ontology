@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { useAuth } from "@/components/auth";
 import { colLabel } from "@/components/answer-format";
-import { plainError } from "@/lib/errors";
+import { statementError } from "@/lib/errors";
 import { useViewingAs } from "@/components/view-as";
 import type { FilterEdit, QueryWork } from "@/lib/types";
 
@@ -59,7 +59,7 @@ export function ShowWork({ work, read, onReset, testId }: { work: QueryWork; rea
       setEdits(next);
       setOpen(null);
     } catch (e) {
-      setError(plainError(e));
+      setError(statementError(e));
     } finally {
       setBusy(false);
     }

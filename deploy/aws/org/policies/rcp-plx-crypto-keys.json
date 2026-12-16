@@ -1,0 +1,41 @@
+{
+ "Version": "2012-10-17",
+ "Statement": [
+  {
+   "Sid": "KeysOnlyForOurOrg",
+   "Effect": "Deny",
+   "Principal": "*",
+   "Action": "kms:*",
+   "Resource": "*",
+   "Condition": {
+    "StringNotEqualsIfExists": {
+     "aws:PrincipalOrgID": "<ORG_ID>"
+    },
+    "BoolIfExists": {
+     "aws:PrincipalIsAWSService": "false"
+    }
+   }
+  },
+  {
+   "Sid": "DecryptOnlyByTheDoor",
+   "Effect": "Deny",
+   "Principal": "*",
+   "Action": [
+    "kms:Decrypt",
+    "kms:ReEncryptFrom"
+   ],
+   "Resource": "*",
+   "Condition": {
+    "ArnNotLike": {
+     "aws:PrincipalArn": [
+      "arn:aws:iam::<CRYPTO_ACCOUNT_ID>:role/plx-record-door",
+      "arn:aws:iam::<CRYPTO_ACCOUNT_ID>:role/plx-door-restricted"
+     ]
+    },
+    "BoolIfExists": {
+     "aws:PrincipalIsAWSService": "false"
+    }
+   }
+  }
+ ]
+}

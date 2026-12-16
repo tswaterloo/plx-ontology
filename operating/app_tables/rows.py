@@ -110,6 +110,12 @@ class SessionReplayTicketJti(AppRow):
     exp: int
 
 @dataclass(frozen=True)
+class WorkLogAskService(AppRow):
+    TABLE: ClassVar[str] = "ask_service"
+    STORE: ClassVar[str] = "work_log"
+    seq: int
+
+@dataclass(frozen=True)
 class WorkLogEvent(AppRow):
     TABLE: ClassVar[str] = "event"
     STORE: ClassVar[str] = "work_log"
@@ -289,6 +295,7 @@ ACTION_PATH_INTERNAL_ACTION: Table[ActionPathInternalAction] = Table(ActionPathI
 CONFIRMATION_FORMS_CONFIRMATION_FORM: Table[ConfirmationFormsConfirmationForm] = Table(ConfirmationFormsConfirmationForm)
 SESSION_JOURNAL_REQUEST: Table[SessionJournalRequest] = Table(SessionJournalRequest)
 SESSION_REPLAY_TICKET_JTI: Table[SessionReplayTicketJti] = Table(SessionReplayTicketJti)
+WORK_LOG_ASK_SERVICE: Table[WorkLogAskService] = Table(WorkLogAskService)
 WORK_LOG_EVENT: Table[WorkLogEvent] = Table(WorkLogEvent)
 WORK_LOG_EVENT_RECORD: Table[WorkLogEventRecord] = Table(WorkLogEventRecord)
 WORK_LOG_THREAD: Table[WorkLogThread] = Table(WorkLogThread)

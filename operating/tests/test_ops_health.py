@@ -582,3 +582,41 @@ class LinkMarksHealthTest(unittest.TestCase):
         never = self._run_with_rows(("stale", "never built", None), None)
         self.assertEqual(never["state"], "breach")
         self.assertIn("never built", never["detail"])
+
+
+class TraverseFactsHealthTest(unittest.TestCase):
+    """Facts absent for the data version Postgres holds page a person past the bound, with
+    the last keep's outcome (12-14: a refused fold and a failed follower read were one line
+    in a cycle report); kept or fresh is ok, unreadable is unknown."""
+
+    def test_absent_past_the_bound_breaches_with_the_last_keeps_reason(self) -> None:
+        from operating import ops_alarms, ontology_tools_traverse as tt
+        from operating.pg import facts_status
+        t = ops_health.targets({})
+        moved = int(NOW.timestamp() * 1000) - 45 * 60_000
+        identity = {"postgres": "p", "data_version": str(moved), "generation": "g", "code": "c"}
+
+        def check(kept, last=None, found=("marker", identity)):
+            with mock.patch.object(tt, "_store_identity_of", return_value=found), \
+                    mock.patch.object(tt, "_kept_identity", return_value=kept), \
+                    mock.patch.object(facts_status, "read", return_value=last):
+                return ops_health.pg_facts_check(NOW, t, "postgresql:///x")
+
+        self.assertEqual(check(dict(identity))["state"], "ok")
+        absent = check({**identity, "data_version": "1"},
+                       {"by": "follower", "at": "t", "kept": False,
+                        "error": "FactsNotKept: a fact read failed"})
+        self.assertEqual((absent["state"], absent["value"]), ("breach", 45), absent)
+        self.assertIn("FactsNotKept: a fact read failed", absent["detail"])
+        fresh = {**identity, "data_version": str(moved + 30 * 60_000)}
+        self.assertEqual(check(None, found=("marker", fresh))["state"], "ok")
+        self.assertEqual(check(None, found=None)["state"], "unknown")
+        self.assertTrue("pg_follow_facts".startswith(ops_alarms.PAGED_HEALTH))
+        self.assertIn("pg_follow_facts", ops_alarms.LABELS)
+        # the follower records each keep's outcome where the check reads it
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict("os.environ", {"PLX_PG_FACTS_DIR": folder}):
+            facts_status.record({"facts_kept": False, "facts_error": "boom"}, whole=True)
+            self.assertEqual({k: v for k, v in facts_status.read().items() if k != "at"},
+                             {"by": "follower", "kept": False, "error": "boom",
+                              "catch_up": None})

@@ -966,6 +966,18 @@ function Rows({ data }: { data: InsightResult }) {
     [columns, rows],
   );
 
+  // 12-15 walk: "262 days late" wrapped over three lines beside a long supplier name. Each column
+  // is sized by its longest cell: short values (a number, a code, "262 days late") stay on one
+  // line, prose wraps inside a readable width (the Ask table's rule, ask-display-switcher)
+  const colFit = useMemo(
+    () =>
+      columns.map((_, j) => {
+        const longest = rows.reduce((n, r) => Math.max(n, String(r[j] ?? "").trim().length), 0);
+        return longest <= 16 ? "whitespace-nowrap" : longest > 28 ? "min-w-[180px] max-w-[320px] whitespace-normal" : "min-w-[12ch] whitespace-normal";
+      }),
+    [columns, rows],
+  );
+
   const indexedRows = useMemo(() => {
     const q = filterText.trim().toLowerCase();
     const list = rows
@@ -1092,7 +1104,7 @@ function Rows({ data }: { data: InsightResult }) {
               indexedRows.map(({ r, origIdx }) => (
                 <tr key={origIdx} className="border-t border-border/60 first:border-t-0 transition-colors hover:bg-hover/40">
                   {r.map((c, j) => (
-                    <td key={j} className={cn("px-2 py-1.5 tabular-nums", (numericCol[j] || /^-?\d+\.\d+$/.test(c ?? "")) && "text-right whitespace-nowrap")}>
+                    <td key={j} data-fit={colFit[j]} className={cn("px-2 py-1.5 align-top tabular-nums", colFit[j], (numericCol[j] || /^-?\d+\.\d+$/.test(c ?? "")) && "text-right whitespace-nowrap")}>
                       {PEOPLE.has(columns[j]) && c ? <Link prefetch={false} href={`/team?person=${encodeURIComponent(data.people?.[origIdx] || c)}`} className="hover:underline">{c}</Link> : cellText(c, columns[j], r, columns)}
                     </td>
                   ))}
@@ -1858,6 +1870,13 @@ export const InsightTile = memo(function InsightTile({
                 </h3>
                 <TrustFaceLine item={item} onOpen={() => preserveScroll(() => setGlassBoxOpen(true))} />
               </div>
+              {item.saved && item.question && (
+                // what a kept chart counts: the person's own question it came from, read again each
+                // time (12-15 walk: a 7-row "Late POs" beside an Ask answer of 42 said neither)
+                <p className="mt-0.5 truncate text-[12px] text-muted" title={item.question} data-testid={`tile-question-${item.id}`}>
+                  Kept from your question: {item.question}
+                </p>
+              )}
             </div>
           </div>
 
@@ -2424,10 +2443,15 @@ export const InsightTile = memo(function InsightTile({
             </div>
           )}
 
-          {/* The card's four actions (owner 12-02): each says what it does; the rest is under "..." */}
+          {/* The card's four actions (owner 12-02): each says what it does; the rest is under "...".
+              12-15 walk: the same four on every card read as canned clutter; they show on the card
+              the person points at or tabs into (always on touch widths, and while one is in use) */}
           {!arrange && !data.not_measurable && (
             <div
-              className="flex flex-wrap items-center gap-1.5 pt-0.5"
+              className={cn(
+                "flex flex-wrap items-center gap-1.5 pt-0.5 transition-opacity duration-150",
+                view === "table" || glassBoxOpen ? "opacity-100" : "lg:opacity-0 lg:group-hover/tile:opacity-100 lg:focus-within:opacity-100",
+              )}
               role="group"
               aria-label={`Actions for ${item.title}`}
               data-testid={`tile-genie-chips-${item.id}`}
@@ -2886,7 +2910,9 @@ export function tabHelp(tab: InsightsTab, mine: boolean): string {
   if (tab === "ontology") return "How each number is worked out, the SQL behind it and which records it reads.";
   if (tab === "monitors") return "Alerts tell you when a number crosses a line you set, and what they found. Add one with New trigger.";
   // My charts says nothing about itself (12-05 owner: filler); All charts says what it is for
-  return mine ? "" : "Every chart the Workbench can draw, by area. Add any of them to My charts.";
+  // 12-15: it said "Every chart the Workbench can draw" over the same 4 charts as My charts; the
+  // charts here are the ones the person kept from answers (owner 12-08: no built-in formula tiles)
+  return mine ? "" : "The charts you keep from answers, on My charts or not. Ask for a chart above to keep another.";
 }
 
 interface ActivePointerDrag {
@@ -3076,6 +3102,14 @@ export function InsightsDashboard({
     const picked = effectiveCanvasIds.map((id) => byId.get(id)).filter((x): x is InsightInfo => Boolean(x));
     return applyBentoOrder(picked, activeOrder);
   }, [visibleItems, effectiveCanvasIds, activeOrder]);
+
+  // 12-15 walk: the All charts grid left an empty third of a row (a 6-wide table beside a
+  // 4-wide figure); every grid packs its rows the way My charts does, the person's own sizes kept
+  const balancedFor = useCallback((items: readonly InsightInfo[]) => {
+    const results: Record<string, InsightResult | null | undefined> = {};
+    for (const it of items) results[it.id] = feed?.[it.id]?.result ?? null;
+    return balanceCanvasSizes(items, results, bento.sizes, false);
+  }, [feed, bento.sizes]);
 
   const canvasBalancedSizes = useMemo(() => {
     const results: Record<string, InsightResult | null | undefined> = {};
@@ -3519,6 +3553,7 @@ export function InsightsDashboard({
     () => (paginateAllViews ? filteredAllItems.slice(0, allViewsLimit) : filteredAllItems),
     [paginateAllViews, filteredAllItems, allViewsLimit],
   );
+  const allBalancedSizes = useMemo(() => balancedFor(displayedAllItems), [balancedFor, displayedAllItems]);
   const displayedGroups = useMemo(() => {
     if (!paginateAllViews) return visibleGroups;
     let remaining = allViewsLimit;
@@ -3613,7 +3648,7 @@ export function InsightsDashboard({
               setActiveTab("dashboard");
               setActiveCategory("All");
             }}
-            title="Every chart the Workbench can draw, by area"
+            title="Every chart you kept, including those not on My charts"
             data-testid="tab-all-views"
             className={cn(
               TAB_CLASS,
@@ -3622,7 +3657,10 @@ export function InsightsDashboard({
           >
             <Layers className="size-3.5 shrink-0" strokeWidth={1.9} aria-hidden />
             All charts
-            <span className="num text-[11px] opacity-75">{visibleItems.length}</span>
+            {/* only what My charts does not already say: how many are kept off it */}
+            {visibleItems.length > canvasItems.length && (
+              <span className="num text-[11px] opacity-75" data-testid="tab-all-views-more">+{visibleItems.length - canvasItems.length}</span>
+            )}
           </button>
           {advanced && (
             <button
@@ -4089,6 +4127,7 @@ export function InsightsDashboard({
               <div className="grid grid-cols-1 items-start gap-4 [overflow-anchor:none] lg:grid-cols-12 lg:grid-flow-dense" data-testid="bento-grid">
                 {displayedAllItems.map((it) => {
                   const pool = displayedAllItems.map((x) => x.id);
+                  const packed = allBalancedSizes;
                   return (
                     <SafeBoundary
                       key={it.id}
@@ -4103,7 +4142,7 @@ export function InsightsDashboard({
                         streaming={feed ? !!streaming : undefined}
                         arrange={arrangeOf(it, pool)}
                         quickDrag={quickDragOf(it, pool)}
-                        sizeOverride={bento.sizes[it.id]}
+                        sizeOverride={bento.sizes[it.id] ?? packed[it.id]}
                         heightOverride={bento.heights?.[it.id]}
                         chartKindOverride={bento.chartKinds?.[it.id]}
                         onResize={(sz) => handleResize(it.id, sz)}
@@ -4150,6 +4189,7 @@ export function InsightsDashboard({
                       : "Charts"
                     : group;
                 const groupPool = items.map((x) => x.id);
+                const groupPacked = balancedFor(items);
                 return (
                   <section
                     key={group}
@@ -4178,7 +4218,7 @@ export function InsightsDashboard({
                             streaming={feed ? !!streaming : undefined}
                             arrange={arrangeOf(it, groupPool)}
                             quickDrag={quickDragOf(it, groupPool)}
-                            sizeOverride={bento.sizes[it.id]}
+                            sizeOverride={bento.sizes[it.id] ?? groupPacked[it.id]}
                             heightOverride={bento.heights?.[it.id]}
                             chartKindOverride={bento.chartKinds?.[it.id]}
                             onResize={(sz) => handleResize(it.id, sz)}

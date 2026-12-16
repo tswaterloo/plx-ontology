@@ -454,38 +454,47 @@ class Reader:
     def __init__(self, conn: Any, schema: Any) -> None:
         self.conn = conn
         self.schema = schema
-        self._removed: dict[str, frozenset[str]] = {}
-        self._hidden: frozenset[str] | None = None
+        # caches of one build, each value kept with what it was read from
+        # (``business_views_reads.cached``)
+        self._removed: dict[str, Any] = {}
+        self._hidden: dict[str, Any] = {}
         self._memo: dict[str, Any] = {}
+        # each link type's rows, read once for every view this Reader builds, and the
+        # refresh's folder sharing them across its processes (``link_share``)
+        self._link_cache: dict[str, list[tuple[str, str, str, str, str]]] = {}
+        self.share: Any = None
         from operating.pg.raw_cells import RawCells
         # the Rel* records' cells come from the source systems' own rows (``raw_cells``)
         self.raw = RawCells(getattr(conn, "dsn", None), schema)
 
     def memo(self, key: str, make: Callable[[], Any]) -> Any:
-        """What two views of one build share (read once per build)."""
-        if key not in self._memo:
-            self._memo[key] = make()
-        return self._memo[key]
+        """What two views of one build share (read once per build; what it read is
+        counted in every view that takes it: ``business_views_reads.cached``)."""
+        from operating.pg import business_views_reads as reads
+        return reads.cached(self._memo, key, make)
 
     def removed(self, object_type: str) -> frozenset[str]:
-        if object_type not in self._removed:
+        from operating.pg import business_views_reads as reads
+
+        def make() -> frozenset[str]:
             from ontology import store as ostore
             sql = ostore.removed_ids_sql(object_type_sql=":t")
-            self._removed[object_type] = frozenset(
-                row[0] for row in self.conn.execute(sql, {"t": object_type}))
-        return self._removed[object_type]
+            return frozenset(row[0] for row in self.conn.execute(sql, {"t": object_type}))
+        return reads.cached(self._removed, object_type, make)
 
     def hidden(self) -> frozenset[str]:
         """The objects a typed read leaves out of their stored type because a model reading
         of their document types them otherwise (``document_readings.retyped_ids``: the
         reading supersedes the title rule's type). Each stays readable as itself everywhere
         (records, search, opening it); only a view of its stored type no longer counts it."""
-        if self._hidden is None:
+        from operating.pg import business_views_reads as reads
+
+        def make() -> frozenset[str]:
             from operating import document_readings
             from operating.pg import own_issued
             # the hide list's rows no reading has retired yet stay out, as before readings
-            self._hidden = document_readings.retyped_ids(self.conn) | own_issued.hidden_ids()
-        return self._hidden
+            return frozenset(document_readings.retyped_ids(self.conn) | own_issued.hidden_ids())
+        return reads.cached(self._hidden, "hidden", make)
 
     def records(self, object_type: str, props: Sequence[str], *,
                 include_empty: bool = False) -> dict[str, Rec]:
@@ -690,9 +699,19 @@ class Reader:
     def link_rows(self, link_types: Sequence[str], tiers: Sequence[str] | None
                   ) -> list[tuple[str, str, str, str, str]]:
         """(from, to, link markings, link type, tier) of the live links of these types at
-        these tiers (None: any tier) whose evidence is all business-system handles."""
-        if not link_types:
-            return []
+        these tiers (None: any tier) whose evidence is all business-system handles: each
+        type read once and shared by every later ask (``link_share.rows``)."""
+        from operating.pg import link_share
+        return link_share.rows(self, link_types, tiers)
+
+    def keep_links(self, link_types: Any) -> None:
+        """Let go of every read link type outside ``link_types`` (None: keep them all)."""
+        if link_types is not None:
+            for t in [t for t in self._link_cache if t not in link_types]:
+                del self._link_cache[t]
+
+    def _link_rows(self, link_types: Sequence[str], tiers: Sequence[str] | None
+                   ) -> list[tuple[str, str, str, str, str]]:
         rows = self._rows(
             "SELECT l.from_object, l.to_object, l.markings, l.link_type, l.evidence_handles, "
             f"l.tier FROM links l WHERE l.link_type IN ({_marks('lt', link_types)}) "
@@ -3649,7 +3668,8 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
     checked_at, head = dt.datetime.now(dt.timezone.utc), feed_head(meta)
     if tracked:   # nothing they read moved: current as of this check
         vs.ok(meta, SCHEMA, [n for n in VIEWS if n not in stale and n not in held
-                             and n in built_views], watermark=head, at=checked_at)
+                             and n in built_views], watermark=head, at=checked_at,
+              trains=train)
 
     def step(phase: str, views: Sequence[str]) -> None:
         attempted.extend(v for v in views if v in VIEWS)
@@ -3664,7 +3684,8 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
         if tracked:
             took = dict(meta.execute(f"SELECT view, seconds FROM {SCHEMA}.state "
                                      "WHERE view = ANY(%s)", (good,)).fetchall()) if good else {}
-            vs.ok(meta, SCHEMA, good, watermark=mark, versions=prints, seconds=took, at=at)
+            vs.ok(meta, SCHEMA, good, watermark=mark, versions=prints, seconds=took, at=at,
+                  trains=train)
         parties.record(meta, good, party_digest)
 
     # a comms table built before moves by its changed records only, in place
@@ -3684,6 +3705,12 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
                 try:
                     out["updated"].append(business_comms.refresh_changed(
                         write, n, marks[n], digest=now))
+                    from operating.pg import business_views_access as access
+                    if access.changed(out["updated"][-1]):   # its readers follow it
+                        write.execute(f"UPDATE {SCHEMA}.state SET notes = notes || %s::jsonb "
+                                      "WHERE view = %s", (json.dumps({
+                                          access.CHANGED_AT_NOTE: dt.datetime.now(
+                                              dt.timezone.utc).isoformat()}), n))
                 except Exception as exc:  # noqa: BLE001 - recorded per view, the rest go on
                     failures[n] = f"{type(exc).__name__}: {str(exc)}"
                 done([n], at, mark)
@@ -3710,29 +3737,83 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
         first = [n for n in stale if n in record_pages.SOURCES]
         rest = [n for n in stale if n not in first]
         built: list[Any] = []
-        for group in (first, rest):
-            if not group:
-                continue
-            at, mark = dt.datetime.now(dt.timezone.utc), feed_head(meta)
-            step(f"build {', '.join(group)}", group)
+        # each link type read once for the whole refresh, by whichever process asks first
+        # (``link_share``); every view's feed mark is taken before the folder is made
+        from operating.pg import link_share
+        with link_share.run() as folder:
+            seen = feed_head(meta)
+            for group in (first, rest):
+                if not group:
+                    continue
+                at, mark = dt.datetime.now(dt.timezone.utc), feed_head(meta)
+                step(f"build {', '.join(group)}", group)
+                try:
+                    got, errors = parallel.build(dsn, group, schema=schema, as_of=when,
+                                                 digest=now, seconds=seconds, peaks=peaks,
+                                                 link_folder=folder if seen is not None
+                                                 else None, seen=seen)
+                except Exception as exc:  # noqa: BLE001 - the whole call failed: each did
+                    got, errors = [], {n: f"{type(exc).__name__}: {str(exc)}"
+                                       for n in group}
+                built += got
+                failures.update(errors)
+                for g in got:   # a build that waited for its turn is not current
+                    if isinstance(g, dict) and g.get("paused") and g.get("view") in group:
+                        failures.setdefault(g["view"], f"BuildPaused: {g['paused']}")
+                done(group, at, mark)
+                # the record pages of the families whose views were built now
+                if any(n in record_pages.SOURCES and n not in failures for n in group):
+                    pages = _follow(meta, vs, tracked, failures, "record_page_items", step,
+                                    lambda: record_pages.follow(dsn))
+                    if pages:
+                        key = "record_pages_early" if group is first else "record_pages"
+                        out[key] = pages
+
+        def rebuild(names: list[str]) -> dict[str, str]:
+            """The link settle's second build of ``names``: its own link folder and feed mark
+            (the store moved since the first), recorded like any build of the run."""
+            with link_share.run() as again:
+                seen_now = feed_head(meta)
+                at, mark = dt.datetime.now(dt.timezone.utc), seen_now
+                step(f"settle {', '.join(names)}", names)
+                try:
+                    got, errors = parallel.build(dsn, names, schema=schema, as_of=when,
+                                                 digest=stamp_now(), seconds=seconds,
+                                                 peaks=peaks, link_folder=again if seen_now
+                                                 is not None else None, seen=seen_now)
+                except Exception as exc:  # noqa: BLE001 - each view's old table kept, said
+                    got, errors = [], {n: f"{type(exc).__name__}: {str(exc)}" for n in names}
+                built.extend(got)
+                failures.update(errors)
+                done(names, at, mark)
+                if any(n in record_pages.SOURCES and n not in errors for n in names):
+                    pages = _follow(meta, vs, tracked, failures, "record_page_items", step,
+                                    lambda: record_pages.follow(dsn))
+                    if pages:
+                        out["record_pages_settled"] = pages
+                return errors
+
+        def stamp_now() -> str:
+            c = PgCompatConnection(dsn)
             try:
-                got, errors = parallel.build(dsn, group, schema=schema, as_of=when,
-                                             digest=now, seconds=seconds, peaks=peaks)
-            except Exception as exc:  # noqa: BLE001 - the whole call failed: each view did
-                got, errors = [], {n: f"{type(exc).__name__}: {str(exc)}"
-                                   for n in group}
-            built += got
-            failures.update(errors)
-            for g in got:   # a build that waited for its turn is not current
-                if isinstance(g, dict) and g.get("paused") and g.get("view") in group:
-                    failures.setdefault(g["view"], f"BuildPaused: {g['paused']}")
-            done(group, at, mark)
-            # the record pages of the families whose views were built now
-            if any(n in record_pages.SOURCES and n not in failures for n in group):
-                pages = _follow(meta, vs, tracked, failures, "record_page_items", step,
-                                lambda: record_pages.follow(dsn))
-                if pages:
-                    out["record_pages_early" if group is first else "record_pages"] = pages
+                return stamp(c)
+            finally:
+                c.close()
+        # views read at different times of the run may name different versions of one
+        # record: the links between them are settled (``business_views_skew``)
+        from operating.pg import business_views_skew as skew
+        try:
+            settled = skew.settle(meta, SCHEMA, VIEWS,
+                                  [g["view"] for g in built if isinstance(g, dict)
+                                   and g.get("view") in VIEWS and g["view"] not in failures],
+                                  rebuild)
+        except Exception as exc:  # noqa: BLE001 - the views are built; said, run goes on
+            settled = {"check_failed": f"{type(exc).__name__}: {exc}"}
+        if settled:
+            out["link_skew"] = settled
+            if settled.get("left") or settled.get("check_failed") or settled.get("failed"):
+                print(json.dumps({"link_skew": settled}, default=str), file=sys.stderr,
+                      flush=True)
         out["built"] = built
     hard = {n: r for n, r in failures.items() if not r.startswith("BuildPaused: ")}
     if hard and not tracked:   # nowhere to record them: the run fails, after every view
@@ -3770,6 +3851,13 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
                         lambda: record_pages.follow(dsn))
         if pages:
             out["record_pages"] = pages
+    # which messages name which record (the record pages' linked mail and files), once a
+    # first deliberate build made it: the difference applied when a view it reads moved
+    from operating.pg import record_comms
+    linked = _follow(meta, vs, tracked, failures, "record_comms", step,
+                     lambda: record_comms.follow(dsn))
+    if linked:
+        out["record_comms"] = linked
     # the companies (parties) over the customer and supplier rows made now: the views that
     # carry them are rebuilt at the next refresh when what they carry changed
     if {"customers", "suppliers"} & set(remade) or _parties_unbuilt(meta):
@@ -3797,8 +3885,10 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
             print(json.dumps({"column_health_failed": out["column_health_failed"]}),
                   file=sys.stderr, flush=True)
     if train and tracked:   # after their in-place updates (``ok``) so the mark stays
-        for n in train:
-            vs.needs_train(meta, SCHEMA, n, version=prints.get(n))
+        built_by = {n: code.recorded(notes) for n, notes in meta.execute(
+            f"SELECT view, notes FROM {SCHEMA}.state WHERE view = ANY(%s)", (train,))}
+        for n in train:   # the print its table was built by, never the code's
+            vs.needs_train(meta, SCHEMA, n, version=built_by.get(n))
     try:   # every view the measure registry and the Ask catalog name must exist
         from operating.pg import named_views
         gone = named_views.report(meta, SCHEMA)
@@ -3857,6 +3947,8 @@ def ensure_scratch_schema(write: Any) -> None:
     with write.transaction():
         write.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"ensure {SCHEMA}",))
         write.execute(re.sub(r"\bbiz\b", SCHEMA, ddl))
+        from operating.pg import row_hashes
+        row_hashes.ensure(write, SCHEMA)   # migration 0138's table, in the scratch schema
 
 
 def drop_scratch_schema(dsn: str) -> str:

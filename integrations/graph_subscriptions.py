@@ -12,6 +12,12 @@ configured subscription registered:
   notification URL in the app's own subscription list;
 * **verifies** each write: the reply must carry an ``expirationDateTime`` later than the one
   held, else the entry is failed (``renewal_not_confirmed``), never assumed renewed;
+* **waits out a receiver restart**: Graph checks the notification URL while it renews or
+  creates (a validation request to ``/graph/notify``) and refuses with 400 when nothing
+  answers, as during a release switch of ``plx-api`` (12-15: stopped 05:16:01, serving again
+  ~05:16:39 UTC; the renewal at 05:16:20 got 400). A 400-refused write is tried once more,
+  after ``RECEIVER_WAIT_SECONDS`` and a fresh list, before the entry is failed; Graph's own
+  error code is kept in the entry (``graph_error``) so a refusal says why;
 * writes ``<state>/host/graph-subscriptions.json`` (names, states, counts, error codes and
   times only: no id, resource path, URL, client state or key) and
   ``operating.ops_alarms`` raises ``graph_subscription:<name>`` when an entry failed twice
@@ -72,6 +78,12 @@ RENEW_AT = 0.5                    # renew when this share of the lifetime or les
 ALARM_AT = 0.25                   # ops alarm when this share or less remains
 REQUEST_SECONDS = 15
 RETRY_DELAYS: tuple[float, ...] = (5.0, 5.0)   # 2 retries with 5s backoff on transient errors/5xx
+# A renewal/creation Graph refused with 400 is tried once more after this wait: Graph's
+# validation request to the receiver fails while plx-api switches releases (measured
+# 12-15: ~38 s from stop to serving; earlier switches 25-29 s to restart plus ~10 s warm-up).
+RECEIVER_WAIT_SECONDS = 60.0
+RECEIVER_REFUSED = frozenset({"renew_refused_http_400", "create_refused_http_400"})
+_GRAPH_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.]{0,63}")
 Request = Callable[[str, str, Mapping[str, str], "bytes | None", float], "tuple[int, bytes]"]
 
 
@@ -226,8 +238,10 @@ class Renewer:
     def __init__(self, settings: Settings, state: Path, request: Request | None = None,
                  now: Callable[[], datetime] = lambda: datetime.now(timezone.utc), *,
                  retry_delays: Sequence[float] = RETRY_DELAYS,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep,
+                 receiver_wait: float = RECEIVER_WAIT_SECONDS) -> None:
         self.settings, self.state, self.now = settings, Path(state), now
+        self._receiver_wait = float(receiver_wait)
         self.request = request or sender.send_subscription
         self._retry_delays = tuple(float(d) for d in retry_delays)
         self._sleep = sleep
@@ -286,8 +300,20 @@ class Renewer:
 
     # -- one pass ----------------------------------------------------------------------
     def run(self) -> dict[str, Any]:
-        now = self.now()
         previous = self._previous()
+        entries = self._pass(self.settings.wanted, previous, self.now())
+        again = [w for w in self.settings.wanted
+                 if entries[w.name].get("error") in RECEIVER_REFUSED]
+        if again:                     # the receiver may be mid-restart: wait, list again
+            self._sleep(self._receiver_wait)
+            entries.update(self._pass(again, previous, self.now()))
+        status_doc = {"schema": STATUS_SCHEMA, "checked_at": _iso(self.now()),
+                      "entries": {w.name: entries[w.name] for w in self.settings.wanted}}
+        _write_json(self.state / STATUS_FILE, status_doc)
+        return status_doc
+
+    def _pass(self, wanted: Sequence[Wanted], previous: Mapping[str, Any], now: datetime
+              ) -> dict[str, dict[str, Any]]:
         entries: dict[str, dict[str, Any]] = {}
         listed: list[Mapping[str, Any]] | None = None
         truncated = False
@@ -301,7 +327,7 @@ class Renewer:
             truncated = bool(body.get("@odata.nextLink"))
         except _Failed as failed:
             error = failed.code
-        for want in self.settings.wanted:
+        for want in wanted:
             held = previous.get(want.name) or {}
             entry: dict[str, Any] = {
                 "source": want.source, "lifetime_minutes": want.lifetime_minutes,
@@ -312,14 +338,13 @@ class Renewer:
                     raise _Failed(error or "list_unavailable")
                 entry.update(self._one(want, listed, truncated, now))
                 entry["failures"], entry["last_ok_at"] = 0, _iso(now)
-                entry.pop("error", None)
             except _Failed as failed:
                 entry.update(state="failed", error=failed.code,
                              failures=entry["failures"] + 1)
+                if failed.graph_error:
+                    entry["graph_error"] = failed.graph_error
             entries[want.name] = entry
-        status_doc = {"schema": STATUS_SCHEMA, "checked_at": _iso(now), "entries": entries}
-        _write_json(self.state / STATUS_FILE, status_doc)
-        return status_doc
+        return entries
 
     def _previous(self) -> dict[str, Any]:
         try:
@@ -350,7 +375,7 @@ class Renewer:
         if status == 404:
             return self._create(want, now)
         if status != 200:
-            raise _Failed(f"renew_refused_http_{status}")
+            raise _Failed(f"renew_refused_http_{status}", body)
         got = _parse(body.get("expirationDateTime") if isinstance(body, dict) else None)
         if got is None or got <= expires:
             raise _Failed("renewal_not_confirmed")
@@ -365,16 +390,21 @@ class Renewer:
         status, body = self._call("POST", sender.SUBSCRIPTIONS_URL, document)
         got = _parse(body.get("expirationDateTime") if isinstance(body, dict) else None)
         if status not in (200, 201):
-            raise _Failed(f"create_refused_http_{status}")
+            raise _Failed(f"create_refused_http_{status}", body)
         if got is None or got <= now or not isinstance(body.get("id"), str):
             raise _Failed("creation_not_confirmed")
         return {"state": "created", "expires_at": _iso(got)}
 
 
 class _Failed(Exception):
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, reply: Any = None) -> None:
         super().__init__(code)
         self.code = code
+        # Graph's error code only (``{"error": {"code": ...}}``), never its message: the
+        # message may carry the notification URL or a resource path
+        got = reply.get("error") if isinstance(reply, dict) else None
+        got = got.get("code") if isinstance(got, dict) else None
+        self.graph_error = got if isinstance(got, str) and _GRAPH_CODE.fullmatch(got) else None
 
 
 def _record_config_error(state: Path, code: str, now: datetime) -> None:

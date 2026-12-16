@@ -834,14 +834,14 @@ def _when_words(at: "datetime", *, time_too: bool) -> str:
     if not time_too:
         return day
     hour = local.hour % 12 or 12
-    return f"{day}, {hour}:{local:%M} {'a.m.' if local.hour < 12 else 'p.m.'}"
+    return f"{day}, {hour}:{local:%M} {'AM' if local.hour < 12 else 'PM'}"
 
 
 _ISO_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?")
 
 
 def stamps_in_words(text: str) -> str:
-    """Each ISO timestamp in ``text`` said as a business-zone day and time ("5 Dec, 8:56 p.m. ET")."""
+    """Each ISO timestamp in ``text`` said as a business-zone day and time ("5 Dec, 8:56 PM ET")."""
     def say(found: "re.Match[str]") -> str:
         at = _moment(found.group(0))
         return f"{_when_words(at, time_too=True)} ET" if at else found.group(0)

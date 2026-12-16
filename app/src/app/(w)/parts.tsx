@@ -13,7 +13,7 @@ import type { PreparedWrite } from "@/lib/types";
 import { onViewingAs, viewingAs } from "@/lib/view-as";
 import { at, money, plain } from "../(main)/live";
 import { itemTitle, jobTitle, type Series, type Step } from "../_core/data";
-import { MC_TASKS, PORTAL, quickRef, refText, spSearch, withSearch, type RecordRef } from "../_core/records";
+import { MC_TASKS, quickRef, refText, withSearch, type RecordRef } from "../_core/records";
 import { usePiece, useItem, type ItemDecisionMeta } from "../_core/run";
 import { DraftUse, draftUseOf } from "@/components/autopilot/draft-use";
 import { GlassBoxTrace, classifyGlassBoxSourceKind, type GlassBoxAlternative, type GlassBoxSource } from "@/components/autopilot/glass-box-trace";
@@ -445,33 +445,18 @@ const BLOCKED_SIGNIN_RE =
   /requires?\s+(?:human\s+)?sign[- ]?in|sign\s+in\s+(?:to|in)\s+|must\s+be\s+(?:done|approved|completed|submitted)\s+in|cannot\s+(?:be\s+)?execut(?:e|ed)\s+directly|no\s+direct\s+write|manual\s+approval\s+required|human\s+sign[- ]?in/i;
 
 function extractExternalFromTextAndRecords(
-  systemHint: string,
-  textBlob: string,
+  _systemHint: string,
+  _textBlob: string,
   recordHandles: string[],
   directUrl?: string | null,
 ): { label: string; href: string } | null {
+  // Where a step opens comes from the server's own link for the record (its system's page as
+  // the reader can open it) or a record whose handle is its page's id; never a link guessed
+  // from the words (12-14: a TASK number in the text opened another task, "Mission Control"
+  // opened a page MC does not have, "portal" opened a search list).
   const safeDirect = safeHref(directUrl);
   if (safeDirect && /^https?:\/\//i.test(safeDirect)) {
     return { label: externalOpenLabel(safeDirect), href: safeDirect };
-  }
-  const taskMatch = /\b(TASK-\d{2,7})\b/i.exec(`${textBlob} ${recordHandles.join(" ")}`);
-  const lowSys = systemHint.toLowerCase();
-  if (taskMatch || /\b(?:mc|mission[\s_-]*control)\b/i.test(lowSys) || /mission\s+control/i.test(textBlob)) {
-    const id = taskMatch ? taskMatch[1].toUpperCase() : "";
-    return {
-      label: "Open in Mission Control",
-      href: id ? `${MC_TASKS}${id}` : MC_TASKS.replace(/\/+$/, ""),
-    };
-  }
-  if (/\bportal\b/i.test(lowSys) || /\bportal\b/i.test(textBlob)) {
-    const recMatch = /\b(BC-\d{5}[A-Z]?|OR\d{10}|PO[- ]?\d{3,7}|SO[- ]?\d{5,7})\b/i.exec(textBlob);
-    return {
-      label: "Open in Portal",
-      href: recMatch ? `${PORTAL}/mrp/orders?q=${encodeURIComponent(recMatch[1])}` : PORTAL,
-    };
-  }
-  if (/sharepoint/i.test(lowSys) || /sharepoint/i.test(textBlob)) {
-    return { label: "Open in SharePoint", href: spSearch(textBlob.slice(0, 60).trim() || "document") };
   }
   for (const h of recordHandles) {
     const q = quickRef(h);
@@ -537,14 +522,8 @@ export function resolveItemExternalAction(item: PreparedItem): BlockedExternalAc
         : "Complete or approve directly in Mission Control, then mark done here.",
     };
   }
-  const taskMatch = /\b(TASK-\d{2,7})\b/i.exec(blob);
-  if (taskMatch || hasSignInBlock) {
-    const ext = extractExternalFromTextAndRecords(
-      item.channel === "system" ? "mc" : "",
-      blob,
-      [],
-      extLinks[0]?.href ?? null,
-    );
+  if (hasSignInBlock) {
+    const ext = extractExternalFromTextAndRecords("", blob, [], extLinks[0]?.href ?? null);
     if (ext) {
       return {
         ...ext,

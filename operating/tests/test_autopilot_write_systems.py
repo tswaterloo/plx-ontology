@@ -646,6 +646,18 @@ class ReviewFixes(Base):
                              "sharepoint", name)
         for name in ("Bob's.pdf", "R&D.pdf", "Caf\u00e9.pdf", "a,b.pdf", " x.pdf", "x.pdf "):
             self.assertTrue(wa.SharePointAdapter.file_name_refused(name), name)
+        # a text file's charset goes with it (a page, a CSV: 12-15 a page's save never left);
+        # any other parameter or form is still refused
+        for kind in ("text/html; charset=utf-8", "text/csv;charset=utf-8", "application/pdf"):
+            up = json.loads(json.dumps(UPLOAD))
+            up["write"]["payload"]["content_type"] = kind
+            request = wa.SharePointAdapter(self.fake, environ={}).request(up["write"])
+            self.assertEqual(request["headers"]["Content-Type"], kind)
+        for kind in ("text/html; boundary=x", "text/html\r\nX-A: b", "TEXT/HTML", "text"):
+            up = json.loads(json.dumps(UPLOAD))
+            up["write"]["payload"]["content_type"] = kind
+            with self.assertRaises(wa.AdapterRefused, msg=kind):
+                wa.SharePointAdapter(self.fake, environ={}).request(up["write"])
 
 
 if __name__ == "__main__":

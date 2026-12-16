@@ -13,53 +13,13 @@ export const ALLOWED_LOGO_MIMES = new Set([
 
 export const ALLOWED_TEMPLATE_EXTENSIONS = [".docx", ".xlsx", ".pptx", ".md", ".txt", ".csv"] as const;
 
-export const BRAND_ACCENT_PRESETS = [
-  { hex: "#0f172a", label: "Slate Ink" },
-  { hex: "#1d4ed8", label: "Cobalt Blue" },
-  { hex: "#0f766e", label: "Deep Teal" },
-  { hex: "#15803d", label: "Forest Green" },
-  { hex: "#b45309", label: "Warm Amber" },
-  { hex: "#7c3aed", label: "Royal Violet" },
-] as const;
-
-export type TemplateCategoryFilter = "all" | "mine" | "skills" | "repo" | "learned";
+export type TemplateCategoryFilter = "all" | "mine" | "skills" | "learned";
 export type TemplateFormatFilter = "all" | "xlsx" | "docx" | "pptx" | "pdf" | "md";
 export type TemplateOutputFormat = "xlsx" | "docx" | "pptx" | "pdf" | "md";
 export type TemplateKindMode = "template" | "skill";
 
-export interface RepoTemplateTab {
-  name: string;
-  purpose: string;
-}
-
-export interface RepoTemplateEntry {
-  repo_id: string;
-  template_id: string;
-  title: string;
-  description: string;
-  doc_type: string;
-  output_format: string;
-  version: string;
-  tags: string[];
-  required_fields: string[];
-  placeholders: string[];
-  tabs: RepoTemplateTab[];
-  standard_terms: string[];
-  currency_policy?: Record<string, unknown> | null;
-  body_preview: string;
-  ask_prompt: string;
-  source: string;
-}
-
-export interface RepoTemplateListResponse {
-  templates: RepoTemplateEntry[];
-}
-
 export interface BrandKit {
   company_name: string;
-  header_text: string;
-  footer_text: string;
-  accent_color: string;
   logo_data_url: string | null;
   logo_filename: string | null;
   logo_mime: string | null;
@@ -71,9 +31,6 @@ export interface BrandKit {
 
 export interface BrandKitSaveInput {
   company_name: string;
-  header_text: string;
-  footer_text: string;
-  accent_color: string;
   logo_data_url?: string | null;
   logo_filename?: string | null;
 }
@@ -91,7 +48,7 @@ export interface ExtractTemplateFileResponse {
 
 export interface StudioTemplateItem {
   key: string;
-  source: "mine" | "shared" | "repo" | "learned";
+  source: "mine" | "shared" | "learned";
   isSkill: boolean;
   title: string;
   description: string;
@@ -107,21 +64,12 @@ export interface StudioTemplateItem {
   updatedAt?: string | null;
   styleNotes?: string;
   bodyPreview?: string;
-  tabs?: RepoTemplateTab[];
-  standardTerms?: string[];
-  currencyPolicy?: Record<string, unknown> | null;
   rawTemplate?: Template;
-  rawRepo?: RepoTemplateEntry;
   rawLearned?: LearnedTemplate;
 }
 
 const SKILL_TAG_RE = /\[Skill Playbook\]/i;
 const FORMAT_TAG_RE = /\[Format:\s*(xlsx|docx|pptx|pdf|md)\]/i;
-const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
-
-export function isValidHexColor(value: string): boolean {
-  return HEX_COLOR_RE.test((value || "").trim());
-}
 
 export function normalizeOutputFormat(raw: string | null | undefined): TemplateOutputFormat {
   const clean = (raw || "").trim().toLowerCase().replace(/^\./, "");
@@ -186,7 +134,6 @@ export function inferFormatForDocType(docType: TemplateDocType): TemplateOutputF
 
 export function buildUnifiedStudioItems(params: {
   saved: Template[];
-  repo: RepoTemplateEntry[];
   learned: LearnedTemplate[];
 }): StudioTemplateItem[] {
   const items: StudioTemplateItem[] = [];
@@ -239,31 +186,6 @@ export function buildUnifiedStudioItems(params: {
       styleNotes: meta.cleanNotes,
       bodyPreview: t.body,
       rawTemplate: t,
-    });
-  }
-
-  for (const r of params.repo) {
-    const fmt = normalizeOutputFormat(r.output_format);
-    const fields = r.required_fields.length > 0 ? r.required_fields : r.placeholders;
-    items.push({
-      key: `repo:${r.template_id}`,
-      source: "repo",
-      isSkill: false,
-      title: r.title,
-      description: r.description || "Structured company blueprint with live fields and formatting.",
-      docTypeLabel: r.doc_type.replace(/_/g, " "),
-      format: fmt,
-      formatLabel: formatExtensionLabel(fmt),
-      sourceLabel: "Structured (Petra)",
-      ownerNote: `Version ${r.version}`,
-      fields: fields.map((f) => f.replace(/_/g, " ")),
-      tags: r.tags,
-      askPrompt: r.ask_prompt || `Use the ${r.title} template (${r.repo_id}) for `,
-      bodyPreview: r.body_preview,
-      tabs: r.tabs,
-      standardTerms: r.standard_terms,
-      currencyPolicy: r.currency_policy,
-      rawRepo: r,
     });
   }
 

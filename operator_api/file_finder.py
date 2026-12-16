@@ -631,6 +631,41 @@ def _is_internal_ci_artifact(name: str, path: Optional[str]) -> bool:
     return bool(_INTERNAL_CI_FOLDER_RE.search(str(name or "").replace("\\", "/")))
 
 
+def _extension(c: Candidate) -> str:
+    base = c.name.rsplit("/", 1)[-1]
+    return base.rsplit(".", 1)[-1].lower() if "." in base.strip(".") else ""
+
+
+def _layout_sql(pg: Any) -> str:
+    from operating import mail_layout
+    return mail_layout.DIGESTS_SQL if pg is None or mail_layout.ready(pg) else \
+        "SELECT NULL, NULL, NULL, NULL, NULL, NULL WHERE false"
+
+
+def _layout_handles(backend: Any, reader: Any, cands: Sequence[Candidate]) -> set[str]:
+    """The mail candidates that are inline copies of bytes the model read as a picture of a
+    mail's layout (``operating.mail_layout.match``: a copy attached on purpose stays listed).
+    ``backend.file_layout`` (the layout digests) replaces the read in tests. A read that fails
+    hides nothing: logged, and every candidate stays listed."""
+    from operating import mail_layout
+    mail = [c for c in cands if c.kind == MAIL and c.digest]
+    digests = sorted({c.digest for c in mail})
+    if not digests:
+        return set()
+    given = getattr(backend, "file_layout", None)
+    if callable(given):
+        chosen = set(given(digests))
+        return {c.handle for c in mail if c.digest in chosen}
+    if callable(getattr(backend, "file_candidates", None)):
+        return set()   # a test's candidates with no layout given: nothing is a layout picture
+    try:
+        rows = _read_candidates_raw(backend, reader, _layout_sql, {"d": digests})
+    except FinderUnavailable as exc:
+        LOG.warning("mail layout pictures not read (%s): none left out of this list", exc.code)
+        return set()
+    return set(mail_layout.match([r for r in rows if r and r[0]], [c.handle for c in mail]))
+
+
 def _is_business_candidate(c: Candidate, explicit_exts: set[str]) -> bool:
     """Exclude build/config/code/log/instrument/personal/screenshot/CI/UUID-image artifacts
     from ``/api/files`` search unless the user explicitly asked for that file extension."""
@@ -691,6 +726,10 @@ def search(backend: Any, reader: Any, q: str, cursor: str = "", limit: int = 25)
     explicit_exts = _explicit_extensions(q)
     cands = [c for c in _candidates(backend, reader, cache_key, sql, params)
              if _is_business_candidate(c, explicit_exts)]
+    # a signature logo or social icon is not a file anyone sent: listed only when its
+    # extension was typed (as a system file is)
+    layout = _layout_handles(backend, reader, cands)
+    cands = [c for c in cands if c.handle not in layout or _extension(c) in explicit_exts]
     cands = _hydrate_search_dates(backend, reader, cands, ws)
     return _page(backend, reader, ranked(cands, ws), start, limit, words=ws)
 
@@ -737,9 +776,9 @@ def for_record(backend: Any, reader: Any, record: str, cursor: str = "", limit: 
     unconfirmed = len(gate(backend, reader, others)[0]) if others and start == 0 else 0
     if unconfirmed:
         said = ("1 more file mentions it but nothing else ties it to this record (or it is "
-                "a system file): not listed" if unconfirmed == 1 else
-                f"{unconfirmed} more files mention it but nothing else ties them to this "
-                "record (or they are system files): not listed")
+                "a system file or a picture of a mail's signature): not listed" if unconfirmed == 1
+                else f"{unconfirmed} more files mention it but nothing else ties them to this "
+                "record (or they are system files or pictures of a mail's signature): not listed")
         page.why = f"{page.why} {said}." if page.why else f"{said}."
     return page
 

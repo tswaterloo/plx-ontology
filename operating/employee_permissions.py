@@ -1004,6 +1004,18 @@ def ops_dir_default() -> Path | None:
     return OPS_DIR if OPS_DIR.is_dir() else None
 
 
+def process_started(pid: int, proc: Path = Path("/proc")) -> str | None:
+    """The process's start time in clock ticks since boot (``/proc/<pid>/stat`` field 22),
+    or None where it cannot be read: with the pid it names one process, never a later one
+    given the same pid."""
+    try:
+        raw = (proc / str(pid) / "stat").read_text()
+    except OSError:
+        return None
+    fields = raw.rsplit(")", 1)[-1].split()
+    return fields[19] if len(fields) > 19 else None
+
+
 def write_policy_alarm(ops: Path, record: Mapping[str, Any]) -> None:
     """The host alarm for the employee policy (deploy/ops/host pattern): ``<ops>/
     employee-policy.json`` says what is in force now, and ``status.json`` (under its lock)
@@ -1141,7 +1153,10 @@ class PolicyFile:
                   "state": "kept_last_good" if self.reload_error else "in_force",
                   "reload_error": self.reload_error, "since": self.refused_since,
                   "digest_in_force": self._policy.digest, "reloads": self.reloads,
-                  "checked_at": self._now(), "pid": os.getpid()}
+                  "checked_at": self._now(), "pid": os.getpid(),
+                  # with the pid, which process this is (a pid is reused): the host summary
+                  # treats a refusal whose process has ended as no longer in force anywhere
+                  "process_started": process_started(os.getpid())}
         try:
             write_policy_alarm(self._ops, record)
             self.alarm_error = None

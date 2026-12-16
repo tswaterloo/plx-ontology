@@ -121,6 +121,9 @@ describe("The question box: one box, one Deep switch, the person's own recent qu
     const { unmount } = render(<GenieOneBar mode="chat" onModeChange={onMode} onSubmitPrompt={onSubmit} />);
     // 12-05 owner: no explanatory line under the plain box (the Deep switch says what Deep does)
     expect(screen.queryByTestId("genie-mode-hint")).toBeNull();
+    // 12-15: folded behind one quiet line, opened by the person
+    expect(screen.queryByTestId("genie-one-chips")).toBeNull();
+    fireEvent.click(await screen.findByTestId("genie-one-recent-toggle"));
     const chips = await screen.findByTestId("genie-one-chips");
     expect(chips.querySelectorAll("button")).toHaveLength(2);
     // the whole question as asked, not the conversation's shortened title
@@ -140,15 +143,18 @@ describe("The question box: one box, one Deep switch, the person's own recent qu
     expect(onMode).toHaveBeenCalledWith("agent");
     unmount();
     render(<GenieOneBar mode="agent" onModeChange={onMode} onSubmitPrompt={onSubmit} />);
+    fireEvent.click(await screen.findByTestId("genie-one-recent-toggle"));
     fireEvent.click(await screen.findByText("Which batches failed QC this week?"));
     expect(onSubmit).toHaveBeenLastCalledWith("Which batches failed QC this week?", "agent");
   });
 
-  it("shows the six newest, and Show all reaches every one of the person's questions", async () => {
+  it("shows the three newest once opened, and Show all reaches every one of the person's questions", async () => {
     sidebar.recent = Array.from({ length: 60 }, (_, i) => ({ question: `Question number ${i}?`, asked_at: `2026-12-${String(1 + (i % 9)).padStart(2, "0")}T${String(i % 24).padStart(2, "0")}:00:00Z` }));
     render(<GenieOneBar mode="chat" onModeChange={vi.fn()} onSubmitPrompt={vi.fn()} />);
+    expect(await screen.findByTestId("genie-one-recent-toggle")).toHaveTextContent("Your recent questions 60");
+    fireEvent.click(screen.getByTestId("genie-one-recent-toggle"));
     const chips = await screen.findByTestId("genie-one-chips");
-    expect(chips.querySelectorAll("button[title]")).toHaveLength(6);
+    expect(chips.querySelectorAll("button[title]")).toHaveLength(3);
     fireEvent.click(screen.getByTestId("genie-one-chips-all"));
     expect(chips.querySelectorAll("button[title]")).toHaveLength(60);
   });

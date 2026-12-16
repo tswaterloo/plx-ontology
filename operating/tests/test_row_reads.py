@@ -249,13 +249,6 @@ class ChokePointsTest(unittest.TestCase):
         db.q(sql)
         _no_whole_row_read(self, pg.ran())
 
-    def test_the_packages_read_plain_columns(self):
-        from operating import ontology_tools_packages as pk
-        sql = pk.party_open_pos_sql()
-        pg = _Pg(sql)
-        pk._fetch_dicts(pg, sql, {"h": []})
-        _no_whole_row_read(self, pg.ran())
-
     def test_the_schedule_read_reads_plain_columns(self):
         from operating import schedule_productivity as sp
         from operating.measures import test_record_sql

@@ -103,6 +103,7 @@ STANDBY=${PLX_API_STANDBY:-standby}               # plx-api@standby
 API_CYCLE=${PLX_API_CYCLE:-plx-api-cycle.target}  # restarts/stops plx-api (it refuses a direct one)
 STANDBY_SOCKET=${PLX_API_STANDBY_SOCKET:-/run/plx-api-$STANDBY/api.sock}
 STANDBY_HOLD=$(basename "$(dirname "$STANDBY_SOCKET")")   # its hold file's name (server.py)
+STANDBY_DIR_MODE=0711   # the standby's socket directory: Caddy and this probe may search it
 HOLD_DIR=${PLX_API_HOLD_DIR:-/run/plx-api}        # hold-<port>: open it only once warm
 CADDY_UNIT=${PLX_CADDY_UNIT:-plx-caddy}
 CADDY_ADMIN=${PLX_CADDY_ADMIN:-/var/lib/caddy/admin.sock}   # the caddy user's 0600 socket
@@ -544,6 +545,8 @@ switch() {
   [ -f "$PLX_RELEASES/$id/RELEASE.json" ] || die "no built release $id"
   if sealed; then verify "$id" >/dev/null || die "release $id is not sealed: not switched"; fi
   local old; old=$(current_id)
+  # a switch is never a rollback's restart (rollback() marks after its own switch)
+  as_root rm -f "$ROLLBACK_MARK" || true
   [ "$old" = "$id" ] && { echo "already current: $id"; return 0; }
   if [ "${2:-}" != --no-preflight ]; then
     preflight "$id" || die "release $id failed its configuration check: not switched (current stays $old)"
@@ -592,6 +595,10 @@ rollback() {
   # back to what served before: its check passed when it was switched to, and a check that
   # fails now (the host's configuration) must not keep the broken release in place
   switch "$prev" --no-preflight
+  # the restart that loads it (the self-rollback's, or the operator's next) cuts every drain;
+  # the mark names the release rolled back to (honoured only while it is current)
+  printf '%s\n' "$prev" | as_root tee "$ROLLBACK_MARK" >/dev/null \
+    || echo "rollback: no mark for the restart: it may wait on a drain" >&2
 }
 
 # mint_has_canary <mint>: the installed plx-mint-link knows --canary (the canary's own link)
@@ -711,8 +718,9 @@ api_health() {  # api_health <port|standby>: the HTTP status of /api/health
 cold_restart_api() {  # the API restarted in place, then /api/health (the pre-ARCH-T6 restart)
   # restart, not try-restart: a deploy stopped half way leaves plx-api stopped and the standby
   # serving, and try-restart would leave 8780 down
-  api_restart || true
   local code=000 i standby; standby=$(slot_unit "$STANDBY")
+  if [ "$URGENT" = 1 ]; then drain_cut "$API_UNIT" rollback; drain_cut "$standby" rollback; fi
+  api_restart || true
   for i in $(seq 1 60); do
     code=$(api_health "$API_PORT")
     [ "$code" = 200 ] && break; sleep 3
@@ -785,6 +793,10 @@ unit_unchanged() {
 
 restart() {
   local units="" u cold=0 ingest=0 with=""
+  if rolled_back_just_now; then
+    URGENT=1
+    echo "$(plx_now) restart after a rollback: no stop waits on a drain"
+  fi
   for u in "$@"; do
     case $u in
       --with-ingest) ingest=1 ;;
@@ -871,7 +883,7 @@ restart() {
   else seen=$(serving) && bad=0 || bad=1; fi
   log "restart ($units) $seen ($api) on $(current_id)"
   echo "$(plx_now) restarted on $(current_id): $seen ($api)"
-  if [ "$bad" = 0 ]; then measures_rechecked; comms_layout_followed; return 0; fi
+  if [ "$bad" = 0 ]; then measures_rechecked; comms_layout_followed; pruned_after_serving; return 0; fi
   local failed prev; failed=$(current_id)
   prev=$(basename "$(readlink "$PLX_RELEASES/previous" 2>/dev/null || true)")
   local served=""
@@ -938,6 +950,22 @@ comms_layout_followed() {
   esac
 }
 
+# Stale releases pruned once a restart serves (owner 12-13: current and previous are all a
+# rollback needs). In restart, not only in deploy: the build/switch/restart path never ran
+# deploy, so 17 releases (~9 GB, +2.8 GB/day) piled up by 12-15. A subshell: an unreadable
+# /proc or a prune error never fails a healthy restart, and raises release-prune instead
+# (cleared by the next prune that works). PLX_RELEASE_KEEP=0 turns it off.
+pruned_after_serving() {
+  [ "${PLX_RELEASE_KEEP:-2}" != 0 ] || return 0
+  local why
+  if why=$( ( prune --keep "${PLX_RELEASE_KEEP:-2}" ) 2>&1 >/dev/null); then
+    clear_alarm release-prune
+  else
+    echo "$(plx_now) plx-release: post-restart prune skipped: $why" >&2
+    raise_alarm release-prune "stale releases not pruned after a healthy restart: ${why:-no reason given}"
+  fi
+}
+
 deploy() {
   local id=${1:?deploy needs a release id}
   migrate "$id"   # nothing applied and nothing switched when it fails or a window is open
@@ -947,11 +975,7 @@ deploy() {
   local tool
   if tool=$(current_tool); then "$tool" restart 8>&-; else restart; fi
   clear_alarm release-migrate
-  # Auto-prune stale releases after a healthy deploy so frequent deploys never exhaust /data;
-  # run in a subshell so an unreadable /proc or prune error never fails a healthy deploy.
-  if [ "${PLX_RELEASE_KEEP:-2}" != 0 ]; then
-    ( prune --keep "${PLX_RELEASE_KEEP:-2}" ) || echo "$(plx_now) plx-release: post-deploy prune skipped" >&2
-  fi
+  # the restart pruned the stale releases once the release served (pruned_after_serving)
   echo "$(plx_now) deployed release $id"
 }
 
@@ -1046,8 +1070,13 @@ slot_conf() {  # the standby's ExecStart drop-in: plx-api.service's own argv, --
   [ "$(grep -o -- "--port $API_PORT\b" <<<"$argv" | wc -l)" = 1 ] || return 1
   [[ $argv =~ ^[A-Za-z0-9_./=:@$\ -]+$ ]] || return 1
   printf '%s\n' "# written by plx-release (ARCH-T6): $API_UNIT.service's own ExecStart on the standby's socket;" \
-    "# every other setting comes from the mirrored $API_UNIT.service drop-ins beside this file" \
-    "[Service]" "ExecStart=" "ExecStart=${argv/--port $API_PORT/--unix-socket /run/plx-api-%i/api.sock}"
+    "# every other setting comes from the mirrored $API_UNIT.service drop-ins beside this file," \
+    "# but the mode of its runtime directories: systemd has one RuntimeDirectoryMode for all of" \
+    "# them, so a mirrored drop-in's own (zzzz-ask-shell.conf: 0700) made the socket's directory" \
+    "# 0700 and neither Caddy nor this probe could reach api.sock (every warm switch 12-08 to" \
+    "# 12-15 timed out). Search only (o+x): each Ask workspace's directory is 0700 itself." \
+    "[Service]" "ExecStart=" "ExecStart=${argv/--port $API_PORT/--unix-socket /run/plx-api-%i/api.sock}" \
+    "RuntimeDirectoryMode=$STANDBY_DIR_MODE"
 }
 
 SYNC_DRY=0   # 1 (plx-release slots): only say whether the mirror is out of date
@@ -1092,6 +1121,11 @@ warm_refusal() {  # empty when the warm switch may run, else why not
   diff=$(diff <(unit_settings "$API_UNIT") <(unit_settings "$standby") \
          | sed -n 's/^[<>] \([A-Za-z]*\)=.*/\1/p' | sort -u | tr '\n' ' ')
   [ -z "$diff" ] || { echo "$standby differs from $API_UNIT in: $diff"; return; }
+  local mode; mode=$(systemctl show -p RuntimeDirectoryMode --value "$standby" 2>/dev/null || true)
+  if ! [[ $mode =~ ^[0-7]{3,4}$ ]] || [ $((8#$mode & 1)) = 0 ]; then
+    echo "$standby's socket directory would be mode ${mode:-unknown}: Caddy and this probe could not reach $STANDBY_SOCKET"
+    return
+  fi
   local avail have
   avail=$(mem_available_mb); have=$(api_memory_mb) || { echo "the API's memory could not be read"; return; }
   if [ $((avail - have)) -lt "$MEM_RESERVE_MB" ]; then
@@ -1111,10 +1145,22 @@ release_code() {  # the code version of current's operator_api (what /api/ready 
 
 wait_ready() {  # wait_ready <port> <code version>: 0 once ready on that code, else 1 (says why)
   local port=$1 want=$2 unit; unit=$(slot_unit "$1")
-  local end=$((SECONDS + READY_S)) body state healthy=0
+  local end=$((SECONDS + READY_S)) body state healthy=0 pid pid0=""
   while [ $SECONDS -lt $end ]; do
     state=$(systemctl is-active "$unit" || true)
-    [ "$state" = active ] || { echo "$unit is $state" >&2; return 1; }
+    pid=$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)
+    [ -n "$pid0" ] || pid0=$pid
+    # Restart=always: a unit whose process exits is "activating" (auto-restart) between its
+    # runs and "active" again after, so a crash at start is said as one (12-15: "is
+    # activating" hid a PermissionError at every start), also when it fell between two polls
+    if [ "$state" != active ] || { [ "${pid:-0}" != 0 ] && [ "$pid" != "$pid0" ]; }; then
+      if [ "$state" = activating ] || [ "$state" = failed ] || [ "$pid" != "$pid0" ]; then
+        echo "$unit exited at start ($(systemctl show -p Result -p ExecMainStatus -p NRestarts "$unit" 2>/dev/null | tr '\n' ' ')): it crashed on $(current_id), see journalctl -u $unit" >&2
+      else
+        echo "$unit is $state" >&2
+      fi
+      return 1
+    fi
     if [ "$(mem_available_mb)" -lt "$MEM_FLOOR_MB" ]; then
       echo "memory under ${MEM_FLOOR_MB} MB available while $unit warmed" >&2; return 1
     fi
@@ -1131,6 +1177,14 @@ wait_ready() {  # wait_ready <port> <code version>: 0 once ready on that code, e
     fi
     sleep 2
   done
+  if [ "$healthy" = 0 ]; then   # never answered: say what the probe got, not only the time
+    local dir; dir=$(dirname "$STANDBY_SOCKET")
+    echo "$unit never answered /api/health: $(api_get "$port" /api/health -S -o /dev/null 2>&1 \
+      | head -c 300 || true)" >&2
+    if [ "$port" != "$API_PORT" ] && [ -e "$dir" ] && ! [ -x "$dir" ]; then
+      echo "$dir ($(stat -c %a "$dir" 2>/dev/null || echo '?')) is not searchable by $(id -un): its socket cannot be reached" >&2
+    fi
+  fi
   echo "$unit not ready within ${READY_S} s" >&2
   return 1
 }
@@ -1180,6 +1234,39 @@ warm_heal() {  # each API unit's cgroup back at its own weights (a deploy killed
   done
 }
 
+# A rollback never waits on a drain (12-16 review): an API stopping on the release being taken
+# off, or the standby still draining the answers it took, would hold the rollback's restart for
+# up to PLX_API_DRAIN_SECONDS (systemd waits for the stop) while the bad release serves. On a
+# rollback, and on a failed switch, its drain is cut (SIGUSR1 to the API's own process, never its
+# Ask helpers: operator_api/server.py DRAIN_CUT_SIGNAL): the answers still running on it end
+# "restart", said to their readers and kept as interrupted. A rollback beats an answer.
+ROLLBACK_MARK=${PLX_ROLLBACK_MARK:-$PLX_RELEASES/.rollback-restart}   # rollback -> its restart
+ROLLBACK_MARK_S=3600    # an older mark is a leftover: the restart is an ordinary one
+URGENT=0   # set by restart() after a rollback (never read from the environment)
+
+rolled_back_just_now() {  # whether a rollback asked for this restart: its mark names the release
+  # now current and is fresh. Read once and cleared either way; switch() clears it too, so an
+  # ordinary deploy after a rollback (another release, or the same one switched to again)
+  # never takes it and never cuts a drain (12-16 review)
+  [ -f "$ROLLBACK_MARK" ] || return 1
+  local age target
+  age=$(( $(date +%s) - $(stat -c %Y "$ROLLBACK_MARK" 2>/dev/null || echo 0) ))
+  target=$(head -c 200 "$ROLLBACK_MARK" 2>/dev/null | tr -d '[:space:]' || true)
+  as_root rm -f "$ROLLBACK_MARK" || true
+  [ "$age" -le "$ROLLBACK_MARK_S" ] && [ -n "$target" ] && [ "$target" = "$(current_id)" ]
+}
+
+drain_cut() {  # drain_cut <unit> <why>: a unit stopping ends its drain now; one still serving drains nothing at its stop
+  local state; state=$(systemctl show -p ActiveState --value "$1" 2>/dev/null || true)
+  case $state in active|deactivating|reloading) ;; *) return 0 ;; esac
+  if sudo systemctl kill -s SIGUSR1 --kill-whom=main "$1"; then
+    echo "$(plx_now) $1: drain cut ($2): the Ask answers still running on it end now, said to their readers (a rollback beats an answer)"
+    log "drain of $1 cut ($2)"
+  else
+    echo "$(plx_now) $1: its drain could not be cut ($2): its stop waits for it" >&2
+  fi
+}
+
 api_cycled() {  # whether plx-api.service refuses a direct restart/stop (RefuseManualStop):
   # then only its cycle target (PartOf) restarts or stops it
   [ "$(systemctl show -p RefuseManualStop --value "$API_UNIT" 2>/dev/null)" = yes ]
@@ -1212,6 +1299,10 @@ start_held() {  # start_held <port|standby> <code> [low]: its unit (re)started o
   # interrupted: no hold file outlives this run (a later start would hold; server.py also
   # ignores one older than 15 min)
   trap "warm_restore; unhold '$name'; exit 130" INT TERM HUP
+  [ "$URGENT" = 1 ] && drain_cut "$unit" rollback
+  if systemctl is-active -q "$unit"; then   # never a silent wait: the stop drains (server.py)
+    echo "$(plx_now) $unit stops: the requests and Ask answers under way finish first (at most $(systemctl show -p TimeoutStopUSec --value "$unit" 2>/dev/null || echo '?'))"
+  fi
   if ! unit_restart "$unit"; then
     unhold "$name"; trap - INT TERM HUP; return 1
   fi
@@ -1248,6 +1339,7 @@ warm_switch_locked() {
   if systemctl is-active -q "$API_UNIT"; then
     # the standby, warm on current, takes the readers while plx-api.service restarts
     if ! start_held "$STANDBY" "$want"; then
+      drain_cut "$standby" "failed switch"
       sudo systemctl stop "$standby" || true
       echo "$standby was not ready on $(current_id): $API_UNIT keeps serving the release it runs" >&2
       return 1
@@ -1256,13 +1348,17 @@ warm_switch_locked() {
   # plx-api.service: SIGTERM closes 8780 and ends what is under way (Caddy sends the next
   # request to the standby), then it starts on current and opens 8780 once warm
   if ! start_held "$API_PORT" "$want" low; then
+    drain_cut "$API_UNIT" "failed switch"
     api_stop || true
     echo "$API_UNIT was not ready on $(current_id): $standby keeps serving it" >&2
     return 1
   fi
   # Caddy passes over an upstream that refused for its fail_duration: then 8780 serves again
   sleep "$PASS_OVER_S"
-  sudo systemctl stop "$standby" || true
+  # not waited on: the standby closes its socket at once and runs the Ask answers it took to
+  # their end (server.py drain; 8780 serves their readers from the run's journal); the next
+  # switch's start of the standby waits for that stop
+  sudo systemctl stop --no-block "$standby" || true
   return 0
 }
 

@@ -5,13 +5,16 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import os
 import sqlite3
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -632,6 +635,292 @@ class StandbyChoice(unittest.TestCase):
         self.assertEqual((out.returncode, out.stdout), (3, ""))             # no PGHOST: nothing to read
 
 
+class StandbyRefusalSaysWhy(unittest.TestCase):
+    """12-15: 10 of 97 refusals said only "CalledProcessError" while the reader role sat at its
+    connection limit; the refusal now carries psql's own error line, never the command."""
+
+    def test_psqls_error_reaches_the_refusal_and_the_stdin_run_the_health_timer_uses(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "psql"
+            fake.write_text("#!/bin/sh\necho 'psql: error: connection to server on socket "
+                            "\"/home/x/plx-ai/standby-run/.s.PGSQL.5432\" failed: FATAL:  too many "
+                            "connections for role \"plx_eval\"' >&2\nexit 2\n")
+            fake.chmod(0o755)
+            sock = Path(d) / "sock"
+            sock.mkdir()
+            import standby_guard as guard
+            use, why = guard.pick(standby=str(sock), psql=str(fake))
+            self.assertFalse(use)
+            self.assertIn('too many connections for role "plx_eval"', why)
+            self.assertNotIn("-At", why)                       # not the command line
+            # the same file sent on stdin (operating.spark_worker's health probe): exit 3, said
+            out = subprocess.run([sys.executable, "-I", "-", "--standby", str(sock), "--psql", str(fake)],
+                                 input=(ROOT / "deploy/spark/standby_guard.py").read_text(),
+                                 capture_output=True, text=True)
+            self.assertEqual((out.returncode, out.stdout), (3, ""))
+            self.assertIn("too many connections", out.stderr)
+            fake.write_text("#!/bin/sh\necho 't|AEB/1|40'\n")
+            out = subprocess.run([sys.executable, "-I", "-", "--standby", str(sock), "--psql", str(fake)],
+                                 input=(ROOT / "deploy/spark/standby_guard.py").read_text(),
+                                 capture_output=True, text=True)
+            self.assertEqual((out.returncode, out.stdout.strip()), (0, f"PGHOST={sock}"))
+
+
+class SessionGate(unittest.TestCase):
+    """12-15: plx_eval sat at its connection limit (shared by every run on both Sparks) and
+    refused ~19,000 logins in 3 h. A run's sessions are capped across all its processes by its
+    own socket gate: past the cap a login waits, then gets Postgres's 53300; a cancel always
+    goes through; a slot freed is reused."""
+
+    STARTUP = (8 + 8).to_bytes(4, "big") + (196608).to_bytes(4, "big") + b"user\0x\0\0"
+    CANCEL = (16).to_bytes(4, "big") + (80877102).to_bytes(4, "big") + b"\0" * 8
+
+    def setUp(self):
+        import socket
+        import threading
+        self.tmp = Path(tempfile.mkdtemp(prefix="gate-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        up = self.tmp / "up"
+        up.mkdir()
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(str(up / ".s.PGSQL.5432"))
+        self.server.listen(16)
+        self.addCleanup(self.server.close)
+
+        def echo():
+            while True:
+                try:
+                    c, _ = self.server.accept()
+                except OSError:
+                    return
+                def one(c=c):
+                    try:
+                        while (d := c.recv(4096)):
+                            c.sendall(d)
+                    except OSError:
+                        pass
+                    c.close()
+                threading.Thread(target=one, daemon=True).start()
+        threading.Thread(target=echo, daemon=True).start()
+        self.live = True
+        self.addCleanup(setattr, self, "live", False)
+        gate = self.tmp / "gate"
+        threading.Thread(target=remote.session_gate, args=(up, gate, 2, 0.5),
+                         kwargs={"alive": lambda: self.live}, daemon=True).start()
+        for _ in range(200):
+            if (gate / ".s.PGSQL.5432").exists():
+                break
+            time.sleep(0.01)
+        self.gate = str(gate / ".s.PGSQL.5432")
+
+    def login(self, packet=None):
+        import socket
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.settimeout(5)
+        c.connect(self.gate)
+        self.addCleanup(c.close)
+        c.sendall(packet or self.STARTUP)
+        return c, c.recv(4096)
+
+    def test_the_cap_holds_across_logins_cancel_passes_and_a_freed_slot_is_reused(self):
+        a, got_a = self.login()
+        b, got_b = self.login()
+        self.assertEqual((got_a, got_b), (self.STARTUP, self.STARTUP))   # passed through as is
+        t0 = time.monotonic()
+        _, refused = self.login()
+        self.assertGreaterEqual(time.monotonic() - t0, 0.45)            # it waited first
+        self.assertEqual(refused[:1], b"E")
+        self.assertIn(b"C53300\0", refused)                             # pool.at_limit's code
+        self.assertIn(b"--pg-sessions", refused)
+        _, cancel = self.login(self.CANCEL)                              # full, still passes
+        self.assertEqual(cancel, self.CANCEL)
+        a.close()
+        time.sleep(0.2)
+        _, again = self.login()
+        self.assertEqual(again, self.STARTUP)
+
+    def test_the_cap_is_an_integer_in_range_or_the_run_fails(self):
+        self.assertEqual(remote.pg_sessions({}), remote.PG_SESSIONS_DEFAULT)
+        self.assertEqual(remote.pg_sessions({"pg_sessions": 5}), 5)
+        for bad in (0, -1, 129, "8", 2.5, True, None):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                remote.pg_sessions({"pg_sessions": bad})
+        base = {"SPEC_SHA": "a", "SPEC_TREE": "/t", "SPEC_CWD": "/t", "SPEC_STATE": "none",
+                "SPEC_NAME": "n"}
+        args = ["0", "0", "0", "true"]
+        none = lambda env: {}
+        self.assertNotIn("pg_sessions", spec.build(args, base, exclusion=none))
+        self.assertEqual(spec.build(args, {**base, "SPEC_PG_SESSIONS": "12"}, exclusion=none)["pg_sessions"], 12)
+        with self.assertRaises(ValueError):
+            spec.build(args, {**base, "SPEC_PG_SESSIONS": "lots"}, exclusion=none)
+        for bad in ("0", "129", "x", "-3"):
+            out = subprocess.run(["bash", str(ROOT / "deploy/spark/spark_run.sh"), "--pg-sessions", bad,
+                                  "--", "true"], capture_output=True, text=True, timeout=30,
+                                 env={"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/tmp")})
+            self.assertEqual(out.returncode, 2, bad)
+            self.assertIn("--pg-sessions must be", out.stderr)
+
+
+class WalRetention(unittest.TestCase):
+    """deploy/spark/walarch_prune.py keeps what the standby's restart and a local base backup
+    can use and nothing else; anything it cannot read deletes nothing."""
+
+    def setUp(self):
+        import walarch_prune as wp
+        self.wp = wp
+        self.tmp = Path(tempfile.mkdtemp(prefix="walret-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.dir, self.pgdata, self.backups = self.tmp / "walarch", self.tmp / "pgdata", self.tmp / "bk"
+        for d in (self.dir, self.pgdata, self.backups):
+            d.mkdir()
+        (self.pgdata / "standby.signal").write_text("")
+        (self.pgdata / "postmaster.opts").write_text(
+            f"postgres -c restore_command=lz4 -dc {self.dir}/%f.lz4 > %p\n")
+        bin_ = self.tmp / "bin"
+        bin_.mkdir()
+        self.ctl = bin_ / "pg_controldata"
+        self.redo("000000010000000A00000010")
+        old = wp.PG17
+        wp.PG17 = bin_
+        self.addCleanup(setattr, wp, "PG17", old)
+
+    def redo(self, name, code=0):
+        self.ctl.write_text("#!/bin/sh\n" + (f"echo \"Latest checkpoint's REDO WAL file:    {name}\"\n"
+                            "echo 'Bytes per WAL segment:                16777216'\n") + f"exit {code}\n")
+        self.ctl.chmod(0o755)
+
+    def segs(self, log, first, n, tl=1):
+        for i in range(first, first + n):
+            (self.dir / f"{tl:08X}{log:08X}{i:08X}.lz4").write_bytes(b"x" * 10)
+
+    def run_(self, *extra):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = self.wp.main(["--dir", str(self.dir), "--pgdata", str(self.pgdata),
+                                 "--backups", str(self.backups), *extra])
+        return code, json.loads(out.getvalue())
+
+    def left(self):
+        return sorted(p.name for p in self.dir.iterdir())
+
+    def test_dry_run_then_apply_keeps_redo_onward_bases_and_everything_not_a_segment(self):
+        for n in (1, 10, 60):                      # cardinality: no segment lost or kept wrongly
+            shutil.rmtree(self.dir)
+            self.dir.mkdir()
+            self.segs(0x5, 0, n)                   # old, before any base: go
+            self.segs(0xA, 0x0C, 8)                # 0C..0F go, 10..13 kept (REDO 0A/10)
+            self.segs(0x5, 0, 3, tl=2)             # another timeline: kept
+            (self.dir / "00000002.history.lz4").write_text("h")
+            (self.dir / ".plx-wal-ship-ledger").write_text("x")
+            (self.dir / ".wal-ship-abc").mkdir()
+            junk = self.dir / "\udcd2junk"
+            junk.mkdir()
+            (junk / "empty").write_bytes(b"")
+            keep = self.dir / "notes"
+            keep.mkdir()
+            (keep / "data").write_text("not empty")
+            before = self.left()
+            code, dry = self.run_()
+            self.assertEqual((code, dry["applied"], dry["drop"]), (0, False, n + 4))
+            self.assertEqual(self.left(), before)  # a dry run deletes nothing
+            code, done = self.run_("--apply")
+            self.assertEqual((code, done["deleted"]), (0, n + 4))
+            kept = self.left()
+            self.assertEqual([k for k in kept if k.startswith("000000010000000A")],
+                             [f"000000010000000A{i:08X}.lz4" for i in range(0x10, 0x14)])
+            self.assertFalse([k for k in kept if k.startswith("0000000100000005")])
+            self.assertEqual(len([k for k in kept if k.startswith("0000000200000005")]), 3)
+            for k in ("00000002.history.lz4", ".plx-wal-ship-ledger", ".wal-ship-abc", "notes"):
+                self.assertIn(k, kept)
+            self.assertNotIn("\udcd2junk", kept)
+        # a local base backup whose start segment is here keeps everything from it on
+        self.segs(0x5, 0, 6)
+        b = self.backups / "base-1"
+        b.mkdir()
+        (b / "backup_manifest").write_text(json.dumps({"WAL-Ranges": [
+            {"Timeline": 1, "Start-LSN": "5/2000100", "End-LSN": "5/3000000"}]}))
+        code, done = self.run_("--apply")
+        self.assertEqual((done["bases_served"], done["deleted"]), (["base-1"], 2))
+        # one whose start is not here cannot use the folder and protects nothing
+        (b / "backup_manifest").write_text(json.dumps({"WAL-Ranges": [
+            {"Timeline": 1, "Start-LSN": "4/0", "End-LSN": "4/100"}]}))
+        code, done = self.run_("--apply")
+        self.assertEqual((done["bases_not_servable"], done["deleted"]), (["base-1"], 4))
+
+    def test_anything_unreadable_deletes_nothing(self):
+        self.segs(0x5, 0, 4)
+        before = self.left()
+        (self.backups / "base-x").mkdir()          # a base with no readable manifest
+        code, out = self.run_("--apply")
+        self.assertEqual(code, 3)
+        self.assertIn("manifest unreadable", out["refused"])
+        (self.backups / "base-x").rmdir()
+        self.redo("garbage")
+        code, out = self.run_("--apply")
+        self.assertEqual(code, 3)
+        self.redo("000000010000000A00000010", code=1)
+        self.assertEqual(self.run_("--apply")[0], 3)
+        self.redo("000000010000000A00000010")
+        (self.pgdata / "postmaster.opts").write_text("postgres -c restore_command=cp /elsewhere/%f %p")
+        code, out = self.run_("--apply")
+        self.assertEqual(code, 3)
+        self.assertIn("does not read", out["refused"])
+        (self.pgdata / "standby.signal").unlink()  # no standby here (sb4ec): skipped, said
+        code, out = self.run_("--apply")
+        self.assertEqual(code, 0)
+        self.assertIn("no standby here", out["skipped"])
+        self.assertEqual(self.left(), before)
+
+
+class StandbyTemplate(unittest.TestCase):
+    """deploy/spark/standby/postgresql.conf starts (or re-seeds) a standby: every line must be a
+    comment or one ``name = value`` that Postgres parses, each setting once, and the replay
+    delay is the 12-15 decision (30 s). ba10d7deec left a comment line uncommented and the old
+    5 min after the new value: a start from it would fail, and the last value would win."""
+
+    TEMPLATE = ROOT / "deploy/spark/standby/postgresql.conf"
+    LINE = re.compile(r"""^\s*([A-Za-z_][A-Za-z0-9_.]*)\s*=?\s*('(?:[^'\\]|''|\\.)*'|[^\s#']+)\s*(?:#.*)?$""")
+
+    def settings(self, text):
+        out = []
+        for n, line in enumerate(text.splitlines(), 1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            m = self.LINE.match(line)
+            self.assertIsNotNone(m, f"line {n} is not a setting: {line!r}")
+            out.append((m.group(1), m.group(2)))
+        return out
+
+    def test_every_line_parses_each_setting_once_and_the_delay_is_30s(self):
+        got = self.settings(self.TEMPLATE.read_text())
+        names = [n for n, _ in got]
+        self.assertEqual(sorted({n for n in names if names.count(n) > 1}), [])
+        self.assertEqual(dict(got)["max_standby_archive_delay"], "30s")
+        with self.assertRaises(AssertionError):    # the strict reading refuses the 12-15 slip
+            self.settings("primary_conninfo = '') every segment is replayed from\n")
+
+    def test_postgres_itself_reads_the_template_and_takes_30s(self):
+        import glob
+        found = [str(Path.home() / "plx-tests/pg/bin/postgres"), shutil.which("postgres") or "",
+                 *sorted(glob.glob("/usr/lib/postgresql/*/bin/postgres"))]
+        postgres = next((b for b in found if b and os.access(b, os.X_OK)), None)
+        if postgres is None:
+            self.skipTest("no postgres binary on this host (the strict parse above still runs)")
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            (home / "plx-ai/pgdata").mkdir(parents=True)
+            (home / "plx-ai/standby").mkdir(parents=True)
+            for f in ("pg_hba.conf", "pg_ident.conf"):
+                (home / "plx-ai/standby" / f).write_text("")
+            conf = home / "postgresql.conf"
+            conf.write_text(self.TEMPLATE.read_text().replace("@HOME@", str(home)))
+            out = subprocess.run([postgres, "-C", "max_standby_archive_delay", "-c",
+                                  f"config_file={conf}"], capture_output=True, text=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr[-500:])
+            self.assertEqual(out.stdout.strip(), "30000")   # milliseconds
+
+
 class StandbySettingsAlarm(unittest.TestCase):
     """A broken ~/plx-ai/standby.json is said with its path and reason, and alarmed once per change."""
 
@@ -678,3 +967,80 @@ class StandbySettingsAlarm(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CallerEndsFirst(unittest.TestCase):
+    """12-14: plx-document-readings timed out on the box at 8 h while its export on sb4ec ran
+    on for 14 h beside the next run, reading and paying for the same documents. A caller
+    ended before the run returns stops the run's named scope on the Spark."""
+
+    def test_a_terminated_caller_stops_its_scope_on_the_spark(self):
+        import signal
+        import time
+        work = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(work)]))
+        bin_ = work / "bin"
+        bin_.mkdir()
+        log = work / "ssh.log"
+        # a stand-in Spark: the run itself (systemd-run) waits; everything else succeeds
+        (bin_ / "ssh").write_text(
+            '#!/bin/bash\nprintf "%s\\n" "$*" >> "' + str(log) + '"\n'
+            'case "$*" in *systemd-run*) cat > /dev/null; touch "' + str(work / "started") + '"; '
+            'exec sleep 60;; esac\nexit 0\n')
+        real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True,
+                                  text=True).stdout.strip()
+        (bin_ / "git").write_text(
+            f'#!/bin/bash\nfor a in "$@"; do [ "$a" = push ] && exit 0; done\nexec {real_git} "$@"\n')
+        for f in ("ssh", "git"):
+            (bin_ / f).chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if not spec.SECRET.search(k)}
+        env.update(PATH=f"{bin_}:{env['PATH']}", PLX_SPARK_SSH_CONFIG="/dev/null",
+                   SPARK_SKIP_LOGIN_CHECK="1")
+        env.pop("PLX_MODEL_ACCOUNT_REQUIRED", None)
+        proc = subprocess.Popen(
+            ["bash", str(ROOT / "deploy/spark/spark_run.sh"), "--host", "sb4ec", "--state", "none",
+             "--name", "plx-document-readings", "--", "true"],
+            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True)
+        try:
+            for _ in range(300):
+                if (work / "started").exists() or proc.poll() is not None:
+                    break
+                time.sleep(0.1)
+            self.assertTrue((work / "started").exists(), proc.stderr.read() if proc.poll() else "")
+            os.killpg(proc.pid, signal.SIGTERM)       # a unit's stop: the whole group
+            _out, err = proc.communicate(timeout=60)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+        lines = log.read_text().splitlines()
+        run = next(l for l in lines if "systemd-run" in l)
+        unit = run.split("--unit=")[1].split()[0]
+        self.assertTrue(unit.startswith(f"plx-run-plx-document-readings-{proc.pid}-"), unit)
+        self.assertIn(f"sb4ec systemctl --user stop {unit}.scope", lines[-1])
+        self.assertIn("stopped", err)
+        self.assertEqual(proc.returncode, 143)
+
+    def test_a_run_that_returns_stops_nothing(self):
+        work = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(work)]))
+        bin_ = work / "bin"
+        bin_.mkdir()
+        log = work / "ssh.log"
+        (bin_ / "ssh").write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "' + str(log) + '"\n'
+                                  'case "$*" in *systemd-run*) cat > /dev/null;; esac\nexit 0\n')
+        real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True,
+                                  text=True).stdout.strip()
+        (bin_ / "git").write_text(
+            f'#!/bin/bash\nfor a in "$@"; do [ "$a" = push ] && exit 0; done\nexec {real_git} "$@"\n')
+        for f in ("ssh", "git"):
+            (bin_ / f).chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if not spec.SECRET.search(k)}
+        env.update(PATH=f"{bin_}:{env['PATH']}", PLX_SPARK_SSH_CONFIG="/dev/null",
+                   SPARK_SKIP_LOGIN_CHECK="1")
+        env.pop("PLX_MODEL_ACCOUNT_REQUIRED", None)
+        got = subprocess.run(
+            ["bash", str(ROOT / "deploy/spark/spark_run.sh"), "--host", "sb4ec", "--state", "none",
+             "--", "true"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertFalse([l for l in log.read_text().splitlines() if "systemctl --user stop" in l])

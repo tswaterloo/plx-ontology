@@ -4,7 +4,7 @@ import { ApiError } from "@/lib/errors";
 import type { LearnedTemplates, Template, TemplateList } from "@/lib/types";
 import { setViewingAs } from "@/lib/view-as";
 import { BrandKitPanel } from "./brand-kit-panel";
-import type { BrandKit, RepoTemplateListResponse } from "./studio-types";
+import type { BrandKit } from "./studio-types";
 import {
   composeTemplateStyleNotes,
   isSafeLogoDataUrl,
@@ -39,7 +39,6 @@ vi.mock("@/lib/api", async (orig) => ({
 }));
 
 const studioApi = vi.hoisted(() => ({
-  getRepoTemplates: vi.fn(),
   extractTemplateFile: vi.fn(),
   getBrandKit: vi.fn(),
   saveBrandKit: vi.fn(),
@@ -98,36 +97,6 @@ const MOCK_SAVED: TemplateList = {
   ],
 };
 
-const MOCK_REPO: RepoTemplateListResponse = {
-  templates: [
-    {
-      repo_id: "repo:gallon_quote_tiers",
-      template_id: "gallon_quote_tiers",
-      title: "Gallon & Bulk Tier Pricing Quote",
-      description: "Multi-tab commercial quote workbook with live dual-currency USD/CAD formulas.",
-      doc_type: "quote",
-      output_format: "xlsx",
-      version: "1.0.0",
-      tags: ["quote", "pricing", "xlsx"],
-      required_fields: ["quote_number", "customer_name", "fx_rate"],
-      placeholders: [],
-      tabs: [
-        { name: "Summary", purpose: "Header metadata and FX rate reference" },
-        { name: "Tier Pricing", purpose: "Volume breaks in USD and CAD" },
-      ],
-      standard_terms: ["Quote valid 30 calendar days."],
-      currency_policy: {
-        primary_quote_currency: "USD",
-        secondary_currency: "CAD",
-        default_functional_currency: "CAD",
-      },
-      body_preview: "",
-      ask_prompt: "Use the Gallon & Bulk Tier Pricing Quote template (repo:gallon_quote_tiers) for ",
-      source: "repo",
-    },
-  ],
-};
-
 const MOCK_LEARNED: LearnedTemplates = {
   status: "read",
   learned_at: "2026-12-01T04:00:00Z",
@@ -144,9 +113,6 @@ const MOCK_LEARNED: LearnedTemplates = {
 
 const MOCK_BRAND_KIT: BrandKit = {
   company_name: "Northstar Manufacturing",
-  header_text: "Commercial Operations · ISO Quality",
-  footer_text: "Confidential — Valid 30 days",
-  accent_color: "#0f172a",
   logo_data_url: null,
   logo_filename: null,
   logo_mime: null,
@@ -161,14 +127,13 @@ describe("TemplatesSkillsStudio", () => {
     vi.clearAllMocks();
     coreApi.getTemplates.mockResolvedValue(MOCK_SAVED);
     coreApi.getLearnedTemplates.mockResolvedValue(MOCK_LEARNED);
-    studioApi.getRepoTemplates.mockResolvedValue(MOCK_REPO);
   });
 
-  it("renders structured, learned, personal templates, and custom skills and supports category, format, and search filtering", async () => {
+  it("renders learned and personal templates and custom skills, no house blueprints, and supports category, format, and search filtering", async () => {
     render(<TemplatesSkillsStudio />);
 
     await waitFor(() => {
-      expect(screen.getAllByTestId("template-gallery-row")).toHaveLength(4);
+      expect(screen.getAllByTestId("template-gallery-row")).toHaveLength(3);
     });
 
     // Category filter: My templates matches its badge count (excludes custom skills)
@@ -182,16 +147,9 @@ describe("TemplatesSkillsStudio", () => {
     expect(screen.getAllByTestId("template-gallery-row")).toHaveLength(1);
     expect(screen.getByText("Weekly Supplier Triage Playbook")).toBeTruthy();
 
-    // Category filter: Structured
-    fireEvent.click(screen.getByTestId("templates-cat-repo"));
-    expect(screen.getAllByTestId("template-gallery-row")).toHaveLength(1);
-    expect(screen.getByText("Gallon & Bulk Tier Pricing Quote")).toBeTruthy();
-
-    // Reset to All + filter by .xlsx format
+    // owner 12-14: no "Structured" house blueprints category
+    expect(screen.queryByTestId("templates-cat-repo")).toBeNull();
     fireEvent.click(screen.getByTestId("templates-cat-all"));
-    fireEvent.click(screen.getByTestId("templates-fmt-xlsx"));
-    expect(screen.getAllByTestId("template-gallery-row")).toHaveLength(1);
-    expect(screen.getByText("Gallon & Bulk Tier Pricing Quote")).toBeTruthy();
 
     // Search query across all formats
     fireEvent.click(screen.getByTestId("templates-fmt-all"));
@@ -202,7 +160,7 @@ describe("TemplatesSkillsStudio", () => {
     expect(screen.getByText("Spec sheet (Your Usual Layout)")).toBeTruthy();
   });
 
-  it("opens full-size preview modal for structured and personal templates, fills from record, and launches Ask", async () => {
+  it("opens full-size preview modal for a personal template, fills from record, and launches Ask", async () => {
     coreApi.fillTemplate.mockResolvedValue({
       template_id: 11,
       name: "Standard Order Confirmation",
@@ -237,14 +195,7 @@ describe("TemplatesSkillsStudio", () => {
     });
 
     render(<TemplatesSkillsStudio />);
-    await waitFor(() => expect(screen.getAllByTestId("template-gallery-row")).toHaveLength(4));
-
-    // Preview structured repo template
-    fireEvent.click(screen.getByText("Gallon & Bulk Tier Pricing Quote"));
-    expect(screen.getByTestId("template-preview-modal")).toBeTruthy();
-    expect(screen.getByTestId("preview-tabs-section").textContent).toContain("Tier Pricing");
-    expect(screen.getByTestId("preview-fields-section").textContent).toContain("fx rate");
-    fireEvent.click(screen.getByTestId("template-preview-close"));
+    await waitFor(() => expect(screen.getAllByTestId("template-gallery-row")).toHaveLength(3));
 
     // Preview saved template & fill from record
     fireEvent.click(screen.getByText("Standard Order Confirmation"));
@@ -280,7 +231,7 @@ describe("TemplatesSkillsStudio", () => {
     });
 
     render(<TemplatesSkillsStudio />);
-    await waitFor(() => expect(screen.getAllByTestId("template-gallery-row")).toHaveLength(4));
+    await waitFor(() => expect(screen.getAllByTestId("template-gallery-row")).toHaveLength(3));
 
     // Create custom skill from scratch
     fireEvent.click(screen.getByTestId("studio-new-template-btn"));
@@ -322,7 +273,7 @@ describe("TemplatesSkillsStudio", () => {
     coreApi.deleteTemplate.mockResolvedValue(undefined);
 
     render(<TemplatesSkillsStudio />);
-    await waitFor(() => expect(screen.getAllByTestId("template-gallery-row")).toHaveLength(4));
+    await waitFor(() => expect(screen.getAllByTestId("template-gallery-row")).toHaveLength(3));
 
     // Edit
     const editButtons = screen.getAllByTestId("template-row-edit");
@@ -353,7 +304,7 @@ describe("TemplatesSkillsStudio", () => {
     );
 
     render(<TemplatesSkillsStudio />);
-    await waitFor(() => expect(screen.getAllByTestId("template-gallery-row")).toHaveLength(4));
+    await waitFor(() => expect(screen.getAllByTestId("template-gallery-row")).toHaveLength(3));
 
     fireEvent.click(screen.getByTestId("studio-new-template-btn"));
     fireEvent.change(screen.getByTestId("editor-name"), { target: { value: "Bad Template" } });
@@ -517,12 +468,11 @@ describe("BrandKitPanel & Logo Validation", () => {
     expect((screen.getByTestId("editor-save-btn") as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("updates letterhead preview live, saves brand kit, and removes logo", async () => {
+  it("saves the company name and logo, no house colours, and removes the logo", async () => {
     const onUpdated = vi.fn();
     studioApi.saveBrandKit.mockResolvedValue({
       ...MOCK_BRAND_KIT,
       company_name: "Summit Labs",
-      accent_color: "#1d4ed8",
     });
     studioApi.deleteBrandLogo.mockResolvedValue({
       ...MOCK_BRAND_KIT,
@@ -546,18 +496,15 @@ describe("BrandKitPanel & Logo Validation", () => {
     fireEvent.change(screen.getByTestId("brand-company-name"), {
       target: { value: "Summit Labs" },
     });
-    fireEvent.change(screen.getByTestId("brand-accent-input"), {
-      target: { value: "#1d4ed8" },
-    });
-    expect(screen.getByTestId("brand-kit-preview-card").textContent).toContain("Summit Labs");
+    // owner 12-14: no accent colour, header, footer or letterhead of ours
+    for (const gone of ["brand-accent-input", "brand-header-text", "brand-footer-text", "brand-kit-preview-card"]) {
+      expect(screen.queryByTestId(gone)).toBeNull();
+    }
 
     fireEvent.click(screen.getByTestId("brand-kit-save"));
     await waitFor(() => expect(studioApi.saveBrandKit).toHaveBeenCalled());
     expect(studioApi.saveBrandKit).toHaveBeenCalledWith(
-      expect.objectContaining({
-        company_name: "Summit Labs",
-        accent_color: "#1d4ed8",
-      }),
+      { company_name: "Summit Labs" },
     );
     expect(onUpdated).toHaveBeenCalled();
 

@@ -1,5 +1,5 @@
 # PLX off-box copy (To a DGX Spark, no S3): the newest healthy nightly set of
-# /data/backups and the capture backup of /var/backups/plx-capture, encrypted on this box
+# /data/backups and the capture backup of /data2/backups/plx-capture, encrypted on this box
 # (gpg AES256, key ~/.config/plx/offbox.key; escrow copy on s7d3d only, never a data host), rsync --checksum to a
 # 0700 directory on sb4ec (an unreachable sb4ec fails the run, no fallback), green only after the Spark's sha256
 # matches. Exit 3 (incomplete) or 1 (failed) fails the unit, so the plx- OnFailure alarm fires.
@@ -10,12 +10,15 @@
 Description=PLX off-box copy of the backups to a Spark
 After=plx-capture-backup.service plx-backup.service network-online.target
 Wants=network-online.target
+# never against an unmounted /data2 (it holds the capture backup)
+RequiresMountsFor=/data2
 
 [Service]
 Type=oneshot
 User=@PLX_USER@
 Group=@PLX_GROUP@
-Environment=PLX_CAPTURE_BACKUP_DIR=/var/backups/plx-capture
+# the capture backup lives on /data2, the box's 1 TB EBS volume (durable, unlike /data)
+Environment=PLX_CAPTURE_BACKUP_DIR=/data2/backups/plx-capture
 Environment=PLX_BACKUP_DIR=/data/backups
 Environment=PLX_OFFBOX_SSH_CONFIG=/data/plx-state/ts-petra/ssh_config
 # the data host only: s7d3d holds the key escrow and is never a data host (refused)

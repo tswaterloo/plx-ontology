@@ -10,7 +10,9 @@ SESSION'S PERSON. The sandbox (``argv``):
 - no network at all (its own empty network namespace: only ``lo``); the one way out is the
   broker's Unix socket, bound read-only at ``/plx/broker.sock``;
 - a read-only filesystem: ``/usr``, the analysis Python (``sys.prefix`` of a venv), the client
-  at ``/opt/plx`` and a synthetic ``/etc/passwd``; nothing else of the host (no ``/etc/plx``,
+  at ``/opt/plx``, the file skills at ``/opt/plx-skills``, the offline web toolchain at
+  ``/opt/plx-web`` where one is installed (``web_toolchain``: the folders pnpm writes in its
+  store are the session's own tmpfs) and a synthetic ``/etc/passwd``; nothing else of the host (no ``/etc/plx``,
   no home, no ``/data/plx-state``, no ``/var``, no capture store, no Postgres socket);
 - ``/work`` and ``/tmp`` are tmpfs of their own, capped (``WORK_ENV``, ``TMP_ENV``): nothing the
   sandbox writes reaches the host's disk, and a command's output is kept in ``/work/.plx/out``
@@ -26,6 +28,12 @@ SESSION'S PERSON. The sandbox (``argv``):
   (``local_channel.GIVE_TOOL``: ``operator_api.file_build.give``, the keeping plx.build_file
   uses, for the session's person only) and removes them; the command's result says what was
   kept (``kept``, which the answer lists to download) or why not (``not_kept``);
+- versions, never second files: a path given again, the edited copy ``plx-file`` made of a
+  file the person may read (``local_channel.FILE_TOOL``: ``operator_api.file_build.fetch``,
+  plx.look's door, piece by piece through the broker), or a file named ``--version-of`` is
+  given as that file's next version (``version_of``; the app checks the person may open it);
+  a page ``plx-look`` ran in headless Chromium comes back as its screenshot, written into
+  the sandbox under ``LOOK_DIR`` (the runner writes nowhere else) for ``plx-give``;
 - an empty environment (``--clearenv``: no secret, ticket, DSN or key reaches it), uid
   ``nobody``, every capability dropped, its own user/mount/PID/IPC/network namespaces (the only
   types the API unit allows, ``deploy/ask-shell``), no file descriptor of the host;
@@ -86,6 +94,19 @@ TOOL_NAMES = (TOOL_NAME,)
 
 # the client the sandbox runs (stdlib only; pandas used when the analysis Python has it)
 CLIENT_DIR = Path(__file__).with_name("ask_shell_client")
+# Anthropic's public file skills (``file_skills/SOURCE.md``), read-only in the sandbox at
+# SKILLS_AT, as Claude reads them where it works (``plx.skill`` gives the same files)
+SKILLS_DIR = Path(__file__).with_name("file_skills")
+SKILLS_AT = "/opt/plx-skills"
+# the offline web toolchain (``deploy/ask-shell/web_toolchain.py``: Node.js, pnpm and a snapshot
+# of npm packages with their metadata), read-only at WEB_AT when one is installed, so the
+# skills' package scripts (web-artifacts-builder's) run with no network, as Claude runs them
+# where it has one (``web_toolchain``)
+WEB_ENV = "PLX_ASK_SHELL_WEB"      # the toolchain's root on the host: ``current`` -> snapshots/<id>
+WEB_DEFAULT = "/opt/plx-web"
+WEB_AT = "/opt/plx-web"
+WEB_SPEC = "sandbox.json"          # the snapshot's own statement of what the sandbox needs
+WEB_SCRATCH_BYTES = 64 << 20       # each folder pnpm writes in the snapshot: a session tmpfs
 BWRAP = "/usr/bin/bwrap"
 # outside the sandbox: drop any inherited capability (the API's CAP_DAC_READ_SEARCH: bubblewrap
 # refuses to start with one), make the sandbox the OOM killer's first choice, lowest priority
@@ -115,12 +136,23 @@ REQUEST_BYTES = 8 << 20
 # session host's reads, its live source reads (``source_live``) and the session's own app
 # tools the workspace may call (``local_channel.SHELL_TOOLS``: the data notebook, answered by
 # the session's gate as the model's own call is)
-BROKERED = ("plx.sql", "plx.search", "plx.open", "plx.source", "plx.live", "plx.notes")
+BROKERED = ("plx.sql", "plx.search", "plx.open", "plx.source", "plx.live", "plx.notes",
+            "plx.file")
 # the session's reads a notebook call carries (set by the broker only; the sandbox's own is
 # dropped): the plx.sql results this workspace produced, as tool-call events
 READS_KEY = "@reads"
 # a result's images: sent to the model as image content beside its text, never in the text
 IMAGES_KEY = "_image_blocks"
+# where plx-look draws in the sandbox (``ask_shell_client/lib/plx_look.LOOK_DIR``): a page's
+# screenshot is written back there, a piece (protocol memory) at a time
+LOOK_DIR = "/work/.plx/look"
+WRITE_BYTES = 4 << 20
+
+
+def _safe_name(name: Any) -> str:
+    """A looked page's name as one folder of ``LOOK_DIR`` (no separator, no leading dot)."""
+    base = "".join(c if c.isalnum() or c in " ._()-" else "_" for c in str(name or ""))
+    return base.lstrip(". ") or "page"
 
 DESCRIPTION = (
     "A bash shell in this question's own workspace: python3 with the installed analysis "
@@ -145,12 +177,21 @@ DESCRIPTION = (
     "and `plx.notes(...)`, the same rules as plx.notes. Files written under /work stay for the rest of this question. No internet. "
     "Output that does not fit the reply is kept under /work/.plx/out (read it with "
     "head/sed/grep). Files you make here reach the person only when you give them: `plx-give "
-    "<file>...` keeps each file for them as it is (the result lists what was kept, or why "
-    "not) and the app shows it under your answer to download. Each command is a new shell (cd and variables do not carry over; files "
+    "<file>...` keeps each file for them as it is (as Claude does, read the skill for "
+    "the kind of file with plx.skill before you make it, frontend-design for a page, and look "
+    "at every page, sheet or slide of it with plx-look before you give it; the result lists "
+    "what was kept, or why "
+    "not) and the app shows it under your answer, opening as soon as it is kept. A file given "
+    "again from the same path, or an edited copy plx-file made, is kept as that file's next "
+    "version, never a second file (`plx-give --version-of file:<id> <file>` names the file "
+    "another path replaces): fix a page with a small edit (sed, python) and give it again. "
+    "`plx-file <handle>...` copies a file they may read into /work/files/ to read, run or "
+    "edit: one made earlier in this chat or another (file:<id>), an upload, a SharePoint "
+    "file, a mail attachment. Each command is a new shell (cd and variables do not carry over; files "
     "do). To see a file as the person would (a workbook, document, deck, PDF, page or chart "
     "you made, or theirs): `plx-look <file> [--pages 1,3-5] [--parts 1-4] [--dpi N]` "
     "renders it (a spreadsheet: each sheet whole, as on screen) and shows you its pages as "
-    "images (an HTML page: plx.build_file runs and shows it); `plx-show <picture>... [--parts ..]` shows any picture in /work. "
+    "images (an HTML page: the app runs and uses it in headless Chromium, as the person will see it, and shows you its screenshot with what it reports going wrong; the screenshot is saved as /work/.plx/look/<page>/page-1.png, which plx-give gives as a picture); `plx-show <picture>... [--parts ..]` shows any picture in /work. "
     "Protection of the machine only: /work holds {work}, /tmp {tmp}, one command's "
     "output is kept up to {out} a stream, one process may use {memory} of memory, at most "
     "{processes} processes.")
@@ -203,18 +244,86 @@ def _size(n: int) -> str:
     return f"{n / (1 << 30):.0f} GB" if n >= 1 << 30 else f"{n / (1 << 20):.0f} MB"
 
 
+# said only where a toolchain is bound (``web_toolchain``): what it is, never how to design
+WEB_LINE = (" Node.js and pnpm are here with an offline copy of npm packages and their "
+            "dependencies (" + WEB_AT + "/README.md lists them and what a build here needs), "
+            "so the skills' package scripts (web-artifacts-builder's) run here; a page they "
+            "bundle into one HTML file is looked at with plx-look and given with plx-give.")
+
+
 def tool() -> dict[str, Any]:
+    web, _ = web_toolchain()
     return {"name": TOOL_NAME,
             "description": DESCRIPTION.format(work=_size(work_bytes()), tmp=_size(tmp_bytes()),
                                               out=_size(out_bytes()),
                                               memory=_size(memory_bytes()),
-                                              processes=processes()),
+                                              processes=processes()) + (WEB_LINE if web else ""),
             "inputSchema": {"type": "object", "additionalProperties": False,
                             "required": ["command"],
                             "properties": {"command": {"type": "string", "minLength": 1,
                                                        "description": "bash to run in /work"}}},
             # reads only: it writes nothing but its own scratch, never a business system
             "annotations": {"readOnlyHint": True}}
+
+
+_WEB_SAID: set[tuple[str, str]] = set()
+
+
+def web_toolchain(root: Optional[str] = None
+                  ) -> tuple[Optional[tuple[str, tuple[str, ...]]], str]:
+    """The installed web toolchain the sandbox binds at WEB_AT: ``((snapshot, writable), "")``
+    or ``(None, why not)``. Fails closed: the snapshot ``current`` names must be a folder of
+    the root's own ``snapshots/`` (never another host path), neither writable by group or
+    others, with its ``bin/node`` and ``bin/pnpm``, and its ``sandbox.json`` exactly
+    ``{"version": 1, "writable": [relative folders inside it]}`` (the folders pnpm writes in
+    the store, each mounted as the session's own tmpfs). Anything else is not bound, and why
+    is logged once per root and reason (``ask_shell_web``); the shell works without it.
+    ``root``: another root than the host's (the installer's check of a snapshot it stages)."""
+    root = os.path.realpath(root or os.environ.get(WEB_ENV, "").strip() or WEB_DEFAULT)
+    why = _web_refusal(root)
+    if isinstance(why, tuple):
+        return why, ""
+    if (root, why) not in _WEB_SAID:
+        _WEB_SAID.add((root, why))
+        (_LOG.info if why.startswith("none installed") else _LOG.warning)(
+            json.dumps({"ask_shell_web": why, "root": root}))
+    return None, why
+
+
+def _web_refusal(root: str) -> Any:
+    """``(snapshot, writable)`` for a valid toolchain under ``root``, else why not (str)."""
+    current = os.path.join(root, "current")
+    if not os.path.lexists(current):
+        return f"none installed ({current} does not exist)"
+    snapshot = os.path.realpath(current)
+    if os.path.dirname(snapshot) != os.path.join(root, "snapshots") \
+            or not os.path.isdir(snapshot):
+        return f"{current} is not a folder of {root}/snapshots"
+    for path in (root, os.path.dirname(snapshot), snapshot):
+        if os.stat(path).st_mode & 0o022:
+            return f"{path} is writable by group or others"
+    for tool in ("node", "pnpm"):
+        if not os.access(os.path.join(snapshot, "bin", tool), os.X_OK):
+            return f"{snapshot}/bin/{tool} is missing"
+    try:
+        with open(os.path.join(snapshot, WEB_SPEC), encoding="utf-8") as fh:
+            spec = json.load(fh)
+    except (OSError, ValueError) as exc:
+        return f"{WEB_SPEC} unreadable: {type(exc).__name__}"
+    if not isinstance(spec, dict) or set(spec) != {"version", "writable"} \
+            or spec["version"] != 1 or not isinstance(spec["writable"], list):
+        return f"{WEB_SPEC} is not {{version: 1, writable: [...]}}"
+    writable = []
+    for rel in spec["writable"]:
+        if not isinstance(rel, str) or not rel or rel.startswith("/") \
+                or os.path.normpath(rel) != rel or ".." in rel.split("/"):
+            return f"{WEB_SPEC}: {rel!r} is not a plain relative folder"
+        full = os.path.join(snapshot, rel)
+        if os.path.islink(full) or not os.path.isdir(full) \
+                or os.path.realpath(full) != full:
+            return f"{WEB_SPEC}: {rel} is not a folder of the snapshot"
+        writable.append(rel)
+    return snapshot, tuple(writable)
 
 
 def analysis_prefix() -> Optional[str]:
@@ -302,7 +411,8 @@ def seccomp_program(machine: Optional[str] = None) -> bytes:
 # ---------------------------------------------------------------------------------------------
 # the sandbox's command line
 
-def argv(inner: list[str], plx_dir: Path, etc_dir: Path, seccomp_fd: int) -> list[str]:
+def argv(inner: list[str], plx_dir: Path, etc_dir: Path, seccomp_fd: int,
+         web_root: Optional[str] = None) -> list[str]:
     """The whole command line of one sandbox running ``inner`` (see the module docstring)."""
     work, tmp = work_bytes(), tmp_bytes()
     out = [*LAUNCH, BWRAP,
@@ -327,10 +437,18 @@ def argv(inner: list[str], plx_dir: Path, etc_dir: Path, seccomp_fd: int) -> lis
            "--ro-bind-try", "/etc/fonts", "/etc/fonts",
            "--ro-bind-try", "/etc/libreoffice", "/etc/libreoffice",
            "--ro-bind", str(CLIENT_DIR), "/opt/plx",
+           "--ro-bind", str(SKILLS_DIR), SKILLS_AT,
            "--ro-bind", str(plx_dir), "/plx",
            "--chdir", "/work"]
+    web, _ = web_toolchain(web_root)
+    if web:
+        snapshot, writable = web
+        out += ["--ro-bind", snapshot, WEB_AT]
+        for rel in writable:
+            out += ["--size", str(WEB_SCRATCH_BYTES), "--tmpfs", f"{WEB_AT}/{rel}"]
     prefix = analysis_prefix()
-    path = "/opt/plx/bin:" + (f"{prefix}/bin:" if prefix else "") + "/usr/bin"
+    path = "/opt/plx/bin:" + (f"{prefix}/bin:" if prefix else "") \
+        + (f"{WEB_AT}/bin:" if web else "") + "/usr/bin"
     if prefix:
         out += ["--ro-bind", prefix, prefix]
     env = {"HOME": "/work", "PATH": path, "LANG": "C.UTF-8", "TMPDIR": "/tmp",
@@ -538,6 +656,11 @@ class Broker:
         # the plx.sql results this workspace produced, as the session's tool-call events (a
         # notebook note's evidence names them, ``operator_api.notebook``)
         self.reads: list[dict[str, Any]] = []
+        # what the workspace's reads read, sticky for the session (a later command can print
+        # an earlier read's file): the relations of the reads that were the company's own,
+        # and why any other was not (``lineage``)
+        self._own: set[str] = set()
+        self._outside: list[str] = []
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.bind(str(self.path))
         os.chmod(self.path, 0o600)
@@ -605,6 +728,29 @@ class Broker:
                 return self._rows(request.get("result"), request.get("offset"))
         return {"ok": False, "error": "unknown_op"}
 
+    def lineage(self) -> dict[str, Any]:
+        """What this workspace's reads read so far (``taint.LINEAGE_KEY``): the company's own
+        records only when every brokered read was a plx.sql read whose own lineage says so
+        (none yet: nothing was read); any other read (another tool, a failure, a read with no
+        lineage) makes it not own for the rest of the session."""
+        with self._lock:
+            own, outside = sorted(self._own), list(self._outside)
+        return {"relations": own, "outside": outside[:20], "company_own": not outside,
+                **({"outside_reads": len(outside)} if len(outside) > 20 else {})}
+
+    def _learn(self, name: str, built: Any) -> None:
+        """Keep what one brokered call read (``lineage``; the caller holds the lock)."""
+        from operating.taint import LINEAGE_KEY
+        said = built.get(LINEAGE_KEY) if name == "plx.sql" and isinstance(built, dict) \
+            else None
+        if isinstance(said, Mapping) and said.get("company_own") is True:
+            self._own.update(str(r) for r in said.get("relations") or ())
+            return
+        outside = said.get("outside") if isinstance(said, Mapping) else None
+        why = (outside[0] if isinstance(outside, list) and outside else
+               said.get("unmeasured") if isinstance(said, Mapping) else None)
+        self._outside.append(f"{name}: {why or 'what it read is not stated'}")
+
     def _call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         from operating import local_channel
         from operating import ontology_tools_sql as sqlt
@@ -615,8 +761,10 @@ class Broker:
             built = self.dispatch(name, dict(args))
         except Exception as exc:  # noqa: BLE001 - the refusal goes back to the command, said
             self.calls.append({"tool": name, "error": type(exc).__name__})
+            self._learn(name, None)
             return {"ok": False, "error": type(exc).__name__,
                     "detail": str(exc) or type(exc).__name__}
+        self._learn(name, built)
         route, why = sqlt.last_route()
         if not isinstance(built, dict):
             return {"ok": False, "error": "tool_result_unreadable"}
@@ -690,7 +838,9 @@ class Workspace:
                  base: Optional[Path] = None,
                  results: Optional[Callable[[str], Optional[Mapping[str, Any]]]] = None,
                  session_seconds: Optional[float] = None,
-                 give: Optional[Callable[[list[dict[str, Any]]], Any]] = None) -> None:
+                 give: Optional[Callable[[list[dict[str, Any]]], Any]] = None,
+                 web_root: Optional[str] = None) -> None:
+        self.web_root = web_root   # the toolchain's root (``web_toolchain``); None: the host's
         base = Path(base or os.environ.get(DIR_ENV) or tempfile.gettempdir())
         base.mkdir(parents=True, exist_ok=True)
         sweep(base)
@@ -707,6 +857,9 @@ class Workspace:
         # private folder of this workspace and handed to the session's app to keep for the
         # person (``_give``); None: this host has no app session to give them to (said)
         self.give = give
+        # what each path of the sandbox gave the person last (``file:<id>``): the same path
+        # given again is that file's next version (``_give``), never a second file
+        self._gave: dict[str, str] = {}
         self._n = 0
         self._child: Optional[subprocess.Popen] = None
         self._buf = bytearray()
@@ -747,7 +900,7 @@ class Workspace:
     def _start(self) -> None:
         with _filter_fd(seccomp_program()) as fd:
             self._child = subprocess.Popen(
-                argv(RUNNER, self.plx_dir, self.etc_dir, fd), env={},
+                argv(RUNNER, self.plx_dir, self.etc_dir, fd, self.web_root), env={},
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 pass_fds=(fd,), start_new_session=True, cwd=str(self.root))
         self._buf = bytearray()
@@ -813,29 +966,45 @@ class Workspace:
             if images:
                 result[IMAGES_KEY] = images
         if reply.get("give"):
-            result.update(self._give(reply["give"], started + self.session_seconds))
+            gave = self._give(reply["give"], started + self.session_seconds)
+            pages = gave.pop(IMAGES_KEY, [])
+            if pages:
+                result[IMAGES_KEY] = [*result.get(IMAGES_KEY, []), *pages]
+            result.update(gave)
         reads = self.broker.calls[reads_before:]
         if reads:
             result["reads"] = reads
         if notes:
             result["notes"] = notes
+        # what the workspace read so far, sticky for the session (``taint.outside_origin``)
+        from operating.taint import LINEAGE_KEY
+        result[LINEAGE_KEY] = self.broker.lineage()
         return result
 
     def _give(self, asked: list[Any], deadline: float) -> dict[str, Any]:
-        """The files the command gave (``plx-give``): each read out of the sandbox whole, in
-        pieces (the runner's ``read``), into a 0700 folder of this workspace's own host
-        directory, handed to ``give`` (the session's app keeps each for the person, the same
-        keeping as plx.build_file) and removed. ``kept``: what the person got (each with its
-        download link, shown under the answer); ``not_kept``: every file that was not, and
-        why, for the model to say."""
+        """The files the command gave (``plx-give``) and the pages it asked to look at
+        (``plx-look`` of a page): each read out of the sandbox whole, in pieces (the runner's
+        ``read``), into a 0700 folder of this workspace's own host directory, handed to
+        ``give`` (the session's app keeps each given file for the person, the same keeping
+        as plx.build_file, and runs and uses each page to look at, keeping nothing) and
+        removed. ``kept``: what the person got (each with its download link, shown under the
+        answer); ``not_kept``: every file that was not, and why, for the model to say;
+        ``looked``: each page as it ran (its screenshot as images, what it does that a page
+        in the app may not, what it reported going wrong), ``not_looked`` why not."""
         refused = [f"{a.get('path') or 'a file'}: {a['why']}" for a in asked
                    if isinstance(a, Mapping) and a.get("why")]
         wanted = [a for a in asked if isinstance(a, Mapping) and not a.get("why")
                   and isinstance(a.get("path"), str) and isinstance(a.get("name"), str)]
+        giving = bool(refused) or any(not a.get("look") for a in wanted)
         kept: list[Any] = []
+        errors: dict[str, Any] = {}
+        unseen: list[str] = []
+        looked: list[Any] = []
         if wanted and self.give is None:
-            refused += [f"{a['path']}: this workspace has no app session to give files to"
-                        for a in wanted]
+            for a in wanted:
+                (unseen if a.get("look") else refused).append(
+                    f"{a['path']}: this workspace has no app session to "
+                    + ("run pages in" if a.get("look") else "give files to"))
             wanted = []
         folder = Path(tempfile.mkdtemp(prefix="give-", dir=self.root))
         os.chmod(folder, 0o700)
@@ -845,13 +1014,19 @@ class Workspace:
                 target = folder / str(n)
                 why = self._read_out(item["path"], target, deadline)
                 if why:
-                    refused.append(f"{item['path']}: {why}")
+                    (unseen if item.get("look") else refused).append(f"{item['path']}: {why}")
                     continue
+                older = item.get("version_of") if isinstance(item.get("version_of"), str) \
+                    else self._gave.get(item["path"])
                 files.append({"name": item["name"], "path": str(target),
-                              "size": target.stat().st_size})
+                              "size": target.stat().st_size, "_from": item["path"],
+                              **({"look": True} if item.get("look") else {}),
+                              **({"version_of": older} if older and not item.get("look")
+                                 else {})})
             if files:
+                sent = [{k: v for k, v in f.items() if k != "_from"} for f in files]
                 try:
-                    got = self.give(files)
+                    got = self.give(sent)
                 except Exception as exc:  # noqa: BLE001 - said to the model, never silent
                     _LOG.warning(json.dumps({"ask_shell_give_failed": type(exc).__name__}))
                     got = {"kept": [], "not_kept": "the app did not keep them "
@@ -862,11 +1037,38 @@ class Workspace:
                     got = {"kept": [], "not_kept": str(got.get("message") or got.get("error")
                                                        or "the app did not answer")}
                 kept = [k for k in got.get("kept") or () if isinstance(k, Mapping)]
+                given = [f for f in files if not f.get("look")]
+                if len(kept) == len(given):   # kept in the order given (all or none)
+                    for f, k in zip(given, kept):
+                        if isinstance(k.get("file_id"), str):
+                            self._gave[f["_from"]] = f"file:{k['file_id']}"
                 if got.get("not_kept"):
-                    refused.append(str(got["not_kept"]))
+                    (refused if giving else unseen).append(str(got["not_kept"]))
+                if isinstance(got.get("page_errors"), Mapping):
+                    errors = dict(got["page_errors"])
+                looked = [p for p in got.get("looked") or () if isinstance(p, Mapping)]
+                if not looked and any(f.get("look") for f in files) and not got.get("not_kept"):
+                    unseen.append("the app ran no page (it sent none back)")
         finally:
             shutil.rmtree(folder, ignore_errors=True)
-        out: dict[str, Any] = {"kept": kept}
+        out: dict[str, Any] = {"kept": kept} if giving else {}
+        if errors:   # what a page reported going wrong as it was run and used (file_build)
+            out["page_errors"] = errors
+        if looked:
+            for p in looked:   # its screenshot, a file of the workspace (``_write_back``)
+                if p.get("png"):
+                    at = f"{LOOK_DIR}/{_safe_name(p.get('name'))}/page-1.png"
+                    why = self._write_back(at, base64.b64decode(p["png"]), deadline)
+                    p.update({"why_not_saved": why} if why else {"screenshot": at})
+            said, images = _pictures([{"path": p.get("name"), "data": p.get("png"),
+                                       "why": p.get("why")} for p in looked])
+            out["looked"] = [{**{k: v for k, v in p.items() if k not in ("png", "why")},
+                              **{k: v for k, v in one.items() if k != "picture"}}
+                             for p, one in zip(looked, said)]
+            if images:
+                out[IMAGES_KEY] = images
+        if unseen:
+            out["not_looked"] = "; ".join(unseen)
         if refused:
             _LOG.warning(json.dumps({"ask_shell_not_given": len(refused)}))
             out["not_kept"] = ("Not given to the person (nothing of these reached them; say "
@@ -875,6 +1077,29 @@ class Workspace:
             out["note"] = ("Kept for them only: the app shows each file under your answer: "
                            "say what it holds, never its link.")
         return out
+
+    def _write_back(self, path: str, data: bytes, deadline: float) -> str:
+        """What the host drew of a page the command looked at, written into the sandbox at
+        ``path`` (under ``LOOK_DIR``: the runner writes nowhere else) in pieces; why not
+        ("" when written)."""
+        for offset in range(0, max(len(data), 1), WRITE_BYTES):
+            if self._child is None:
+                return "the workspace's sandbox ended"
+            try:
+                self._child.stdin.write(json.dumps({
+                    "write": path, "offset": offset,
+                    "data": base64.b64encode(data[offset:offset + WRITE_BYTES]).decode()
+                }).encode() + b"\n")
+                self._child.stdin.flush()
+                reply, stopped = self._reply(deadline)
+            except (BrokenPipeError, OSError) as exc:
+                reply, stopped = None, f"the workspace's sandbox ended ({type(exc).__name__})"
+            if reply is None:
+                self._stop()
+                return stopped or "the workspace's sandbox ended"
+            if reply.get("why"):
+                return str(reply["why"])
+        return ""
 
     def _read_out(self, path: str, target: Path, deadline: float) -> str:
         """``path`` of the sandbox copied whole to ``target`` (0600), piece by piece; why

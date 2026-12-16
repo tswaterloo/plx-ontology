@@ -34,6 +34,9 @@ import type {
   Workload,
   WorkloadGrants,
   WorkloadGrantSheet,
+  WhoDoesWhat,
+  WhoEditDone,
+  WhoEditRequest,
 } from "./types";
 
 /** One operator freshness target from the public health route (operating/ops_health.py). */
@@ -64,6 +67,10 @@ export async function getOpsHealth(signal?: AbortSignal): Promise<OpsHealth | nu
 export interface OpsIncident {
   key: string;
   line: string;
+  /** The check's own short name (its label; a job's own description): the headline. */
+  title?: string;
+  /** What the check measured now, with its numbers. */
+  now?: string;
   opened_at: string;
   last_seen_at?: string;
   closed_at?: string;
@@ -240,6 +247,16 @@ export function getWorkloadGrants(signal?: AbortSignal): Promise<WorkloadGrantSh
 /** The owner saves the whole assignment (entries for people the sheet never shows are kept by the server). */
 export async function setWorkloadGrants(body: WorkloadGrants): Promise<WorkloadGrants> {
   return (await (await call("/api/workload/grants", { method: "POST", json: body })).json()) as WorkloadGrants;
+}
+
+/** The company's RACI matrix by area with the people in each role, its status, source, edits and open questions (leadership only). */
+export function getWhoDoesWhat(signal?: AbortSignal): Promise<WhoDoesWhat> {
+  return getJson<WhoDoesWhat>("/api/team/who-does-what", signal);
+}
+
+/** Keep one edit of the matrix under your name with its source (every edit is kept). */
+export async function editWhoDoesWhat(body: WhoEditRequest): Promise<WhoEditDone> {
+  return (await (await call("/api/team/who-does-what/edits", { method: "POST", json: body })).json()) as WhoEditDone;
 }
 
 export function teamPersonPath(key: string): string {

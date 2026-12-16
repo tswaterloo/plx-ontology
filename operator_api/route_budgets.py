@@ -58,7 +58,6 @@ ROUTES: dict[str, Budget] = {
     "/api/teams/connection": Budget("local", 20, None, (8, 19)),
     "/api/ask/optionality": Budget("local", 20),
     "/api/assist/learning-health": Budget("local", 20),
-    "/api/templates/repo": Budget("local", 20),
     "/api/brand-kit": Budget("local", 20),
     "/api/batch": Budget("local", 60),
     # one read through the door
@@ -113,6 +112,14 @@ ROUTES: dict[str, Budget] = {
     "/api/ask/chats": _c(5, (10, 126)),
     "/api/ask/chats/{conversation_id}/shares": _c(5),
     "/api/ask/shared": _c(5),
+    # shared items: a store read plus the viewer's source decision (``shared_items.Decisions``)
+    "/api/shared/items": _c(5),
+    "/api/shared/made": _c(5),
+    "/api/shared/items/{item_id}": _c(5),
+    "/api/shared/items/{item_id}/comments": _c(5),
+    "/api/shared/items/{item_id}/figures/{figure_id}": _c(5),
+    "/api/shared/items/{item_id}/versions": _c(5),
+    "/api/shared/notifications": _c(5),
     "/api/ask/runs/{conversation_id}/stream": _c(5),
     "/api/assist/jobs": _c(5),
     "/api/assist/workflows": _c(5),
@@ -123,17 +130,14 @@ ROUTES: dict[str, Budget] = {
     "/api/meetings/follow-up/{meeting_id}": _c(5),
     "/api/alerts/{alert_id}/playbook": _c(5),
     "/api/feeds": _c(5, (15, 89)),
-    "/api/digests": _c(5, (2, 2)),
     "/api/feedback": _c(5, (3, 8)),
     "/api/view-as/people": _c(5, (7, 7)),
     "/api/brief/weekly": _c(6, (47202, 150008)),
     "/api/brief/meetings": _c(6, (67, 1763)),
     "/api/late": _c(6, (68, 1294)),
     "/api/team": _c(6, (127, 702)),
-    "/api/adoption": _c(6),                    # the owner's per-person adoption counts
     "/api/alerts/audience": _c(5),             # the person's alert types (their watch store)
     "/api/notebook": _c(5),                    # the data notebook as the reader may read it
-    "/api/people/notes": _c(5),                # what is noted about a person, as readable
     "/api/tiles": _c(7),                       # the person's tiles with their pinned answers
     "/api/tiles/{tile_id}": _c(7),
     "/api/tiles/{tile_id}/shares": _c(7),
@@ -161,6 +165,8 @@ ROUTES: dict[str, Budget] = {
     "/api/projects/{project_id}": _c(6),
     "/api/quotes": _c(5),
     "/api/quotes/{draft_id}": _c(5),
+    "/api/quotes/{draft_id}/finish": _c(5),   # the draft and its finish claim, read
+    "/api/model-files/{job_id}": _c(5),       # a file the model makes: its state, read
     "/api/ops/status": _c(6, (15, 87)),
     "/api/insights": _c(7, (29, 126)),
     "/api/insights/pages": _c(7),
@@ -176,9 +182,6 @@ ROUTES: dict[str, Budget] = {
     # reader's host's item gate (``operator_api.file_finder``)
     "/api/files": _c(7),
     "/api/source/records": _c(7, (371, 757)),
-    # the in-app viewer: a cited message's conversation through the reader's door, and a
-    # file laid out in place (``operator_api.source_viewer``)
-    "/api/source/conversation": _c(7),
     "/api/suggest": _c(7, (307, 1216)),
     "/api/templates": _c(7, (37, 259)),
     "/api/templates/answer-bank": _c(7, (11, 1524)),
@@ -191,16 +194,26 @@ ROUTES: dict[str, Budget] = {
     "/api/sharepoint/check": _c(7),
     # bytes, not pages
     "/api/instruct/files/{file_id}": Budget("file", None),
-    "/api/instruct/files/{file_id}/report": Budget("file", None),
-    "/api/instruct/files/{file_id}/report.html": Budget("file", None),
     "/api/instruct/files/{file_id}/artifact.html": Budget("file", None),
-    "/api/instruct/files/{file_id}/report.{fmt}": Budget("file", None),
+    "/api/shared/items/{item_id}/artifact.html": Budget("file", None),
+    # a page's frame view: the page opened through its door (its bytes read) to mint it
+    "/api/instruct/files/{file_id}/artifact-view": Budget("file", None),
+    "/api/shared/items/{item_id}/artifact-view": Budget("file", None),
+    "/api/shared/items/{item_id}/file": Budget("file", None),
+    "/api/shared/items/{item_id}/thumb": Budget("file", None),
+    "/api/shared/made/{file_id}/thumb": Budget("file", None),
+    "/api/shared/items/{item_id}/versions/{seq}": Budget("file", None),
     "/api/files/original": Budget("file", None),
     "/api/files/pages": Budget("file", None),
     "/api/files/pages/{page}": Budget("file", None),
     "/api/files/grid": Budget("file", None),
     "/api/files/grid/rows": Budget("file", None),
+    "/api/files/sheet": Budget("file", None),
     "/api/instruct/uploads/{upload_id}": Budget("file", None),
+    # a living document: one file of the reader's own through its acl (``living_docs``)
+    "/api/ask-docs/{doc_id}": Budget("served", 50),
+    "/api/ask-docs/{doc_id}/versions/{n}": Budget("served", 50),
+    "/api/ask-docs/{doc_id}/export.{fmt}": Budget("file", None),
     # another system calls it
     "/api/teams/callback": Budget("external", None),
 }

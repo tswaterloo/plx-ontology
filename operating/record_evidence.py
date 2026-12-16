@@ -17,7 +17,12 @@ A ``lead`` link (a number found in the text) needs a SECOND matching fact first:
 
 A file is also the counterparty's when a folder of its path is named exactly as the
 counterparty is (``/Suppliers/Actera Ingredients/...``). A lead without a second fact is ``possible``: shown apart as "possible related
-(unconfirmed)", never as the record's history. Two kinds of document are never evidence:
+(unconfirmed)", never as the record's history. Three kinds of document are never evidence:
+
+* **pictures of a mail's layout**: a signature logo, a social icon, a banner: a mail
+  attachment its sender's mail program put inline, whose bytes recur in other messages, that
+  the reading model read as part of how a mail looks (``operating.mail_layout``,
+  ``layout_pictures``). Left out and said why; the attachment itself still opens by its handle;
 
 * **system files**: a file of a program kind (code, configuration, log) or one in a folder
   whose files are mostly of those kinds (a code workspace, a sync log folder, app output).
@@ -559,10 +564,14 @@ class Verdict:
 
 
 def judge(root: Root, doc: Doc, links: Sequence[Link], *, system: bool,
-          several: Mapping[str, Optional[bool]]) -> Verdict:
+          several: Mapping[str, Optional[bool]], layout: Optional[str] = None) -> Verdict:
     """The verdict on one document (module doc). ``links``: its links to the record (an
     attachment's own and its message's); ``system``: a system file; ``several``: per number
-    cited, whether more than one record holds it."""
+    cited, whether more than one record holds it; ``layout``: why a mail attachment is a
+    picture of its mail's layout (``operating.mail_layout``: the model's reading of an inline
+    picture whose bytes recur), never a document of the record."""
+    if layout:
+        return Verdict(LEFT_OUT, layout)
     if not doc.found:
         return Verdict(POSSIBLE, "its facts could not be read, so it is not shown as this "
                        "record's")
@@ -785,6 +794,15 @@ def system_files(pg: Any, docs: Iterable[Doc]) -> set[str]:
     return out
 
 
+def layout_pictures(pg: Any, handles: Sequence[str]) -> dict[str, str]:
+    """``{handle: why}`` for the mail attachments among ``handles`` that are pictures of their
+    mail's layout (a signature logo, a social icon: ``operating.mail_layout``, the model's
+    reading of an inline picture whose bytes recur, never a name)."""
+    from operating import mail_layout
+    return {h: mail_layout.basis_words(row)
+            for h, row in mail_layout.layout_of(pg, handles).items()}
+
+
 _CORE_ROW_VIEWS: tuple[str, ...] = tuple(sorted({s.view for s in ri.KINDS.values()}))
 _OTHER_ROW_VIEWS: tuple[str, ...] = (
     "assembly_orders",
@@ -872,6 +890,7 @@ def assess(pg: Any, root_oid: str, docs: Sequence[Mapping[str, Any]], *,
             fact.oid = d["_object"]
     mail_senders(pg, facts.values())
     system = system_files(pg, facts.values())
+    layout = layout_pictures(pg, handles)
     ids = sorted({x for f in facts.values() for x in (f.oid, f.message) if x})
     links: dict[str, list[Link]] = {}
     if ids:
@@ -889,7 +908,8 @@ def assess(pg: Any, root_oid: str, docs: Sequence[Mapping[str, Any]], *,
     for h, fact in facts.items():
         mine = [*links.get(fact.oid or "", ()),
                 *(Link(ln.tier, ln.numbers, own=False) for ln in links.get(fact.message or "", ()))]
-        out[h] = judge(root, fact, mine, system=h in system, several=several)
+        out[h] = judge(root, fact, mine, system=h in system, several=several,
+                       layout=layout.get(h))
     # a message reached through its attachment (no link of its own) is as its attachment is:
     # the mail that carried this record's evidence
     carried = {facts[h].message: (h, v) for h, v in out.items()

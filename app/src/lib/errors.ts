@@ -24,6 +24,9 @@ const BY_CODE: Record<string, string> = {
   unauthenticated: "Your session has ended. Sign in again to continue.",
   no_workbench_access: "You're signed in, but your account doesn't have Workbench access yet. Ask your manager or IT to grant it.",
   insufficient_scope: "Your sign-in doesn't include Workbench access. Sign out and sign in again.",
+  // still signed in: Microsoft or the access check could not be reached for a moment
+  sign_in_unreachable: "Can't reach Microsoft sign-in right now. You're still signed in. Try again in a moment.",
+  access_check_unavailable: "Couldn't check your access just now. You're still signed in. Try again in a moment.",
   dev_ticket_required: "Signing in here needs the access link you were given.",
   dev_ticket_not_accepted: "This demo sign-in doesn't take an access link. Leave it empty.",
   access_link_refused: "This access link has expired or isn't valid. Ask for a new one.",
@@ -66,7 +69,7 @@ const BY_CODE: Record<string, string> = {
 export const INSIGHT_CODES: ReadonlySet<string> = new Set([
   "insight_not_built", "insight_gone", "insight_not_ready", "insight_too_slow", "insight_withheld",
   "insight_unreadable", "insight_invalid_sql", "insight_chart", "insight_too_many", "insight_not_saved",
-  "insight_watch", "filter_unworkable", "view_as_statement",
+  "insight_watch", "filter_unworkable", "statement_unreadable", "view_as_statement",
 ]);
 
 /** Errors a second try cannot change (the record is missing, or the reader may not see it). */
@@ -114,7 +117,7 @@ export type NoticeKind = "busy" | "off" | "withheld";
 
 export function noticeKind(err: unknown): NoticeKind | undefined {
   const code = err && typeof err === "object" && "code" in err ? (err as { code: unknown }).code : undefined;
-  return code === "busy" || code === "insight_filling"
+  return code === "busy" || code === "insight_filling" || code === "sign_in_unreachable" || code === "access_check_unavailable"
     ? "busy"
     : code === "ask_not_served" || code === "ask_no_agent"
       ? "off"
@@ -155,6 +158,16 @@ export function userMessage(err: unknown): string {
 export function tileError(err: unknown): string {
   const said = plainError(err);
   return said === BY_CODE.invalid_request ? "This view could not be read just now. Refresh to try again; if it keeps failing, tell the Workbench team." : said;
+}
+
+/** One plain, true sentence for a statement behind an answer that could not be read again: the
+ * server's own sentence for a refusal it explains, else the plain one for its code; never "try
+ * rephrasing" (the person typed no statement; 12-15 a refused request said it). */
+export function statementError(err: unknown): string {
+  const said = plainError(err);
+  if (said !== BY_CODE.invalid_request) return said;
+  const incident = err instanceof ApiError && err.incident ? ` (incident ${err.incident})` : "";
+  return `The Workbench refused to read this statement again${incident}. Nothing you typed caused it; tell the Workbench team.`;
 }
 
 /** Read the error code (and incident) from a failed response; never throws. */

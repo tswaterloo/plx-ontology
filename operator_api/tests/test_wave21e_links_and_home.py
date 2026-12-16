@@ -187,7 +187,7 @@ class PlannerAndSharePointListLinksTests(unittest.TestCase):
                     "INSERT INTO versions VALUES (1, 'sharepoint_list', ?, ?, NULL)",
                     (
                         stored_path,
-                        json.dumps({"row": {"webUrl": "https://contoso.sharepoint.com/sites/Ops/Lists/Tracker/42_.000"}}),
+                        json.dumps({"row": {"id": "42", "webUrl": "https://contoso.sharepoint.com/sites/Ops/Lists/Tracker/42_.000"}}),
                     ),
                 )
             h_enc = f"sharepoint-list://{stored_path}@gen1-1"
@@ -199,11 +199,11 @@ class PlannerAndSharePointListLinksTests(unittest.TestCase):
             )
             self.assertEqual(
                 got[h_enc],
-                ("https://contoso.sharepoint.com/sites/Ops/Lists/Tracker/42_.000", "Open in SharePoint"),
+                ("https://contoso.sharepoint.com/sites/Ops/Lists/Tracker/DispForm.aspx?ID=42", "Open in SharePoint"),
             )
             self.assertEqual(
                 got[h_raw],
-                ("https://contoso.sharepoint.com/sites/Ops/Lists/Tracker/42_.000", "Open in SharePoint"),
+                ("https://contoso.sharepoint.com/sites/Ops/Lists/Tracker/DispForm.aspx?ID=42", "Open in SharePoint"),
             )
             self.assertNotIn(h_miss, got)
 

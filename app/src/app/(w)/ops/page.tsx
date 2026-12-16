@@ -1,6 +1,6 @@
 "use client";
 
-import { AREAS, areaOf, nextStep, type Area } from "./areas";
+import { AREAS, areaOf, beingDone, type Area } from "./areas";
 import Link from "next/link";
 import { AlertTriangle, CheckCircle2, ChevronDown, CircleAlert, HelpCircle, RefreshCw } from "@/lib/icons";
 import { useEffect, useState } from "react";
@@ -190,7 +190,15 @@ function humanizeOpsText(text: string): string {
     .replace(/\buncaught:[A-Za-z0-9_.]+\b/gi, "unexpected error");
 }
 
-function plainCardCopy(i: OpsIncident): { headline: string; ownerLabel: string; techNotes: string[] } {
+function plainCardCopy(i: OpsIncident): { headline: string; now: string; ownerLabel: string; techNotes: string[] } {
+  const ownerLabelOf = cleanOwner(i.known?.owner?.trim() ?? "");
+  if (i.title) {
+    // the check's own words (operating/ops_alarms.words): its short name and what it measured now
+    const techNotes: string[] = [];
+    for (const a of i.also ?? []) if (a.line) techNotes.push(humanizeIsoTimestamps(opsLine(a.key, a.line)));
+    if (i.known?.why) techNotes.push(humanizeIsoTimestamps(i.known.why));
+    return { headline: i.title, now: humanizeIsoTimestamps(i.now ?? ""), ownerLabel: ownerLabelOf, techNotes };
+  }
   const rawFull = humanizeIsoTimestamps(opsLine(i.key, i.line));
   const parts = problemParts(rawFull);
   const rawHead = parts.head;
@@ -218,7 +226,8 @@ function plainCardCopy(i: OpsIncident): { headline: string; ownerLabel: string; 
   for (const a of i.also ?? []) if (a.line) techNotes.push(humanizeIsoTimestamps(opsLine(a.key, a.line)));
   if (ownerRaw && ownerRaw !== ownerLabel) techNotes.push(`Owner note: ${humanizeIsoTimestamps(ownerRaw)}`);
   if (i.known?.why) techNotes.push(humanizeIsoTimestamps(i.known.why));
-  return { headline, ownerLabel, techNotes };
+  // an incident written before the checks said their own title (the next pass writes one)
+  return { headline, now: "", ownerLabel, techNotes };
 }
 
 const STATE_WORD: Record<OpsCheck["state"], string> = { breach: "Problem", ok: "OK", unknown: "Unknown" };
@@ -455,19 +464,16 @@ export default function OpsPage() {
                                   <span className="whitespace-nowrap tabular-nums">open {dur}</span>
                                 </>
                               )}
-                              {copy.ownerLabel && (
-                                <>
-                                  <span aria-hidden>·</span>
-                                  <span className="break-words">With {copy.ownerLabel}</span>
-                                </>
-                              )}
                             </div>
                           </div>
-                          {!copy.ownerLabel && (
-                            <p className="mt-1 min-w-0 break-words text-[12.5px] leading-5 text-muted">
-                              {nextStep(i.key)}
+                          {copy.now && (
+                            <p className="mt-1 min-w-0 break-words text-[13px] leading-5 text-fg" data-testid="ops-card-now">
+                              {copy.now}
                             </p>
                           )}
+                          <p className="mt-0.5 min-w-0 break-words text-[12.5px] leading-5 text-muted" data-testid="ops-card-done">
+                            {beingDone(i)}
+                          </p>
                           {copy.techNotes.length > 0 && (
                             <details className="mt-2 min-w-0 text-[12.5px] text-muted" data-testid={`ops-card-tech-${i.key}`}>
                               <summary className="cursor-pointer font-medium text-muted hover:text-fg">Technical diagnostics</summary>
@@ -659,7 +665,7 @@ export default function OpsPage() {
                             <th className="py-2 pr-4 font-medium">Problem</th>
                             <th className="px-3 py-2 font-medium max-sm:hidden">Area</th>
                             <th className="px-3 py-2 font-medium">Open for</th>
-                            <th className="py-2 pl-3 font-medium max-md:hidden">Next step</th>
+                            <th className="py-2 pl-3 font-medium max-md:hidden">Being done</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-border/70">
@@ -687,7 +693,7 @@ export default function OpsPage() {
                                 <span className="block text-[12px] text-muted">since {eastern(i.opened_at)}</span>
                               </td>
                               <td className="py-2.5 pl-3 text-[12.5px] text-muted max-md:hidden">
-                                {i.known ? `${i.known.why} With ${i.known.owner}.` : nextStep(i.key)}
+                                {beingDone(i)}
                               </td>
                             </tr>
                           ))}

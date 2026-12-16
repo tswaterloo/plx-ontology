@@ -952,6 +952,45 @@
               "tax_basis": "excl_tax"
             }
           ],
+          "authority": {
+            "precedence": [
+              {
+                "lineage": [
+                  "gold_etl_from_fm"
+                ],
+                "evidence": [
+                  {
+                    "kind": "ref",
+                    "id": "portal.etl_silver_purchase_orders"
+                  }
+                ]
+              },
+              {
+                "lineage": [
+                  "bc_manufacturing",
+                  "bc_distribution"
+                ],
+                "evidence": [
+                  {
+                    "kind": "ref",
+                    "id": "context.critique.r1"
+                  }
+                ]
+              },
+              {
+                "lineage": [
+                  "fm_bronze"
+                ],
+                "evidence": [
+                  {
+                    "kind": "ref",
+                    "id": "context.critique.r1"
+                  }
+                ]
+              }
+            ],
+            "note": "Ranked as total_cost (the same systems state it): the ontology's displayed value; the purchase-order business view still carries each system's own statement side by side."
+          },
           "evidence": [
             {
               "kind": "ref",
@@ -996,6 +1035,46 @@
               "tax_basis": "tax_only"
             }
           ],
+          "authority": {
+            "precedence": [
+              {
+                "lineage": [
+                  "gold_etl_from_fm"
+                ],
+                "evidence": [
+                  {
+                    "kind": "ref",
+                    "id": "portal.etl_silver_purchase_orders"
+                  }
+                ]
+              },
+              {
+                "lineage": [
+                  "bc_manufacturing",
+                  "bc_distribution"
+                ],
+                "evidence": [
+                  {
+                    "kind": "ref",
+                    "id": "context.critique.r1"
+                  }
+                ]
+              },
+              {
+                "lineage": [
+                  "fm_bronze",
+                  "sage_bronze"
+                ],
+                "evidence": [
+                  {
+                    "kind": "ref",
+                    "id": "context.critique.r1"
+                  }
+                ]
+              }
+            ],
+            "note": "Ranked as total_cost (the same systems state it): the ontology's displayed value; the purchase-order business view still carries each system's own statement side by side."
+          },
           "evidence": [
             {
               "kind": "ref",

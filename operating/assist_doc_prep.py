@@ -10,9 +10,11 @@ Design invariants:
   terms. Any operational or financial value absent from the matter's grounded evidence is
   populated with the explicit placeholder ``[TBD - confirm from BC/inventory]``.
 * Zero em dashes (``\\u2014``) in generated documents, titles, summaries, or preview lines.
-* Safe private storage: files are written under ``<state_dir>/assist-docs/<artifact_id>/``
-  (or a private temp directory when ``state_dir`` is omitted) with 0700 directory and 0600
-  file permissions, using sanitized filenames from ``instruct_files.file_name``.
+* Safe private storage: with a ``state_dir`` a file is an item of the one store of made
+  things (``operating.made_store``, its matter's person's; until 12-15 files under
+  ``<state_dir>/assist-docs/<artifact_id>/``); an explicit ``output_dir`` (or a private temp
+  directory when neither is given) gets the file with 0700 directory and 0600 file
+  permissions, using sanitized filenames from ``instruct_files.file_name``.
 * Fail-closed screening: if a ``screen`` callable flags generated content, no file is written.
 
 Evidence label: ``isolated-fixture`` (``operating/tests/test_assist_doc_prep.py``).
@@ -1208,16 +1210,32 @@ def build_document_spec(
     return _attach_studio_metadata(spec, norm)
 
 
-def _artifact_storage_dir(state_dir: Optional[Path], output_dir: Optional[Path]) -> Path:
+def _artifact_storage_dir(output_dir: Optional[Path]) -> Path:
     if output_dir is not None:
         base = Path(output_dir)
-    elif state_dir is not None:
-        base = Path(state_dir) / "assist-docs"
     else:
         base = Path(tempfile.gettempdir()) / "plx-assist-docs"
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
     keep_private(base, 0o700)
     return base
+
+
+def _keep_made(data: bytes, filename: str, kind: str, title: str, owner: str,
+               store: Any) -> dict[str, Any]:
+    """The prepared document kept as a made item of ``owner`` (module doc): its ids and link.
+    The same content already kept for ``owner`` is that item."""
+    from operating import made_store
+    made = store if store is not None else made_store.MadeStore.default()
+    file_id = made_store.file_id_of(data)
+    item = made.file_item((owner,), file_id) if owner else None
+    if item is None:
+        item = made.create(kind=inf.ITEM_KIND.get(kind, "file"), title=title or filename,
+                           owner_key=owner, owner_name="", owner_ids=(owner,) if owner else (),
+                           origin="assist", body=data, name=filename,
+                           media=inf.content_type(kind),
+                           source="assist", file_id=file_id, file_kind=kind)
+    return {"file_id": file_id, "item_id": item["id"],
+            "download_url": f"/api/instruct/files/{file_id}"}
 
 
 def _write_private_bytes(base_dir: Path, artifact_id: str, filename: str, data: bytes) -> Path:
@@ -1261,8 +1279,13 @@ def prepare_document_artifact(
     state_dir: Optional[Path] = None,
     output_dir: Optional[Path] = None,
     screen: Optional[Callable[[str], Optional[str]]] = None,
+    store: Any = None,
 ) -> dict[str, Any]:
-    """Generate a real downloadable artifact via ``instruct_files`` (or ``doc_fill``) and return metadata."""
+    """Generate a real downloadable artifact via ``instruct_files`` (or ``doc_fill``) and return
+    metadata. With a ``state_dir`` (and no ``output_dir``) the file is an item of the one store
+    of made things (``store``, default ``PLX_PG_DSN``'s), its matter's person's
+    (``owner_person``), served at ``/api/instruct/files/<file_id>``; with an ``output_dir`` it
+    is written there (``path``)."""
     spec = build_document_spec(
         act,
         matter=matter,
@@ -1380,20 +1403,25 @@ def prepare_document_artifact(
         if (target_wb and actual_kind == "xlsx" and workbook_op in ("add_sheet", "append_rows"))
         else inf.file_name(spec["title"], actual_kind)
     )
-    base_dir = _artifact_storage_dir(state_dir, output_dir)
-    dest = _write_private_bytes(base_dir, artifact_id, filename, data)
+    kept: dict[str, Any] = {}
+    if output_dir is None and state_dir is not None:
+        kept = _keep_made(data, filename, actual_kind, spec["title"],
+                          str((matter or {}).get("owner_person") or ""), store)
+    else:
+        base_dir = _artifact_storage_dir(output_dir)
+        kept = {"path": str(_write_private_bytes(base_dir, artifact_id, filename, data))}
 
     meta: dict[str, Any] = {
         "artifact_id": artifact_id,
         "kind": actual_kind,
-        "media_type": inf.MEDIA.get(actual_kind, "application/octet-stream"),
+        "media_type": inf.content_type(actual_kind),
         "filename": filename,
         "title": spec["title"],
         "doc_type": spec["doc_type"],
         "document_role": spec.get("document_role", "other"),
         "summary": spec["summary"],
         "download_ready": True,
-        "path": str(dest),
+        **kept,
         "size_bytes": len(data),
         "sha256": digest,
         "preview_lines": list(spec.get("preview_lines") or ()),

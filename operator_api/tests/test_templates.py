@@ -435,6 +435,46 @@ class Store(unittest.TestCase):
         self.assertEqual(ana.call({"action": "delete", "id": kept["saved"]}),
                          {"deleted": kept["saved"]})
 
+    def test_save_this_as_my_template_keeps_the_real_file_and_never_an_amount(self):
+        """Owner 12-14: "save this as my template" for a file Ask made keeps the file
+        itself (its formatting) as a template of theirs, used only when they ask: clone
+        gives a copy to fill. A file with an amount in it is refused, said."""
+        import io
+        import zipfile
+        from operating import plain_files
+
+        def tool(who):
+            return {t.spec["name"]: t for t in self.backend.assistant_tools(reader(who))}[
+                "plx.template"]
+
+        def made(who, text):   # a file the Ask made for them (plx.build_file keeps it so)
+            data = plain_files.document("docx", text)
+            row = self.backend._uploads().prepare(reader(who).key, name="Chase.docx",
+                                                  kind="docx", data=data, target=None)
+            return f"file:{row['file_id']}", data
+        ana, ben = tool("ana"), tool("ben")
+        self.assertNotIn("ALWAYS", ana.spec["description"])
+        self.assertNotIn("render", ana.spec["inputSchema"]["properties"]["action"]["enum"])
+        handle, data = made("ana", "# Ship date chase\nPO number: _____\nNew date: _____")
+        kept = ana.call({"action": "save", "name": "Chase letter", "doc_type": "supplier_email",
+                         "source": handle})
+        self.assertEqual(kept.get("format"), "docx", kept)
+        listed = ana.call({"action": "list"})["templates"]
+        self.assertEqual([(t["name"], t.get("format")) for t in listed], [("Chase letter", "docx")])
+        copy = ana.call({"action": "clone", "id": kept["saved"], "name": "Chase PO 9"})
+        got = self.backend._uploads().file(reader("ana").key, copy["file_id"])
+        self.assertEqual(got, data)                       # the file itself, formatting kept
+        self.assertEqual(copy["name"], "Chase PO 9.docx")
+        self.assertIn("refused", ben.call({"action": "clone", "id": kept["saved"]}))  # theirs only
+        priced, _ = made("ana", "# Quote\nTotal $4,200.00 for the order")
+        refused = ana.call({"action": "save", "name": "Priced", "doc_type": "quote",
+                            "source": priced})
+        self.assertIn("never keep pay or finance", refused.get("refused", ""), refused)
+        self.assertIn("refused", ana.call({"action": "save", "name": "Not mine",
+                                           "doc_type": "other", "source": "file:f_" + "0" * 24}))
+        self.assertEqual([t["name"] for t in ana.call({"action": "list"})["templates"]],
+                         ["Chase letter"])
+
     def test_listing_n_1_10_60(self):
         ana = self.clients["ana"]
         made = 0

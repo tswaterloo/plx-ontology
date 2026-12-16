@@ -73,6 +73,35 @@ class RecordComms(unittest.TestCase):
         self.assertEqual(rc.build(self.dsn, S)["deleted"], len(members))
         self.assertEqual(self.truth(f"SELECT count(*) FROM {S}.record_comms"), [(0,)])
 
+    def test_a_dry_run_writes_nothing_and_the_follower_keeps_it_current_once_built(self):
+        """12-15: 0 rows live, the build had no caller and the record pages' linked mail was
+        blank. The views refresh follows it now (``business_views.refresh``), only after a
+        first deliberate build (a heavy write, dry run first); undo empties it again."""
+        handle, members = self.orders()[0]
+        self.put([("mail-1", [handle])])
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute(f"DELETE FROM {S}.state WHERE view = %s", (rc.STATE,))
+            rc.ensure(c, S)
+            c.execute(f"TRUNCATE {S}.record_comms")
+        self.assertEqual(rc.follow(self.dsn, S), {})          # never built: nothing
+        dry = rc.build(self.dsn, S, dry_run=True)
+        self.assertEqual((dry["inserted"], dry["deleted"], dry["dry_run"]),
+                         (len(members), 0, True))
+        self.assertEqual(self.truth(f"SELECT count(*) FROM {S}.record_comms"), [(0,)])
+        self.assertEqual(self.truth(f"SELECT count(*) FROM {S}.state WHERE view = %s",
+                                    (rc.STATE,)), [(0,)])
+        self.assertEqual(rc.build(self.dsn, S)["inserted"], len(members))
+        self.assertEqual(rc.follow(self.dsn, S), {})          # nothing it reads moved
+        self.put([("mail-1", [handle]), ("mail-2", [handle])])
+        with psycopg.connect(self.dsn, autocommit=True) as c:   # the emails view rebuilt
+            c.execute(f"INSERT INTO {S}.state (view, built_at, rows) VALUES ('emails', "
+                      "'2026-12-15T22:00:00Z', 2) ON CONFLICT (view) DO UPDATE SET built_at = "
+                      "EXCLUDED.built_at || 'x'")
+        got = rc.follow(self.dsn, S)["record_comms"]
+        self.assertEqual(got["inserted"], len(members))
+        self.assertEqual(rc.undo(self.dsn, S), {"emptied": 2 * len(members)})
+        self.assertEqual(rc.follow(self.dsn, S), {})          # undone: off until built again
+
     def test_building_for_1_10_60_messages_costs_the_same_statements(self):
         orders = self.orders()
         self.assertGreaterEqual(len(orders), 60)

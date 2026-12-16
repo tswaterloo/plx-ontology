@@ -47,6 +47,9 @@ Environment=PLX_BIZ_READ_WORKERS=8
 # into swap thrashing on the 16-core / 61 GB host.
 Environment=PLX_BIZ_VIEW_WORKERS=2
 ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock" 2>/dev/null || exit 0; exec /data/venv/bin/python3 -m ontology.window_lock check delta'
+# /data above the one disk floor (operating.disk_budget: the floor plus live reservations);
+# below it the run is skipped and says why (the refresh path holds no disk guard of its own)
+ExecCondition=/data/venv/bin/python3 -m operating.disk_budget check 0
 ExecStart=/data/venv/bin/python3 -m operating.pg.business_views refresh
 Slice=plx-bg.slice
 Nice=15
@@ -54,9 +57,12 @@ IOSchedulingClass=idle
 CPUWeight=20
 IOWeight=15
 CPUQuota=600%
-# 2 view processes (~2 GB each at peak) beside this one
-MemoryHigh=8G
-MemoryMax=10G
+# measured on this data (worker_peak_mb in biz.state.notes, 2026-12-13): one view worker peaks
+# at 8.7 GB (gl_postings; sales_invoice_lines 6.4, receivable_documents 5.6), so 8G throttled the
+# refresh at its largest view; the worker count still fits plx-bg.slice
+# (business_views_parallel.fitting_workers)
+MemoryHigh=16G
+MemoryMax=20G
 # The first build (or one after biz is reset) makes the communications tables whole in one
 # transaction each (emails: ~3.3M rows, over an hour on a loaded box), so the limit is 3 h; each
 # business view commits on its own and a stopped run loses only the view in progress (SIGTERM

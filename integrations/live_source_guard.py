@@ -267,11 +267,14 @@ _TENANT = re.compile(r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA
 _TOKEN_PATH = re.compile(r"^/([^/]+)/oauth2/v2\.0/token$")
 MAX_RESPONSE_BYTES = 8_000_000
 # Operations answered with a document instead of JSON (``SourceApi.get_document``) and the
-# one media type each is requested as: BC's schema document and a Teams meeting
-# transcript's WebVTT text.
+# one media type each is requested as: BC's schema document, a Teams meeting
+# transcript's WebVTT text and a picture pasted into a Teams message (any image type).
 DOCUMENT_ACCEPT: Mapping[str, str] = {"bc.metadata": "application/xml",
                                       "graph.online_meeting_transcript_content": "text/vtt",
-                                      "graph.message_attachment_raw": "message/rfc822"}
+                                      "graph.message_attachment_raw": "message/rfc822",
+                                      "graph.chat_message_hosted": "image/*",
+                                      "graph.channel_message_hosted": "image/*",
+                                      "graph.channel_reply_hosted": "image/*"}
 DOCUMENT_OPERATIONS = frozenset(DOCUMENT_ACCEPT)
 # Only a single file-attachment GET may exceed MAX_RESPONSE_BYTES: Graph returns
 # the file as base64 contentBytes inside JSON (20 MB file -> < 28 MB response).

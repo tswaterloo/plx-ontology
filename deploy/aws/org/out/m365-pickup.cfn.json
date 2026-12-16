@@ -1,0 +1,151 @@
+{
+ "AWSTemplateFormatVersion": "2010-09-09",
+ "Description": "PLX M365 account: mail pickup (encrypt-only, Exchange-scoped); the schedule is created DISABLED",
+ "Parameters": {
+  "K1Arn": {
+   "Type": "String"
+  },
+  "CodeBucket": {
+   "Type": "String"
+  },
+  "CodeKey": {
+   "Type": "String"
+  },
+  "OwnerEmail": {
+   "Type": "String",
+   "Description": "where alarms go (the owner's address)"
+  }
+ },
+ "Resources": {
+  "PickupRole": {
+   "Type": "AWS::IAM::Role",
+   "Properties": {
+    "RoleName": "plx-mail-pickup",
+    "AssumeRolePolicyDocument": {
+     "Version": "2012-10-17",
+     "Statement": [
+      {
+       "Effect": "Allow",
+       "Principal": {
+        "Service": "lambda.amazonaws.com"
+       },
+       "Action": "sts:AssumeRole"
+      }
+     ]
+    },
+    "ManagedPolicyArns": [
+     "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+    ],
+    "Policies": [
+     {
+      "PolicyName": "own",
+      "PolicyDocument": {
+       "Version": "2012-10-17",
+       "Statement": [
+        {
+         "Effect": "Allow",
+         "Action": "secretsmanager:GetSecretValue",
+         "Resource": {
+          "Fn::Sub": "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:plx/mail-pickup/certificate-*"
+         }
+        },
+        {
+         "Effect": "Allow",
+         "Action": "kms:GenerateDataKey",
+         "Resource": {
+          "Ref": "K1Arn"
+         }
+        }
+       ]
+      }
+     }
+    ]
+   }
+  },
+  "Pickup": {
+   "Type": "AWS::Lambda::Function",
+   "Properties": {
+    "FunctionName": "plx-mail-pickup",
+    "Runtime": "python3.12",
+    "Architectures": [
+     "arm64"
+    ],
+    "Handler": "integrations.pickup.handler.handler",
+    "MemorySize": 3008,
+    "Timeout": 900,
+    "Role": {
+     "Fn::GetAtt": [
+      "PickupRole",
+      "Arn"
+     ]
+    },
+    "ReservedConcurrentExecutions": 4,
+    "Code": {
+     "S3Bucket": {
+      "Ref": "CodeBucket"
+     },
+     "S3Key": {
+      "Ref": "CodeKey"
+     }
+    }
+   }
+  },
+  "DailySweep": {
+   "Type": "AWS::Events::Rule",
+   "Properties": {
+    "ScheduleExpression": "rate(1 day)",
+    "State": "DISABLED",
+    "Targets": [
+     {
+      "Id": "sweep",
+      "Arn": {
+       "Fn::GetAtt": [
+        "Pickup",
+        "Arn"
+       ]
+      }
+     }
+    ]
+   }
+  },
+  "OwnerTopic": {
+   "Type": "AWS::SNS::Topic",
+   "Properties": {
+    "TopicName": "plx-pickup-alarms",
+    "Subscription": [
+     {
+      "Protocol": "email",
+      "Endpoint": {
+       "Ref": "OwnerEmail"
+      }
+     }
+    ]
+   }
+  },
+  "PickupErrors": {
+   "Type": "AWS::CloudWatch::Alarm",
+   "Properties": {
+    "AlarmName": "plx-pickup-errors",
+    "Namespace": "AWS/Lambda",
+    "MetricName": "Errors",
+    "Dimensions": [
+     {
+      "Name": "FunctionName",
+      "Value": "plx-mail-pickup"
+     }
+    ],
+    "Statistic": "Sum",
+    "Period": 3600,
+    "EvaluationPeriods": 1,
+    "Threshold": 1,
+    "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+    "TreatMissingData": "notBreaching",
+    "AlarmActions": [
+     {
+      "Ref": "OwnerTopic"
+     }
+    ]
+   }
+  }
+ }
+}

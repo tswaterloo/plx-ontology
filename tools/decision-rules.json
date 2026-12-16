@@ -42,8 +42,6 @@
   "word-regex|operator_api/ask_inspect.py|_is_non_substantive_int_context|'(?:#|\\\\b(?:row|line|page|step|option|tier|top|first|last|next|past)\\\\s+)$'",
   "word-regex|operator_api/ask_inspect.py|_is_non_substantive_int_context|'(?:\\\\b\\\\d+\\\\s*[-–]\\\\s*|\\\\b(?:last|past|over|within|under)\\\\s+)$'",
   "word-regex|operator_api/ask_inspect.py|_is_non_substantive_int_context|'^\\\\s*(?:\\\\+|[-–]\\\\s*(?:day|days|month|months|week|weeks|\\\\d+)|\\\\s+(?:days?|months?|weeks?)\\\\b)'",
-  "word-regex|operator_api/ask_progress.py|<module>|'delay|late|push'",
-  "word-regex|operator_api/ask_progress.py|<module>|'ship|track|deliver|eta\\\\b'",
   "word-regex|operator_api/ask_refs_cells.py|<module>|'(?:%|(?:^|[^A-Za-z])(?:pct|percent|percentage)(?:$|[^A-Za-z]))'",
   "word-regex|operator_api/ask_refs_cells.py|<module>|'(?:^|[^A-Za-z0-9])(?:count|cnt|qty|quantity|days|hours|hrs|weeks|months|years|kg|g|mg|lb|lbs|oz|ml|litres?|liters?|units|pcs?|pieces?|unread|num|number|rank|index|idx|age|lead[_ ]time|score|ratio|share|pct|percent|weight|volume|total[_ ]+(",
   "word-regex|operator_api/ask_refs_cells.py|<module>|'(?:^|[^A-Za-z0-9])(?:revenue|sales|total|subtotal|amount|value|price|cost|margin|profit|loss|balance|owed|due|overdue|payable|payables|receivable|receivables|spend|net|gross|freight|tax|discount|credit|debit|paid|unpaid|payment|fee|charge|",
@@ -1158,6 +1156,11 @@
    "key": "word-set|operator_api/simple_ask.py|effort|asked in EFFORTS",
    "class": "plumbing",
    "why": "session plumbing (warm pool sizes, step text, effort names, event kinds)"
+  },
+  {
+   "key": "word-set|operator_api/ask_runs.py|RunMarks.send_answer|outcome not in ANSWER_OUTCOMES",
+   "class": "safety",
+   "why": "input validation of a reply relayed between the two APIs during a deploy drain: an unknown value is refused, never interpreted; no decision about data"
   }
  ]
 }

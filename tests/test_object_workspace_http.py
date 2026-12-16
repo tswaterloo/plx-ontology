@@ -324,6 +324,16 @@ class ObjectWorkspaceHttpTest(unittest.TestCase):
         self.assertEqual((status, body), (404, {"error": "not_found"}))
         status, _ = request("/api/object-source?handle=" + quote(handle + "0", safe=""))
         self.assertEqual(status, 404)
+        # its record key (the handle without its version, as an answer citing a row it read
+        # from the raw copies carries it) opens the same row as held now
+        from operating.record_handles import record_key
+        keyed = self.get(request, "/api/object-source?handle=" + quote(record_key(handle),
+                                                                       safe=""))
+        self.assertEqual((keyed["kind"], keyed["row"]), ("row", source["row"]))
+        self.assertTrue(keyed["status"]["ok"])
+        status, _ = request("/api/object-source?handle=" + quote(
+            record_key(handle).replace("%7B", "%7B%22zz%22%3A1%2C", 1), safe=""))
+        self.assertEqual(status, 404)
 
     def test_registered_intent_is_shown_on_the_object_whose_record_it_cites(self):
         request = self.serve(OPS, catalog_intent=True)
@@ -956,7 +966,7 @@ class ObjectWorkspaceHttpTest(unittest.TestCase):
     def test_an_unparsed_identifier_carrier_needs_the_propertys_markings(self):
         # A reader granted the type but not the property's markings learns nothing of what
         # failed to parse there; the same reader holding them is told.
-        from operating import ontology_host
+        from operating import ontology_host, ontology_tools
         with sqlite3.connect(self.store) as conn:
             report = json.loads(conn.execute("SELECT value FROM store_meta WHERE key = "
                                              "'build_report'").fetchone()[0])
@@ -964,7 +974,7 @@ class ObjectWorkspaceHttpTest(unittest.TestCase):
         carriers = {gap["where"].partition("@")[0] for gap in report["gaps"]
                     if gap["code"] == "parse_identifier_unparsed"}
         self.assertTrue(carriers, report["gaps"])
-        schema = ontology_host.default_schema()
+        schema = ontology_tools.default_schema()
         types = {name: dict(spec) for name, spec in schema.object_types.items()}
         for carrier in carriers:
             object_type, _, name = carrier.partition(".")
@@ -977,7 +987,7 @@ class ObjectWorkspaceHttpTest(unittest.TestCase):
                               audience=self.state / case_fixtures.MIRROR_AUDIENCE_FILE,
                               tenant="plx")
         self.addCleanup(runtime.close)
-        with mock.patch.object(ontology_host, "default_schema", lambda: marked):
+        with mock.patch.object(ontology_host, "shared_schema", lambda: marked):
             for markings in ((), ("pii",)):
                 view = case_console.object_workspace_for(
                     runtime, self.store, Actor("plx", OPS), state_dir=self.state,

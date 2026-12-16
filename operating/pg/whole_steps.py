@@ -268,8 +268,36 @@ def diff(new: Mapping[str, tuple], served: Mapping[str, Mapping[str, Any]],
     return gone, changed, added, len(mine) - len(gone) - len(changed)
 
 
+class LinkEnds(dict):
+    """The ends of the links a run changed, each with the types of the links changed at it
+    (the change feed names them behind its ``l`` rows: ``change_feed.record_ids``). Read
+    as the set of ends (``sorted``, ``len``, ``in``); ``|=`` merges, a plain set of ends
+    merged in brings its ends with no type named (read as any link type)."""
+
+    def add(self, end: Any, link_type: Any) -> None:
+        if end is not None:
+            got = self.setdefault(end, set())
+            if link_type:
+                got.add(link_type)
+
+    def __ior__(self, other: Any) -> "LinkEnds":   # type: ignore[override]
+        if isinstance(other, LinkEnds):
+            for end, types in other.items():
+                self.setdefault(end, set()).update(types)
+        else:
+            for end in other:
+                self.setdefault(end, set()).add(None)   # no type named: any link type
+        return self
+
+    def pairs(self) -> list[tuple[str, str]] | None:
+        """(end, link type) of every end, or None when an end's types are not all named."""
+        if any(None in t or not t for t in self.values()):
+            return None
+        return sorted((end, t) for end, types in self.items() for t in types)
+
+
 def _write(cur: Any, new: Mapping[str, tuple], served: Mapping[str, Mapping[str, Any]],
-           replaced: Callable[[Mapping[str, Any]], bool]) -> tuple[dict[str, int], set[str]]:
+           replaced: Callable[[Mapping[str, Any]], bool]) -> tuple[dict[str, int], "LinkEnds"]:
     """Make the served rows ``replaced`` selects the ``new`` ones (:func:`diff`): only
     gone, new and changed rows are written. Their counts, and the ends of every row
     written or removed."""
@@ -277,9 +305,13 @@ def _write(cur: Any, new: Mapping[str, tuple], served: Mapping[str, Mapping[str,
     from operating.pg.ontology_delta import _copy
     cols = store_ddl.LINK_COLUMNS
     gone, changed, added, kept = diff(new, served, replaced)
-    ends = {x for lid in gone + changed for x in (served[lid]["from_object"],
-                                                  served[lid]["to_object"])}
-    ends |= {x for lid in changed + added for x in (new[lid][2], new[lid][3])}
+    ends = LinkEnds()
+    for lid in gone + changed:
+        for x in (served[lid]["from_object"], served[lid]["to_object"]):
+            ends.add(x, served[lid]["link_type"])
+    for lid in changed + added:   # LINK_COLUMNS: link_type, from_object, to_object
+        for x in (new[lid][2], new[lid][3]):
+            ends.add(x, new[lid][1])
     if gone or changed:
         cur.execute("DELETE FROM ontology.link_rows WHERE link_id = ANY(%s)", (gone + changed,))
     if changed or added:
@@ -355,7 +387,7 @@ def recompute(dsn: str, *, full: bool | None = None, work: str | Path | None = N
             newest = _newest(cur)
             since = base if whole else state.get("through")
             touched = set(_touched(cur, since))
-            ends: set[str] = set()
+            ends = LinkEnds()
             for name, step in sorted(WHOLE_STEPS.items()):
                 ctx = step.declared()
                 if ctx is None:
@@ -418,7 +450,7 @@ def recompute(dsn: str, *, full: bool | None = None, work: str | Path | None = N
     return report
 
 
-def _record(cur: Any, ends: set[str], newest: int, now: float,
+def _record(cur: Any, ends: Any, newest: int, now: float,
             prefix: str = LAYER_PREFIX) -> str:
     """The changed links' ends recorded as a layer of their own (module docstring);
     ``prefix``: its name's (one of ``LAYER_PREFIX``'s, which readers of
@@ -440,7 +472,9 @@ def _record(cur: Any, ends: set[str], newest: int, now: float,
                 "excluded.value, updated_at = now()", (json.dumps([name]),))
     # the change feed (migration 0026): the ends whose links changed, in this transaction
     from operating.pg import change_feed
-    change_feed.record_ids(cur, f"delta:{name}", "whole_steps", digest, owned, "l")
+    # with the link types behind them when every end's are known (``LinkEnds``)
+    change_feed.record_ids(cur, f"delta:{name}", "whole_steps", digest, owned, "l",
+                           link_types=ends.pairs() if isinstance(ends, LinkEnds) else None)
     return name
 
 

@@ -71,8 +71,13 @@ caller's time budget (``out_of_time``; a part stopped there keeps its cursor and
   (the state ``meetings_transcript_checks``), the organizer's online meeting by its join
   URL, its transcripts and each one's WebVTT content (``max_transcript_bytes``). Graph
   refuses the online-meeting read without an application access policy for the app (403,
-  live 2026-11-04): the part ``meetings.online_meetings`` is then blocked naming
-  OnlineMeetings.Read.All and no further meeting is looked up in the run. A held
+  live 2026-11-04). The policy is granted per user or tenant-wide, so a 403 refuses that
+  organizer only: each organizer is asked once a run and the others are still read; the
+  part ``meetings.online_meetings`` is blocked naming OnlineMeetings.Read.All when every
+  organizer asked was refused, else the run is partial (``refused:organizers:<n>``). What
+  Teams answered is kept as the state ``meetings_transcript_grant`` (``granted``,
+  ``partial``, ``refused``) and in the report's ``transcripts.grant``. Meetings are looked
+  up newest ended first. A held
   transcript's permissions (its participants) decide only while a run confirmed it within
   ``ITEM_ACL_MAX_AGE`` (INT-008): listed again when its meeting is due, else looked up once
   its confirmation is half that old (``graph.online_meeting_transcripts`` only, never its
@@ -193,6 +198,9 @@ BODY_FIELD = "body_text"
 SENSITIVE = frozenset({"private", "confidential"})
 JOIN_PREFIX = "https://teams.microsoft.com/l/meetup-join/"
 TRANSCRIPT_CHECKS = "meetings_transcript_checks"
+# What Teams last answered the online-meeting lookups (``_transcripts``): the grant as
+# measured by a live run, with its time and the organizers answered and refused
+TRANSCRIPT_GRANT = "meetings_transcript_grant"
 # Transcripts stay dormant until the grant is recorded: the scope's ``transcripts_granted``
 # (the reviewed record; Vince's OK relayed 2026-11-11, both application permissions in the
 # admin app's token 2026-11-18) or this set to "1" in the capture's environment. Without
@@ -636,7 +644,7 @@ def _new_counts() -> dict[str, int]:
         "versions_new", "task_reads_failed", "plans_found",
         "plans_read", "tasks_listed", "tasks_withheld", "task_reads", "tasks_unchanged",
         "meetings_checked", "meetings_external_organizer", "meetings_not_found",
-        "transcripts_listed", "transcripts_read",
+        "organizers_refused", "organizers_answered", "transcripts_listed", "transcripts_read",
         "transcripts_withheld_excluded",
         "transcripts_unaddressable", "transcripts_over_cap", "provenance_dropped",
         "transcripts_withheld_no_occurrence", "transcripts_rechecked",
@@ -1408,8 +1416,16 @@ class MeetingsCapture:
         found: dict[str, list[CapturedRecord]] = {}
         held: dict[str, dict[str, CapturedRecord]] = {}   # organizer -> id -> held
         unresolved: set[str] = set()     # organizers whose lookup failed this run
+        # organizers whose online meetings Teams refused this run (403): the Teams
+        # application access policy is granted per user or tenant-wide, so one organizer's
+        # refusal says nothing of another's; each is asked once a run
+        refused: set[str] = set()
+        answered: set[str] = set()
+        refusal: list[dict[str, Any]] = []
+        # newest ended first: the backlog of a ten-year window (``transcript_days_back``)
+        # is worked down run by run behind the meetings people just had
         for join, meeting in sorted(meetings.items(),
-                                    key=lambda m: m[1].last_end(now) or now):
+                                    key=lambda m: m[1].last_end(now) or now, reverse=True):
             ended = meeting.last_end(now)
             if ended is None or ended < now - timedelta(days=scope.transcript_days_back):
                 continue
@@ -1445,6 +1461,8 @@ class MeetingsCapture:
                 if meeting.organizer_address not in unresolved:
                     checks[key] = now.isoformat()   # no tenant organizer: none to ask
                 continue
+            if organizer in refused:
+                continue   # refused once this run: due again next run, no request made
             counts["meetings_checked"] += 1
             try:
                 listed = self.api.get_json(grammar.url(
@@ -1455,11 +1473,18 @@ class MeetingsCapture:
                           and m.get("joinWebUrl") in (join, None)]
             except SourceUnavailable as exc:
                 failed = _failure("meetings.online_meetings", "graph.user_online_meetings",
-                                  exc, blocked)
-                reasons.add(failed)
+                                  exc, refusal)
                 if failed.startswith("blocked:"):
-                    break   # the application may not read online meetings: none will answer
+                    # this organizer's meetings are refused; the others are still asked
+                    refused.add(organizer)
+                    counts["organizers_refused"] += 1
+                    code = getattr(exc, "error_code", None)
+                    if code and refusal and "graph_error_code" not in refusal[0]:
+                        refusal[0]["graph_error_code"] = code   # what Graph itself said
+                    continue
+                reasons.add(failed)
                 continue
+            answered.add(organizer)
             if not online:
                 counts["meetings_not_found"] += 1
                 checks[key] = now.isoformat()
@@ -1476,6 +1501,24 @@ class MeetingsCapture:
             if not failed - {"cap:transcript_bytes"}:
                 checks[key] = now.isoformat()
         self.store.set_state(TRANSCRIPT_CHECKS, json.dumps(checks, sort_keys=True))
+        counts["organizers_answered"] = len(answered)
+        # the grant as Teams answered this run, never as assumed: ``granted`` (every
+        # organizer asked answered), ``partial`` (some refused 403: a per-user policy),
+        # ``refused`` (all refused), ``unasked`` (no organizer was asked this run)
+        grant = {"checked_at": now.isoformat(), "organizers_answered": len(answered),
+                 "organizers_refused": len(refused),
+                 "status": ("unasked" if not answered and not refused else
+                            "granted" if not refused else
+                            "partial" if answered else "refused")}
+        if grant["status"] != "unasked":
+            self.store.set_state(TRANSCRIPT_GRANT, json.dumps(grant, sort_keys=True))
+        if refusal:
+            # blocked when Teams refused every organizer asked; partial when only some
+            part = dict(refusal[0], organizers_refused=len(refused))
+            if part not in blocked:
+                blocked.append(part)
+            reasons.add(blocked_reason(part) if not answered
+                        else f"refused:organizers:{len(refused)}")
         if not reasons & {TIME_BUDGET} and not any(r.startswith("blocked:") for r in reasons):
             self._recheck_transcripts(found, counts, blocked, budget, reasons, out_of_time)
         for organizer, records in found.items():
@@ -1489,7 +1532,7 @@ class MeetingsCapture:
             saved = self.store.save_page(run["run_id"], records, None)
             counts["versions_new"] += saved["new_versions"]
             self.store.finish_run(run["run_id"], "partial", reason="meetings_checked_only")
-        return {"status": _status(reasons), "reasons": sorted(reasons)}
+        return {"status": _status(reasons), "reasons": sorted(reasons), "grant": grant}
 
     def _recheck_transcripts(self, found: dict[str, list[CapturedRecord]],
                              counts: dict[str, int], blocked: list[dict[str, Any]],

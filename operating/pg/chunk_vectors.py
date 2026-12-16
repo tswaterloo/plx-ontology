@@ -156,17 +156,41 @@ def pending_predicate(conn: Any) -> str:
     return "(embedding IS NULL OR embed_model IS DISTINCT FROM %s)"
 
 
-def store(conn: Any, model: str, dim: int, shas: Sequence[str], texts: Sequence[str]) -> int:
+def explain_wal(conn: Any, sql: str, params: Any) -> tuple[int, int]:
+    """Run one write statement under ``EXPLAIN (ANALYZE, WAL)``: (rows its top node returned:
+    a write's rows only with ``RETURNING``, WAL bytes this statement itself wrote, heap, TOAST and every index included). The WAL position
+    diff around a batch counts every concurrent writer on the cluster too (12-15: a delta
+    cycle's writes charged to 12 of 217 embedding batches were 42% of the budget spent);
+    this is the statement's own. A plan without the counters raises (never read as 0)."""
+    plan = conn.execute("EXPLAIN (ANALYZE, WAL, FORMAT JSON, TIMING OFF, COSTS OFF) " + sql,
+                        params).fetchone()[0]
+    if isinstance(plan, str):
+        plan = json.loads(plan)
+    top = plan[0]["Plan"]
+    if "WAL Bytes" not in top:
+        raise RuntimeError("explain_wal_counters_missing")
+    return int(top.get("Actual Rows") or 0), int(top["WAL Bytes"])
+
+
+_STORE_SQL = (f"INSERT INTO {PARENT} (kind, content_sha, embed_model, embedding) "
+              "SELECT DISTINCT c.kind, u.sha, %s, u.vec::halfvec({dim}) "
+              "FROM unnest(%s::text[], %s::text[]) AS u(sha, vec) "
+              "JOIN search.chunks c ON c.content_sha = u.sha "
+              "ON CONFLICT (kind, content_sha, embed_model) DO NOTHING")
+
+
+def store(conn: Any, model: str, dim: int, shas: Sequence[str], texts: Sequence[str],
+          *, wal: list[int] | None = None) -> int:
     """Append one vector per (kind, hash) of the chunks holding each hash (``texts``: the
     vectors as halfvec text); a vector already there is kept. Returns the chunk rows
-    the vectors now serve (as the UPDATE's rowcount did)."""
-    conn.execute(
-        f"INSERT INTO {PARENT} (kind, content_sha, embed_model, embedding) "
-        f"SELECT DISTINCT c.kind, u.sha, %s, u.vec::halfvec({int(dim)}) "
-        "FROM unnest(%s::text[], %s::text[]) AS u(sha, vec) "
-        "JOIN search.chunks c ON c.content_sha = u.sha "
-        "ON CONFLICT (kind, content_sha, embed_model) DO NOTHING",
-        (model, list(shas), list(texts)))
+    the vectors now serve (as the UPDATE's rowcount did). ``wal``: the WAL bytes the
+    insert itself wrote are appended to it (``explain_wal``)."""
+    sql = _STORE_SQL.format(dim=int(dim))
+    params = (model, list(shas), list(texts))
+    if wal is None:
+        conn.execute(sql, params)
+    else:
+        wal.append(explain_wal(conn, sql, params)[1])
     n = conn.execute("SELECT count(*) FROM search.chunks WHERE content_sha = ANY(%s)",
                      (list(shas),)).fetchone()[0]
     conn.commit()

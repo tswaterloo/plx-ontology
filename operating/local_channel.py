@@ -30,12 +30,16 @@ _LOG = logging.getLogger("operating.local_channel")
 
 # the session's app tools a workspace may call (one definition: the gate opens a channel for
 # these, the broker brokers these); anything else stays the model's own call only
-SHELL_TOOLS = ("plx.notes", "plx.give_files")
+SHELL_TOOLS = ("plx.notes", "plx.give_files", "plx.file")
 # the files a workspace command gave the person (``plx-give``), kept by the app for them
 # (``operator_api.file_build.give``): a tool only the session's host calls (the sandbox's
 # broker never brokers it, ``ask_shell.BROKERED``; the model is never shown it,
 # ``agent_session.LocalTool.shell_only``)
 GIVE_TOOL = "plx.give_files"
+# a file the person may read, its bytes for the workspace (``plx-file``:
+# ``operator_api.file_build.fetch``, through their own door): brokered for the sandbox,
+# never shown to the model (``agent_session.LocalTool.shell_only``)
+FILE_TOOL = "plx.file"
 # one request line (a note's text and evidence): memory protection of the app process
 REQUEST_BYTES = 1 << 20
 
@@ -170,4 +174,4 @@ def call(path: str, name: str, arguments: Mapping[str, Any],
     return reply.get("result")
 
 
-__all__ = ["GIVE_TOOL", "LocalChannel", "SHELL_TOOLS", "call"]
+__all__ = ["FILE_TOOL", "GIVE_TOOL", "LocalChannel", "SHELL_TOOLS", "call"]

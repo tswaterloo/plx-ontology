@@ -10,6 +10,7 @@ from datetime import date, datetime, timezone
 import json
 import unittest
 
+from operating import mail_layout
 from operating import record_evidence as rev
 from operating import record_identity as ri
 
@@ -41,8 +42,10 @@ class Pg:
     """Answers the module's statements from a small world: one PO (``ROOT`` and its
     FileMaker twin), its supplier (two handles, one party), and the documents given."""
 
-    def __init__(self, docs, links, *, holders=None, folders=None, people=(), row=None):
+    def __init__(self, docs, links, *, holders=None, folders=None, people=(), row=None,
+                 layout=None):
         self.docs, self.links = docs, links
+        self.layout = layout   # digest -> (copies, conversations, mailboxes); None: no table
         self.holders = holders or {}
         self.folders = folders or {}
         self.people = set(people)
@@ -76,6 +79,10 @@ class Pg:
             return Result([(k, n) for k in p["keys"] for n in self.folders.get(k, ())])
         if sql == rev.LINKS_SQL:
             return Result([ln for ln in self.links if ln[0] in p["d"]])
+        if "has_table_privilege" in sql:   # mail_layout.ready
+            return Result([(self.layout is not None,)])
+        if sql == mail_layout.DIGESTS_SQL:
+            return Result([(d, *self.layout[d]) for d in p["d"] if d in self.layout])
         if "FROM biz.purchase_orders WHERE" in sql:   # record_identity.holders
             return Result(self.holders.get(p["v"], [(ROW, SUPPLIER, None, "portal")]))
         raise AssertionError(f"unexpected statement: {sql[:80]}")
@@ -148,6 +155,45 @@ class Evidence(unittest.TestCase):
         self.assertEqual(got["gm://rec"], {"shown": rev.EVIDENCE, "tier": "verified",
                                            "basis": "linked by the systems' own records",
                                            "system_mail": False})
+
+    def test_a_signature_picture_is_never_evidence_a_pasted_one_still_is(self):
+        """12-15 trust watch: 4 of 20 files shown as a record's were signature images
+        (image003.png, 1 KB, one digest in 155,695 messages). A mail attachment whose bytes
+        the model read as a picture of a mail's layout (``mail_layout``) is left out with its
+        reason, even through a verified link, and carries no mail into the record's history;
+        any other picture (a pasted screenshot) is judged as any attachment. Decided by
+        digest, never by the name: both are named image003.png."""
+        logo, shot = "1896e85f" + "0" * 56, "ab" * 32
+        msg = mail("gm://m1", "Email:m1", (2026, 10, 20), sender="orders@actera.com")
+        sig = attachment(f"gm://m1#attachment=a&sha256={logo}", "Attachment:a",
+                         (2026, 10, 20), "image003.png", "Email:m1")
+        pasted = attachment(f"gm://m2#attachment=b&sha256={shot}", "Attachment:b",
+                            (2026, 10, 21), "image003.png", "Email:m2")
+        # the same logo bytes attached on purpose (not inline) to another mail: a file
+        sent = attachment(f"gm://m3#attachment=c&sha256={logo}", "Attachment:c",
+                          (2026, 10, 22), "logo.png", "Email:m3")
+        links = [("Attachment:a", "verified", "[]"), ("Attachment:b", "verified", "[]"),
+                 ("Attachment:c", "verified", "[]")]
+        handles = ["gm://m1", sig[1], pasted[1], sent[1]]
+        got = {h: v.as_dict() for h, v in assess(
+            Pg([msg, sig, pasted, sent], links, layout={
+                logo: (173979, 155695, 2964, "a 1 KB icon in thousands of senders' mail", ["c"])}),
+            handles).items()}
+        self.assertEqual(got[sent[1]]["shown"], rev.EVIDENCE)
+        self.assertEqual(got[sig[1]]["shown"], rev.LEFT_OUT)
+        self.assertIn("not a document", got[sig[1]]["basis"])
+        self.assertIn("155695 messages from 2964 senders", got[sig[1]]["basis"])
+        self.assertEqual(got[pasted[1]]["shown"], rev.EVIDENCE)
+        # the logo carries nothing: its mail is not the record's by it
+        self.assertNotIn("carries an attachment", got["gm://m1"]["basis"])
+        # a page of the same attachment is the same bytes
+        paged = f"{sig[1]}&page=2"
+        self.assertEqual(mail_layout.digest_of(paged), logo)
+        # a store without the table (or a role without its grant) decides nothing here:
+        # the picture is judged as any attachment, never hidden on a guess
+        bare = {h: v.shown for h, v in assess(Pg([msg, sig, pasted, sent], links),
+                                              handles).items()}
+        self.assertEqual(bare[sig[1]], rev.EVIDENCE)
 
     def test_a_lead_needs_a_second_fact(self):
         early = mail("gm://old", "Email:old", (2024, 1, 5), sender="a@other.com")

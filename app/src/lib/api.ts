@@ -39,6 +39,7 @@ export {
   setBatchTransportEnabled,
   setBundlePrincipal,
   setHomeItemState,
+  sendWithIdentity,
   setTokenProvider,
   settleAuth,
   shouldSkipPrefetch,

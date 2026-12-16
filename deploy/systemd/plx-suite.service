@@ -1,0 +1,25 @@
+# The nightly full test suite on origin/main, run on the Sparks (deploy/ops/suite_nightly.sh;
+# spark_test.sh "ALL"): results in $PLX_RUNS/suite/latest.{txt,json}. A system unit run as the
+# repository's owner (plx-suite.service.d/user.conf); no secrets (main_ci strips the credential
+# variables from every test). The run bounds itself inside TimeoutStartSec (suite_nightly.sh), so
+# it always writes its own line. Folded from the host's own copy (host.d), which the host ran
+# while deploy/ shipped an inert user unit of the same name.
+[Unit]
+Description=PLX nightly full test suite on origin/main (on the Sparks)
+
+[Service]
+Type=oneshot
+WorkingDirectory=@PLX_CURRENT@
+UnsetEnvironment=PLX_WORKBENCH_API_KEY AZURE_CLIENT_SECRET
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/bin/bash @PLX_CURRENT@/deploy/ops/suite_nightly.sh
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+# the box only drives the Sparks' run; it yields the cores to services
+CPUWeight=20
+IOWeight=15
+MemoryHigh=12G
+MemoryMax=16G
+MemorySwapMax=1G
+TimeoutStartSec=3h

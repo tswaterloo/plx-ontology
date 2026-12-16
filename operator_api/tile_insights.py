@@ -77,7 +77,8 @@ def info(face: Mapping[str, Any]) -> m.InsightInfo:
     """One tile as an Insights list item: its card title, the question it asks."""
     question = str(face.get("question") or "")
     return m.InsightInfo(id=str(face["id"]), title=title_of(face), about=question,
-                         group=group_of(face), saved=False, question=question or None)
+                         group=group_of(face), saved=False, asked=True,
+                         question=question or None)
 
 
 def is_card(face: Mapping[str, Any]) -> bool:

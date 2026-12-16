@@ -28,13 +28,12 @@ from operating import doc_excel_ops as xops
 from operating import doc_fill as df
 from operating import doc_gather as dg
 from operating import doc_read
-from operating import doc_render as dr
 from operating import doc_style as ds
 from operating import document_conflicts as dconf
 from operating import document_pack as dpack
 from operating import document_tables as dtab
-from operating import excel_export
 from operating import instruct_files as ifiles
+from operating import plain_files
 from operating import ontology_tools_evidence as ev
 from operating import ontology_tools_results as otr
 from operating import ontology_tools_table as ott
@@ -115,7 +114,7 @@ def _make_multi_sheet_xlsx_with_formula() -> bytes:
             )
             + "</Relationships>",
         )
-        z.writestr("xl/styles.xml", dr.XLSX_STYLES)
+        z.writestr("xl/styles.xml", plain_files._STYLES)
         for i in range(1, 7):
             if i == 1:
                 body = (
@@ -486,7 +485,7 @@ class DocumentAndExcelCreationRoundTripTests(unittest.TestCase):
             self.assertGreaterEqual(int(cols[1].get("width")), 12)
 
         info = xops.inspect_workbook(wb)
-        self.assertEqual(len(info["sheets"]), 3)   # the Read Me, the seed table, the new tab
+        self.assertEqual(len(info["sheets"]), 2)   # the seed table, the new tab
         summary_meta = [s for s in info["sheets"] if "Forecast Summary" in s["name"]][0]
         self.assertEqual(summary_meta["formula_count"], 3)
 
@@ -498,13 +497,13 @@ class DocumentAndExcelCreationRoundTripTests(unittest.TestCase):
 
         # append_rows_to_sheet onto a plain sheet with unstyled columns auto-styles ISO dates & currency
         plain = ifiles.make("xlsx", "Order|Due|Total|Margin\nPO-1|TextFirst|PlainVal|TextM")
-        first_sheet = xops.inspect_workbook(plain)["sheet_names"][1]   # after the Read Me
+        first_sheet = xops.inspect_workbook(plain)["sheet_names"][0]
         appended = xops.append_rows_to_sheet(
             plain, first_sheet, [["PO-2", "2026-12-20", "$450.25", "18.5%"]],
         )
         with zipfile.ZipFile(io.BytesIO(appended), "r") as z:
             self.assertIsNone(z.testzip())
-            sxml = z.read("xl/worksheets/sheet2.xml").decode("utf-8")
+            sxml = z.read("xl/worksheets/sheet1.xml").decode("utf-8")
             self.assertIn("<v>46376</v>", sxml)  # 2026-12-20 serial
             sroot = ET.fromstring(sxml)
             ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -528,15 +527,17 @@ class DocumentAndExcelCreationRoundTripTests(unittest.TestCase):
         pptx_bytes = ifiles.make(
             "pptx",
             "# Open POs\nSummary line.\n| PO | Total |\n|---|---|\n| PO-100 | $4,250.00 |",
-            citations=[{"title": "Open POs", "count": 1, "sql": "SELECT 1"}],
         )
         prs = pptx.Presentation(io.BytesIO(pptx_bytes))
-        self.assertGreaterEqual(len(prs.slides), 1)
+        self.assertEqual(len(prs.slides), 2)   # its lines, then its table
         slide_text = "\n".join(sh.text for sh in prs.slides[0].shapes if sh.has_text_frame)
         self.assertIn("Open POs", slide_text)
+        self.assertIn("Summary line.", slide_text)
+        table = next(sh.table for sh in prs.slides[1].shapes if sh.has_table)
+        self.assertEqual(table.cell(1, 1).text, "$4,250.00")
 
-        # Round-trip XLSX export with Sources sheet
-        pbytes = excel_export.workbook_xlsx(
+        # Round-trip the plain XLSX export with its Sources sheet
+        pbytes = plain_files.export(
             title="Report Title",
             summary="Executive summary line 1",
             tables=[{"title": "Open Orders", "columns": ["Order", "Amount"], "rows": [["PO-1", "100.00"]],
@@ -545,13 +546,6 @@ class DocumentAndExcelCreationRoundTripTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(pbytes), "r") as z:
             self.assertIsNone(z.testzip())
             self.assertIn("Sources", [s["name"] for s in xops._workbook_sheets(z)])
-
-        # doc_render.xlsx_sheet live formulas when allow_formulas=True vs inert when literal=True
-        sheet_f = dr.xlsx_sheet([["Item", "Qty", "Double"], ["X", "10", "=B2*2"]], allow_formulas=True)
-        self.assertIn("<f>B2*2</f>", sheet_f)
-        sheet_lit = dr.xlsx_sheet([["Item", "Text"], ["X", "=SUM(1,2)"]], literal=True)
-        self.assertNotIn("<f>", sheet_lit)
-        self.assertIn("inlineStr", sheet_lit)
 
         # doc_edit large batch (>50 changes & >4000-char payload)
         para_text = " ".join(f"tok{i:03d}" for i in range(60))
@@ -582,8 +576,8 @@ class DocumentAndExcelCreationRoundTripTests(unittest.TestCase):
             self.assertIsNone(z.testzip())
 
         # PDF creation round-trip via pypdf
-        pdf_out = dr.pdf("# Summary\nAll items reconciled.\n| Item | Status |\n|---|---|\n| SKU-1 | OK |",
-                         title="Test Summary")
+        pdf_out = ifiles.make("pdf", "# Summary\nAll items reconciled.\n| Item | Status |\n"
+                                     "|---|---|\n| SKU-1 | OK |")
         reader = pypdf.PdfReader(io.BytesIO(pdf_out))
         self.assertEqual(len(reader.pages), 1)
         self.assertIn("All items reconciled.", reader.pages[0].extract_text())

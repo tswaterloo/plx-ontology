@@ -379,9 +379,9 @@ class Assistant(aj.Jobber):
     def _owed_nothing(self, event_text: str, person: str) -> bool:
         """Whether the reply sort reads the message as plainly owed nothing; a failed call
         or an answer that is not a plain false counts as owed (the session decides)."""
-        from .card_text import mask_served
+        from .card_text import mask_model
         # card numbers and credential-shaped values masked, as every session's input is
-        prompt = mask_served(REPLY_SCREEN.format(person=person or "the person",
+        prompt = mask_model(REPLY_SCREEN.format(person=person or "the person",
                                                  event=shown(event_text, SCREEN_CHARS)))
         got = self.small(prompt, str(self.reply_screen), SCREEN_FEATURE)
         return got is not None and got.get("reply") is False

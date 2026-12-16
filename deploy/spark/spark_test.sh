@@ -14,8 +14,10 @@
 #     scope holds MemoryMax = MemAvailable - reserve. Reserve (12-10) = SPARK_MEM_FLOOR_GB 6 + the headroom the host's
 #     other bounded jobs may still claim (spark_capacity.sh probe); SPARK_MEM_RESERVE_GB overrides it. SPARK_JOBS sets
 #     the count (still memory-bounded).
-#     On the Spark a
-#     watchdog ends it when its ssh session is gone or it made no CPU progress for SPARK_STALL_MIN 20 (exit 95).
+#     On the Spark a watchdog ends it when its ssh session is gone
+#     or it made no CPU progress for SPARK_STALL_MIN 20 (exit 95).
+#     A preempted share re-runs only what has not passed yet, as often as it is preempted, within SPARK_RUN_BOUND_MIN
+#     (240) from the run's start; a run that ends without a verdict says "incomplete: N of M modules ran, X failed".
 # Pushes only the git objects of <sha> (no secrets, no .env, no data) to ~/plx-tests/repo.git over ssh,
 # plus origin/main as refs/remotes/origin/main (tests that diff against main, e.g. tools/tests/test_timing_policy,
 # otherwise fall back to a dated baseline), and
@@ -38,7 +40,7 @@ while [ $# -gt 0 ]; do case "$1" in
   --app) app=1; if [ "${2:-}" = typecheck ] || [ "${2:-}" = test ] || [ "${2:-}" = both ]; then appwhat=$2; shift; fi; shift ;;
   -t) extra+=("$2"); shift 2 ;; --ids) ids=$2; shift 2 ;; --affected) affected=$2; shift 2 ;; --no-wait) nowait=1; shift ;;
   --status) exec python3 "$cache_py" slots ;;
-  -h|--help) sed -n 2,26p "$0"; exit 2 ;; *) if [ -z "$sha" ]; then sha=$1; else extra+=("$1"); fi; shift ;; esac; done  # 11-14: bare names after <sha> = -t
+  -h|--help) sed -n 2,30p "$0"; exit 2 ;; *) if [ -z "$sha" ]; then sha=$1; else extra+=("$1"); fi; shift ;; esac; done  # 11-14: bare names after <sha> = -t
 [ -n "$sha" ] || { echo "usage: $0 <sha> [-t module|@file]... [--affected base] [--ids file] | --status" >&2; exit 2; }
 for m in "${extra[@]+"${extra[@]}"}"; do [[ "$m" =~ ^@?[A-Za-z0-9_./-]+$ ]] || { echo "not a module name: $m" >&2; exit 2; }; [[ "$m" == @* || "$m" == *.* ]] || { echo "module must be a full dotted path (e.g. operating.tests.test_x): $m" >&2; exit 2; }; done
 [ -z "$ids" ] || [ -f "$ids" ] || { echo "no ids file $ids" >&2; exit 2; }
@@ -102,6 +104,12 @@ if [ "${SPARK_LANDER:-0}" != 1 ]; then lanes=0
   [ "$lanes" -ge 1 ] || lanes=1
 fi
 started=$(date +%s)
+# The run's time bound (12-15): no try starts, and a running one is ended, once SPARK_RUN_BOUND_MIN (default 240) have
+# passed since its start; what ran by then is kept and the run ends "incomplete: N of M modules ran, X failed" (exit 95).
+bound_min=${SPARK_RUN_BOUND_MIN:-240}; [[ "$bound_min" =~ ^[1-9][0-9]*$ ]] || bound_min=240
+deadline=$(( started + bound_min * 60 )) bound_txt="$bound_min min"
+# SPARK_RUN_BOUND_S: the bound in seconds instead (tests of the bound)
+if [[ "${SPARK_RUN_BOUND_S:-}" =~ ^[1-9][0-9]*$ ]]; then deadline=$(( started + SPARK_RUN_BOUND_S )) bound_txt="$SPARK_RUN_BOUND_S s"; fi
 SPARK_HOST=${SPARK_HOST:-both}  # both Sparks (s7d3d unified memory: tests starve its GPU when it embeds)
 case "$SPARK_HOST" in both) hosts=(s7d3d sb4ec) ;; s7d3d|sb4ec) hosts=("$SPARK_HOST") ;; *) echo "SPARK_HOST must be s7d3d|sb4ec|both" >&2; exit 2 ;; esac
 # ids that already passed on this tree (tools/run_cache.py): the hosts skip them
@@ -110,17 +118,57 @@ if [ "${SPARK_CACHE:-1}" != 0 ]; then python3 "$cache_py" passed --tree "$tree" 
 # keep only reachable hosts
 up=(); for h in "${hosts[@]}"; do ssh $ssh_o $h true 2>/dev/null && up+=("$h") || echo "host $h unreachable" >> "$log"; done
 [ ${#up[@]} -gt 0 ] || { echo "spark_test ${sha:0:10} exit 96: no spark reachable; log $log"; exit 96; }
+# A host's test workers from its capacity probe (spark_capacity.sh probe): sets cores load mem scope rsv budget memw
+# w cw in the caller (run_host's locals; the split's speed pass below).
+size_host() {  # <host> <probe line>
+  local probe=$2 headroom keep busy
+  read -r cores load mem scope headroom _ <<< "$probe"
+  if ! [[ "$cores" =~ ^[1-9][0-9]*$ && "$load" =~ ^[0-9]+(\.[0-9]+)?$ && "$mem" =~ ^[0-9]+$ && "$scope" =~ ^[01]$ ]]; then
+    echo "host $1: unreadable resources '${probe//$'\n'/ }': 4 workers, no CPU weight or memory cap" >&2
+    cores=4 load=0 mem=0 scope=0; memw=4; rsv="unknown"
+  else
+    if [[ "${SPARK_MEM_RESERVE_GB:-}" =~ ^[0-9]+$ ]]; then keep=$SPARK_MEM_RESERVE_GB; rsv="reserve $keep GB (set)"
+    elif [[ "$headroom" =~ ^[0-9]+$ ]]; then keep=$(( floor + headroom )); rsv="reserve $keep GB = floor $floor + jobs' headroom $headroom"
+    else keep=$fixed; rsv="reserve $keep GB (jobs' headroom unreadable: the old fixed reserve)"; fi
+    budget=$(( (mem - keep) / lanes ))   # a lane's share of the free memory (above)
+    memw=$(( budget / per )); [ "$memw" -ge 1 ] || memw=1
+  fi
+  if [ $role = lander ]; then w=$cores cw=${SPARK_LANDER_WEIGHT:-1000}; [[ "$cw" =~ ^[1-9][0-9]{0,3}$ ]] || cw=1000
+  else busy=$(awk -v l="$load" 'BEGIN { printf "%d", l + 0.5 }'); w=$(( cores - busy )); [ "$w" -ge 2 ] || w=2; cw=100; fi
+  [[ ! "${SPARK_JOBS:-}" =~ ^[1-9][0-9]*$ ]] || w=$SPARK_JOBS
+  [ "$w" -le "$memw" ] || w=$memw
+}
 n=${#up[@]}
+# Each host's share is sized to its workers (run_cache.py split "i/n:w0,w1"): an equal split gave s7d3d, sized to 1
+# worker on 12-14, half the nightly suite beside sb4ec's 5; its half never ended and the suite hit its 3 h limit.
+split_speeds() {
+  local h per floor fixed role cores load mem scope rsv budget memw w cw ws=()
+  for h in "${up[@]}"; do
+    per=${SPARK_WORKER_GB:-2} floor=${SPARK_MEM_FLOOR_GB:-6} fixed=20 role=lane
+    [ "$h" != sb4ec ] || fixed=24; [ "${SPARK_LANDER:-0}" != 1 ] || role=lander
+    [[ "$per" =~ ^[1-9][0-9]*$ ]] || per=2; [[ "$floor" =~ ^[0-9]+$ ]] || floor=6
+    # the same content-hashed copy run_host uses (an unreadable probe sizes the host as size_host's fail-closed 4)
+    ssh $ssh_o "$h" "mkdir -p ~/plx-tests/r-$rh && test -s ~/plx-tests/r-$rh/spark_capacity.sh" 2>/dev/null \
+      || { scp -q $ssh_o "$here/spark_capacity.sh" "$h:plx-tests/r-$rh/.spark_capacity.sh.$$" \
+           && ssh $ssh_o "$h" "mv -f ~/plx-tests/r-$rh/.spark_capacity.sh.$$ ~/plx-tests/r-$rh/spark_capacity.sh"; } >/dev/null 2>&1
+    size_host "$h" "$(ssh $ssh_o "$h" "bash ~/plx-tests/r-$rh/spark_capacity.sh probe" 2>/dev/null)" 2>/dev/null
+    ws+=("$w")
+  done
+  echo "split by workers: ${up[*]} = ${ws[*]}" >> "$log"
+  (IFS=,; echo ":${ws[*]}")
+}
+# Concurrent runs overwrote ~/plx-tests/spark_test_remote.sh mid-read (bash "unexpected EOF" -> a
+#  host's half never ran). The scripts go to content-hashed names, copied to a temp name then renamed atomically.
+files=("$here/spark_test_remote.sh" "$here/spark_capacity.sh" "$here/land_shard.py" "$cache_py")
+rh=$(cat "${files[@]}" | sha256sum | cut -c1-12)
+speeds=""; [ "$n" -le 1 ] || speeds=$(split_speeds)
 run_host() {  # <host> <shard index>
   local h=$1 i=$2 R="ssh $ssh_o $1" shard=""
-  [ "$n" -gt 1 ] && shard="SHARD=$i/$n"
+  [ "$n" -gt 1 ] && shard="SHARD=$i/$n$speeds"
   GIT_SSH_COMMAND="ssh $ssh_o" git -C "$repo" push -q -f $h:plx-tests/repo.git "$sha:refs/plx/$sha" \
     "$(git -C "$repo" rev-parse --verify -q refs/remotes/origin/main || echo "$sha"):refs/remotes/origin/main" \
     || { echo "push to $h failed" >&2; return 96; }
-  # Concurrent runs overwrote ~/plx-tests/spark_test_remote.sh mid-read (bash "unexpected EOF" -> a host's half never ran).
-  #  The scripts go to content-hashed names, copied to a temp name then renamed atomically.
-  local files=("$here/spark_test_remote.sh" "$here/spark_capacity.sh" "$here/land_shard.py" "$cache_py")
-  local rh f b; rh=$(cat "${files[@]}" | sha256sum | cut -c1-12)
+  local f b   # files, rh: the content-hashed copies (above)
   $R "mkdir -p ~/plx-tests/r-$rh" || { echo "copy to $h failed" >&2; return 96; }
   for f in "${files[@]}"; do b=$(basename "$f")
     $R "test -s ~/plx-tests/r-$rh/$b" 2>/dev/null || { scp -q $ssh_o "$f" $h:plx-tests/r-$rh/.$b.$$ && $R "mv -f ~/plx-tests/r-$rh/.$b.$$ ~/plx-tests/r-$rh/$b"; } \
@@ -138,54 +186,70 @@ run_host() {  # <host> <shard index>
   # cache of the standby) + the headroom the host's other bounded jobs may still claim (spark_capacity.sh probe).
   # SPARK_MEM_RESERVE_GB still overrides the whole reserve.
   local probe cores load mem scope headroom w busy memw cap high cw budget per=${SPARK_WORKER_GB:-2} floor=${SPARK_MEM_FLOOR_GB:-6}
-  local role=lane unit tries=0 why rc waited=0 fixed=20 keep rsv
+  local role=lane unit tries=0 why rc=0 waited=0 fixed=20 keep rsv left att="$tmpd/att.$h"
+  # 12-15: a share the lander preempts re-runs only what it has not passed yet: the first try writes its share's ids
+  # (SHARE_OUT), the passes of a try cut short are kept (main_ci progress lines -> run_cache.py record-partial), and the
+  # next try runs that share (IDS) less what passed (SKIP), never a fresh split (an id could move to the other host's
+  # share). It re-runs as often as the lander preempts it, until the run's time bound.
+  local share="plx-tests/share-${sha:0:10}-$$-$i.txt" skip2="plx-tests/skip2-${sha:0:10}-$$-$i.txt"
+  local runenv="$idenv SHARE_OUT=\$HOME/$share"
   [ "$h" != sb4ec ] || fixed=24
   [ "${SPARK_LANDER:-0}" != 1 ] || role=lander
   [[ "$per" =~ ^[1-9][0-9]*$ ]] || per=2; [[ "$floor" =~ ^[0-9]+$ ]] || floor=6
   local cap_sh="bash ~/plx-tests/r-$rh/spark_capacity.sh"
   while :; do
+    why=""
     if [ $role = lander ]; then echo "host $h: $($R "$cap_sh preempt" 2>&1 | tail -1)"
     else
       while $R "$cap_sh lander-busy" 2>/dev/null; do
         [ $waited = 0 ] && echo "host $h: the lander holds it; waiting"
+        [ "$(date +%s)" -lt "$deadline" ] || { why="bound: the run's $bound_txt ran out waiting for the lander ($(date '+%F %T'))"; break; }
         waited=$((waited + 15)); [ $waited -lt $(( ${SPARK_LANDER_WAIT_MIN:-90} * 60 )) ] || { echo "host $h: lander still busy after ${SPARK_LANDER_WAIT_MIN:-90} min; running anyway"; break; }
         sleep 15
       done
     fi
-    probe=$($R "$cap_sh probe" 2>/dev/null)
-    read -r cores load mem scope headroom _ <<< "$probe"
-    if ! [[ "$cores" =~ ^[1-9][0-9]*$ && "$load" =~ ^[0-9]+(\.[0-9]+)?$ && "$mem" =~ ^[0-9]+$ && "$scope" =~ ^[01]$ ]]; then
-      echo "host $h: unreadable resources '${probe//$'\n'/ }': 4 workers, no CPU weight or memory cap" >&2
-      cores=4 load=0 mem=0 scope=0; memw=4; rsv="unknown"
-    else
-      if [[ "${SPARK_MEM_RESERVE_GB:-}" =~ ^[0-9]+$ ]]; then keep=$SPARK_MEM_RESERVE_GB; rsv="reserve $keep GB (set)"
-      elif [[ "$headroom" =~ ^[0-9]+$ ]]; then keep=$(( floor + headroom )); rsv="reserve $keep GB = floor $floor + jobs' headroom $headroom"
-      else keep=$fixed; rsv="reserve $keep GB (jobs' headroom unreadable: the old fixed reserve)"; fi
-      budget=$(( (mem - keep) / lanes ))   # a lane's share of the free memory (above)
-      memw=$(( budget / per )); [ "$memw" -ge 1 ] || memw=1
+    left=$(( deadline - $(date +%s) ))
+    if [ -z "$why" ] && [ "$left" -le 0 ]; then why="bound: the run's $bound_txt ran out before this try ($(date '+%F %T'))"; fi
+    if [ -z "$why" ]; then
+      size_host "$h" "$($R "$cap_sh probe" 2>/dev/null)"
+      pin=""; unit=plx-test-$role-${sha:0:10}-$$-$i-$tries
+      if [ "$scope" = 1 ]; then
+        cap=$budget; [ "$cap" -ge "$per" ] || cap=$per
+        # in MB: 12-14 a 2 GB cap gave MemoryHigh=1G (85% of 2, rounded down), half the worker's own size
+        high=$(( cap * 1024 * 85 / 100 ))
+        pin="systemd-run --user --scope -q --unit=$unit -p CPUWeight=$cw -p MemoryHigh=${high}M -p MemoryMax=${cap}G -p MemorySwapMax=512M -- choom -n 800 --"
+        echo "$h $unit.scope" > "$tmpd/unit.$h"
+      fi
+      echo "host $h: $cores cores, load $load, ${mem} GB free, $rsv -> $w workers${pin:+, CPU weight $cw, memory cap ${cap:-} GB}"
+      rc=0; timeout -k 60 "$left" $R "$runenv $shard ${pin:+PLX_TEST_SCOPE=$unit.scope} $pin bash ~/plx-tests/r-$rh/spark_test_remote.sh $sha $w ${mods[*]+${mods[*]}}" 2>&1 | tee "$att"
+      rc=${PIPESTATUS[0]}
+      if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then   # the bound, not the code: end the scope by its name, then say so
+        [ -z "$pin" ] || timeout 30 $R "systemctl --user stop $unit.scope; rm -f ~/plx-tests/out/$unit.scope.end" >/dev/null 2>&1
+        why="bound: the run's $bound_txt ran out mid-run ($(date '+%F %T'))"
+      elif [ -n "$pin" ]; then why=$($R "cat ~/plx-tests/out/$unit.scope.end 2>/dev/null; rm -f ~/plx-tests/out/$unit.scope.end" 2>/dev/null); fi
+      rm -f "$tmpd/unit.$h"
     fi
-    if [ $role = lander ]; then w=$cores cw=${SPARK_LANDER_WEIGHT:-1000}; [[ "$cw" =~ ^[1-9][0-9]{0,3}$ ]] || cw=1000
-    else busy=$(awk -v l="$load" 'BEGIN { printf "%d", l + 0.5 }'); w=$(( cores - busy )); [ "$w" -ge 2 ] || w=2; cw=100; fi
-    [[ ! "${SPARK_JOBS:-}" =~ ^[1-9][0-9]*$ ]] || w=$SPARK_JOBS
-    [ "$w" -le "$memw" ] || w=$memw
-    pin=""; unit=plx-test-$role-${sha:0:10}-$$-$i-$tries
-    if [ "$scope" = 1 ]; then
-      cap=$budget; [ "$cap" -ge "$per" ] || cap=$per
-      high=$(( cap * 85 / 100 )); [ "$high" -ge 1 ] || high=1
-      pin="systemd-run --user --scope -q --unit=$unit -p CPUWeight=$cw -p MemoryHigh=${high}G -p MemoryMax=${cap}G -p MemorySwapMax=512M -- choom -n 800 --"
-      echo "$h $unit.scope" > "$tmpd/unit.$h"
-    fi
-    echo "host $h: $cores cores, load $load, ${mem} GB free, $rsv -> $w workers${pin:+, CPU weight $cw, memory cap ${cap:-} GB}"
-    rc=0; $R "$idenv $shard ${pin:+PLX_TEST_SCOPE=$unit.scope} $pin bash ~/plx-tests/r-$rh/spark_test_remote.sh $sha $w ${mods[*]+${mods[*]}}" || rc=$?
-    why=""; [ -z "$pin" ] || why=$($R "cat ~/plx-tests/out/$unit.scope.end 2>/dev/null; rm -f ~/plx-tests/out/$unit.scope.end" 2>/dev/null)
-    rm -f "$tmpd/unit.$h"
     [ -z "$why" ] || echo "host $h: run ended early: $why"
-    if [ $role = lane ] && [[ "$why" == preempted* ]] && [ $tries -lt 3 ]; then tries=$((tries + 1)); waited=0; echo "host $h: re-running after the lander (try $tries)"; continue; fi
-    [[ "$why" == STALLED* || "$why" == preempted* ]] && rc=95   # no verdict on the code: the caller re-queues
+    # what passed before the cut is kept for every later run of this tree (this share's next try, the next suite)
+    if [ -n "$why" ] && [ -s "$att" ]; then python3 "$cache_py" record-partial --tree "$tree" --env spark --source "$log" "$att" 2>&1 >> "$tmpd/kept.$h"; fi
+    rm -f "$att"
+    if [ $role = lane ] && [[ "$why" == preempted* ]] && [ "$(date +%s)" -lt "$deadline" ]; then
+      tries=$((tries + 1)); waited=0
+      if $R "test -s ~/$share" 2>/dev/null; then
+        shard=""; runenv="IDS=\$HOME/$share"
+        # what passed in this run's cut tries, and (unless SPARK_CACHE=0) on this tree before
+        if { touch "$tmpd/kept.$h" && cat "$tmpd/kept.$h" && { [ "${SPARK_CACHE:-1}" = 0 ] \
+               || python3 "$cache_py" passed --tree "$tree" --env spark; }; } 2>/dev/null | sort -u > "$tmpd/skip2.$h" \
+            && scp -q $ssh_o "$tmpd/skip2.$h" "$h:$skip2"; then runenv="$runenv SKIP=\$HOME/$skip2"
+        else echo "host $h: what passed could not be read or shipped: its whole share runs again"; fi
+      fi   # no share yet: it was preempted before its split, nothing of it ran; the same split again
+      echo "host $h: re-running after the lander (try $tries): what its share has not passed yet"; continue
+    fi
+    [[ "$why" == STALLED* || "$why" == preempted* || "$why" == bound* ]] && rc=95   # no verdict on the code
     break
   done
   [ $role != lander ] || $R "rm -f ~/plx-tests/lander.claim" 2>/dev/null   # the lander is done here: lanes go on
-  $R "rm -f ~/plx-tests/ids-${sha:0:10}-$$.txt ~/plx-tests/skip-${sha:0:10}-$$.txt" 2>/dev/null; return $rc
+  $R "rm -f ~/plx-tests/ids-${sha:0:10}-$$.txt ~/plx-tests/skip-${sha:0:10}-$$.txt ~/$share ~/$skip2" 2>/dev/null; return $rc
 }
 pids=(); for i in "${!up[@]}"; do run_host "${up[$i]}" "$i" > "$log.${up[$i]}" 2>&1 & pids+=($!); done
 # A red test on another host cannot turn an incomplete run into a verdict.
@@ -226,6 +290,12 @@ done
 summary="no summary"
 if (( code <= 1 )); then
   summary="$((tot+cached)) modules: $((pass+cached)) pass, $kr known red, $fail FAIL; $(( $(date +%s) - started )) s on ${up[*]}; $((tot)) run, $cached cached"
+  echo "$summary" >> "$log"
+elif (( code == 95 )); then
+  # no verdict (preempted past the bound, stalled, a host gave no report): say how far it got, every try counted
+  # (cached passes, the progress of tries cut short, the final reports); planned = the job count land_shard printed
+  planned=""; [ -z "$ids" ] || planned="--planned $nids"
+  summary=$(python3 "$cache_py" tally $planned "${hl[@]}" 2>>"$log") || summary="incomplete: the run's results could not be counted"
   echo "$summary" >> "$log"
 fi
 echo "spark_test ${sha:0:10} exit $code ($(( $(date +%s) - started )) s): ${summary:-no summary}; log $log"

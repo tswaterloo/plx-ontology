@@ -72,13 +72,21 @@ class CaptureTarget:
             raise CaptureError("scope_folders_nested")
         self.folders = tuple(roots)
         self.max_depth = self._bound(entry.get("max_depth", 3), 0, 20)
-        self.max_folders = self._bound(entry.get("max_folders", 200), 1, 5000)
+        self.max_folders = self._folders_bound(entry.get("max_folders", 200))
 
     @staticmethod
     def _bound(value: Any, low: int, high: int) -> int:
         if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
             raise CaptureError("scope_bound_invalid")
         return value
+
+    @classmethod
+    def _folders_bound(cls, value: Any) -> int | None:
+        """The folders one walk may list (1..5000), or None: no bound (``null``). A walk
+        resumes across runs from its position, so the time budget alone bounds a run;
+        a library over a folder bound ended every walk of it ``folder_bound`` and the
+        next run walked it again from the start, never completing (live 2026-12-09..15)."""
+        return None if value is None else cls._bound(value, 1, 5000)
 
 
 def _library_name_ok(value: Any) -> bool:
@@ -102,7 +110,7 @@ class DiscoveryRule:
         self.max_sites = bound(entry.get("max_sites", 500), 1, 5000)
         self.max_libraries = bound(entry.get("max_libraries_per_site", 50), 1, 500)
         self.max_depth = bound(entry.get("max_depth", 8), 0, 20)
-        self.max_folders = bound(entry.get("max_folders", 5000), 1, 5000)
+        self.max_folders = CaptureTarget._folders_bound(entry.get("max_folders", 5000))
         rules = entry.get("exclude", [])
         if isinstance(rules, (str, bytes)) or not isinstance(rules, Sequence) or len(rules) > 200:
             raise CaptureError("scope_exclude_invalid")

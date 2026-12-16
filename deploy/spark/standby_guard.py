@@ -58,10 +58,21 @@ def host_standby(config: Path | None = None) -> tuple[str, str]:
     return str(HOME / "plx-ai" / socket), slot
 
 
+class StandbyUnreadable(RuntimeError):
+    """psql could not read the standby; the text is psql's own last error line (e.g. ``FATAL:
+    too many connections for role "plx_eval"``, ``No such file or directory``), never the
+    command line, so the refusal says why."""
+
+
 def ask(psql: str, host: str, user: str, sql: str) -> list[str]:
+    # the pg17 psql needs its own libpq (PQchangePassword is PG17's): the system libpq5 is 16
     env = dict(os.environ, LD_LIBRARY_PATH=str(LIBS), PGCONNECT_TIMEOUT="5")
     out = subprocess.run([psql, "-X", "-At", "-F", "|", "-h", host, "-U", user, "-d", "plx",
-                          "-c", sql], capture_output=True, text=True, timeout=20, env=env, check=True)
+                          "-c", sql], capture_output=True, text=True, timeout=20, env=env)
+    if out.returncode != 0:
+        lines = [x.strip() for x in (out.stderr or "").splitlines() if x.strip()]
+        raise StandbyUnreadable(f"psql exit {out.returncode}: "
+                                + (lines[-1][:300] if lines else "no message"))
     return out.stdout.strip().split("|")
 
 
@@ -96,7 +107,7 @@ def pick(max_lag: float = 600, standby: str | None = None, user: str = "plx_eval
     except StandbySettingsError as exc:
         return False, f"{MARKER} {exc}"
     except Exception as exc:  # noqa: BLE001 - an unreadable standby is not used
-        return False, f"could not read the standby ({type(exc).__name__}: {str(exc)[:200]})"
+        return False, f"could not read the standby ({type(exc).__name__}: {str(exc)[:320]})"
 
 
 def main(argv: list[str] | None = None) -> int:

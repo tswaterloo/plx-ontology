@@ -96,7 +96,7 @@ def money_by_currency(col: str, cur: str, rule: str, alts_col: str | None = None
             return spec(rule + " (nothing)", numbers=[num(0, "amount")], zero_ok=True) if zero_ok else None
         nums = [num(r[col], f"{r.get(cur)} {col}", alts=[r[alts_col]] if alts_col and r.get(alts_col) is not None else (),
                     currency=r.get(cur)) for r in rows]
-        return spec(rule, numbers=nums)
+        return spec(rule, numbers=nums, split_ok=True)
     return g
 
 

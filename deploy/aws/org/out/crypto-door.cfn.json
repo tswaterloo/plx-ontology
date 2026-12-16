@@ -1,0 +1,332 @@
+{
+ "AWSTemplateFormatVersion": "2010-09-09",
+ "Description": "PLX record door (security plan v4): deployed as PLX-CryptoChange",
+ "Parameters": {
+  "CodeBucket": {
+   "Type": "String"
+  },
+  "CodeKey": {
+   "Type": "String"
+  },
+  "CodeSigningConfigArn": {
+   "Type": "String"
+  },
+  "SubnetIds": {
+   "Type": "List<AWS::EC2::Subnet::Id>"
+  },
+  "VpcId": {
+   "Type": "AWS::EC2::VPC::Id"
+  },
+  "ApiRoleArn": {
+   "Type": "String",
+   "Default": "arn:aws:iam::479557894611:role/<SERVER_ROLE>",
+   "Description": "the Workbench server's own role (it keeps it)"
+  },
+  "K1Arn": {
+   "Type": "String"
+  },
+  "K2Arn": {
+   "Type": "String"
+  },
+  "Entra": {
+   "Type": "String",
+   "Description": "JSON: tenant, audience, allowed_callers, required_scope, max_lifetime_seconds"
+  },
+  "SecurityToolingBusArn": {
+   "Type": "String"
+  },
+  "OwnerEmail": {
+   "Type": "String",
+   "Description": "where alarms go (the owner's address)"
+  }
+ },
+ "Resources": {
+  "DoorSecurityGroup": {
+   "Type": "AWS::EC2::SecurityGroup",
+   "Properties": {
+    "GroupDescription": "record door: out to the VPC endpoints only",
+    "VpcId": {
+     "Ref": "VpcId"
+    },
+    "SecurityGroupEgress": [
+     {
+      "IpProtocol": "tcp",
+      "FromPort": 443,
+      "ToPort": 443,
+      "CidrIp": "10.0.0.0/8"
+     }
+    ]
+   }
+  },
+  "DoorLogs": {
+   "Type": "AWS::Logs::LogGroup",
+   "Properties": {
+    "LogGroupName": "/aws/lambda/plx-record-door",
+    "RetentionInDays": 365
+   }
+  },
+  "Door": {
+   "Type": "AWS::Lambda::Function",
+   "DependsOn": [
+    "DoorLogs"
+   ],
+   "Properties": {
+    "FunctionName": "plx-record-door",
+    "Runtime": "python3.12",
+    "Architectures": [
+     "arm64"
+    ],
+    "Handler": "operating.record_door.handler.handler",
+    "MemorySize": 512,
+    "Timeout": 30,
+    "Role": {
+     "Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/plx-record-door"
+    },
+    "Code": {
+     "S3Bucket": {
+      "Ref": "CodeBucket"
+     },
+     "S3Key": {
+      "Ref": "CodeKey"
+     }
+    },
+    "CodeSigningConfigArn": {
+     "Ref": "CodeSigningConfigArn"
+    },
+    "VpcConfig": {
+     "SubnetIds": {
+      "Ref": "SubnetIds"
+     },
+     "SecurityGroupIds": [
+      {
+       "Ref": "DoorSecurityGroup"
+      }
+     ]
+    },
+    "ReservedConcurrentExecutions": 20,
+    "Environment": {
+     "Variables": {
+      "PLX_DOOR_STATE_TABLE": "plx-door-state",
+      "PLX_DOOR_KEKS": {
+       "Fn::Sub": "{\"K1\": \"${K1Arn}\", \"K2\": \"${K2Arn}\"}"
+      },
+      "PLX_DOOR_JWKS_BUCKET": {
+       "Fn::Sub": "plx-door-jwks-${AWS::AccountId}"
+      },
+      "PLX_DOOR_JWKS_KEY": "entra-jwks.json",
+      "PLX_DOOR_ENTRA": {
+       "Ref": "Entra"
+      },
+      "PLX_DOOR_RESTRICTED_ROLE": {
+       "Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/plx-door-restricted"
+      }
+     }
+    }
+   }
+  },
+  "DoorVersion": {
+   "Type": "AWS::Lambda::Version",
+   "Properties": {
+    "FunctionName": {
+     "Ref": "Door"
+    }
+   }
+  },
+  "DoorLive": {
+   "Type": "AWS::Lambda::Alias",
+   "Properties": {
+    "FunctionName": {
+     "Ref": "Door"
+    },
+    "Name": "live",
+    "FunctionVersion": {
+     "Fn::GetAtt": [
+      "DoorVersion",
+      "Version"
+     ]
+    },
+    "ProvisionedConcurrencyConfig": {
+     "ProvisionedConcurrentExecutions": 2
+    }
+   }
+  },
+  "DoorUrl": {
+   "Type": "AWS::Lambda::Url",
+   "Properties": {
+    "TargetFunctionArn": {
+     "Ref": "DoorLive"
+    },
+    "AuthType": "AWS_IAM"
+   }
+  },
+  "ApiMayCall": {
+   "Type": "AWS::Lambda::Permission",
+   "Properties": {
+    "FunctionName": {
+     "Ref": "DoorLive"
+    },
+    "Action": "lambda:InvokeFunctionUrl",
+    "Principal": {
+     "Ref": "ApiRoleArn"
+    },
+    "FunctionUrlAuthType": "AWS_IAM"
+   }
+  },
+  "OwnerTopic": {
+   "Type": "AWS::SNS::Topic",
+   "Properties": {
+    "TopicName": "plx-door-alarms",
+    "Subscription": [
+     {
+      "Protocol": "email",
+      "Endpoint": {
+       "Ref": "OwnerEmail"
+      }
+     }
+    ]
+   }
+  },
+  "AlarmLines": {
+   "Type": "AWS::Logs::MetricFilter",
+   "DependsOn": [
+    "DoorLogs"
+   ],
+   "Properties": {
+    "LogGroupName": "/aws/lambda/plx-record-door",
+    "FilterPattern": "{ $.alarm.name = \"*\" }",
+    "MetricTransformations": [
+     {
+      "MetricNamespace": "PLX/Door",
+      "MetricName": "Alarms",
+      "MetricValue": "1"
+     }
+    ]
+   }
+  },
+  "AlarmToOwner": {
+   "Type": "AWS::CloudWatch::Alarm",
+   "Properties": {
+    "AlarmName": "plx-door-alarm",
+    "Namespace": "PLX/Door",
+    "MetricName": "Alarms",
+    "Statistic": "Sum",
+    "Period": 60,
+    "EvaluationPeriods": 1,
+    "Threshold": 1,
+    "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+    "TreatMissingData": "notBreaching",
+    "AlarmActions": [
+     {
+      "Ref": "OwnerTopic"
+     }
+    ]
+   }
+  },
+  "ErrorsToOwner": {
+   "Type": "AWS::CloudWatch::Alarm",
+   "Properties": {
+    "AlarmName": "plx-door-errors",
+    "Namespace": "AWS/Lambda",
+    "MetricName": "Errors",
+    "Dimensions": [
+     {
+      "Name": "FunctionName",
+      "Value": "plx-record-door"
+     }
+    ],
+    "Statistic": "Sum",
+    "Period": 300,
+    "EvaluationPeriods": 1,
+    "Threshold": 1,
+    "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+    "TreatMissingData": "notBreaching",
+    "AlarmActions": [
+     {
+      "Ref": "OwnerTopic"
+     }
+    ]
+   }
+  },
+  "KmsEventsToSecurityTooling": {
+   "Type": "AWS::Events::Rule",
+   "Properties": {
+    "Name": "plx-kms-to-cutoff",
+    "EventPattern": {
+     "source": [
+      "aws.kms"
+     ],
+     "detail-type": [
+      "AWS API Call via CloudTrail"
+     ],
+     "resources": [
+      {
+       "Ref": "K1Arn"
+      },
+      {
+       "Ref": "K2Arn"
+      }
+     ]
+    },
+    "Targets": [
+     {
+      "Id": "cutoff-bus",
+      "Arn": {
+       "Ref": "SecurityToolingBusArn"
+      },
+      "RoleArn": {
+       "Fn::GetAtt": [
+        "ForwardRole",
+        "Arn"
+       ]
+      }
+     }
+    ]
+   }
+  },
+  "ForwardRole": {
+   "Type": "AWS::IAM::Role",
+   "Properties": {
+    "RoleName": "plx-kms-event-forward",
+    "AssumeRolePolicyDocument": {
+     "Version": "2012-10-17",
+     "Statement": [
+      {
+       "Effect": "Allow",
+       "Principal": {
+        "Service": "events.amazonaws.com"
+       },
+       "Action": "sts:AssumeRole"
+      }
+     ]
+    },
+    "Policies": [
+     {
+      "PolicyName": "put",
+      "PolicyDocument": {
+       "Version": "2012-10-17",
+       "Statement": [
+        {
+         "Effect": "Allow",
+         "Action": "events:PutEvents",
+         "Resource": {
+          "Ref": "SecurityToolingBusArn"
+         }
+        }
+       ]
+      }
+     }
+    ]
+   }
+  }
+ },
+ "Outputs": {
+  "DoorUrl": {
+   "Value": {
+    "Fn::GetAtt": [
+     "DoorUrl",
+     "FunctionUrl"
+    ]
+   }
+  }
+ }
+}

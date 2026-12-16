@@ -1,0 +1,10 @@
+[Unit]
+Description=PLX nightly full test suite at 02:00 ET
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 America/New_York
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

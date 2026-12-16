@@ -9,7 +9,15 @@ check and a local fallback (AUDIT3-24).
   fit for **tests** when it answers, its load is under ``MAX_LOAD`` per CPU, it has
   ``MIN_MEM_GB`` available and ``MIN_DISK_GB`` free and the sandbox is there; for
   **embed** when it also has a GPU and is near idle (``MAX_EMBED_LOAD``). Written to ``<state>/spark/health.json`` (counts,
-  never an address). A probe that cannot be read is unfit (fail closed).
+  never an address). A probe that cannot be read is unfit (fail closed). Each reachable
+  host's **standby** is read the way every ``spark_run --pg standby`` reads it: the repo's
+  ``deploy/spark/standby_guard.py`` runs there (sent on ssh's stdin) and asks the standby the
+  Spark is set to (``~/plx-ai/standby.json``) as ``plx_eval``; ``{"usable", "why", "since"}``
+  (``since``: the first reading of the current unusable spell, carried from the last health
+  file) feeds the ops alarm ``spark_standby:<host>`` (``ops_alarms_timers.spark_checks``).
+  The same pass applies the bounded retention of the folder that standby restores WAL from
+  (``deploy/spark/walarch_prune.py --apply``, sent the same way; a Spark with no standby
+  skips it): ``{"walarch": its JSON line}``, ``walarch_prune:<host>`` when it refused.
 * **test** ``<sha> [-t module|@file]...``: the fit hosts run the commit's modules
   (``deploy/spark/spark_test.sh``: only the commit's git objects go over, run against a
   throwaway Postgres on the host). No fit host, or a setup failure there (exit 96-99):
@@ -57,6 +65,11 @@ MAX_EMBED_LOAD = 1.5
 MIN_MEM_GB = 8.0
 MIN_DISK_GB = 20.0
 PROBE_SECONDS = 20
+GUARD = Path(__file__).resolve().parents[1] / "deploy" / "spark" / "standby_guard.py"
+GUARD_MAX_LAG = 600       # the same bound spark_run_remote's guard uses (its default)
+GUARD_SECONDS = 40        # psql connect 5 s + query 20 s + ssh
+PRUNE = GUARD.with_name("walarch_prune.py")
+PRUNE_SECONDS = 60        # pg_controldata + a folder listing; the first pass deletes ~14k files
 MAX_AGE = dt.timedelta(minutes=30)   # an older health file is read as no file
 SETUP_FAILED = range(96, 100)        # spark_test.sh: the host could not run the suite
 REPO = Path(__file__).resolve().parents[1]
@@ -150,9 +163,13 @@ def judge(probe: Optional[Mapping[str, Any]]) -> dict[str, Any]:
             "gpus": int(probe["gpus"])}
 
 
-def health(hosts: Sequence[str], config: str, run: Runner = subprocess.run
+def health(hosts: Sequence[str], config: str, run: Runner = subprocess.run,
+           previous: Optional[Mapping[str, Any]] = None, standby: bool = False
            ) -> dict[str, Any]:
-    """Every host probed (one ssh call each, ``PROBE_SECONDS`` at most)."""
+    """Every host probed (one ssh call each, ``PROBE_SECONDS`` at most), then a reachable
+    host's units and, for the health timer (``standby``), its standby (``read_standby``;
+    ``previous``: the last health file, for how long an unusable standby has been so)."""
+    now = dt.datetime.now(dt.timezone.utc)
     out = {}
     for host in hosts:
         try:
@@ -164,9 +181,60 @@ def health(hosts: Sequence[str], config: str, run: Runner = subprocess.run
         out[host] = judge(probe)
         if probe is not None:
             out[host].update(read_units(host, config, run))
-    return {"schema": SCHEMA,
-            "checked_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-            "hosts": out}
+        if probe is not None and standby:
+            before = (((previous or {}).get("hosts") or {}).get(host) or {}).get("standby")
+            out[host]["standby"] = read_standby(host, config, run, before, now)
+            out[host]["walarch"] = prune_walarch(host, config, run)
+    return {"schema": SCHEMA, "checked_at": now.isoformat(timespec="seconds"), "hosts": out}
+
+
+def prune_walarch(host: str, config: str, run: Runner) -> dict[str, Any]:
+    """``walarch_prune.py --apply`` on the host (its JSON line), or ``{"error": why}``."""
+    try:
+        done = run([*_ssh(config), host, "python3 -I - --apply"],
+                   input=PRUNE.read_text(encoding="utf-8"), capture_output=True, text=True,
+                   timeout=PRUNE_SECONDS, env=clean_env())
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"error": f"retention could not run ({type(exc).__name__})"}
+    try:
+        found = json.loads((done.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        found = None
+    if not isinstance(found, dict):
+        tail = (done.stderr or "").strip().splitlines()[-1:] or ["no output"]
+        return {"error": f"exit {done.returncode}: {tail[0][:200]}"}
+    if done.returncode != 0 and "refused" not in found:
+        found["error"] = f"exit {done.returncode}"
+    return found
+
+
+def read_standby(host: str, config: str, run: Runner, before: Optional[Mapping[str, Any]],
+                 now: dt.datetime) -> dict[str, Any]:
+    """Whether a ``spark_run --pg standby`` on ``host`` would start now: the guard's own code
+    and query on the host (exit 0 usable; anything else, including a guard that could not
+    run, is unusable with the reason). ``since`` is when this unusable spell was first seen
+    (``before``'s, when it was unusable too), so the alarm can wait out a short stall."""
+    try:
+        code = GUARD.read_text(encoding="utf-8")
+        done = run([*_ssh(config), host, f"python3 -I - --max-lag {GUARD_MAX_LAG:.0f}"],
+                   input=code, capture_output=True, text=True, timeout=GUARD_SECONDS,
+                   env=clean_env())
+        lines = [x.strip() for x in (done.stderr or "").splitlines() if x.strip()]
+        usable = done.returncode == 0 and (done.stdout or "").startswith("PGHOST=")
+        why = lines[-1] if lines else f"guard exit {done.returncode}, no message"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        usable, why = False, f"guard could not run ({type(exc).__name__})"
+    if usable:
+        return {"usable": True, "why": why[:400], "since": None}
+    since = None
+    if isinstance(before, Mapping) and before.get("usable") is False:
+        since = before.get("since")
+    try:
+        dt.datetime.fromisoformat(str(since))
+    except ValueError:
+        since = None
+    return {"usable": False, "why": why[:400],
+            "since": since or now.isoformat(timespec="seconds")}
 
 
 def read_units(host: str, config: str, run: Runner = subprocess.run) -> dict[str, Any]:
@@ -312,7 +380,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps({"refused": str(refused)}))
         return 2
     config = os.environ.get(SSH_CONFIG_ENV) or DEFAULT_SSH_CONFIG
-    found = health(hosts, config)
+    watch = args.cmd == "health"
+    previous = load_health(Path(args.state)) if watch and args.state else None
+    found = health(hosts, config, previous=previous, standby=watch)
     if args.cmd == "health":
         if args.state:
             write_health(Path(args.state), found)

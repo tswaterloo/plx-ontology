@@ -5,8 +5,10 @@
   no page, a row without that id, an unset base or a malformed handle gets no link and says why.
 * Business Central: the web client card page in the record's own company (named from the
   books file by the company id in its handle), filtered to its number.
-* Mission Control: a task, a task event or an approval opens on its task's page; anything
-  else gets no link.
+* Mission Control: where MC links its records (an approval on the Approvals screen with its
+  task page and pull request beside it; tasks, projects, buckets on their pages); anything
+  else gets no link. A URL a row carries is never a record's link.
+* SharePoint: a list item opens on its list's display form, never its hidden _.000 file.
 * A record's documents (``/api/files?carrying=``): the mail attachments whose text holds the
   record's own number, only those the reader's gate lets them open, one per file content, the
   ones that also name the other party first; a record the reader may not read finds nothing.
@@ -95,30 +97,93 @@ class BusinessCentralAndMissionControl(unittest.TestCase):
         self.assertEqual(source_links.resolve_external_link(other, fields={"po_number": "PO1"}, environ=env),
                          (None, None))
 
-    def test_mc_task_event_and_approval_open_their_tasks_page_and_nothing_else_links(self) -> None:
+    def test_mc_records_open_where_mc_links_them_and_an_unknown_one_gets_none(self) -> None:
+        """MC's own deep links (PLX_MC envelope.ts): an approval opens on the Approvals screen
+        where it is decided, with its task page and its gate's pull request beside it; a task,
+        project and bucket on their pages; a task event on its task's page; an id MC's page
+        would send home, a malformed gate scope or a collection with no page gets nothing."""
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "mc-capture"
             store.mkdir()
             db = sqlite3.connect(store / "capture.sqlite")
             db.execute("CREATE TABLE versions (capture_id INTEGER PRIMARY KEY, path TEXT, payload TEXT, superseded_at TEXT)")
-            for path, task in (("live/task_events/TASK-2774~1575531", "TASK-2774"),
-                               ("live/approvals/apg_1", "TASK-1567"), ("live/approvals/apg_2", "not a task")):
+            for path, row in (
+                    ("live/task_events/TASK-2774~1575531", {"task_id": "TASK-2774"}),
+                    ("live/approvals/apg_1", {"task_id": "TASK-1567", "gate_scope": {
+                        "repo": "acme/portal", "pr": 4592, "kind": "merge"}}),
+                    ("live/approvals/apg_2", {"task_id": "not a task", "gate_scope": {
+                        "repo": "acme/portal; rm", "pr": "4592"}})):
                 db.execute("INSERT INTO versions (path, payload) VALUES (?, ?)",
-                           (path, json.dumps({"row": {"task_id": task}})))
+                           (path, json.dumps({"row": row})))
             db.commit()
             db.close()
+            also: dict = {}
             got = source_links.resolve_external_links_batch(
                 [{"handle": "mc://live/task_events/TASK-2774~1575531@v1"},
                  {"handle": "mc://live/approvals/apg_1@v1"}, {"handle": "mc://live/approvals/apg_2@v1"},
-                 {"handle": "mc://live/projects/PRJ-BC@v1"}, {"handle": "mc://live/buckets/b1@v1"},
-                 {"handle": "mc://live/tasks/TASK-12@v1"}],
-                state_dir=Path(tmp), environ={})
-        self.assertEqual(got["mc://live/task_events/TASK-2774~1575531@v1"][0], "https://mc.plxcustomer.io/tasks/TASK-2774")
-        self.assertEqual(got["mc://live/approvals/apg_1@v1"][0], "https://mc.plxcustomer.io/tasks/TASK-1567")
-        self.assertNotIn("mc://live/projects/PRJ-BC@v1", got)   # no project page is known
-        self.assertEqual(got["mc://live/tasks/TASK-12@v1"][0], "https://mc.plxcustomer.io/tasks/TASK-12")
-        self.assertNotIn("mc://live/approvals/apg_2@v1", got)
-        self.assertNotIn("mc://live/buckets/b1@v1", got)
+                 {"handle": "mc://live/projects/PRJ-BC@v1"}, {"handle": "mc://live/buckets/BKT-7@v1"},
+                 {"handle": "mc://live/buckets/b1@v1"}, {"handle": "mc://live/knowledge/k1@v1"},
+                 {"handle": "mc://live/tasks/TASK-12@v1"}, {"handle": "mc://live/tasks/task-x@v1"}],
+                state_dir=Path(tmp), environ={}, also=also)
+        mc = "https://mc.plxcustomer.io"
+        self.assertEqual(got["mc://live/task_events/TASK-2774~1575531@v1"], (f"{mc}/tasks/TASK-2774", "Open in Mission Control"))
+        self.assertEqual(got["mc://live/approvals/apg_1@v1"], (f"{mc}/?screen=approvals&gate=apg_1", "Open in Mission Control"))
+        self.assertEqual(also["mc://live/approvals/apg_1@v1"], [
+            (f"{mc}/tasks/TASK-1567", "Open in Mission Control: TASK-1567"),
+            ("https://github.com/acme/portal/pull/4592", "Open in GitHub: pull request #4592")])
+        self.assertEqual(got["mc://live/approvals/apg_2@v1"][0], f"{mc}/?screen=approvals&gate=apg_2")
+        self.assertNotIn("mc://live/approvals/apg_2@v1", also)   # no task id, a bad scope: nothing more
+        self.assertEqual(got["mc://live/projects/PRJ-BC@v1"][0], f"{mc}/projects/PRJ-BC")
+        self.assertEqual(got["mc://live/buckets/BKT-7@v1"][0], f"{mc}/buckets/BKT-7")
+        self.assertEqual(got["mc://live/tasks/TASK-12@v1"][0], f"{mc}/tasks/TASK-12")
+        for none in ("mc://live/buckets/b1@v1", "mc://live/knowledge/k1@v1", "mc://live/tasks/task-x@v1"):
+            self.assertNotIn(none, got)
+        self.assertIn("no page of its own", source_links.no_link_reason("mc://live/knowledge/k1@v1"))
+
+    def test_a_url_a_row_carries_is_never_taken_for_the_records_link(self) -> None:
+        """12-14: Portal search pages that rows carried showed as "Open in Portal" on Sage and
+        BC records. A record's link is its system's own; a row's URL is not."""
+        sage = "api://sage.oe_order_header/%7B%22orduniq%22%3A%228034305%22%7D@v1"
+        row = {"external_url": "https://portal.example/mrp/sales-orders?q=OR1", "url": "https://x.example/"}
+        self.assertEqual(source_links.resolve_external_link(sage, fields=row, environ=PORTAL), (None, None))
+        po = portal_handle("generated_purchase_order", {"id": 5507})
+        self.assertEqual(source_links.resolve_external_link(
+            po, fields={"external_url": "https://portal.example/mrp/purchase-orders?q=PO5482"}, environ=PORTAL),
+            ("https://portal.example/mrp/purchase-orders/5507", "Open in Portal"))
+
+    def test_a_sharepoint_list_item_opens_on_its_lists_display_form(self) -> None:
+        """Graph's list-item webUrl is its hidden <id>_.000 file, which a browser cannot open:
+        the item opens on <list>/DispForm.aspx?ID=<id>, the list being the shortest folder
+        its items sit in (an item in a sub-folder still opens on the list's form); a library
+        file's own URL stands; an item whose list is not found gets none."""
+        site = "petrasoap.sharepoint.com%2Cs1%2Cw1"
+        base = "https://t.sharepoint.com/sites/RD/Lists/RD%20QUEUE"
+        tasks = "https://t.sharepoint.com/sites/RD/Lists/Tasks"
+        rows = [(f"{site}/L1/6", "6", f"{base}/6_.000"), (f"{site}/L1/9", "9", f"{base}/Sub/9_.000"),
+                # every item in a sub-folder, none at the top: the list's address is not known
+                (f"{site}/L4/1", "1", f"{tasks}/Planning/1_.000"), (f"{site}/L4/2", "2", f"{tasks}/Closure/2_.000"),
+                (f"{site}/L2/3", "3", "https://t.sharepoint.com/sites/RD/Docs/a.docx"),
+                (f"{site}/L3/4", "4", "https://t.sharepoint.com/sites/RD/Lists/X/5_.000")]
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "sharepoint-list-capture"
+            store.mkdir()
+            db = sqlite3.connect(store / "capture.db")
+            db.execute("CREATE TABLE versions (capture_id INTEGER PRIMARY KEY, kind TEXT, path TEXT, "
+                       "payload TEXT, superseded_at TEXT)")
+            for path, ident, url in rows:
+                db.execute("INSERT INTO versions (kind, path, payload) VALUES ('sharepoint_list', ?, ?)",
+                           (path, json.dumps({"row": {"id": ident, "webUrl": url}})))
+            db.commit()
+            db.close()
+            got = source_links.resolve_external_links_batch(
+                [{"handle": f"sharepoint-list://{p}@v1"} for p, _, _ in rows], state_dir=Path(tmp))
+        self.assertEqual(got[f"sharepoint-list://{site}/L1/6@v1"][0], f"{base}/DispForm.aspx?ID=6")
+        self.assertEqual(got[f"sharepoint-list://{site}/L1/9@v1"][0], f"{base}/DispForm.aspx?ID=9")
+        self.assertEqual(got[f"sharepoint-list://{site}/L2/3@v1"][0], "https://t.sharepoint.com/sites/RD/Docs/a.docx")
+        # a _.000 file that is not the item's own id's: no page known, no link
+        self.assertNotIn(f"sharepoint-list://{site}/L3/4@v1", got)
+        self.assertNotIn(f"sharepoint-list://{site}/L4/1@v1", got)
+        self.assertNotIn(f"sharepoint-list://{site}/L4/2@v1", got)
 
 
 INVOICE = "api://sage.oe_invoice_header/%7B%22invuniq%22%3A%221635099%22%7D@v1"
@@ -270,3 +335,85 @@ class WhatACardShows(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LinksAsTheyOpenNow(unittest.TestCase):
+    """Needs you items carry where their record opens; a kept Ask answer's links are worked
+    out again for whoever reads it (never the links kept when it ran)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        store = Path(self.tmp.name) / "mc-capture"
+        store.mkdir()
+        db = sqlite3.connect(store / "capture.sqlite")
+        db.execute("CREATE TABLE versions (capture_id INTEGER PRIMARY KEY, path TEXT, payload TEXT, superseded_at TEXT)")
+        db.execute("INSERT INTO versions (path, payload) VALUES (?, ?)", ("live/approvals/apg_c0", json.dumps(
+            {"row": {"task_id": "TASK-6801", "gate_scope": {"repo": "acme/portal", "pr": 4592}}})))
+        db.commit()
+        db.close()
+        places = {"state_dir": Path(self.tmp.name), "portal_ids": None,
+                  "link_reader": source_links.LinkReader(mailboxes=frozenset({"me-oid"}))}
+        patcher = unittest.mock.patch("operator_api.simple_ask._payload_places", return_value=places)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_needs_you_item_gets_its_records_own_places_and_nothing_guessed(self) -> None:
+        from operator_api import models as m, needs_you
+
+        class Pool:   # ontology.object_versions: the object's current row
+            def connection(self):
+                return self
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql, params):
+                assert "ontology.object_versions" in sql and "superseded_at IS NULL" in sql
+                self.rows = [(o, {"MCApproval:x": "mc://live/approvals/apg_c0@v1",
+                                  "Email:y": "graph-mail://someone-else/m1@v1"}[o])
+                             for o in params[0] if o in ("MCApproval:x", "Email:y")]
+                return self
+
+            def fetchall(self):
+                return self.rows
+
+            def rollback(self):
+                pass
+
+        def item(i, oid):
+            return m.HomeNeedItem(id=f"event:{i}", kind="task", source="system", source_label="Workbench",
+                                  title="Sign the new head of PR #4592", line="", action="do",
+                                  action_label="Now", href="/object/x", object_id=oid, links=[], rank=i)
+        with unittest.mock.patch("operator_api.assist_routes._pool", return_value=Pool()):
+            got = needs_you.with_record_links(object(), object(), [
+                item(1, "MCApproval:x"), item(2, "Email:y"), item(3, None)])
+        self.assertEqual([(lk.label, lk.href) for lk in got[0].links], [
+            ("Open in Mission Control", "https://mc.plxcustomer.io/?screen=approvals&gate=apg_c0"),
+            ("Open in Mission Control: TASK-6801", "https://mc.plxcustomer.io/tasks/TASK-6801"),
+            ("Open in GitHub: pull request #4592", "https://github.com/acme/portal/pull/4592")])
+        self.assertEqual(got[1].links, [])   # another person's mailbox: Outlook would not open it
+        self.assertEqual(got[2].links, [])
+
+    def test_a_kept_answers_links_are_the_readers_now_not_as_kept(self) -> None:
+        kept = [{"handle": "mc://live/approvals/apg_c0@v1", "system": "MC", "external_url": None,
+                 "external_label": None, "no_link": "Mission Control has a page for tasks only; this opens here.",
+                 "opens_copy": True, "copy_label": "Opens copy"},
+                {"handle": "api://sage.oe_order_header/%7B%22orduniq%22%3A%221%22%7D@v1", "system": "Sage",
+                 "external_url": "https://portal.example/mrp/sales-orders?q=OR1", "external_label": "Open in Portal",
+                 "no_link": None, "opens_copy": False, "copy_label": None},
+                {"handle": "graph-mail://someone-else/m1@v1", "system": "Email",
+                 "external_url": "https://outlook.office365.com/owa/?ItemID=x", "external_label": "Open in Outlook",
+                 "no_link": None, "opens_copy": False, "copy_label": None},
+                {"handle": "api://sage.oe_invoice_header/x@v1", "system": "Sage", "external_url": None,
+                 "no_link": ask_evidence.LIVE_COPY_NO_LINK}]
+        ask_evidence.relink(object(), object(), [kept])
+        self.assertEqual(kept[0]["external_url"], "https://mc.plxcustomer.io/?screen=approvals&gate=apg_c0")
+        self.assertFalse(kept[0]["opens_copy"])
+        for gone in kept[1:3]:   # a search page on a Sage record, another mailbox's message
+            self.assertIsNone(gone["external_url"])
+            self.assertTrue(gone["opens_copy"] and gone["no_link"])
+        self.assertEqual(kept[3]["no_link"], ask_evidence.LIVE_COPY_NO_LINK)

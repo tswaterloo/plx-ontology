@@ -276,6 +276,30 @@ describe("Genie Parity: Interactive Table Sorting & Search + Genie Space Button 
   });
 });
 
+describe("A kept table reads at a glance", () => {
+  it("sizes each column by its longest cell and says which question the kept chart counts", () => {
+    // 12-15 walk: "262 days late" wrapped over three lines beside a long supplier name, and a
+    // 7-row "Late POs" sat beside an Ask answer of 42 without saying what it counts
+    const kept: InsightInfo = {
+      id: "s7", title: "Late POs", about: "Which purchase orders are really late right now?", group: "Purchasing",
+      saved: true, question: "Which purchase orders are really late right now?", schedule: "", notify: "never", chart: null,
+    };
+    const result: InsightResult = {
+      ...kept, sql: "SELECT 1", columns: ["po_number", "supplier_line", "late", "note"],
+      rows: [["PO4837", "Ningbo Passen Packaging Products Co. Ltd", "262 days late", "Ocean Breeze bottles and caps short of the order"],
+        ["106001", "DSM · BC pilot", "168 days late", "Beta-carotene line not received"]],
+      people: [null, null], row_count: 2, truncated: false, as_of: "2026-12-15", read_at: "2026-12-15T18:00:00Z", drawn: null,
+    } as unknown as InsightResult;
+    render(<InsightsDashboard list={{ scope: "everyone", saving: true, items: [kept] }} onChanged={vi.fn()} feed={{ s7: { result } }} streaming={false} />);
+    fireEvent.click(screen.getByTestId("tab-all-views"));
+    expect(screen.getByTestId("tile-question-s7")).toHaveTextContent("Kept from your question: Which purchase orders are really late right now?");
+    const first = screen.getByTestId("tile-table-s7").querySelector("tbody tr")!.querySelectorAll("td");
+    expect(first[0].getAttribute("data-fit")).toBe("whitespace-nowrap");     // PO4837
+    expect(first[2].getAttribute("data-fit")).toBe("whitespace-nowrap");     // 262 days late
+    expect(first[1].getAttribute("data-fit")).toContain("whitespace-normal"); // a long supplier name wraps
+  });
+});
+
 describe("Genie One UX Unification: 3-Mode Flash | Chat | Agent Mode, Knowledge Store & 1-Click Tile Actions", () => {
   it("one question box with one Deep switch (plain ask by default), no filler line, sample questions, and builder tools under Definitions", async () => {
     const list: InsightList = {

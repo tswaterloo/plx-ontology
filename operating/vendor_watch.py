@@ -21,14 +21,13 @@ is new to the inbox, else only the tool-call rules and the customer PO scan
 (``CALLING_PASS``); ``--refresh always`` (the nightly pass) runs the whole engine first on
 every pass, whatever the inbox's last
 full run read (the day moves on, a run cut short or failed is made whole): the scheduled
-pass (``deploy/systemd/plx-proactive-nightly.timer``, nightly; the 2-hourly
-``plx-proactive.timer`` runs ``--refresh calling``)
-gives the engine ``--refresh-seconds`` and the vendor checks what is left.
+pass gives the engine ``--refresh-seconds`` and the vendor checks what is left.
 
-Schedule: ``deploy/systemd/plx-proactive.{service,timer}`` (every 2 hours after the last
-pass ended, ``--refresh calling``) and ``plx-proactive-nightly.{service,timer}`` (03:30 ET,
-``--refresh always``: the safety net that re-reads every record); the store-only rules
-follow every delta cycle in ``plx-proactive-inc`` (``operating.proactive_incremental``).
+Schedule: ``deploy/systemd/plx-proactive-whole.{service,timer}`` (every 4 hours, the
+whole-store rules, then the vendor checks); the store-only rules follow the delta in
+``plx-proactive-inc`` (``operating.proactive_incremental``, every 5 minutes). The 2-hourly
+``plx-proactive`` and 03:30 ET ``plx-proactive-nightly`` units were retired 12-15 (off on
+the host since the whole-store pass took their work).
 ``scripts/vendor_watch_loop.sh`` is the older loop (every 2 hours, and as soon as
 a new generation is published, ``--refresh new``). The first passes over a store work off
 the backlog; after that a pass reads only the threads that changed. Read only: no reader is

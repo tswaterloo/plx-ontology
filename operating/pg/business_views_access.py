@@ -247,11 +247,19 @@ def count_copies(out: dict[str, Counter], row: Any) -> None:
 
 def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
                digest: str | None = None) -> dict[str, Any]:
-    """Build ``<schema>.<name>`` and swap it in, its classes, counts and lineage with it, in
-    one transaction (``write``: a psycopg connection that may write the schema). A failed
-    build or swap leaves the live table as it was and no ``_next`` table behind."""
+    """Build ``<schema>.<name>`` and put it in place, its classes, counts and lineage with
+    it, in one transaction (``write``: a psycopg connection that may write the schema). A
+    failed build leaves the live table as it was and no ``_next`` table behind.
+
+    Three ways in, chosen before any row is made: the served table exists with this shape
+    and ``row_hashes`` is there (``changed``): each made row is hashed and only the rows
+    whose hash differs from the one kept for their handle, or that are new, are staged and
+    applied, the served rows no longer made deleted (``row_hashes``); same shape without
+    ``row_hashes``: every row staged and compared whole (``apply_changed``); a new or
+    reshaped table: staged whole and swapped in, its hashes kept."""
     from operating.crypto import identity
     from operating.search.document_marks import DOCUMENT_TYPES
+    from operating.pg import row_hashes
     bv = _bv()
     S = bv.SCHEMA
     v = bv.VIEWS[name]
@@ -268,20 +276,23 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
             "them only through operating.pg.sql_views; build into a schema without them")
     started = time.monotonic()
     notes: Counter = Counter()
-    nxt, old, lin = f"{name}_next", f"{name}_old", f"lineage_{name}_next"
+    nxt, old, lin, hsh = (f"{name}_next", f"{name}_old", f"lineage_{name}_next",
+                          f"{name}_next_hash")
     cols = ", ".join(f'"{n}"' for n, _ in bv.columns(v))
     lcols = ", ".join(bv.LINEAGE_COLS)
     rows = 0
+    known: Any = None   # the served handles and their kept hashes (``changed`` builds)
+    hashed = False      # ``row_hashes`` is there: the made rows' hashes are staged
     from operating.pg import wal_budget
     budget = wal_budget.Budget.for_conn(write, job=f"views:{name}")
     longest = wal_budget.max_wait_seconds()
 
     def put(chunk: Sequence[Any]) -> None:
-        """Resolve a chunk of made rows and append it to the ``_next`` tables (its own
-        transaction: what is held in memory is one chunk, never the whole view). Each
-        chunk waits for the WAL budget first (``wal_budget``: between transactions, so a
-        paused build holds no lock; still paused after ``PLX_WAL_MAX_WAIT_S``: the build
-        fails, the served table kept)."""
+        """Resolve a chunk of made rows and append the ones to write to the ``_next``
+        tables (its own transaction: what is held in memory is one chunk, never the whole
+        view). Each chunk waits for the WAL budget first (``wal_budget``: between
+        transactions, so a paused build holds no lock; still paused after
+        ``PLX_WAL_MAX_WAIT_S``: the build fails, the served table kept)."""
         nonlocal rows
         made = _resolved_rows(chunk, v, name, reader, write, DOCUMENT_TYPES, notes)
         if not made:
@@ -295,23 +306,44 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
             # ids are append-only: one given for a build that then fails stays unused
             ids = access_ids(write, (m[1] for m in made))
             col_ids = col_class_ids(write, (m[2] for m in made))
-            with write.cursor().copy(f"COPY {S}.{nxt} ({cols}) FROM STDIN") as cp:
-                for vals, pat, cm, ai_ok, _l in made:
-                    cp.write_row((*vals, ids[pat], col_ids[cm], ai_ok))
-            with write.cursor().copy(f"COPY {S}.{lin} ({lcols}) FROM STDIN") as cp:
-                for m in made:
-                    cp.write_row(m[4])
+            staged = []
+            for vals, pat, cm, ai_ok, line in made:
+                vals = tuple(vals)
+                h = (row_hashes.row_hash(vals, ids[pat], col_ids[cm], ai_ok, tuple(line))
+                     if hashed else None)
+                if known is not None and known.unchanged(vals[-1], h):
+                    continue   # the served row and its lineage are this row: nothing to write
+                staged.append(((*vals, ids[pat], col_ids[cm], ai_ok), line, h))
+            if staged:
+                with write.cursor().copy(f"COPY {S}.{nxt} ({cols}) FROM STDIN") as cp:
+                    for row, _l, _h in staged:
+                        cp.write_row(row)
+                with write.cursor().copy(f"COPY {S}.{lin} ({lcols}) FROM STDIN") as cp:
+                    for _r, line, _h in staged:
+                        cp.write_row(line)
+                if hashed:
+                    with write.cursor().copy(
+                            f"COPY {S}.{hsh} (handle, row_hash) FROM STDIN") as cp:
+                        for row, _l, h in staged:
+                            cp.write_row((row[len(v.cols)], h))
         rows += len(made)
 
     try:
         with write.transaction():
-            # both staged UNLOGGED: no WAL for the build itself (12-05: whole rebuilds were
+            # staged UNLOGGED: no WAL for the build itself (12-05: whole rebuilds were
             # ~60% of the box's WAL, every byte of it streamed off AWS); only the rows that
             # differ reach the served tables, which stay logged for the standbys
             write.execute(f"DROP TABLE IF EXISTS {S}.{nxt}")
             write.execute(bv._ddl(v, nxt, unlogged=True))
             write.execute(f"DROP TABLE IF EXISTS {S}.{lin}")
             write.execute(f"CREATE UNLOGGED TABLE {S}.{lin} (LIKE {S}.lineage)")
+            write.execute(f"DROP TABLE IF EXISTS {S}.{hsh}")
+            hashed = row_hashes.present(write, S)
+            if hashed:
+                write.execute(f"CREATE UNLOGGED TABLE {S}.{hsh} (handle text NOT NULL, "
+                              "row_hash bytea)")
+            if hashed and same_shape(write, S, name, nxt):
+                known = row_hashes.Known.read(write, S, name)
         chunk: list[Any] = []
         copies: dict[str, Counter] = {}
         for row in v.build(reader, as_of):
@@ -323,7 +355,10 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
         put(chunk)
         chunk = []
         with write.transaction():
-            _indexes(write, v, nxt)
+            if known is not None:   # the staged rows only: no other index is read
+                write.execute(f"CREATE UNIQUE INDEX ON {S}.{nxt} (handle)")
+            else:
+                _indexes(write, v, nxt)
         seconds = round(time.monotonic() - started, 2)
         with write.transaction():
             # everything heavy first: none of it locks a table a reader has open
@@ -335,14 +370,36 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
                     door.ensure(write, S)
                     revoked = (bool(staged_gone)
                                or door.classes_changed(write, S, name, f"{S}.{nxt}"))
+            if known is not None:
+                if not same_shape(write, S, name, nxt):
+                    raise RuntimeError(f"{S}.{name} changed shape while it built: rebuilt "
+                                       "next run")
+                moved = known.moved(write, S, name)
+                if moved:
+                    # their kept hash said "unchanged" and they were not staged; another
+                    # writer changed them since: fail (old table kept, rebuilt next run)
+                    raise RuntimeError(
+                        f"{len(moved)} served rows of {S}.{name} changed while it built "
+                        f"(first {moved[0]!r}): not applied, rebuilt next run")
+                row_hashes.handles_table(write, "_bv_gone", known.gone())
+                touched = (f"SELECT handle FROM {S}.{nxt} UNION ALL "
+                           "SELECT handle FROM pg_temp._bv_gone")
+                changed = apply_staged(write, S, name, nxt, cols, "pg_temp._bv_gone")
+                lineage_apply.apply(write, S, name, f"{S}.{lin}", only=touched)
+                kept = _kept_hashes(write, S, name, hsh, staged_gone, only=touched)
+                table = name
+            else:
+                table = nxt
             write.execute(f"DELETE FROM {S}.class_counts WHERE view = %s", (name,))
             write.execute(f"INSERT INTO {S}.class_counts (view, access_class, col_class, "
-                          f"rows) SELECT %s, access_class, col_class, count(*) FROM {S}.{nxt} "
-                          "GROUP BY 2, 3", (name,))
-            rows = write.execute(f"SELECT count(*) FROM {S}.{nxt}").fetchone()[0]
-            # only the rows that differ move (lineage_apply): a whole DELETE + INSERT left
-            # the view's old lineage dead and wrote both copies to WAL on every build
-            lineage_apply.apply(write, S, name, f"{S}.{lin}")
+                          f"rows) SELECT %s, access_class, col_class, count(*) FROM "
+                          f"{S}.{table} GROUP BY 2, 3", (name,))
+            rows = int(write.execute(f"SELECT coalesce(sum(rows), 0) FROM {S}.class_counts "
+                                     "WHERE view = %s", (name,)).fetchone()[0])
+            if known is None:
+                # only the rows that differ move (lineage_apply): a whole DELETE + INSERT
+                # left the view's old lineage dead and wrote both copies to WAL every build
+                lineage_apply.apply(write, S, name, f"{S}.{lin}")
             write.execute(f"DROP TABLE {S}.{lin}")
             write.execute(
                 f"INSERT INTO {S}.state (view, built_at, digest, rows, seconds, notes) "
@@ -359,10 +416,15 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
                                                  "copies": {c: dict(n) for c, n in
                                                             sorted(copies.items())}})))
 
-            if same_shape(write, S, name, nxt):
+            if known is not None or same_shape(write, S, name, nxt):
                 # the served table stays; only its changed rows move, in this transaction
                 # (a reader sees the old rows or the new ones, and never waits on a lock)
-                changed = apply_changed(write, S, name, nxt, cols)
+                if known is None:
+                    changed = apply_changed(write, S, name, nxt, cols)
+                    if hashed:
+                        kept = _kept_hashes(write, S, name, hsh, staged_gone)
+                applied = ("staged rows (row hashes)" if known is not None
+                           else "changed rows")
                 if guarded is not None:
                     # as the swap's ``create`` without its drop: the views are kept (they
                     # read the same table), the door follows the exclusion set when it moved
@@ -375,12 +437,25 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
                             door.bump_revoked(write, S)
                         if any(changed.values()):
                             door._bump(write, S)
+                said = {"applied": applied, **changed, **row_hashes.counts(known)}
+                if hashed:
+                    said["row_hashes_kept"] = kept
                 write.execute(f"UPDATE {S}.state SET notes = notes || %s::jsonb WHERE view = %s",
-                              (json.dumps({"applied": "changed rows", **changed}), name))
+                              (json.dumps(said), name))
                 write.execute(f"DROP TABLE {S}.{nxt}")
-                return {"view": name, "rows": rows, "seconds": seconds, **changed}
+                if hashed:
+                    write.execute(f"DROP TABLE {S}.{hsh}")
+                return {"view": name, "rows": rows, "seconds": seconds, **changed,
+                        **row_hashes.counts(known)}
             # a new or reshaped table (or a first build): swapped in whole, logged first
             write.execute(f"ALTER TABLE {S}.{nxt} SET LOGGED")
+            if hashed:
+                # kept against the staged table's tuples, which the rename keeps (before the
+                # swap: nothing heavy runs while its locks are held)
+                kept = _kept_hashes(write, S, name, hsh, staged_gone, table=nxt)
+                write.execute(f"UPDATE {S}.state SET notes = notes || %s::jsonb WHERE view = %s",
+                              (json.dumps({"row_hashes_kept": kept}), name))
+                write.execute(f"DROP TABLE {S}.{hsh}")
 
             def swap() -> None:
                 follow = not _still_decided(write, decided)
@@ -399,9 +474,22 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
                               " TO plx_api'; END IF; END $$")
             swap_lock.swap_in(write, swap)
     except BaseException:
-        _drop_leftovers(write, S, (nxt, lin))
+        _drop_leftovers(write, S, (nxt, lin, hsh))
         raise
     return {"view": name, "rows": rows, "seconds": seconds}
+
+
+def _kept_hashes(write: Any, schema: str, name: str, hsh: str, staged_gone: int, *,
+                 table: str | None = None, only: str | None = None) -> int:
+    """The staged rows' hashes kept (``row_hashes.record``; ``only``: of those handles,
+    else the view's whole set replaced). When the staged exclusion changed a staged row
+    (``staged_gone``) the row written is not the one hashed: those handles' hashes are
+    dropped instead (staged and compared again next build). How many were kept."""
+    from operating.pg import row_hashes
+    if staged_gone:
+        row_hashes.forget(write, schema, name, only=only)
+        return 0
+    return row_hashes.record(write, schema, name, f"{schema}.{hsh}", table=table, only=only)
 
 
 def same_shape(write: Any, schema: str, name: str, nxt: str) -> bool:
@@ -430,6 +518,24 @@ def apply_changed(write: Any, schema: str, name: str, nxt: str, cols: str) -> di
         f"INSERT INTO {schema}.{name} ({cols}) SELECT {cols} FROM {schema}.{nxt} n "
         f"WHERE NOT EXISTS (SELECT 1 FROM {schema}.{name} l WHERE l.handle = n.handle)").rowcount
     return {"rows_deleted": gone, "rows_inserted": added}
+
+
+def apply_staged(write: Any, schema: str, name: str, nxt: str, cols: str, gone: str
+                 ) -> dict[str, int]:
+    """``apply_changed`` for a build that staged only the rows it found changed or new
+    (``row_hashes``): the served rows of the handles ``gone`` (a table of handles no build
+    makes any more) are deleted, a served row a staged row differs from (the whole row
+    compared as text) is deleted, and each staged row whose handle is then free is
+    inserted. Rows outside the staged and gone handles are not read."""
+    removed = write.execute(f"DELETE FROM {schema}.{name} l WHERE l.handle IN "
+                            f"(SELECT handle FROM {gone})").rowcount
+    removed += write.execute(
+        f"DELETE FROM {schema}.{name} l USING {schema}.{nxt} n WHERE n.handle = l.handle "
+        "AND n::text <> l::text").rowcount
+    added = write.execute(
+        f"INSERT INTO {schema}.{name} ({cols}) SELECT {cols} FROM {schema}.{nxt} n "
+        f"WHERE NOT EXISTS (SELECT 1 FROM {schema}.{name} l WHERE l.handle = n.handle)").rowcount
+    return {"rows_deleted": removed, "rows_inserted": added}
 
 
 def _decide_staged(write: Any, schema: str, name: str, nxt: str, lin: str,
@@ -474,14 +580,14 @@ def _still_decided(write: Any, stamp: str | None) -> bool:
 def sweep_leftovers(write: Any) -> list[str]:
     """Drop every ``_next`` table a stopped build left in the schema (a build killed
     between its chunk commits and its swap: the time limit's SIGKILL, a lost connection),
-    and a communications build's stage (``<view>_next_stage``, ``_next_stage_text``: its
-    readers commit them). Only under the one-build lock (``REFRESH_LOCK``): no other build
+    a communications build's stage (``<view>_next_stage``, ``_next_stage_text``: its
+    readers commit them) and a build's staged row hashes (``<view>_next_hash``). Only under the one-build lock (``REFRESH_LOCK``): no other build
     owns them."""
     S = _bv().SCHEMA
     got = [r[0] for r in write.execute(
         "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
         "WHERE n.nspname = %s AND c.relkind = 'r' AND c.relname ~ "
-        "'_next(_stage(_text)?)?$' ORDER BY 1", (S,))]
+        "'_next(_stage(_text)?|_hash)?$' ORDER BY 1", (S,))]
     for t in got:
         write.execute(f'DROP TABLE IF EXISTS {S}."{t}"')
     return got
@@ -514,6 +620,31 @@ def _indexes(write: Any, v: Any, table: str) -> None:
 
 
 FEED = "ontology.change_feed"
+FEED_LINKS = "ontology.change_feed_links"
+# a view's state note: the link types its last build read (``business_views_reads``), "*"
+# for every one; a view without it is judged as reading every link type
+READ_LINKS_NOTE = "read_links"
+# the other business views a view's last build read (``business_views_reads``: any of its
+# statements naming one) and when that build began: it is stale once one of them changed
+# after that (``CHANGED_AT_NOTE``), whatever the feed says (a view of views, e.g. the
+# certificates' mail parties read from ``emails``)
+READ_VIEWS_NOTE, READ_AT_NOTE = "read_views", "read_at"
+# every link type the schema held when a view's read set was measured: a link type outside
+# it (added to the schema since, e.g. a new identity link type) is read as one it read
+READ_LINKS_UNIVERSE_NOTE = "link_types_known"
+# when a build or an in-place update last changed a view's rows (a swap counts)
+CHANGED_AT_NOTE = "changed_at"
+
+
+def changed(got: Any) -> bool:
+    """Whether a build's (``build_view``) or an in-place update's report changed rows: a
+    count of written, deleted or re-read rows above zero, or no counts (a table swapped in
+    whole)."""
+    if not isinstance(got, dict) or got.get("paused"):
+        return False
+    counts = [got.get(k) for k in ("rows_inserted", "rows_deleted", "rows_updated",
+                                   "dropped", "read") if k in got]
+    return not counts or any(int(c or 0) > 0 for c in counts)
 
 
 def feed_head(conn: Any) -> int | None:
@@ -528,14 +659,20 @@ def feed_head(conn: Any) -> int | None:
 
 
 def build_many(dsn: str, names: Sequence[str] | None = None, *, schema: Any = None,
-               as_of: dt.date | None = None, digest: str | None = None
+               as_of: dt.date | None = None, digest: str | None = None,
+               link_folder: str | None = None, seen: int | None = None
                ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Build ``names`` in order on one shared ``Reader`` (so co-located views share
-    ``Reader._memo`` and evict memos no later view needs), isolating per-view errors:
-    returns ``(built, failed)`` where ``failed`` maps each failed view to
+    ``Reader._memo`` and its link rows, and evict what no later view needs), isolating
+    per-view errors: returns ``(built, failed)`` where ``failed`` maps each failed view to
     ``"<Type>: <message>"`` (its old table kept). One view's failure never drops the
     views after it; if a failure breaks the read or write connection, fresh connections
-    are opened for the remaining views."""
+    are opened for the remaining views.
+
+    ``link_folder``: the refresh's shared link rows (``link_share``), read by any of its
+    processes; then ``seen`` (the change feed's head the refresh took before the folder
+    was made, before any read of the run) is every view's feed mark: a link row this
+    process takes may have been read before it started."""
     import psycopg
     from operating.pg.build_pause import BuildPaused
     from operating.pg.sqlite_compat import PgCompatConnection
@@ -550,9 +687,15 @@ def build_many(dsn: str, names: Sequence[str] | None = None, *, schema: Any = No
     if not todo:
         return [], {}
 
+    from operating.pg import link_share
+    if link_folder is not None and seen is None:
+        raise ValueError("a shared link folder needs the refresh's feed mark (seen)")
+
     def open_read() -> tuple[Any, Any]:
         c = PgCompatConnection(dsn, statement_timeout_ms=bv.BUILD_STATEMENT_MS)
-        return c, bv.Reader(c, schema)
+        rd = bv.Reader(c, schema)
+        rd.share = link_share.open_share(link_folder)
+        return c, rd
 
     def open_write() -> Any:
         w = psycopg.connect(dsn, autocommit=True)
@@ -571,16 +714,34 @@ def build_many(dsn: str, names: Sequence[str] | None = None, *, schema: Any = No
                                "0041_business_views first (python3 -m operating.pg.migrate)")
         out: list[dict[str, Any]] = []
         failed: dict[str, str] = {}
-        seen = feed_head(write)   # before the reads: a change during the build rebuilds
+        given = seen
+        if given is None:
+            seen = feed_head(write)   # before the reads: a change during the build rebuilds
+        # the link types each later view's last build read (``READ_LINKS_NOTE``): the
+        # Reader keeps only those between views (None: one unknown, it keeps them all)
+        later_links = _later_links(write, todo)
         seen_po_events = _po_events_newest(write) if (PO_EVENTS_VIEWS & set(todo)) else None
         when = as_of or bv.today()
         from operating.pg import business_views_parallel as parallel
+        from operating.pg import business_views_reads as reads
+        reads.hook()   # every statement of this process seen while a view builds
         for i, n in enumerate(todo):
             parallel.reset_peak()   # this view's own peak (memos it shares included)
             try:   # one view failing (old table kept) never stops the views after it
-                out.append(bv.build_view(n, reader, write, as_of=when, digest=digest))
+                began = dt.datetime.now(dt.timezone.utc).isoformat()
+                with reads.measure() as read:
+                    out.append(bv.build_view(n, reader, write, as_of=when, digest=digest))
+                # the link types its build read (``moved_since``: a link change of no
+                # other type leaves its rows as they are)
                 stamp_note: dict[str, Any] = {"feed": seen,
-                                              parallel.PEAK_NOTE: parallel.peak_mb()}
+                                              parallel.PEAK_NOTE: parallel.peak_mb(),
+                                              READ_LINKS_NOTE: read.note(),
+                                              READ_VIEWS_NOTE: read.views(bv.VIEWS, n),
+                                              READ_AT_NOTE: began,
+                                              READ_LINKS_UNIVERSE_NOTE: sorted(
+                                                  getattr(schema, "link_types", {}) or {})}
+                if changed(out[-1]):
+                    stamp_note[CHANGED_AT_NOTE] = dt.datetime.now(dt.timezone.utc).isoformat()
                 # where its Rel* records' cells came from: "raw", else why they were read
                 # from value_cells (``raw_cells``)
                 rel = {t: reader.raw.said(t) for t in bv.VIEWS[n].reads
@@ -605,13 +766,16 @@ def build_many(dsn: str, names: Sequence[str] | None = None, *, schema: Any = No
                         except Exception:  # noqa: BLE001
                             pass
                         conn, reader = open_read()
-                        seen = feed_head(write)
+                        if given is None:   # a fresh reader reads everything again
+                            seen = feed_head(write)
                         if PO_EVENTS_VIEWS & set(todo[i + 1:]):
                             seen_po_events = _po_events_newest(write)
             # what no later view shares is let go (bounded memory over a whole build)
             later = {k for m in todo[i + 1:] for k in bv.VIEWS[m].memos}
             for key in [k for k in reader._memo if k not in later]:
                 del reader._memo[key]
+            # shared: let go of every link type (a later view loads it from the folder)
+            reader.keep_links(set() if reader.share is not None else later_links[i])
         return out, failed
     finally:
         try:
@@ -620,21 +784,83 @@ def build_many(dsn: str, names: Sequence[str] | None = None, *, schema: Any = No
             conn.close()
 
 
-def moved_since(conn: Any, seq: Any, types: Sequence[str], *, links: bool = True) -> bool:
+def _later_links(write: Any, todo: Sequence[str]) -> list[Any]:
+    """For each position of ``todo``: the link types the views after it read at their last
+    build (``READ_LINKS_NOTE``), or None when one of them is not known (never measured,
+    or ``*``: every type)."""
+    bv = _bv()
+    notes = {v: n for v, n in write.execute(
+        f"SELECT view, notes->'{READ_LINKS_NOTE}' FROM {bv.SCHEMA}.state "
+        "WHERE view = ANY(%s)", (list(todo),))}
+    out: list[Any] = []
+    for i in range(len(todo)):
+        need: Any = set()
+        for m in todo[i + 1:]:
+            got = notes.get(m)
+            if not isinstance(got, list) or not all(isinstance(t, str) for t in got):
+                need = None
+                break
+            need |= set(got)
+        out.append(need)
+    return out
+
+
+def moved_since(conn: Any, seq: Any, types: Sequence[str], *, links: bool = True,
+                read_links: Any = None, known: Any = None) -> bool:
     """Whether a record of ``types`` (or of no known type, or a migration's scope) changed
     after feed seq ``seq``; True when that cannot be told (no feed, no seq, rows past it
     pruned): the view is rebuilt. ``links=False`` (a view that reads no links, e.g.
-    ``staff``) ignores ``kind = 'l'`` rows for ``types``."""
+    ``staff``) ignores ``kind = 'l'`` rows for ``types``.
+
+    ``read_links``: the link types the view's last build read (``READ_LINKS_NOTE``; None or
+    ``"*"``: every one). With them an ``l`` row (only a link at the record changed) moves
+    the view only when a link type the feed names behind it (``FEED_LINKS``, migration
+    0137) is one it read, or when the feed names none (a writer that knew no types, a row
+    before the table): its rows are made from those links' rows alone, so no other link's
+    change can move them. Every other row moves it as before. ``known``: every link type the
+    schema held when the read set was measured; a link type outside it moves the view (a
+    type added since may be one it reads now); without it the read set is not used."""
     if not isinstance(seq, int) or isinstance(seq, bool) or feed_head(conn) is None:
         return True
     pruned = conn.execute("SELECT coalesce((SELECT position FROM ontology.change_cursors "
                           "WHERE consumer = '_pruned'), 0)").fetchone()[0]
     if seq < int(pruned):
         return True
-    match = "object_type = ANY(%s)" if links else "(object_type = ANY(%s) AND kind <> 'l')"
+    typed = (links and isinstance(read_links, (list, tuple))
+             and all(isinstance(t, str) for t in read_links)
+             and isinstance(known, (list, tuple)) and bool(known)
+             and conn.execute(f"SELECT to_regclass('{FEED_LINKS}') IS NOT NULL"
+                              ).fetchone()[0])
+    if not typed:
+        match = ("object_type = ANY(%s)" if links
+                 else "(object_type = ANY(%s) AND kind <> 'l')")
+        return conn.execute(
+            f"SELECT EXISTS (SELECT 1 FROM {FEED} WHERE seq > %s AND ({match} OR "
+            "object_type IS NULL OR kind = 'm'))", (seq, sorted(set(types)))).fetchone()[0]
+    # an ``l`` row of a read type (or of no known type): only through the links it names
     return conn.execute(
-        f"SELECT EXISTS (SELECT 1 FROM {FEED} WHERE seq > %s AND ({match} OR "
-        "object_type IS NULL OR kind = 'm'))", (seq, sorted(set(types)))).fetchone()[0]
+        f"SELECT EXISTS (SELECT 1 FROM {FEED} f WHERE f.seq > %s AND (f.kind = 'm' OR "
+        "(f.kind <> 'l' AND (f.object_type = ANY(%s) OR f.object_type IS NULL)) OR "
+        "(f.kind = 'l' AND (f.object_type = ANY(%s) OR f.object_type IS NULL) AND ("
+        f"NOT EXISTS (SELECT 1 FROM {FEED_LINKS} k WHERE k.cycle_id = f.cycle_id AND "
+        "k.object_id = f.object_id) OR "
+        f"EXISTS (SELECT 1 FROM {FEED_LINKS} k WHERE k.cycle_id = f.cycle_id AND "
+        "k.object_id = f.object_id AND (k.link_type = ANY(%s) OR NOT "
+        "k.link_type = ANY(%s)))))))",
+        (seq, sorted(set(types)), sorted(set(types)), sorted(set(read_links)),
+         sorted(set(known)))
+    ).fetchone()[0]
+
+
+def inputs_moved(notes: Mapping[str, Any], changed_at: Mapping[str, Any]) -> bool:
+    """Whether a view its last build read (``READ_VIEWS_NOTE``) changed after that build
+    began (``READ_AT_NOTE``); a view whose change time is unknown counts as changed. A view
+    built before these notes: False here (its feed rule stands, as before)."""
+    began = _parse_ts(notes.get(READ_AT_NOTE))
+    read = notes.get(READ_VIEWS_NOTE)
+    if began is None or not isinstance(read, list):
+        return False
+    return any(changed_at.get(v) is None or changed_at[v] > began for v in read)
 
 
 PO_EVENTS_VIEWS = frozenset({"purchase_orders", "purchase_order_lines"})
@@ -678,6 +904,10 @@ def stale_views(meta: Any, views: Mapping[str, Any], now: str, when: dt.date,
     (``business_views_code``) is rebuilt with the moved ones."""
     built = {r[0]: (r[1], r[2], r[3]) for r in meta.execute(
         f"SELECT view, digest, notes, built_at FROM {_bv().SCHEMA}.state")}
+    changed_at = {}   # when each view's rows last changed (its build time before that note)
+    for view, (_d, notes, built_at) in built.items():
+        notes = notes if isinstance(notes, dict) else json.loads(notes or "{}")
+        changed_at[view] = _parse_ts(notes.get(CHANGED_AT_NOTE)) or _parse_ts(built_at)
     feed = feed_head(meta) is not None
     code = set(_code().code_changed(meta, _bv().SCHEMA, views))
     po_ev_at = _po_events_newest(meta) if (PO_EVENTS_VIEWS & set(views)) else None
@@ -698,7 +928,24 @@ def stale_views(meta: Any, views: Mapping[str, Any], now: str, when: dt.date,
             or po_ev_at > seen_ev
         ):
             out.append((2, comms, at, name))
-        elif digest != now and (not feed or moved_since(
-                meta, notes.get("feed"), v.reads, links=getattr(v, "reads_links", True))):
+        elif not comms and notes.get(READ_AT_NOTE) is None:
+            # built before its reads were measured (the views it reads, the link types):
+            # rebuilt once so they are, never judged current without them
+            out.append((2, comms, at, name))
+        elif not comms and inputs_moved(notes, changed_at):
+            # a view it read changed after its build began (a communications table moves in
+            # place by its own marks, which name no other view: not this rule; said in
+            # ``business_comms``' gap, never half applied)
+            out.append((2, comms, at, name))
+        elif digest != now and (not feed or feed_moved(meta, v, notes)):
             out.append((2, comms, at, name))
     return [name for *_k, name in sorted(out)]
+
+
+def feed_moved(meta: Any, v: Any, notes: Mapping[str, Any]) -> bool:
+    """Whether a record ``v`` reads changed in the change feed after the feed mark its build
+    recorded (``notes``: its ``state`` notes): the one feed test of ``stale_views`` and of a
+    refresh's link settle (``business_views_skew``)."""
+    return moved_since(meta, notes.get("feed"), v.reads, links=getattr(v, "reads_links", True),
+                       read_links=notes.get(READ_LINKS_NOTE),
+                       known=notes.get(READ_LINKS_UNIVERSE_NOTE))

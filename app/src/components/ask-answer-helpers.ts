@@ -282,3 +282,29 @@ export function artifactsFromAnswer(
 
   return out;
 }
+
+/** Pure: the file a turn made that the side panel shows (opened on its own when the turn
+ * ends, and by the header's Open): the turn's latest made file, alone, as the same
+ * deliverable clicking it opens (`doc:<its link>`). A made file always wins over the
+ * answer's tables and charts (12-15: Open showed a 47-row working table, not the page Ask
+ * made). Null when the turn made none. */
+export function primaryFileArtifact(answer: Answer | null | undefined, question: string): CanvasArtifact | null {
+  const docs = (answer?.documents ?? []).filter((d) => !!d.download_url);
+  const doc = docs[docs.length - 1];
+  return doc ? fileArtifact(doc, question) : null;
+}
+
+/** Pure: one made file as the side panel shows it: the same deliverable (`doc:<its link>`)
+ * whether it opened on its own when the answer ended, from its card in the answer, or from
+ * the chat's files after a reload (12-15: the same workbook had three different views). */
+export function fileArtifact(doc: NonNullable<Answer["documents"]>[number], question: string): CanvasArtifact {
+  const kb = doc.size > 0 ? Math.max(1, Math.round(doc.size / 1024)) : 0;
+  return {
+    id: `doc:${doc.download_url}`,
+    kind: "document",
+    title: doc.name,
+    subtitle: kb > 0 ? `${kb} KB` : "Generated file",
+    question,
+    documents: [doc],
+  };
+}

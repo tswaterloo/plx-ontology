@@ -142,35 +142,44 @@ def _grouped_counts(pg: Any, s: str, settings: Mapping[str, str], held: Sequence
     return want[0], got[0] if verified else None
 
 
-def _door_counts(pg: Any, s: str, settings: Mapping[str, str], views: Sequence[str]
-                 ) -> dict[str, Any]:
+def _door_counts(pg: Any, s: str, settings: Mapping[str, str], views: Sequence[str],
+                 held: Sequence[int] = ()) -> dict[str, Any]:
     """Through the AI's guarded views as the AI side's internal role (``plx_sql_internal``:
     the reader's views and door, and the raw records view this check counts, which the
     reader role itself no longer reads, ``sql_views.RAW``): rows per view (None: no view or
-    it failed) and the records view's rows per type, in one READ ONLY transaction."""
+    it failed) and the records view's rows per type. Each view is read in its own READ ONLY
+    REPEATABLE READ transaction that first counts, as the owner, the table's rows the full
+    reader holds (``held``, per view): both sides of the door cross-check are one snapshot,
+    so a refresh committing between two reads is never a ``door_mismatch`` (12-12..12-15:
+    the delta added purchase orders between the owner's count and the door's, every run)."""
     import psycopg
     dst = sql_views.guarded_schema(s)
-    out: dict[str, Any] = {"views": {}, "records": {}}
-    with pg.transaction():
-        pg.execute("SET TRANSACTION READ ONLY")
-        pg.execute(f"SET LOCAL statement_timeout = {PROBE_MS}")
-        _set_reader(pg, settings)
-        for view in views:
-            if pg.execute("SELECT to_regclass(%s)", (f"{dst}.{view}",)).fetchone()[0] is None:
-                out["views"][view] = None
-                continue
-            try:
-                with pg.transaction():
-                    if view == "records":
-                        got = pg.execute(f"SELECT type, count(*) FROM {dst}.records "
-                                         "GROUP BY 1").fetchall()
-                        out["records"] = {t: int(n) for t, n in got}
-                        out["views"][view] = sum(out["records"].values())
-                    else:
-                        out["views"][view] = int(pg.execute(
-                            f"SELECT count(*) FROM {dst}.{view}").fetchone()[0])
-            except psycopg.Error:
-                out["views"][view] = None
+    out: dict[str, Any] = {"views": {}, "records": {}, "held": {}}
+    for view in views:
+        if pg.execute("SELECT to_regclass(%s)", (f"{dst}.{view}",)).fetchone()[0] is None:
+            out["views"][view] = None
+            continue
+        try:
+            with pg.transaction():
+                pg.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                pg.execute(f"SET LOCAL statement_timeout = {PROBE_MS}")
+                own = None
+                if view != "records":
+                    own = int(pg.execute(
+                        f"SELECT count(*) FROM {s}.{view} t WHERE t.ai_ok AND "
+                        "t.access_class = ANY(%s)", (list(held),)).fetchone()[0])
+                _set_reader(pg, settings)
+                if view == "records":
+                    got = pg.execute(f"SELECT type, count(*) FROM {dst}.records "
+                                     "GROUP BY 1").fetchall()
+                    out["records"] = {t: int(n) for t, n in got}
+                    out["views"][view] = sum(out["records"].values())
+                else:
+                    out["views"][view] = int(pg.execute(
+                        f"SELECT count(*) FROM {dst}.{view}").fetchone()[0])
+                    out["held"][view] = own
+        except psycopg.Error:
+            out["views"][view] = None
     return out
 
 
@@ -243,13 +252,16 @@ def check(dsn: str, biz: str | None = None, *, now: dt.datetime | None = None
         grouped = coa_identity.VIEW in views and coa_identity.has_certificate_key(pg, s)
         if grouped:
             views.remove(coa_identity.VIEW)
-        door_got = _door_counts(pg, s, settings, views)
+        door_got = _door_counts(pg, s, settings, views, held)
         for _ in range(2):
             if door_got["views"].get("records") is not None:
                 break
             # the records read failed (timeout, a repack or build holding locks): try again
             time.sleep(RETRY_WAIT_S)
-            door_got = _door_counts(pg, s, settings, views)
+            door_got = _door_counts(pg, s, settings, views, held)
+        for name, n in door_got["held"].items():
+            # the held rows read in the door's own snapshot (``_door_counts``)
+            owner[name]["rows"] = n
         if door_got["views"].get("records") is None:
             # never report every records-only type unreachable (and never keep that as the
             # baseline) because the one read through the door failed: the run did not run

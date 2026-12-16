@@ -43,6 +43,7 @@ from starlette.requests import cookie_parser
 
 from . import feedback as fb
 from . import notebook
+from . import sheet_api
 from . import view_as as va
 from .door_value import DOOR_HEADER, SESSION_HEADER, SESSION_REFUSED, door_value
 from .events import EventCenter
@@ -95,7 +96,7 @@ MEASURE_ROUTES = frozenset({
     "/api/work-log",
     # a source and the records read out of it (business rule 11-23: every tool gets everything,
     # the measure session reads as the owner): GET only; no file download or upload route
-    "/api/source", "/api/source/records", "/api/source/conversation", "/api/time-saved",
+    "/api/source", "/api/source/records", "/api/time-saved",
     "/api/sharepoint/folders",
     # every screen as the owner sees it (owner 11-23): the feedback list, the autopilot's
     # audit; the work log's threads and days are under MEASURE_PREFIXES
@@ -184,6 +185,8 @@ MESSAGES = {
                            "Ask your manager or IT to grant it.",
     "insufficient_scope": "Your sign-in does not include Workbench access. Sign out and "
                           "sign in again.",
+    "access_check_unavailable": "Your access could not be checked just now. You are still "
+                                "signed in; try again in a moment.",
     "dev_ticket_required": "Signing in here needs the access link you were given.",
     "dev_ticket_not_accepted": "This demo sign-in does not take an access link.",
     "access_link_refused": "This access link has expired or is not valid. Ask for a new one.",
@@ -319,7 +322,8 @@ OPS_READERS_ENV = "PLX_TEAM_VIEW_READERS"
 BODY_MAX = 1024 * 1024
 # a question's JSON body: its text and history (a file is sent by upload, or inline when small)
 ASK_JSON_MAX = 64 * 1024 * 1024   # a transport guard on memory, not a read limit
-STREAMED = frozenset({"/api/ask/files"})
+STREAMED = frozenset({"/api/ask/files",
+                      "/api/files/sheet/save"})   # reads its own body after sign-in (sheet_api)
 # Threads for the synchronous routes at once (AnyIO's default is 40). A screen route's
 # thread waits on the read workers (up to its read limit), so at 40 such waits every other
 # route queued behind them, the ones that read nothing too (11-16 walk: /api/auth/config
@@ -405,7 +409,9 @@ class BodyLimit:
                 or scope.get("path") in self.streamed:   # a file's route reads its own stream
             await self.app(scope, receive, send)
             return
-        limit = self.limits.get(scope.get("path"), self.limit)
+        path = scope.get("path") or ""
+        limit = self.limits.get(path) or next(
+            (v for k, v in self.limits.items() if k.endswith("/") and path.startswith(k)), self.limit)
         stated = dict(scope.get("headers") or ()).get(b"content-length")
         try:
             too_big = stated is not None and int(stated) > limit
@@ -613,7 +619,6 @@ class _HotReadCache:
         "/api/actions/log": 15.0,
         "/api/work-log": 15.0,
         "/api/work-log/autopilot-days": 30.0,
-        "/api/digests": 30.0,
         "/api/files": 20.0,
         "/api/feeds": 30.0,
         "/api/teams/connection": 30.0,
@@ -1679,34 +1684,35 @@ def _briefing_pages(backend: Any, who: Reader, types: list[str], limit: int,
 
 # Modules Home's reads import lazily inside their routes; importing them at start keeps
 # that cost off the first reader's request.
-_FIRST_USE_MODULES: tuple[str, ...] = (
-    "operator_api.home_needs",
-    "operator_api.needs_you",
-    "operator_api.briefs",
-    "operator_api.insights",
-    "operator_api.late_po_rows",
-    "operator_api.recurring_api",
-    "operator_api.autopilot_api",
-    "operator_api.page_store",
-    "operating.briefing",
-    "operating.assist_job",
-    "operating.recurring_instructions",
-    "operating.inbox_triage",
-    "operating.proactive_commitments",
-    "operating.gap_list",
-    "operating.po_status",
-    "operating.alert_kinds",
-)
+def _warm_import(name: str) -> None:
+    """One optional first-use import (a failure only logged). Every call passes the module
+    as a literal, so tools/import_graph.py links each one: a loop over a tuple of names made
+    operator_api.app a computed import and ran its ~240 importing tests on every change."""
+    try:
+        importlib.import_module(name)
+    except Exception as error:  # noqa: BLE001 - optional cold-start warmup
+        log.debug("first-use import %s skipped: %s", name, type(error).__name__)
 
 
 def _warm_first_use(backend: Any) -> None:
     """Pay first-use costs at start (a background thread; each step optional, a failure
     only logged): lazy imports, the code version, the Ask catalog, a backend's own warm-up."""
-    for name in _FIRST_USE_MODULES:
-        try:
-            importlib.import_module(name)
-        except Exception as error:  # noqa: BLE001 - optional cold-start warmup
-            log.debug("first-use import %s skipped: %s", name, type(error).__name__)
+    _warm_import("operator_api.home_needs")
+    _warm_import("operator_api.needs_you")
+    _warm_import("operator_api.briefs")
+    _warm_import("operator_api.insights")
+    _warm_import("operator_api.late_po_rows")
+    _warm_import("operator_api.recurring_api")
+    _warm_import("operator_api.autopilot_api")
+    _warm_import("operator_api.page_store")
+    _warm_import("operating.briefing")
+    _warm_import("operating.assist_job")
+    _warm_import("operating.recurring_instructions")
+    _warm_import("operating.inbox_triage")
+    _warm_import("operating.proactive_commitments")
+    _warm_import("operating.gap_list")
+    _warm_import("operating.po_status")
+    _warm_import("operating.alert_kinds")
     try:
         from .page_store import code_version
         code_version()
@@ -1821,7 +1827,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     app.state.hot_cache = hot_cache
     from .graph_notify import GRAPH_NOTIFY_BODY_MAX, GRAPH_NOTIFY_PATH, register_graph_notify_route
     app.add_middleware(BodyLimit, limit=BODY_MAX,
-                       limits={"/api/ask": ASK_JSON_MAX,
+                       limits={"/api/ask": ASK_JSON_MAX, "/api/ask-docs": ASK_JSON_MAX,
+                               "/api/ask-docs/": ASK_JSON_MAX,   # a document with its pictures
                                GRAPH_NOTIFY_PATH: GRAPH_NOTIFY_BODY_MAX},
                        streamed=STREAMED)
     app.add_middleware(_StreamingSafeGZipMiddleware, minimum_size=256, compresslevel=6,
@@ -1839,6 +1846,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     # every request's milliseconds and each Ask's first words, for the 7-day speed alarms
     from operating import api_speed
     api_speed.register(state_dir)
+    # the library's thumbnails, kept across restarts under the state dir (``thumbs``)
+    from . import thumbs as _thumbs
+    _thumbs.register(state_dir)
     # Each person's own writing style for the drafts written as them and their humanize
     # rewrite (``operating.person_style``: learned from the mail they sent; none for a
     # fixture without a state dir, or PLX_PERSON_STYLE=off)
@@ -1864,9 +1874,16 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     from . import adoption as _adoption_mod
     adoption = getattr(backend, "adoption_log", None) or _adoption_mod.AdoptionLog.for_backend(backend)
     app.state.adoption_log = adoption
-    # the runs under way are marked on disk, so a run a restart cut off is said, not lost
+    # the runs under way are marked on disk, so a run a restart cut off is said, not lost, and
+    # a run another API process runs (a deploy's switch) is followed here from its journal
+    def _remote_run_ended(run: ar.RemoteRun) -> None:
+        if hot_cache is not None:   # no longer "running" in this process's list and thread
+            hot_cache.invalidate_path("/api/ask/chats")
+            hot_cache.invalidate_path(f"/api/work-log/threads/ask:{run.conversation_id}")
+
     ask_runs = ar.AskRunRegistry(
-        marks=ar.RunMarks(ar.Path(state_dir) / "ask-runs") if state_dir else None, frame=sse)
+        marks=ar.RunMarks(ar.Path(state_dir) / "ask-runs") if state_dir else None, frame=sse,
+        on_remote_end=_remote_run_ended)
     app.state.ask_runs = ask_runs
     if getattr(backend, "work_log", None) is None:
         backend.work_log = work     # the Ask drafts' cards read the reader's kept Asks
@@ -1944,7 +1961,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     @app.exception_handler(AuthRequired)
     async def _auth(request: Request, error: AuthRequired) -> JSONResponse:
         response = problem(error.code, error.status)
-        if (request.headers.get("authorization") or request.cookies.get(SESSION_COOKIE)) \
+        if error.status == 503:
+            # the access check could not be made now (``SessionRightsUnresolved``): not a
+            # refused session, so nothing kept is forgotten; the same request may be sent again
+            response.headers["Retry-After"] = "2"
+        elif (request.headers.get("authorization") or request.cookies.get(SESSION_COOKIE)) \
                 and error.code not in ("canary_route_refused", "ops_walk_outside_refused",
                                        "ops_walk_route_unclassified"):
             # credentials were sent and refused (expired, revoked, no access): the desktop app
@@ -1971,6 +1992,15 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         return JSONResponse({"error": {"code": error.code, "message": error.message}},
                             status_code=error.status, headers={"Cache-Control": "no-store"})
 
+    from operating.made_store import Unopened
+
+    @app.exception_handler(Unopened)
+    async def _not_opened(request: Request, error: Unopened) -> JSONResponse:
+        # made content the record door did not open for this reader: said, never empty
+        return JSONResponse({"error": {"code": "not_opened", "message": (
+            "This content is encrypted and could not be opened for you now "
+            f"({error.why}).")}}, status_code=403, headers={"Cache-Control": "no-store"})
+
     @app.exception_handler(TimeoutError)
     async def _busy(request: Request, error: TimeoutError) -> JSONResponse:
         return JSONResponse({"error": {"code": BUSY.code, "message": BUSY.message}},
@@ -1987,6 +2017,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     async def _guard_and_time(request: Request, call_next: Callable) -> Response:
         started = time.perf_counter()
         reveal = identity.begin_request()   # people's tokens revealed per request (off: None)
+        from operating.record_door import context as record_door
+        record_door.begin_request()   # the record door's reader for this request (off: None)
         _route_threads()
         origin = request.headers.get("origin")
         if origin is not None and request.method not in ("GET", "HEAD", "OPTIONS"):
@@ -2121,9 +2153,14 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             request.state.plx_door = door_value(who, access)
             if getattr(who.session, "view_as", False) or getattr(who.session, "canary", False):
                 raise AuthRequired("sign_in_required")
+            from operating.record_door import context as record_door
+            record_door.note_session(who.session)
             return who
         who = auth.authenticate(request.headers, request.cookies)
         identity.note_reader(who.key)   # the vault's access record names who read
+        if request.headers.get(va.HEADER) is None:   # a view-as read opens nothing sealed
+            from operating.record_door import context as record_door
+            record_door.note_session(who.session)
         # none on a view-as read: its answer is the viewed person's, never kept on the machine
         if request.headers.get(va.HEADER) is not None:
             request.state.plx_door = None
@@ -2169,6 +2206,13 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 not getattr(who.session, "canary", False):
             request.state.plx_adoption_who = who
         return who
+
+    # an interactive page's frame carries no Authorization header (``artifact_views``): the
+    # app mints a view with its signed-in read, the frame's URL carries it; kept where every
+    # API process of the deploy reads it (a warm switch moves readers mid-load)
+    from .artifact_views import ArtifactViews
+    artifact_views = ArtifactViews(state_dir)
+    app.state.artifact_views = artifact_views
 
     # ---- auth -----------------------------------------------------------------------
 
@@ -2457,6 +2501,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                                                  "roles": roles(who) if roles else [],
                                                  "ops_reader": ops_reader(who),
                                                  "team_leader": team_access.is_leader(backend, who),
+                                                 "raci_editor": team_access.may_edit_raci(backend, who),
                                                  "owner": is_owner(who),
                                                  "can_view_as": viewing.available
                                                  and views_as(who)})
@@ -2576,6 +2621,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         kept (work log, kept queries, threads)."""
         started, steps = time.perf_counter(), []
         failed: Optional[str] = None
+        told: Optional[str] = None      # what a failure said to the person
+        made: list[dict] = []           # the files kept so far (the last ``documents``)
+        this_run = ar.current_run()
+        # when it was asked: a chat's turns are reopened in this order (``work_log.resume``)
+        asked_at = this_run.started_ts if this_run is not None else time.time()
         answered = False
         try:
             can_instruct = callable(getattr(backend, "instruct_ask", None))
@@ -2620,6 +2670,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 if event == "status":
                     steps.append({"step": payload.step, "message": payload.message,
                                   "elapsed_ms": payload.elapsed_ms})
+                if event == "documents":
+                    made = [d.model_dump(mode="json") for d in payload.documents]
                 if event == "answer":
                     answered = True
                     stream_ms = int((time.perf_counter() - started) * 1000)
@@ -2646,9 +2698,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                         ops_reader(who)))
                     from . import ask_backs, ask_rerender, simple_ask
                     ask_backs.threads(backend, who, [payload])
-                    notes.ask(who, payload, review={
+                    asked_on = body.object_id or getattr(body.context, "object_id", None)
+                    notes.ask(who, payload, about=[asked_on] if asked_on else (), review={
                         "steps": steps[:40],
                         "stream_ms": stream_ms,
+                        "asked_at": asked_at,
                         **({"cost": spent} if spent else {})},
                         door_mark=dmark,
                         # the taint mark of the session that answered (``operating.taint``)
@@ -2674,13 +2728,13 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 emit("error", m.ErrorBody(
                     code="stopped", message="Stopped. Ask again whenever you're ready."))
             else:
-                failed = error.code
+                failed, told = error.code, error.message
                 emit("error", m.ErrorBody(code=error.code, message=error.message))
         except TimeoutError:
-            failed = BUSY.code
+            failed, told = BUSY.code, BUSY.message
             emit("error", m.ErrorBody(code=BUSY.code, message=BUSY.message))
         except (KeyError, LookupError):
-            failed = "not_found"
+            failed, told = "not_found", MESSAGES["not_found"]
             emit("error", m.ErrorBody(code="not_found",
                                       message=MESSAGES["not_found"]))
         except Exception as error:  # noqa: BLE001 - plain words, never a trace
@@ -2690,12 +2744,25 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             else:
                 incident = _incident(error, "/api/ask")
                 failed = f"internal:{incident}"
-                emit("error", m.ErrorBody(
-                    code="internal", message=MESSAGES["internal"].format(incident=incident)))
+                told = MESSAGES["internal"].format(incident=incident)
+                emit("error", m.ErrorBody(code="internal", message=told))
         finally:
-            if failed and keep and not cancelled():
-                notes.ask_failed(who, body, failed, steps=steps[:40], stream_ms=int(
-                    (time.perf_counter() - started) * 1000))
+            # every turn that ends without its answer is kept as it ended, so the chat
+            # reopens with its question on any device (12-15: a chat stopped before its
+            # first answer said "couldn't be opened"); a run that returned with neither
+            # (the registry then ends it ``no_answer``) is a failure too
+            stream_ms = int((time.perf_counter() - started) * 1000)
+            if keep and not answered:
+                if cancelled():
+                    reason = (this_run.ended_reason if this_run is not None else None) \
+                        or "stopped"
+                    notes.ask_stopped(who, body, reason, steps=steps[:40],
+                                      stream_ms=stream_ms, asked_at=asked_at,
+                                      documents=made)
+                else:
+                    notes.ask_failed(who, body, failed or "no_answer", steps=steps[:40],
+                                     stream_ms=stream_ms, message=told,
+                                     asked_at=asked_at)
 
     @app.post("/api/ask", tags=["ask"], responses=ask_doc, response_class=StreamingResponse)
     def ask(body: m.AskRequest, request: Request,
@@ -2739,8 +2806,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                     cand_thread, rec_keys, recipient_emails=rec_emails, recipient_reader=who
                 ) is not None:
                     conversation_id = secrets.token_hex(8)
-        run_body = (body if body.conversation_id == conversation_id
-                    else body.model_copy(update={"conversation_id": conversation_id}))
+        # the app's id of the ask is the run registry's (a stop sent before it), never the Ask's
+        run_body = body.model_copy(update={"conversation_id": conversation_id,
+                                           "client_run": None})
 
         raw_machine = request.headers.get(wl.MACHINE_ASK_HEADER)
         machine = (
@@ -2762,11 +2830,13 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 if hot_cache is not None and not machine:
                     hot_cache.invalidate_path("/api/ask/chats")
 
-        run = ask_runs.start(who.key, conversation_id, body.question, runner, machine=machine)
+        run = ask_runs.start(who.key, conversation_id, body.question, runner, machine=machine,
+                             client_run=body.client_run)
         sent = {
             "Cache-Control": "no-store",
             "X-Accel-Buffering": "no",
             "X-PLX-Conversation-Id": conversation_id,
+            ar.RUN_ELAPSED_HEADER: str(run.elapsed_ms()),
         }
         return StreamingResponse(
             stream_encoding(request.headers, run.subscribe(every=KEEP_ALIVE_SECONDS), sent),
@@ -2788,6 +2858,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             "Cache-Control": "no-store",
             "X-Accel-Buffering": "no",
             "X-PLX-Conversation-Id": conversation_id,
+            # the timer counts from the run's own start, not this reattach (12-15)
+            ar.RUN_ELAPSED_HEADER: str(run.elapsed_ms()),
         }
         stream = run.subscribe(
             snapshot=True,
@@ -2803,9 +2875,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     @app.post("/api/ask/runs/{conversation_id}/stop", response_model=m.AskRunStop, tags=["ask"],
               responses={401: {"model": m.ErrorResponse}})
     def ask_run_stop(conversation_id: str = PathParam(..., pattern=r"^[A-Za-z0-9_-]{1,80}$"),
+                     client_run: Optional[str] = Query(None, pattern=r"^[A-Za-z0-9_-]{8,64}$"),
                      who: Reader = Depends(reader)) -> m.AskRunStop:
-        """Explicitly stop an in-flight Ask run for one of your conversations."""
-        stopped = ask_runs.stop(who.key, conversation_id)
+        """Explicitly stop an in-flight Ask run for one of your conversations. ``client_run``:
+        the app's id of the ask it stops: one not under way yet stops as it starts."""
+        stopped = ask_runs.stop(who.key, conversation_id, client_run)
         return m.AskRunStop(stopped=stopped, conversation_id=conversation_id)
 
     @app.post("/api/ask/runs/{conversation_id}/answer", response_model=m.AskPersonAnswered,
@@ -2978,8 +3052,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         """The sidebar's numbers on every page: how many late purchase orders you may see
         and the suppliers with the most, your recent questions and the data's as-of. Small
         and kept for you (never Home's lists); null count when it could not be read."""
-        if _WARM_SCOPE_KEY in request.scope:
-            return backend.sidebar(who)
+        if _WARM_SCOPE_KEY in request.scope:   # the API's own read-ahead: no Ask session
+            return backend.sidebar(who, ahead=True)
         with first_partial():
             return backend.sidebar(who)
 
@@ -3312,8 +3386,12 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     sharepoint_upload_routes.install(app, backend, reader)
     from . import projects_routes   # Shared projects & cross-team handoffs roadmap
     projects_routes.install(app, backend, reader)
-    from . import quote_api   # draft quotes (the same store and steps as plx.quote)
-    quote_api.install(app, backend, reader)
+    from . import who_tool   # who does what: the RACI matrix on the Team page, and its edits
+    who_tool.install(app, backend, reader)
+    from . import layout_choices   # the go-to layout of a kind of document (yours, company's)
+    layout_choices.install(app, backend, reader)
+    from . import model_files   # files the model makes outside a chat (chart, brief, save)
+    model_files.install(app, backend, reader)
     from . import finance_routes    # Dual-currency numbers audit (USD | CAD | Functional CAD)
     finance_routes.install(app, backend, reader)
     from . import learning_routes   # Live Assist learning & anticipation health
@@ -3526,79 +3604,60 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         backend.recurring_stop(who, rid)
         return Response(status_code=204)
 
-    @app.get("/api/digests", response_model=m.Digests, tags=["actions"],
-             responses={401: {"model": m.ErrorResponse}})
-    def digests_list(who: Reader = Depends(reader)) -> m.Digests:
-        """The digests on offer (morning briefing; decisions, customer feedback and waiting
-        requests): all off until you switch one on; each report is yours alone."""
-        return m.Digests(digests=backend.digest_list(who))
-
-    @app.put("/api/digests/{digest_id}", response_model=m.Digests, tags=["actions"],
-             responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
-                        422: {"model": m.ErrorResponse}})
-    def digests_set(digest_id: str, body: m.DigestSet,
-                    who: Reader = Depends(reader)) -> m.Digests:
-        """Switch one of your digests on (at an hour, US Eastern) or off. It runs as you."""
-        return m.Digests(digests=backend.digest_set(who, digest_id, body.on, body.hour))
-
-    @app.get("/api/instruct/files/{file_id}/report", response_model=m.InstructReport,
-             tags=["actions"], responses={401: {"model": m.ErrorResponse},
-                                          404: {"model": m.ErrorResponse}})
-    def instruct_file_report(file_id: str, who: Reader = Depends(reader)) -> Response:
-        """A document made for you as a report page: its key figures, tables, charts and
-        sources, from the same model as the file (printable as PDF from the page)."""
-        out = m.InstructReport(**backend.instruct_file_report(who, file_id))
-        return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
-
-    @app.get("/api/instruct/files/{file_id}/report.html", tags=["actions"],
-             response_class=HTMLResponse,
-             responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})
-    def instruct_file_report_page(file_id: str, theme: str = Query("light", pattern="^(light|dark)$"),
-                                  who: Reader = Depends(reader)) -> Response:
-        """A page the model designed (filled and checked when made, ``report_page``), read
-        through the file's own door, under its own content policy (``report_pages.CSP``)."""
-        from . import report_pages
-        page, headers = report_pages.page_html(backend, who, file_id, theme)
-        return HTMLResponse(page, headers=headers)
-
-    @app.get("/api/instruct/files/{file_id}/artifact.html", tags=["actions"],
-             response_class=HTMLResponse,
-             responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})
-    def instruct_file_artifact(file_id: str, who: Reader = Depends(reader)) -> Response:
-        """An interactive page the Ask built for you (``plx.build_file``), read through the
-        file's own door, under its own policy (``file_build.ARTIFACT_CSP``: its own scripts
-        run, nothing is fetched, no parent, its own origin)."""
+    def _instruct_page(who: Reader, file_id: str) -> str:
+        """The reader's made interactive page, through the file's own door."""
         from . import file_build
         data, kind, _name = backend.instruct_file(who, file_id)
         if kind not in file_build.PAGES:
             raise UserFacing("not_artifact", "That file is not an interactive page.", 404)
-        return HTMLResponse(data.decode("utf-8", "replace"), headers={
-            "Cache-Control": "no-store", "Content-Security-Policy": file_build.ARTIFACT_CSP,
-            "X-Frame-Options": "SAMEORIGIN", "X-Content-Type-Options": "nosniff"})
+        return data.decode("utf-8", "replace")
 
-    @app.get("/api/instruct/files/{file_id}/report.{fmt}", tags=["actions"],
+    @app.get("/api/instruct/files/{file_id}/artifact-view", response_model=m.ArtifactView,
+             tags=["actions"],
+             responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})
+    def instruct_file_artifact_view(file_id: str, who: Reader = Depends(reader)) -> Response:
+        """A one-time view of an interactive page the Ask built for you, for the frame the
+        app shows it in (``artifact_views``: a frame carries no sign-in header): the page's
+        URL with the view, good once and for a minute."""
+        from .file_build import NO_PREFETCH
+        page = _instruct_page(who, file_id)
+        return JSONResponse({"url": artifact_views.url("instruct", file_id, page)},
+                            headers={"Cache-Control": "no-store", **NO_PREFETCH})
+
+    @app.get("/api/instruct/files/{file_id}/artifact.html", tags=["actions"],
+             response_class=HTMLResponse,
              responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
-                        503: {"model": m.ErrorResponse}})
-    def instruct_file_report_as(file_id: str, fmt: str = PathParam(pattern="^(pdf|pptx|docx|xlsx)$"),
-                                who: Reader = Depends(reader)) -> Response:
-        """The designed page as a file of any kind: the A4 PDF of the page, the deck of its
-        slides, the Word file, or the workbook with every table whole."""
-        from . import report_pages
-        data, media, headers = report_pages.page_file(backend, who, file_id, fmt)
-        return Response(data, media_type=media, headers=headers)
+                        410: {"description": "The view expired or was used"}})
+    def instruct_file_artifact(request: Request, file_id: str,
+                               view: Optional[str] = Query(None, max_length=64)) -> Response:
+        """An interactive page the Ask built for you (``plx.build_file``), read through the
+        file's own door, under its own policy (``file_build.artifact_csp``: its own scripts
+        run, nothing is fetched, no parent, its own origin). ``view``: a one-time view from
+        ``artifact-view`` (the frame's own request carries no sign-in: the page as its door
+        opened it for the reader at the view's mint); without one, the request's sign-in."""
+        from . import file_build
+        from .artifact_views import GONE_CSP, GONE_PAGE
+        page = artifact_views.redeem(view, "instruct", file_id) if view is not None else \
+            _instruct_page(reader(request), file_id)
+        if page is None:
+            return HTMLResponse(GONE_PAGE, status_code=410, headers={
+                "Cache-Control": "no-store", "Content-Security-Policy": GONE_CSP,
+                **file_build.NO_PREFETCH,
+                "X-Frame-Options": "SAMEORIGIN", "X-Content-Type-Options": "nosniff"})
+        return HTMLResponse(page, headers={
+            "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": file_build.artifact_csp(page), **file_build.NO_PREFETCH,
+            "X-Frame-Options": "SAMEORIGIN", "X-Content-Type-Options": "nosniff"})
 
     @app.get("/api/instruct/files/{file_id}", tags=["actions"],
              responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})
     def instruct_file(file_id: str, who: Reader = Depends(reader)) -> Response:
         """A document an instruction made for you."""
-        from operating.instruct_files import MEDIA
+        from operating.instruct_files import content_type
         data, kind, name = backend.instruct_file(who, file_id)
         # saved under the document's own name (an ASCII stand-in for older clients)
         plain = re.sub(r'[^A-Za-z0-9 ._()-]', "_", name).strip() or f"{file_id}.{kind}"
-        media = MEDIA.get(kind) or {
-            "txt": "text/plain; charset=utf-8",
-            "md": "text/markdown; charset=utf-8",
-        }.get(kind, "application/octet-stream")
+        media = content_type(kind)
         return Response(data, media_type=media,
                         headers={"Cache-Control": "no-store",
                                  "Content-Disposition": f'attachment; filename="{plain}"; '
@@ -3828,13 +3887,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         return JSONResponse(m.InsightNewsSeen(seen=True).model_dump(mode="json"))
 
     @app.post("/api/charts/file", tags=["insights"], responses={
-        **errs, 200: {"content": {media: {} for media in (
-            "application/pdf", "application/vnd.openxmlformats-officedocument."
-            "spreadsheetml.sheet")}, "description": "The file."}})
+        **errs, 200: {"content": {"application/vnd.openxmlformats-officedocument."
+                                  "spreadsheetml.sheet": {}}, "description": "The file."}})
     def chart_file(body: m.ChartFile, who: Reader = Depends(reader)) -> Response:
-        """A chart you were shown as a file for you: Excel (its rows and a live chart over
-        them), PowerPoint, Word or PDF, with where its numbers come from. Nothing is read,
-        kept or sent."""
+        """A chart you were shown as a plain Excel workbook: its rows, typed, and what it
+        is drawn from. Nothing is read, kept or sent."""
         from operator_api.charts import NotDrawn, as_file
         from operating.instruct_files import MEDIA, file_name
         try:
@@ -3851,17 +3908,18 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         **errs, 200: {"content": {"application/vnd.openxmlformats-officedocument."
                                   "spreadsheetml.sheet": {}}, "description": "Excel workbook."}})
     def export_xlsx(body: m.ExportXlsxRequest, who: Reader = Depends(reader)) -> Response:
-        """Export any chart, table or answer as a formatted Excel (.xlsx) workbook with
-        typed values, live native charts and a Sources sheet of full SQL statements. Nothing
-        is kept or sent."""
-        from operating import excel_export as ex
+        """Export any chart, table or answer as a plain Excel (.xlsx) workbook: a sheet per
+        table and chart (its header and typed rows, nothing styled), the answer's words, and
+        a Sources sheet of each one's rows, as-of and whole statement. Nothing is kept or
+        sent."""
+        from operating import plain_files
         from operating.instruct_files import MEDIA, file_name
         from .charts import NotDrawn, _check_shape
         chart_dicts = [c.model_dump(mode="json") for c in body.charts]
         try:
             for c in chart_dicts:
                 _check_shape(c)
-            data = ex.workbook_xlsx(
+            data = plain_files.export(
                 title=body.title,
                 summary=body.summary,
                 tables=[t.model_dump(mode="json") for t in body.tables],
@@ -4715,30 +4773,6 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             return problem("not_found", 404)
         return JSONResponse(out.model_dump(mode="json"))
 
-    @app.get("/api/source/conversation", response_model=m.SourceConversation, tags=["object"],
-             responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
-                        503: {"model": m.ErrorResponse}})
-    def source_conversation(handle: str = Query(..., min_length=3, max_length=2000),
-                            cursor: str = Query("", max_length=4000),
-                            who: Reader = Depends(reader)) -> Response:
-        """The conversation a cited email or Teams message sits in, as this reader may read
-        it (``source_viewer.conversation``): the email's every message in order, or the Teams
-        chat around the message (``cursor`` pages earlier or later). A source the reader
-        cannot open is not found, as on ``/api/source``; a message they may not read is
-        never listed."""
-        from . import source_viewer
-        try:
-            out = source_viewer.conversation(backend, who, handle, cursor)
-        except ValueError as error:
-            if source_refused(error):
-                return problem("not_found", 404)
-            return problem("invalid_request", 422)
-        except LookupError as error:   # only a not-found: else a logged 500
-            if not source_refused(error):
-                raise
-            return problem("not_found", 404)
-        return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "private, no-store"})
-
     @app.get("/api/files/pages", response_model=m.FilePages, tags=["search"],
              responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
                         422: {"model": m.ErrorResponse}, 503: {"model": m.ErrorResponse}})
@@ -4815,6 +4849,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             return problem("not_found", 404)
         return JSONResponse(m.GridRows(**got).model_dump(mode="json"),
                             headers={"Cache-Control": "private, no-store"})
+
+    sheet_api.register(app, backend, reader)   # the editable grid (/api/files/sheet)
 
     @app.post("/api/feedback", response_model=m.FeedbackResponse, tags=["feedback"],
               responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})
@@ -4904,50 +4940,6 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                           replaces=[note_id])
         shown = notebook.readable_note(backend, who, note_id)
         return JSONResponse(m.NotebookNote(**shown, counted=checked["counted"])
-                            .model_dump(mode="json"))
-
-    @app.get("/api/people/notes", response_model=m.PersonNotes, tags=["feedback"],
-             responses={401: {"model": m.ErrorResponse}, 422: {"model": m.ErrorResponse}})
-    def person_notes(about: str = Query("me", min_length=2, max_length=80),
-                     who: Reader = Depends(reader)) -> Response:
-        """What the Workbench has noted about a person from what they do (``me``: you), as
-        you may read it: the notebook's rules decide each note (the owner reads all), and
-        how many you may not read is said. Their suggested questions come with them."""
-        oid = notebook.reader_oid(who) if about == "me" else about.strip().lower()
-        if not oid:
-            return problem("invalid_request", 422)
-        return JSONResponse(m.PersonNotes(**notebook.about_person(backend, who, oid))
-                            .model_dump(mode="json"), headers={"Cache-Control": "no-store"})
-
-    @app.post("/api/people/notes/correct", response_model=m.NotebookNote, tags=["feedback"],
-              responses={401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse},
-                         404: {"model": m.ErrorResponse}, 422: {"model": m.ErrorResponse}})
-    def person_correct(body: m.PersonCorrectionRequest,
-                       who: Reader = Depends(reader)) -> Response:
-        """Correct what the Workbench noted about you, in your own words: kept as your word,
-        it outranks every note it replaces (only notes about you)."""
-        if notebook.read_only(who):
-            return problem("notebook_read_only", 403)
-        oid = notebook.reader_oid(who)
-        if not oid:
-            return problem("invalid_request", 422)
-        guard = fb.exclusion()
-        store = notebook.store_for(backend)
-        for nid in body.replaces:
-            try:
-                note = store.get(nid)
-            except RecordNotFound:
-                return problem("not_found", 404)
-            if note.get("about") != oid:
-                return problem("not_found", 404)
-        try:
-            text = notebook._clean_text(body.text, guard)
-            note = store.correct(oid, text=text, by=who.key,
-                                 by_name=fb._who(who, guard)["reader_name"],
-                                 replaces=body.replaces)
-        except notebook.NoteRefused as refused:
-            return JSONResponse({"error": "refused", "message": str(refused)}, status_code=422)
-        return JSONResponse(m.NotebookNote(**notebook.readable_note(backend, who, note["id"]))
                             .model_dump(mode="json"))
 
     @app.post("/api/feedback/item", response_model=m.FeedbackResponse, tags=["feedback"],
@@ -5461,24 +5453,6 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                            people=people, minutes=found["minutes"], basis=found["basis"],
                            method=found["method"])
 
-    @app.get("/api/adoption", response_model=m.AdoptionSummary, tags=["work-log"],
-             responses={401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse}})
-    def adoption_summary(
-        days: int = Query(7, ge=1, le=90, description="Number of business days ending today (1 = today)."),
-        include_owner: bool = Query(False, description="Include the owner's own activity in the totals."),
-        who: Reader = Depends(reader),
-    ) -> Response:
-        """Per-person Workbench adoption log (pages opened, questions asked, answers used or
-        saved — counts, kinds and times only; never question or answer content). Owner only."""
-        if getattr(getattr(who, "session", None), "view_as", False):
-            raise UserFacing("view_as_refused", va.READ_ONLY, 403)
-        if getattr(getattr(who, "session", None), "service", None) is not None or not is_owner(who):
-            raise UserFacing("forbidden", "Only the owner can read the adoption log.", 403)
-        skip = () if include_owner else (who.key,)
-        data = adoption.summary(days=days, exclude_readers=skip)
-        out = m.AdoptionSummary(**data)
-        return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
-
     @app.get("/api/work-log/threads/{thread:path}", response_model=m.WorkLogThread,
              tags=["work-log"], responses={401: {"model": m.ErrorResponse},
                                            404: {"model": m.ErrorResponse}})
@@ -5580,7 +5554,15 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         logged after all (then its mark is dropped)."""
         cut = ask_runs.interrupted(who.key, conversation_id)
         if cut is None:
-            return None
+            # its run is still under way in the process an update is replacing: said, so
+            # a reload that reaches this one never answers "not found" (12-15)
+            away = ask_runs.elsewhere(who.key, conversation_id)
+            if away is None or any(r.get("kind") == "ask"
+                                   and str(r.get("at") or "") >= away["started_at"]
+                                   for r in rows):
+                return None
+            return m.AskInterruptedRun(question=away["question"],
+                                       started_at=away["started_at"], still_running=True)
         if any(r.get("kind") == "ask" and str(r.get("at") or "") >= cut["started_at"]
                for r in rows):
             if ask_runs.marks is not None:
@@ -5621,6 +5603,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         budget = ask_reopen.Budget()     # the page's time for every turn's re-checks
         for turn in resumed.get("turns") or ():
             turn_seq = turn.pop("_seq", None)
+            if turn.get("ended") is not None:
+                continue    # ended before its answer: no answer to re-check
             rechecked: list[str] = []
             # the one decision for a kept answer shown again (``ask_reopen.withheld_now``)
             unsettled: list[str] = []
@@ -5664,6 +5648,12 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 turn["answer"].pop("_cited", None)
                 turn["answer"].pop("_review", None)
                 turn["answer"].pop("_door_mark", None)
+        # every kept answer's links as they open for this reader now (never as kept)
+        from . import ask_evidence
+        ask_evidence.relink(backend, who, [t["answer"]["evidence"] for t in
+                                           resumed.get("turns") or ()
+                                           if isinstance(t.get("answer"), dict)
+                                           and isinstance(t["answer"].get("evidence"), list)])
         # each email source's thread, one read for every turn, so a thread is listed once
         from . import ask_backs
         ask_backs.threads(backend, who, [t["answer"] for t in resumed.get("turns") or ()
@@ -5850,6 +5840,12 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
 
     from . import ask_share_routes   # ACL-safe Ask thread sharing + shared-with-me list
     ask_share_routes.install(app, backend, work, reader, on_change=_on_share_change)
+    from . import living_docs   # documents Ask writes or opens, edited in the chat
+    living_docs.install(app, backend, reader)
+    from . import shared_routes   # shared items: access, live co-editing, comments, versions
+    shared_routes.install(app, backend, work, auth, reader, allowed_origins=allowed_origins,
+                          origin_allowed=origin_allowed, session_gate=_check_session_gate,
+                          artifact_views=artifact_views)
     from . import tiles   # Home and Insights tiles: saved questions, answered by Ask
     tiles.install(app, backend, reader)
     from . import panel_answers

@@ -1,0 +1,14 @@
+{
+ "Version": "2012-10-17",
+ "Statement": [
+  {
+   "Sid": "RewrapOnceEncryptOnly",
+   "Effect": "Allow",
+   "Action": "kms:Encrypt",
+   "Resource": [
+    "<K1_ARN>",
+    "<K2_ARN>"
+   ]
+  }
+ ]
+}

@@ -105,6 +105,12 @@ def numbers_check(state: Path, now: datetime, installed: bool) -> Optional[Check
         if cannot:
             line += f"; {unread} could not be read" + (f", the first {NAMED} named" if unread > NAMED else "") \
                 + ": " + ", ".join(cannot[:NAMED])
+        # a retired check is said with its reason, never silently gone; a check's notes too
+        for r in status.get("results") or ():
+            if r.get("status") == "retired":
+                line += f"; {r.get('id')} {r.get('detail')}"
+        for note in status.get("notes") or ():
+            line += f"; {note}"
         quality = status.get("record_quality")
         if isinstance(quality, dict) and quality.get("line"):
             line += f"; {quality['line']}"

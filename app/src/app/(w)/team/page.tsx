@@ -33,6 +33,10 @@ const WorkloadSection = fastLazy(
   () => import("@/components/team/workload").then((m) => m.WorkloadSection),
   () => <Pending label="Loading workload" />,
 );
+const WhoDoesWhatSection = fastLazy(
+  () => import("@/components/team/who-does-what").then((m) => m.WhoDoesWhatSection),
+  () => <Pending label="Reading the RACI matrix" />,
+);
 const TimeSavedPanel = fastLazy(
   () => import("@/components/time-saved").then((m) => m.TimeSavedPanel),
   () => <Pending label="Loading time saved" />,
@@ -231,6 +235,18 @@ function TeamContent() {
           >
             <h2 id="workload-title" className="text-[15px] font-semibold tracking-[-0.015em] text-fg">Workload</h2>
             <WorkloadSection owner={!!me.owner} />
+          </section>
+        )}
+        {me && (leader || me.raci_editor) && (
+          <section
+            id="who-does-what"
+            aria-labelledby="who-does-what-title"
+            className={cardCls}
+          >
+            <h2 id="who-does-what-title" className="text-[15px] font-semibold tracking-[-0.015em] text-fg">Who does what</h2>
+            <SafeBoundary label="Who does what">
+              <WhoDoesWhatSection />
+            </SafeBoundary>
           </section>
         )}
         {me && leader && (

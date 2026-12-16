@@ -15,7 +15,7 @@
   "max_sites": 5000,
   "max_libraries_per_site": 500,
   "max_depth": 20,
-  "max_folders": 5000,
+  "max_folders": null,
   "exclude": []
  }
 }

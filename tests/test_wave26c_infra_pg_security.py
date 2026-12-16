@@ -198,7 +198,7 @@ class UnitAlarmClearAndReleaseTests(unittest.TestCase):
 
             with mock.patch.object(host_install.render, "load_env",
                                    return_value={"PLX_HOST_OPS": str(ops)}), \
-                    mock.patch.object(host_install, "drift", return_value=[]):
+                    mock.patch.object(host_install, "drift_keyed", return_value=[]):
                 rc = host_install.main(["--check", "--alarm", "--env", str(env_file)])
             self.assertEqual(rc, 0)
             status = json.loads((ops / "status.json").read_text())
@@ -366,6 +366,69 @@ class GraphSubscriptionsRetryTests(unittest.TestCase):
         self.assertEqual(doc["entries"]["mail-ops"]["error"], "request_refused")
         self.assertEqual(calls, 1)
         self.assertEqual(slept, [])
+
+    def _renewal_case(self, patch_replies):
+        """A live subscription due for renewal; PATCH answers from ``patch_replies`` in turn."""
+        from datetime import datetime, timedelta, timezone
+        now = datetime(2026, 12, 15, 5, 16, 20, tzinfo=timezone.utc)
+        held = (now + timedelta(minutes=25)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        renewed = (now + timedelta(minutes=4200)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        calls: list[str] = []
+        slept: list[float] = []
+        replies = list(patch_replies)
+
+        def fake_req(method, url, headers, body, timeout):
+            if "oauth2/v2.0/token" in url:
+                return 200, json.dumps({"access_token": "tok"}).encode()
+            calls.append(method)
+            if method == "GET":
+                return 200, json.dumps({"value": [{
+                    "id": "sub-1", "resource": "users/u1/mailFolders('inbox')/messages",
+                    "notificationUrl": "https://hooks.example.com/graph/mail",
+                    "expirationDateTime": held}]}).encode()
+            status, reply = replies.pop(0)
+            if status == 200:
+                reply = {"expirationDateTime": renewed}
+            return status, json.dumps(reply).encode()
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        renewer = gs.Renewer(self._settings(), Path(tmp.name), request=fake_req,
+                             now=lambda: now, retry_delays=(5.0, 5.0), sleep=slept.append)
+        return renewer.run(), calls, slept, Path(tmp.name)
+
+    def test_renewal_refused_while_the_receiver_restarts_is_tried_again_after_the_wait(self):
+        # 12-15 05:16: Graph's validation request hit plx-api mid release switch -> 400
+        refused = {"error": {"code": "ValidationError",
+                             "message": "Subscription validation request failed for "
+                                        "https://hooks.example.com/graph/mail"}}
+        doc, calls, slept, _ = self._renewal_case([(400, refused), (200, None)])
+        entry = doc["entries"]["mail-ops"]
+        self.assertEqual(entry["state"], "renewed")
+        self.assertEqual(entry["failures"], 0)
+        self.assertNotIn("error", entry)
+        self.assertEqual(slept, [gs.RECEIVER_WAIT_SECONDS])
+        self.assertEqual(calls, ["GET", "PATCH", "GET", "PATCH"])   # listed again before retry
+
+    def test_renewal_still_refused_after_the_wait_fails_with_graphs_code_only(self):
+        refused = {"error": {"code": "ValidationError",
+                             "message": "validation failed for https://hooks.example.com/x"}}
+        doc, calls, slept, state = self._renewal_case([(400, refused), (400, refused)])
+        entry = doc["entries"]["mail-ops"]
+        self.assertEqual((entry["state"], entry["error"], entry["graph_error"]),
+                         ("failed", "renew_refused_http_400", "ValidationError"))
+        self.assertEqual(entry["failures"], 1)                  # one run, one failure
+        self.assertEqual(calls.count("PATCH"), 2)
+        self.assertEqual(slept, [gs.RECEIVER_WAIT_SECONDS])
+        written = (state / gs.STATUS_FILE).read_text(encoding="utf-8")
+        self.assertNotIn("hooks.example.com", written)          # no message, no URL kept
+
+    def test_other_refusals_are_not_waited_on_and_odd_codes_are_dropped(self):
+        doc, calls, slept, _ = self._renewal_case([(403, {"error": {"code": "a b/c"}})])
+        entry = doc["entries"]["mail-ops"]
+        self.assertEqual((entry["state"], entry["error"]), ("failed", "renew_refused_http_403"))
+        self.assertNotIn("graph_error", entry)
+        self.assertEqual((calls.count("PATCH"), slept), (1, []))
 
 
 from contextlib import contextmanager

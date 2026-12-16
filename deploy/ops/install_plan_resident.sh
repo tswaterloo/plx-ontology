@@ -19,9 +19,13 @@
 #     switch   PLX_PLAN_SECTIONS=1 in the API's environment (a drop-in) -- restart only through
 #              plx-release (a warm switch), which this phase prints and does NOT run
 #     measure  tools/plan_sections_measure.py (change-to-fresh, full pass, served-vs-fallback)
+#     history-units  plx-history-pull.service and plx-history-resident@.service into /etc/systemd/system
+#     history-start  enable and start plx-history-pull and plx-history-resident@0-of-N .. @(N-1)-of-N
+#              (the record pages' History tab kept current from the Spark's standby; same env file)
 #   rollback:  sudo -n rm /etc/systemd/system/plx-api.service.d/plan-sections.conf && sudo -n systemctl
 #              daemon-reload && plx-release restart ; the rows are inert with the switch off.
 #   stop:      sudo -n systemctl disable --now plx-plan-pull 'plx-plan-resident@*'
+#   history stop:  sudo -n systemctl disable --now plx-history-pull 'plx-history-resident@*'
 # Order that matters: units and views before fill; fill before start (a load replaces the table);
 # start before switch (a switch with an empty table only reads every plan live, as today).
 set -euo pipefail
@@ -31,9 +35,9 @@ repo=$(cd "$here/../.." && pwd)
 sha="" shards=8 phases=() shards_per_round=8
 while [ $# -gt 0 ]; do case "$1" in
   --sha) sha=$2; shift 2 ;; --shards) shards=$2; shift 2 ;;
-  check|env|units|views|fill|fill-closed|start|switch|measure) phases+=("$1"); shift ;;
-  *) sed -n 2,27p "$0"; exit 2 ;; esac; done
-[ ${#phases[@]} -gt 0 ] || { sed -n 2,27p "$0"; exit 2; }
+  check|env|units|views|fill|fill-closed|start|switch|measure|history-units|history-start) phases+=("$1"); shift ;;
+  *) sed -n 2,30p "$0"; exit 2 ;; esac; done
+[ ${#phases[@]} -gt 0 ] || { sed -n 2,30p "$0"; exit 2; }
 [[ "$shards" =~ ^[0-9]+$ ]] && [ "$shards" -ge 1 ] && [ "$shards" -le 16 ] || { echo "--shards is 1..16"; exit 2; }
 releases=${PLX_RELEASES:-/data/plx-releases}
 [ -n "$sha" ] || sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha"])' "$releases/current/RELEASE.json")
@@ -165,6 +169,21 @@ for phase in "${phases[@]}"; do
       sudo -n install -m 644 "$tmp/$u" /etc/systemd/system/$u
     done
     sudo -n systemctl daemon-reload; rm -rf "$tmp"
+    ;;
+  history-units)
+    say "history-units: render and install plx-history-pull.service, plx-history-resident@.service"
+    tmp=$(mktemp -d); python3 "$repo/deploy/render.py" --out "$tmp" >/dev/null
+    for u in plx-history-pull.service plx-history-resident@.service; do
+      systemd-analyze verify "$tmp/$u" 2>&1 | grep -v -E 'not executable|^\s*$' || true
+      sudo -n install -m 644 "$tmp/$u" /etc/systemd/system/$u
+    done
+    sudo -n systemctl daemon-reload; rm -rf "$tmp"
+    ;;
+  history-start)
+    say "history-start: puller and $shards resident History shards"
+    sudo -n systemctl enable --now plx-history-pull.service
+    for i in $(seq 0 $(( shards - 1 ))); do sudo -n systemctl enable --now "plx-history-resident@${i}-of-${shards}.service"; done
+    systemctl list-units 'plx-history-*' --no-legend
     ;;
   views)
     say "views: remake the guarded views (plan_section_items gains \"current\")"

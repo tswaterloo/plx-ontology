@@ -39,21 +39,44 @@ CADENCE = {"mail": 60, "sharepoint": 60, "teams": 120, "bc": 1800, "portal": 120
            "mc": 120, "sharepoint_lists": 3600, "meetings": 1800}
 
 
+# The checkout this script runs from: a file of it is written ``repo:<path>``, which the
+# host resolves against the code it runs (its release), never against this checkout
+# (``operating.ingest_forever.config_path``; 12-15: absolute paths into the main checkout
+# kept a deployed scope fix from ever reaching the SharePoint capture).
+REPO = Path(__file__).resolve().parents[1]
+
+
+def config_value(base: Path, value: str) -> str:
+    """A config path: ``repo:<path>`` for a file of this repository, else absolute."""
+    if value.startswith("repo:"):
+        return value
+    path = (base / value).resolve()
+    if REPO in path.parents:
+        return "repo:" + path.relative_to(REPO).as_posix()
+    return str(path)
+
+
+def local_path(value: str) -> Path:
+    """Where a written config path is in this checkout (to read it here)."""
+    return REPO / value[len("repo:"):] if value.startswith("repo:") else Path(value)
+
+
 def continuous(document: dict, base: Path) -> dict:
     """The continuous config of a cycle-mode ``plx-host-config/v1`` document: paths made
-    absolute against ``base`` (the source file's directory), every capture section given
-    its cadence, ingest set to run every source at once and build from snapshots."""
+    ``repo:`` (a file of this repository) or absolute against ``base`` (the source file's
+    directory), every capture section given its cadence, ingest set to run every source at
+    once and build from snapshots."""
     out = json.loads(json.dumps(document))
     for key in ("capture_audience", "mirror_audience"):
         if isinstance(out.get(key), str):
-            out[key] = str((base / out[key]).resolve())
+            out[key] = config_value(base, out[key])
     for name, seconds in CADENCE.items():
         section = out.get(name)
         if not isinstance(section, dict):
             continue
         for key in ("scope", "live_audience", "registry", "audience"):
             if isinstance(section.get(key), str):
-                section[key] = str((base / section[key]).resolve())
+                section[key] = config_value(base, section[key])
         section.setdefault("min_interval_seconds", seconds)
     portal = out.get("portal")
     if isinstance(portal, dict):
@@ -89,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(mail, dict) or not mail.get("scope"):
             print(json.dumps({"error": "mail_scope_not_configured"}), file=sys.stderr)
             return 2
-        scope = json.loads(Path(mail["scope"]).read_text(encoding="utf-8"))
+        scope = json.loads(local_path(mail["scope"]).read_text(encoding="utf-8"))
         scope["priority"] = {**(scope.get("priority") or {}),
                              "mailboxes": list(dict.fromkeys(args.priority_mailbox))}
         target = args.out.with_name(args.out.stem + ".mail-scope.json")

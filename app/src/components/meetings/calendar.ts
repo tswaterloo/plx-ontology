@@ -75,7 +75,7 @@ export function addDays(d: Date, n: number): Date {
   return new Date(d.getTime() + n * 86_400_000);
 }
 
-const TIME = new Intl.DateTimeFormat("en-CA", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: MEETING_TZ });
+const TIME = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: MEETING_TZ });
 
 /** "9:30 a.m." as "9:30 AM" in America/Toronto; the locale's dotted meridiem is set plainly. */
 export function clock(d: Date): string {

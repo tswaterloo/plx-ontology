@@ -84,9 +84,9 @@ class SidebarCachedCountsTests(unittest.TestCase):
 
         reader = SimpleNamespace(key="r1", mode="dev")
         home_dec, assist_rdy = _FakeScreens()._cached_sidebar_counts(reader)
-        # one rule with the restored app (isDecision): replies and tasks; holds, alerts and
-        # notices are their own Home sections
-        self.assertEqual(home_dec, 2)
+        # one meaning with Home (12-15): the Needs you list's own count ("N open"), every item
+        # of its main list whatever its section (the badge said 5 beside "22 open")
+        self.assertEqual(home_dec, 5)
         # 1 prepared undecided job + the reply and your-call items in the inbox (the app's Assist badge)
         self.assertEqual(assist_rdy, 3)
 

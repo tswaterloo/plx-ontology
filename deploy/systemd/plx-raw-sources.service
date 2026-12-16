@@ -3,7 +3,13 @@
 # relation of the source mirror whose change counter moved (or whose columns or markings
 # changed) is brought up to the mirror: a new or changed relation copied whole, otherwise
 # only the rows that changed, appeared or went are written (little WAL: the standby's stream
-# is paid egress). The Ask reads the copies through the source_rows door (ontology_tools_sql).
+# is paid egress), read by the mirror's key log since the copy's cursor (only the keys that
+# changed; a whole merge when no cursor stands). The Ask reads the copies through the
+# source_rows door (ontology_tools_sql).
+# In plx-bg.slice with the data feed's other jobs (delta, ingest, views), weighted below the
+# delta. Memory measured on a Spark rehearsal (7 relations, 55M rows, 4 workers):
+# process tree peak 753 MB for a whole copy, 690 MB for a keyed pass; the 4.9 GB peak of the
+# old whole-relation merges was mostly the mirror's page cache.
 # Low priority: the copy waits between chunks while the box's I/O or memory pressure is over
 # its line (Postgres and the app outrank it); started only with the disk floor plus 15 GB
 # free on /data (its WAL) and stopped 5 GB above it (free_space_run.sh; exit 75 = skipped or
@@ -29,11 +35,12 @@ Environment="PGOPTIONS=-c max_parallel_workers_per_gather=1 -c client_connection
 ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock" 2>/dev/null || exit 0; exec /data/venv/bin/python3 -m ontology.window_lock check delta'
 SuccessExitStatus=75
 ExecStart=@PLX_CURRENT@/deploy/ops/guards/free_space_run.sh floor+15 floor+5 /data -- /data/venv/bin/python3 -m operating.pg.raw_sources sync --state-dir /data/plx-state --workers 4 --pressure 50
+Slice=plx-bg.slice
 Nice=19
 IOSchedulingClass=idle
-CPUWeight=20
-IOWeight=20
-MemoryHigh=6G
-MemoryMax=8G
+CPUWeight=10
+IOWeight=10
+MemoryHigh=2G
+MemoryMax=3G
 TimeoutStartSec=6h
 UMask=0077

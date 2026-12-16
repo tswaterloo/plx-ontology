@@ -12,7 +12,7 @@ import re
 import sqlite3
 from typing import Any, Iterable, Mapping, Sequence
 
-from operating.declared_schema.source_mirror import _DDL, _CHANGE_DDL
+from operating.declared_schema.source_mirror import _DDL, _CHANGE_DDL, _KEY_LOG_DDL
 from .source_mirror_values import _canonical, _sha
 
 
@@ -185,7 +185,7 @@ def _rules_digest(rules: Sequence[Mapping[str, Any]], relation: str) -> str:
 # Every table and index ``_DDL`` creates: a file holding them all needs no DDL at open.
 _DDL_OBJECTS = frozenset(re.findall(
     r"CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX|TRIGGER)\s+IF\s+NOT\s+EXISTS\s+(\w+)",
-    _DDL + _CHANGE_DDL))
+    _DDL + _CHANGE_DDL + _KEY_LOG_DDL))
 # The change-counter triggers (``relation_change``): a file missing one has counters that
 # do not cover every write, so its writer open gives it a new ``change_epoch``.
 CHANGE_TRIGGERS = frozenset(re.findall(r"CREATE\s+TRIGGER\s+IF\s+NOT\s+EXISTS\s+(\w+)",

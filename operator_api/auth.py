@@ -44,7 +44,8 @@ import time
 from typing import Any, Callable, Mapping, Optional
 
 from operating import session_identity
-from operating.session_identity import SessionIdentity, SessionIdentityRefused
+from operating.session_identity import (SessionIdentity, SessionIdentityRefused,
+                                        SessionRightsUnresolved)
 
 SESSION_COOKIE = "plx_app_session"
 DEV_SESSION_SECONDS = 8 * 60 * 60          # idle window: each use slides it forward
@@ -168,10 +169,19 @@ class EntraAuth:
                 self.resolver, claims, replay_guard=self.replay_guard, now=now,
                 channel=session_identity.CHANNEL_CONSOLE, client="plx-workbench-app")
         except oidc_auth.EntraTokenRefused as refusal:
-            raise AuthRequired("sign_in_required" if refusal.error == "invalid_token"
-                               else "insufficient_scope",
-                               401 if refusal.error == "invalid_token" else 403) from None
-        except SessionIdentityRefused:
+            invalid = refusal.error == "invalid_token"
+            REFUSALS.note("token", refusal.reason, 401 if invalid else 403)
+            raise AuthRequired("sign_in_required" if invalid else "insufficient_scope",
+                               401 if invalid else 403) from None
+        except SessionRightsUnresolved as refused:
+            # the Portal or Entra read behind this person's rights failed just now: no
+            # identity (nothing is served), but "try again", never "no access" (12-15: a
+            # directory read that failed showed people "no Workbench access" and signed
+            # them out)
+            REFUSALS.note("access_unresolved", refused.reason, 503)
+            raise AuthRequired("access_check_unavailable", 503) from None
+        except SessionIdentityRefused as refused:
+            REFUSALS.note("access", refused.reason, 403)
             raise AuthRequired("no_workbench_access", 403) from None
         email = claims.get("preferred_username") or claims.get("upn")
         return Reader(session, self.mode, _display(session, claims),
@@ -201,6 +211,39 @@ def _ticket_reason(refused: SessionIdentityRefused) -> bool:
 
 
 _log = logging.getLogger("operator_api.auth")
+
+REFUSAL_LOG_EVERY_SECONDS = 60.0
+
+
+class RefusalLog:
+    """Why Microsoft-mode requests are refused, in the API's journal: the refusal's code only
+    (``token_expired``, ``token_key_unknown``, ``portal_access_unavailable``...), never a token,
+    claim or identity. One line per (kind, code) at most every ``REFUSAL_LOG_EVERY_SECONDS``,
+    carrying how many were refused since its last line, so a tab that keeps sending a dead
+    token cannot flood the journal and no refusal goes uncounted."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic,
+                 every: float = REFUSAL_LOG_EVERY_SECONDS) -> None:
+        self._clock, self._every = clock, every
+        self._lock = threading.Lock()
+        self._held: dict[tuple[str, str], tuple[float, int]] = {}
+
+    def note(self, kind: str, reason: Any, status: int) -> None:
+        code = reason if isinstance(reason, str) and reason else "unknown"
+        key = (kind, code[:80])
+        now = self._clock()
+        with self._lock:
+            last, count = self._held.get(key, (None, 0))
+            count += 1
+            if last is not None and now - last < self._every:
+                self._held[key] = (last, count)
+                return
+            self._held[key] = (now, 0)
+        _log.warning(json.dumps({"event": "entra_request_refused", "kind": kind,
+                                 "reason": key[1], "status": status, "count": count}))
+
+
+REFUSALS = RefusalLog()
 
 
 def _iso(when: float) -> str:

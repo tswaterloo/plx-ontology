@@ -1,7 +1,6 @@
 "use client";
 
 import {
-  Calculator,
   Calendar,
   FileText,
   History,
@@ -319,14 +318,6 @@ type BrowseRecordItem = {
 
 const BROWSE_RECORDS: readonly BrowseRecordItem[] = [
   {
-    id: "quotes",
-    label: "Quotes & Pricing",
-    href: "/quotes",
-    hint: "Draft customer quotes, adjust costs and margin, and prepare PDFs",
-    words: "quotes quoting pricing margin cost bom pdf customer quote draft",
-    icon: Calculator,
-  },
-  {
     id: "quality",
     label: "Quality Holds & Batches",
     href: "/quality",
@@ -336,10 +327,10 @@ const BROWSE_RECORDS: readonly BrowseRecordItem[] = [
   },
   {
     id: "deliverables",
-    label: "Deliverables & Form Fill",
+    label: "Artifacts",
     href: "/artifacts",
-    hint: "Generate workbooks, briefs, decks, or fill a form",
-    words: "artifacts deliverables studio templates brand kit documents form fill excel word powerpoint slides pdf",
+    hint: "Everything made in Ask, and what colleagues shared with you",
+    words: "artifacts library deliverables documents files pages sheets shared excel word powerpoint slides pdf",
     icon: FileText,
   },
   {
@@ -462,7 +453,7 @@ export function SearchSheet({
   }, []);
   const filteredBrowse = useMemo(() => {
     const visible = va
-      ? BROWSE_RECORDS.filter((b) => b.href !== "/quality" && b.href !== "/artifacts" && b.href !== "/quotes")
+      ? BROWSE_RECORDS.filter((b) => b.href !== "/quality" && b.href !== "/artifacts")
       : BROWSE_RECORDS;
     const trimmed = q.trim();
     if (!trimmed) return visible;

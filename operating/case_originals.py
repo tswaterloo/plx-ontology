@@ -696,7 +696,8 @@ class OriginalStore:
                                                         page["page"]) for page in pages],
                 "extractions": listing, "latest_extraction_version": versions[-1]["version"]}
 
-    def text_document(self, handle: Any, actor: Actor) -> dict[str, Any]:
+    def text_document(self, handle: Any, actor: Actor, *, rehash: bool = True
+                      ) -> dict[str, Any]:
         """One extraction version's whole text for ``actor``, after ``resolve``'s checks.
 
         ``handle`` is a file citation (``original://<id>`` or
@@ -706,10 +707,13 @@ class OriginalStore:
         Returns the content-stable ``view`` plus ``text``, ``pages`` (offsets
         into ``text``), ``ocr_pages``, ``warnings`` and ``text_sha256``; for a
         caller that needs whole-document spans (``operating.doc_metadata``).
+        ``rehash=False``: a captured original's stored bytes are not re-hashed
+        (``CapturedOriginals.text_document``, ``bytes_checked`` False: never served as
+        is); an operator original is always re-hashed here.
         """
         captured = self._captured(handle)
         if captured is not None:
-            return captured.text_document(handle, actor)
+            return captured.text_document(handle, actor, rehash=rehash)
         match = _HANDLE.fullmatch(handle) if isinstance(handle, str) else None
         if match is None or match.group(3) or match.group(4):
             raise CitationUnresolvable("original_file_citation_required")

@@ -54,6 +54,41 @@ describe("purchase order document", () => {
     expect(screen.getAllByTestId("system-status").map((x) => x.textContent)).toEqual(["FileMaker says Cancel", "Portal says Cancel"]);
   });
 
+  it("systems that state the same status word: one line under the status, never a line each (12-15)", () => {
+    const one = { ...door, facts: [
+      { label: "Status", value: c({ text: "Open", why: "FileMaker and Portal say Pending" }) },
+      { label: "Total (Portal)", value: c({ text: "No total on the order header" }) },
+      { label: "Lines total (before tax)", value: c({ money: { amount: "3169.40", currency: "CAD" } }) },
+      { label: "Tax (Portal)", value: c({ money: { amount: "0", currency: "CAD" } }) },
+    ] } as unknown as BizPage;
+    render(<PoDocument door={one} lifecycle={lifecycle([])} read={ready} custody={null} number="PO5482" />);
+    expect(screen.getAllByTestId("system-status").map((x) => x.textContent)).toEqual(["FileMaker and Portal say Pending"]);
+    // 12-15: the empty header in words, the lines' sum beside it at the same weight; no "$0.00" headline
+    expect(screen.getByTestId("po-total")).toHaveTextContent("No total on the order header");
+    expect(screen.getByTestId("po-total")).not.toHaveTextContent("$");
+    expect(screen.getByTestId("po-lines-beside")).toHaveTextContent("Lines total (before tax)");
+    expect(screen.getByTestId("po-lines-beside")).toHaveTextContent("$3,169.40 CAD");
+    expect(screen.getAllByTestId("po-money").map((x) => x.textContent)).toEqual([expect.stringMatching(/^Tax \(Portal\): \S*0\.00 CAD$/)]);
+  });
+
+  it("states a paid invoice beside no posted receipt as facts with links, and only then", () => {
+    // 12-15 walk, PO5482: "No receipt is posted" and 67 days late, while invoice 96718 is paid in full
+    const paid = inv({ number: "96718", amount: "3581.42", currency: "CAD", amount_due: "0", due_currency: "CAD", paid: null, due_date: null, payment: "paid" }, "paid");
+    const { unmount } = render(<PoDocument door={door} lifecycle={lifecycle([paid])} read={ready} custody={null} number="PO5482" />);
+    const note = screen.getByTestId("po-records-disagree");
+    expect(note.textContent).toBe("Invoice 96718 (2 Oct 2026) is paid in full; no receipt is posted for this order.");
+    expect(note.querySelector("a")).toHaveAttribute("href", "/source?handle=x");          // the document itself
+    expect(note.textContent).not.toMatch(/probably|check with|warehouse|should/i);       // facts only, no cause or advice
+    unmount();
+    const receipt = { kind: "receipt", handle: "r1", label: "Receipt R-7", date: "2026-10-01", snippet: "", system: "erp", open_url: "/source?handle=r1", values: { number: "R-7", quantity: "2990" } };
+    const { unmount: u2 } = render(<PoDocument door={door} lifecycle={lifecycle([paid], [receipt])} read={ready} custody={null} number="PO5482" />);
+    expect(screen.queryByTestId("po-records-disagree")).toBeNull();          // received: nothing to say
+    u2();
+    const open = inv({ number: "96719", amount: "10", currency: "CAD", amount_due: "10", due_currency: "CAD", paid: false, due_date: null, payment: "open" }, "open");
+    render(<PoDocument door={door} lifecycle={lifecycle([open])} read={ready} custody={null} number="PO5482" />);
+    expect(screen.queryByTestId("po-records-disagree")).toBeNull();          // an unpaid invoice is no contradiction
+  });
+
   it("shows each invoice and receipt as columns from its stored values, never the record's key=value text", () => {
     const invoices = [
       inv({ number: "88101", amount: "3581.420", currency: "CAD", amount_due: "0", due_currency: "CAD", paid: null, due_date: null, payment: "paid" }, "amount=3581.420 CAD; paid in full (amount_due=0)"),

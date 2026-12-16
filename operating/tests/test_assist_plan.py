@@ -472,7 +472,9 @@ class TheCall(unittest.TestCase):
         argv = seen["argv"]
         self.assertNotIn("--max-turns", argv)
         self.assertEqual(argv[argv.index("--allowedTools") + 1], plan.TOOL_NAME)
-        self.assertEqual(argv[argv.index("--system-prompt") + 1], plan.SYSTEM_PROMPT)
+        system = argv[argv.index("--system-prompt") + 1]
+        self.assertTrue(system.startswith(plan.SYSTEM_PROMPT))
+        self.assertIn(plan.WHO_LINE, system)        # who does what rides in the cached prompt
         self.assertIn("--exclude-dynamic-system-prompt-sections", argv)
         self.assertEqual(seen["cwd"], humanize.neutral_dir())
         self.assertEqual(seen["held"], [{"situation": "a"}])

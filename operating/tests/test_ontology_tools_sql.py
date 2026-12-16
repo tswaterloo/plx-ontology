@@ -291,8 +291,10 @@ class SqlDoor(unittest.TestCase):
     # the per-call budget of a warm plx.sql call (ARCH section 14: a later call costs its
     # SQL + under 20 ms): statements sent on its one connection (the door check, the
     # settings, EXPLAIN, the column read, the cursor, view_state, the scope check, the
-    # role reset, the pool's hand-back), bytes sent, wall time
-    CALL_STATEMENTS = 12
+    # role reset, the pool's hand-back, and since 12-15 the read's lineage: two reads of this
+    # backend's own locks, before and after the statement, ``read_lineage.read_so_far``),
+    # bytes sent, wall time
+    CALL_STATEMENTS = 14
     CALL_BYTES = 16_000
     CALL_SECONDS = 0.1
 
@@ -1460,6 +1462,20 @@ class SqlDoor(unittest.TestCase):
         out = self.sql("SELECT lpad(name, 900000000) FROM customers")
         self.assertIn("error", out, out)
         self.assertNotIn("rows", out)
+
+    def test_a_misnamed_column_says_postgres_own_hint_so_the_next_statement_fixes_it(self):
+        # live 12-12..15: 212 failed reads in 201 Asks, each a model turn; the error said
+        # only "fix the statement", so a misnamed column cost a describe turn as well
+        out = self.sql("SELECT nmae FROM customers")
+        self.assertEqual(out.get("error", {}).get("code"), "sql_error", out)
+        self.assertIn("Perhaps you meant", out["error"]["hint"], out)
+        self.assertIn("name", out["error"]["hint"])
+        out = self.sql("SELECT zzzz_unlike_any FROM customers")
+        self.assertEqual(out["error"]["code"], "sql_error", out)
+        self.assertIn("describe", out["error"]["hint"])
+        out = self.sql("SELECT FROM WHERE")
+        self.assertEqual(out["error"]["code"], "sql_error", out)
+        self.assertNotIn("describe", out["error"]["hint"])
 
     def test_a_needs_cell_the_reader_lacks_is_masked_counted_and_partial(self):
         """The contract's ``needs``: a column read from another record (a mailed promise)

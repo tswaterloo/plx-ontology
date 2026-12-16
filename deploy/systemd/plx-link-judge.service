@@ -1,0 +1,36 @@
+# Which mail and Teams links to a customer or supplier are real (operating/pg/link_judge.py run):
+# the candidates no judgement covers yet are read on the Ask's standby (PLX_ASK_STANDBY_DSN and its
+# tunnel from plx-link-judge.service.d/zz-ask-standby.conf, the API's own drop-in rendered by
+# deploy/render.py; no standby named fails, never a read of the primary), judged by the model (a
+# cheap one first, a strong one only for what it could not tell; a key is paid for once while its
+# basis stands), applied to biz.link_judgements on the primary, and the run said in
+# <state>/link-judge/status.json (expected-outputs row link_judge). Before this unit nothing ran export +
+# apply, so links_unjudged cleared only by hand. The standby reads are keyed pages that survive
+# its replay (operating/standby_route.py keyed_pages / survive). Sends nothing; reads no business
+# system.
+[Unit]
+Description=PLX link judge (the model decides which mail and Teams links to a party are real)
+After=postgresql.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=/etc/plx/workbench-api.env
+EnvironmentFile=@PLX_SECRETS@/plx.env
+UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PGAPPNAME=%N
+Environment=PLX_ONTOLOGY_PG=only
+ExecStart=/data/venv/bin/python3 -m operating.pg.link_judge run --state-dir /data/plx-state --seconds 3000
+Slice=plx-bg.slice
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+IOWeight=20
+MemoryHigh=3G
+MemoryMax=4G
+TimeoutStartSec=2h
+UMask=0077

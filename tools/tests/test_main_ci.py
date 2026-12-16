@@ -22,7 +22,8 @@ FAILING = ("import unittest\n\n\nclass T(unittest.TestCase):\n"
 KEYLESS = ("import os\nimport unittest\n\n\nclass T(unittest.TestCase):\n"
            "    def test_no_credentials(self):\n"
            "        self.assertNotIn('PLX_WORKBENCH_API_KEY', os.environ)\n"
-           "        self.assertNotIn('PLX_ONTOLOGY_PG', os.environ)\n")
+           "        self.assertNotIn('PLX_ONTOLOGY_PG', os.environ)\n"
+           "        self.assertNotIn('PLX_MAIN_CI_PROGRESS', os.environ)\n")
 KNOWN_RED = """# Known-red tests
 
 ## Currently red
@@ -101,6 +102,22 @@ class SuiteRunnerTests(unittest.TestCase):
         self.assertIn("6 modules: 5 pass, 1 known red, 0 FAIL", out)
         self.assertIn("allowlist audit: pass", out)
         self.assertNotIn("secret-key", out)
+
+    def test_progress_lines_come_as_modules_end_and_never_reach_a_test(self):
+        """A Spark run cut short (preempted, at its bound) prints no report; its passes are
+        kept from these lines (tools/run_cache.py record-partial)."""
+        with mock.patch.dict(os.environ, {"PLX_MAIN_CI_PROGRESS": "1"}):
+            code, out = self.run_suite()
+        self.assertEqual(code, 0, out)
+        lines = out.splitlines()
+        progress = [line for line in lines if line.startswith("progress: ")]
+        self.assertEqual(len(progress), 6, out)
+        self.assertRegex(out, r"progress: known red +[\d.]+s ontology\.tests\.test_red")
+        self.assertRegex(out, r"progress: pass +[\d.]+s tests\.test_keyless")   # it saw no variable
+        self.assertLess(max(map(lines.index, progress)), lines.index(next(
+            line for line in lines if line.endswith("tests.test_fixed") and not line.startswith("progress"))))
+        _code, quiet = self.run_suite()
+        self.assertNotIn("progress: ", quiet)
 
     def test_an_expired_allowlist_entry_fails_the_run_even_in_an_untouched_file(self):
         self.add("tools/hardcoded-case-denylist.json", denylist(

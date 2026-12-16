@@ -1,5 +1,5 @@
 {
- "note": "operating.session_breaker: per agent and signal, the most a measured normal session reached (normal_max), how many sessions were measured and where. A session freezes only past TRIP_FACTOR (10) times normal_max. A signal without an integer normal_max is not armed (the run lists it as unarmed). Re-measure: python3 -m operating.session_breaker baseline <state>/agent-sessions/session-counts.jsonl [more files].",
+ "note": "operating.session_breaker: per agent and signal, the most a measured normal session reached (normal_max), how many sessions were measured and where. Only the blocked signal (refused actions) can freeze a session, past TRIP_FACTOR (10) times normal_max; reads and rows are kept here as measurements only and never bound a session (12-15 redesign: the breaker holds what leaves, not what is read). A signal without an integer normal_max is not armed (the run lists it as unarmed). Re-measure: python3 -m operating.session_breaker baseline <state>/agent-sessions/session-counts.jsonl [more files].",
  "agents": {
   "plx.agent.ask": {
    "reads": {

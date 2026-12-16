@@ -41,7 +41,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from operating import instruct_files as files
 
@@ -55,9 +55,6 @@ PAGE = 200                      # a display page of folders; ``next_offset`` rea
 _GRAPH_ID = re.compile(r"^[A-Za-z0-9!_-]{2,200}$")
 _FILE_ID = re.compile(r"^f_[0-9a-f]{24}$")
 _OWNERS_TTL = 3600.0
-FORMATS = {"xlsx": "xlsx", "excel": "xlsx", "sheet": "xlsx", "chart": "xlsx",
-           "docx": "docx", "doc": "docx", "word": "docx",
-           "pptx": "pptx", "slides": "pptx", "ppt": "pptx", "csv": "csv", "pdf": "pdf"}
 
 # what the person reads for each outcome (``reason``); ``retry``: trying again is safe
 WORDS = {
@@ -94,6 +91,8 @@ WORDS = {
     "unverified": "SharePoint accepted the file but it could not be read back. Open the "
                   "folder in SharePoint to check it.",
     "nothing_to_save": "There is no file or text to save. Open the file in Ask again.",
+    "no_made_file": "No file was made of this answer yet: the model makes it first "
+                    "(POST /api/model-files with its chat), then that file is saved.",
     "not_yours": "That file is not one of yours.",
     "read_only_view": "Saving is off while viewing as another person.",
 }
@@ -222,33 +221,123 @@ class SharePointSaveMixin:
                 page = libraries[offset:offset + PAGE]
                 return {"kind": "libraries", "total": len(libraries),
                         "next_offset": offset + PAGE if offset + PAGE < len(libraries)
-                        else None, "libraries": page}
+                        else None, "libraries": page,
+                        "recent": self._sp_recent(reader, db.db, by_drive) if not offset else []}
             library = by_drive.get(drive_id)
             if library is None:
                 raise UserFacing("folder_unknown", WORDS["folder_unknown"], 404)
             here = self._sp_walked(db.db, drive_id, folder_id or library["folder_id"])
-            rows = db.db.execute(
+            rows = [tuple(r) for r in db.db.execute(
                 "SELECT drive_id, folder_id, path, name, parent_id, depth FROM walked_folders "
-                "WHERE drive_id = ? AND parent_id = ? ORDER BY lower(name)",
-                (drive_id, here[1])).fetchall()
+                "WHERE drive_id = ? AND parent_id = ?", (drive_id, here[1])).fetchall()]
+            live = self._sp_live_children(here)
+            if live["status"] in ("ok", "partial"):
+                # a folder made since the library was last walked is read here, live
+                known = {r[1] for r in rows}
+                rows += [r for r in live["folders"] if r[1] not in known]
+            rows.sort(key=lambda r: str(r[3] or "").lower())
             page = rows[offset:offset + PAGE]
             return {"kind": "folder", "library": library,
                     "folder": self._sp_folder_row(library, here, db.db),
                     "trail": self._sp_trail(db.db, library, here),
                     "total": len(rows),
                     "next_offset": offset + PAGE if offset + PAGE < len(rows) else None,
-                    "folders": [self._sp_folder_row(library, r, db.db) for r in page]}
+                    "folders": [self._sp_folder_row(library, r, db.db) for r in page],
+                    "live": {k: v for k, v in live.items() if k != "folders"}}
         finally:
             db.close()
 
-    @staticmethod
-    def _sp_walked(db: Any, drive_id: str, folder_id: str) -> tuple:
+    def _sp_recent(self, reader: Reader, db: Any, by_drive: Mapping[str, Any]
+                   ) -> list[dict[str, Any]]:
+        """The folders this reader saved files into, the latest first (``saved_places``),
+        each still in a library they may browse and still in the directory; every one of
+        them. Unreadable: none, logged (the libraries still list every place)."""
+        try:
+            places = self._uploads().saved_places(reader.key)   # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - logged; the picker still lists every library
+            log.warning("sharepoint_save: recent places unread", exc_info=True)
+            return []
+        out = []
+        for drive, folder in places:
+            library = by_drive.get(drive)
+            if library is None:
+                continue          # a library this reader may no longer browse
+            row = db.execute("SELECT drive_id, folder_id, path, name, parent_id, depth FROM "
+                             "walked_folders WHERE drive_id = ? AND folder_id = ?",
+                             (drive, folder)).fetchone()
+            if row is not None:
+                out.append(self._sp_folder_row(library, tuple(row), db))
+        return out
+
+    def _sp_walked(self, db: Any, drive_id: str, folder_id: str) -> tuple:
+        """``(drive, folder, path, name, parent, depth)`` of a folder: as the SharePoint walk
+        recorded it, else (a folder made since its library was last walked) read live through
+        the GET-only client, in the same library (``_sp_live_folder``)."""
         row = db.execute("SELECT drive_id, folder_id, path, name, parent_id, depth FROM "
                          "walked_folders WHERE drive_id = ? AND folder_id = ?",
                          (drive_id, folder_id)).fetchone()
-        if row is None:
+        if row is not None:
+            return tuple(row)
+        found = self._sp_live_folder(drive_id, folder_id)
+        if found is None:
             raise UserFacing("folder_unknown", WORDS["folder_unknown"], 404)
-        return tuple(row)
+        return found
+
+    @staticmethod
+    def _sp_row_of(raw: Any, drive_id: str) -> Optional[tuple]:
+        """A live drive item as a folder row, when it is a folder of ``drive_id`` whose place
+        the item states (``parentReference.path`` ``/drives/<id>/root:/A/B``); else None."""
+        if not isinstance(raw, Mapping) or not isinstance(raw.get("folder"), Mapping):
+            return None
+        parent = raw.get("parentReference") if isinstance(raw.get("parentReference"), Mapping) else {}
+        where = str(parent.get("path") or "")
+        name, ident, up = raw.get("name"), raw.get("id"), parent.get("id")
+        if parent.get("driveId") not in (None, drive_id) or ":" not in where \
+                or not isinstance(name, str) or not name or not _GRAPH_ID.fullmatch(str(ident or "")) \
+                or not _GRAPH_ID.fullmatch(str(up or "")):
+            return None
+        base = unquote(where.split(":", 1)[1]).rstrip("/")
+        path = f"{base}/{name}"
+        return (drive_id, str(ident), path, name, str(up), len([p for p in path.split("/") if p]))
+
+    def _sp_live_folder(self, drive_id: str, folder_id: str) -> Optional[tuple]:
+        """One folder read live (a folder the walk has not recorded yet); None when it is not
+        a folder of this library or cannot be read now (logged)."""
+        from integrations import live_source_grammar as grammar
+        api = self._sp_api()
+        if api is None or not _GRAPH_ID.fullmatch(drive_id or "") \
+                or not _GRAPH_ID.fullmatch(folder_id or ""):
+            return None
+        try:
+            raw = api.get_json(grammar.url("graph.drive_item",
+                                           {"$select": "id,name,folder,parentReference"},
+                                           drive=drive_id, item=folder_id))
+        except Exception as error:  # noqa: BLE001 - logged; the folder is not offered
+            log.warning("sharepoint_save: live folder read failed (%s)", type(error).__name__)
+            return None
+        return self._sp_row_of(raw, drive_id)
+
+    def _sp_live_children(self, here: tuple) -> dict[str, Any]:
+        """The sub-folders of ``here`` read live now through the GET-only client: ``status``
+        ok (every one), partial (the read guard's ceiling of 5,000 items reached: said),
+        unreachable or not_run (no client here); ``folders`` as rows."""
+        from integrations import live_source_grammar as grammar
+        api = self._sp_api()
+        if api is None:
+            return {"status": "not_run", "folders": []}
+        drive, folder = here[0], here[1]
+        try:
+            raws, done = api.get_pages(grammar.url(
+                "graph.drive_children", {"$select": "id,name,folder,parentReference",
+                                         "$top": "200"}, drive=drive, item=folder),
+                max_pages=50, max_items=5000)
+        except Exception as error:  # noqa: BLE001 - said on the page; the walked folders stand
+            log.warning("sharepoint_save: live sub-folder read failed (%s)", type(error).__name__)
+            return {"status": "unreachable", "folders": []}
+        rows = [r for r in (self._sp_row_of(x, drive) for x in raws) if r and r[4] == folder]
+        truncated = isinstance(done, Mapping) and bool(done.get("truncated"))
+        return {"status": "partial" if truncated else "ok", "folders": rows,
+                "read_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
     @staticmethod
     def _sp_folder_row(library: Mapping[str, Any], row: Any, db: Any) -> dict[str, Any]:
@@ -413,11 +502,9 @@ class SharePointSaveMixin:
     def _sp_bytes(self, reader: Reader, *, title: str, fmt: str, artifact_id: Optional[str],
                   source_url: Optional[str], content_markdown: str
                   ) -> tuple[bytes, str, str, list[str], Optional[str]]:
-        """(bytes, kind, name, people named, the made file's id or None) of the file to
-        save: the reader's made file
-        when the artifact names one, else one made from the given text or the chat's
-        answer; ``UserFacing`` when there is nothing to save."""
-        from .instruct_api import _ADDRESS
+        """(bytes, kind, name, people named, the made file's id) of the file to save: the
+        reader's made file the artifact names; ``UserFacing`` (``no_made_file``) for an
+        answer's words with no file made of them."""
         file_id = self._sp_file_id(artifact_id, source_url, reader)
         if file_id:
             data, kind, name = self.instruct_file(reader, file_id)  # type: ignore[attr-defined]
@@ -425,39 +512,9 @@ class SharePointSaveMixin:
                         if r.get("file_id") == file_id), {})
             return (data, kind, name or files.file_name(title, kind),
                     list(row.get("people") or ()), file_id)
-        text = str(content_markdown or "").strip()
-        if not text and artifact_id and artifact_id.startswith("chat:"):
-            for detail in self._sp_chat_details(reader, artifact_id):
-                answer = detail.get("answer")
-                found = next((str(v).strip() for v in (
-                    detail.get("direct_answer"), detail.get("markdown"), detail.get("summary"),
-                    answer if isinstance(answer, str) else None,
-                    *((answer.get("direct_answer"), answer.get("answer"))
-                      if isinstance(answer, Mapping) else ())) if v and str(v).strip()), "")
-                if found:
-                    text = f"# {title}\n\n{found}\n"
-                    break
-        if not text:
-            raise UserFacing("nothing_to_save", WORDS["nothing_to_save"], 422)
-        from operating.card_text import mask_served
-        from .feedback import clean
-        people = {a.lower() for a in _ADDRESS.findall(text)}
-        guard = self._instruct_guard()   # type: ignore[attr-defined]
-        if guard is not None:
-            text = clean(text, guard, max(len(text), 1)) or text
-        text = mask_served(text)
-        kind = FORMATS.get(str(fmt or "").strip().lower())
-        if kind is None:
-            raise UserFacing("invalid_request", "That file format is not one the Workbench "
-                                                "makes (.xlsx, .docx, .pptx, .csv, .pdf).", 422)
-        try:
-            data = files.make(kind, text)
-        except files.FileRefused as refused:
-            words = ("A PDF cannot be made on this server. Choose .docx."
-                     if refused.code == "pdf_unavailable" else WORDS["nothing_to_save"])
-            raise UserFacing(refused.code, words, 422) from None
-        return data, kind, files.file_name(title, kind), sorted(
-            people | {a.lower() for a in _ADDRESS.findall(text)}), None
+        # only a file a person or the model made is saved: the Workbench lays out no
+        # document of its own from an answer's words (owner 12-14: no house style)
+        raise UserFacing("no_made_file", WORDS["no_made_file"], 422)
 
     # ---- the save --------------------------------------------------------------------------
 
@@ -494,8 +551,9 @@ class SharePointSaveMixin:
                 "upload": upload_id, "bytes": len(data), "kind": kind}))
             return {**result, **extra}
 
-        if not filename.lower().endswith("." + kind):
-            filename = files.file_name(filename, kind)
+        # the file's own kind's extension and no other (a page is never ``.html.docx``)
+        if files.with_kind(filename, kind) != filename:
+            filename = files.with_kind(filename, kind)
             extra["filename"] = filename
         if wa.SharePointAdapter.file_name_refused(filename):
             return done(outcome("name_refused", "name_refused"))
@@ -645,6 +703,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         _lib, folder = backend._sp_target(reader, args.drive, args.folder)  # type: ignore[arg-type]
         found = backend._sp_live(reader, folder, args.name)               # type: ignore[arg-type]
         out["check"] = {k: found.get(k) for k in ("status", "reason", "retry", "taken")}
+        # the folder's sub-folders read live (a folder made since the last walk shows here)
+        live = backend._sp_live_children((folder["drive_id"], folder["folder_id"]))
+        out["live_children"] = {"status": live["status"], "folders": len(live["folders"])}
     print(json.dumps(out, sort_keys=True))
     return 0
 

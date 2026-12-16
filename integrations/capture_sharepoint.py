@@ -135,10 +135,14 @@ parent. An entry whose eTag is the version captured there (not re-shared) is app
 already and read no further, so a root ahead of the oldest reads nothing twice and a cut
 follow resumes cheaply, its root still complete. A new or changed file is read again by
 item id (``get_item``: canonical path, audience, item permissions) and captured like a
-listed one. A change the feed cannot settle (a deleted or moved-out file, a renamed,
-moved, deleted or re-shared walked folder, a new folder under a walked one: a folder moved
-in is listed without its descendants, so only a walk sees what it holds; an item the
-capture actor may not read) turns that root's run into a full walk, which reconciles. A
+listed one. A captured file the feed lists as deleted is gone from where it was
+(``absent_after_resync``, as a walk's reconcile says) and the rest of the feed applies. A
+change the feed cannot settle (a moved-out file, a renamed, moved, deleted or re-shared
+walked folder, a new folder under a walked one: a folder moved in is listed without its
+descendants, so only a walk sees what it holds; an item the capture actor may not read)
+turns that root's run into a full walk, which reconciles; that walk is the root's own,
+never a turn in the refreshes' one shared share, even when its refresh is due too
+(Scheduling). A
 feed that fails (HTTP 410 for a stale position, or unreadable) makes every root that
 followed it walk (``feed_unavailable``; one deferred is made due, ``expire_walk``);
 the round is then ``full`` with the reason recorded, never silently skipped. A legacy
@@ -186,55 +190,70 @@ in earlier runs, and its next full walk is due ``full_walk_hours`` after it ende
 
 Refresh walks. The full walk a complete root (or one lacking only bytes) is due again
 after ``full_walk_hours`` (``walk_due``) is a refresh: the root keeps its state while it
-runs. A refresh the time budget alone cuts keeps its position like any cut walk
-(``refresh`` in it), the root stays complete (``deferred``; ``estate.roots_refresh_cut``)
-and stands with the cut walks, by when it started, ahead of the roots no walk has
-reached: until it ends the root follows no feed, so a permission revoked or a file
-deleted since its last full walk is applied only when the refresh ends, never after a
-growing estate's new roots. A refresh that meets any other gap, ends, or was due for
-another reason (a stale or unknown feed or permission position) records its outcome like
-any walk. Until it ends the root follows no feed (its walked folders are being rebuilt):
-what changed since its last full walk waits for the refresh, as it did for a cut walk.
-So complete never reads as fresh: every root carries the age of its last full walk that
+runs. Until the refresh starts the root keeps following its drive's change feed (decision
+2026-12-15-sharepoint-follow-until-refresh: from 12-01 to 12-15 224 of 225 complete
+libraries waited for refreshes that never started, following no feed, and captured
+nothing new). A refresh is sliced like any walk (Scheduling). A refresh the time budget
+alone cuts keeps its position like any cut walk (``refresh`` in it), the root stays
+complete (``deferred``; ``estate.roots_refresh_cut``) and stands with the open walks, by
+when it became due, ahead of the roots no walk has reached. While it is open its walked
+folders are being rebuilt, so the feed is applied only under the folders the refresh
+listed again (a new or changed file there is captured each run; anything that needs a
+walk, a file under a folder not listed yet, a deletion, is left to the refresh), and the
+root's state and feed position stay as they are: a permission revoked or a file deleted
+since its last full walk is applied when the refresh ends, and what changed meanwhile is
+replayed from the feed position read before the refresh (the eTag-equal entries read no
+further). A refresh that meets any other gap, ends, or was
+due for another reason (a stale or unknown feed or permission position) records its
+outcome like any walk. So complete never reads as fresh: every root carries the age of its last full walk that
 listed everything (:meth:`SharePointCaptureStore.full_walk_age`: ``last_full_walk_at``,
 ``age_hours``, ``refresh_open``), on each root of ``completeness`` and on every answer
 that cites a version of it (``resolve`` ``root_full_walk``); the CLI counts the planned
 roots by age band (``estate.full_walk_age``: ``fresh`` under ``full_walk_hours``,
 ``due`` under ``STALE_HOURS``, ``stale``, ``never``) and gives the oldest age in hours.
 
-Scheduling (``capture_mail.schedule_units``, the one rule shared with the mail capture).
-A run takes first the roots with a cut walk (a cut refresh too), the one started earliest
-first (so a root larger than one budget resumes every run and completes), then other
-incomplete roots,
-never started ones among them, in the scope's order, then complete roots (each following
-its drive's change feed) the oldest position first, then roots with a terminal reason
-(``not_visible``, ``source_error:http_403``). Under a time budget every walk but a refresh
-gets a fair slice of it: the budget left over the walks not reached yet (a complete
-root its change feed carries is no walk). The first pass spends at most
-``FIRST_WALK_PASS_SHARE`` of the budget left when it begins (only the walk a run cut
-that started earliest resumes with at least ``ROOT_SLICE_MIN_SECONDS``, so a root larger
-than one budget completes within bounded runs; this resume-with-floor path cannot be
-checked live until later_ask live-host-persistent-state-dir lands, since every live run
-starts from fresh state, and only unit tests cover it): each walk's slice is its
-share of the budget left above that reserve, with no floor (a 20 s floor gave each
-first large root of a 224-root estate three times its share and left 78 roots after
-them unreached, live 2026-10-18T09:46Z at dabe69ce3), so what a small root leaves goes
-to the walks after it and the first pass reaches every root. A walk its slice cuts
-keeps its position like any cut walk. A slice cuts its walk only once that slice moved it
-on (read a child or ended a folder), so a slice shorter than one listing does not cut the
-walk where the last one did, every pass and every run; it cuts inside a listing (the
-resumed walk lists the folder again and skips the children it holds), never only between
-folders (one listing's files ran 224 s past its slice live, b38701bd1 at
-2026-10-18T10:41Z). Once every root had its slice, the budget left
-(the reserve, so roots each a little larger than their share are not all cut and none
-completed) goes to the walks slices cut, the one with the fewest folders left to list
-first (the nearest its end as far as the walk knows), each at least
-``ROOT_SLICE_MIN_SECONDS`` (every root was visited by then), pass after pass (at most
-``ROOT_PASSES_MAX``), each resuming from its stored
-position (one root result: the counts of every slice, ``walk_slices``). So one root larger
-than the budget no longer holds every root after it unvisited: a growing estate's
-``roots_unvisited`` falls every run while the large root resumes. A refresh is never
-sliced (it resumes ahead of the roots no walk has reached). A
+Scheduling. A run first applies
+the change feed to every root that follows it (``capture_mail.schedule_units`` order, the
+one rule shared with the mail capture: the oldest feed position first), a root whose
+refresh is due among them: a follow reads only what changed, so no walk holds back
+another library's new changes. Each follow gets a fair slice of ``FOLLOW_PASS_SHARE`` of
+the budget (all of it when no root walks): a follow its slice cuts keeps its root
+complete and its feed position, and every entry it applied passes by its eTag next run,
+so a long backlog catches up across runs without holding back the follows after it or
+the walks. A root marked ``FOLLOW_OPEN`` at a run's start was killed in its follow and
+follows again (a follow moves no position and forgets no folder until it ends). Then every root that walks gets a fair share of the
+budget left, except that the refreshes share one share between them (the open one first; so at most one library at a time has an open refresh, and the others follow their
+feeds until their turn; once no walk is cut, what is left starts the refreshes still
+waiting), in this order (:meth:`SharePointCapture._walk_rank`): open walks (a cut
+refresh or a cut first walk) the one due longest ago first, walks not started yet (a
+first walk, a walk a change the feed cannot settle forces, a due root that could not
+follow its feed this run: no position, its feed refused or unread, permissions unknown),
+refreshes not started yet (the root walked longest ago first; each of their roots
+followed its feed this run), then roots with a terminal reason (``not_visible``,
+``source_error:http_403``). The first pass spends at most ``FIRST_WALK_PASS_SHARE`` of
+the budget left when it begins (only the open walk due longest ago resumes with at least
+``ROOT_SLICE_MIN_SECONDS``, so a root larger than one budget completes within bounded
+runs): each walk's slice is its share of the budget left above that reserve, with no
+floor (a 20 s floor gave each first large root of a 224-root estate three times its
+share and left 78 roots after them unreached, live 2026-10-18T09:46Z at dabe69ce3), so
+what a small root leaves goes to the walks after it and the first pass reaches every
+root. A walk its slice cuts keeps its position like any cut walk. A slice cuts its walk
+only once that slice moved it on (read a child or ended a folder), so a slice shorter
+than one listing does not cut the walk where the last one did, every pass and every run;
+it cuts inside a listing (the resumed walk lists the folder again and skips the children
+it holds), never only between folders (one listing's files ran 224 s past its slice
+live, b38701bd1 at 2026-10-18T10:41Z). Once every walk had its slice, the budget left
+goes to the walks slices cut, the one with the
+fewest folders left first (the nearest its end as far as the walk knows), round after
+round, each at least
+``ROOT_SLICE_MIN_SECONDS`` (at most ``ROOT_PASSES_MAX`` rounds), each resuming from its
+stored position (one root result: the counts of every slice, ``walk_slices``). No walk
+is exempt from its share: a refresh is sliced too (until 12-15 it ran on the run's whole
+budget, and new daily refreshes waited behind never-finished first walks, so neither
+finished), so no single long walk, refresh or first walk, holds the queue. A root that
+followed its feed and whose walk the budget did not reach is ``deferred`` with
+``walk_deferred`` (why it was due); a root that followed and then walked has one result,
+``followed``, with the counts of both. A
 root the time budget reaches before
 reading anything is deferred (``deferred``): nothing of it is read or written, so a
 complete root stays complete with its walked folders and feed position; a terminal
@@ -402,6 +421,19 @@ from .captured_text import (COMPRESSED_SUFFIX, DROPPED_SUFFIX, OCR_DEFERRED,  # 
                             capture_text, captured_text, file_type, inflate, member_view,
                             ocr_digest, read_blob, read_dropped, reading_key, readings_of,
                             split_member, write_dropped)
+
+def _fsync_dir(path: Path) -> None:
+    """A directory's entries (a rename, an unlink) made durable."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+# a kept original is stored compressed only when that saves at least this share of it
+# (storage plumbing, not meaning: JPEG, PDF and Office files rarely shrink by 10%)
+ORIGINALS_MIN_SAVING = 0.10
 from .text_formats import terminal_class
 from .capture_store import (BLOB_FILE_MODE, SourceKind, blob_dir_mode,
                             register_source_kind, sqlite_bytes, checkpoint, wal_journal)
@@ -497,6 +529,14 @@ NAMED_OUTCOMES = ("captured", "unchanged", "held_fresh", "out_of_scope", "outsid
 # over every root spends (module docstring, Scheduling): the rest resumes the walks its
 # slices cut.
 FIRST_WALK_PASS_SHARE = 0.5
+# The most of a run's budget (what is left when the follows begin) the change-feed follows
+# spend, each following root a fair slice of it (what one leaves goes to those after it): a
+# library with a long feed backlog catches up across runs, never holding back the follows
+# after it or the walks.
+FOLLOW_PASS_SHARE = 0.5
+# The reason a root carries while its follow runs: a root still marked so at the next run
+# was killed in its follow, and follows again (``_full_walk_due``).
+FOLLOW_OPEN = "follow_open"
 # A resumed walk's least slice on the run's later passes (every root visited by then).
 ROOT_SLICE_MIN_SECONDS = 20.0
 # The run's passes over the roots its slices cut (the first pass over every root aside).
@@ -814,7 +854,7 @@ class SharePointCaptureStore:
         # schema version 1 reads either layout.
         have = {r[1] for r in self.db.execute("PRAGMA table_info(blobs)")}
         with self.db:
-            for column in ("dropped_at TEXT", "stored_bytes INTEGER"):
+            for column in ("dropped_at TEXT", "stored_bytes INTEGER", "kept_plain_at TEXT"):
                 if column.split()[0] not in have:
                     self.db.execute(f"ALTER TABLE blobs ADD COLUMN {column}")
 
@@ -945,12 +985,17 @@ class SharePointCaptureStore:
             raise CaptureError("blob_digest_invalid")
         raw = blob_path(self.blobs, digest)
         packed = blob_path(self.blobs, digest, COMPRESSED_SUFFIX)
-        if not raw.exists() and packed.exists():
-            content = inflate(packed.read_bytes())
-        elif not raw.exists() and self.original_dropped(digest):
-            raise CaptureError("original_dropped")
-        else:
+        # the bytes file first, then the compressed one: a compression finishing between
+        # two checks removes the bytes only after the compressed form is in place
+        try:
             content = raw.read_bytes()
+        except FileNotFoundError:
+            try:
+                content = inflate(packed.read_bytes())
+            except FileNotFoundError:
+                if self.original_dropped(digest):
+                    raise CaptureError("original_dropped") from None
+                raise
         if content is None or sha256(content).hexdigest() != digest:
             raise CaptureError("blob_digest_mismatch")
         return content
@@ -1612,6 +1657,14 @@ class SharePointCaptureStore:
                      row["item_id"]))
         return gone, list(within.values())
 
+    def remove_deleted(self, drive_id: str, item_id: str) -> int:
+        """A file the drive's change feed lists as deleted: its current version is gone
+        from where it was (``absent_after_resync``, hidden from every reader), as a full
+        walk's reconcile records a file it no longer lists. Returns the versions
+        superseded (0: none was current)."""
+        with self.db:
+            return self._supersede_current(drive_id, item_id, self.now(), ABSENT)
+
     def retire_nested_roots(self, drive_id: str, root_path: str) -> int:
         """Forget the walk state of the drive's other roots under ``root_path`` once a
         full walk of it listed everything (a library-wide root replacing folder roots):
@@ -1690,31 +1743,58 @@ class SharePointCaptureStore:
         return [r for r in rows if self._awaits_reading(r["text_status"],
                                                         json.loads(r["record"]))]
 
-    def _compress(self, digest: str) -> bool:
+    def _compress(self, digest: str, min_saving: float = 0.0) -> bool:
+        """:meth:`_compressed` as a yes or no."""
+        return self._compressed(digest, min_saving) == "compressed"
+
+    def _compressed(self, digest: str, min_saving: float = 0.0) -> str:
         """A blob held as its bytes stored zlib-compressed instead (``<sha256>.z``,
-        written before the bytes go); False when not held as its bytes or unreadable."""
+        written durably and read back before the bytes go); kept as its bytes when
+        compressing would save less than ``min_saving`` of its size (a JPEG, most PDFs
+        and Office files are compressed already). Returns
+        ``compressed``, ``absent``, ``unreadable``, ``plain`` (saves too little; recorded) or
+        ``unverified`` (the compressed copy did not read back as the bytes: removed)."""
         import zlib
 
         raw = blob_path(self.blobs, digest)
         if not raw.exists():
-            return False
+            return "absent"
         try:
             content = self.blob(digest)
         except (CaptureError, OSError):
-            return False
+            return "unreadable"
         packed = zlib.compress(content, 6)
+        if min_saving > 0 and len(packed) > len(content) * (1.0 - min_saving):
+            with self.db:   # decided: a later run does not compress it again
+                self.db.execute("UPDATE blobs SET kept_plain_at=? WHERE sha256=?",
+                                (self.now(), digest))
+            return "plain"
         target = blob_path(self.blobs, digest, COMPRESSED_SUFFIX)
         temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, BLOB_FILE_MODE)
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(packed)
+            handle.flush()
+            os.fsync(handle.fileno())   # the bytes on disk before the name points at them
         os.chmod(temporary, BLOB_FILE_MODE)
         os.replace(temporary, target)
+        _fsync_dir(target.parent)        # the rename itself survives a crash
+        # The compressed form read back and re-hashed before the bytes file goes: a copy
+        # that does not read back as exactly these bytes is removed and the bytes kept.
+        try:
+            back = inflate(target.read_bytes())
+        except (OSError, ValueError):
+            back = None
+        if back is None or sha256(back).hexdigest() != digest:
+            target.unlink(missing_ok=True)
+            _fsync_dir(target.parent)
+            return "unverified"
         with self.db:
             self.db.execute("UPDATE blobs SET stored_bytes=? WHERE sha256=?",
                             (len(packed), digest))
         raw.unlink()
-        return True
+        _fsync_dir(raw.parent)
+        return "compressed"
 
     def settle_original(self, digest: str, *, content: bytes | None = None,
                         defer_ocr: bool = False) -> str:
@@ -1947,6 +2027,52 @@ class SharePointCaptureStore:
         result["vacuum"] = self._vacuum(free_bytes) if vacuum else "skipped:not_asked"
         result["bytes_after"] = self._disk_bytes()
         return result
+
+    def compress_originals(self, *, min_saving: float = ORIGINALS_MIN_SAVING,
+                           max_seconds: float | None = None,
+                           monotonic: Callable[[], float] = time.monotonic
+                           ) -> dict[str, Any]:
+        """Originals the store keeps as their bytes (small ones, containers, ones it could
+        not read: :meth:`settle_original` keeps them) stored zlib-compressed instead, as
+        the texts are (storage-arch-1215: 321,607 originals, 39.6 GB, held as they are;
+        a 300-file sample compressed 1.56x, its non-PDF/Office/image files 2.24x). Every
+        reader reads them unchanged: :meth:`blob` (and the offload reader of
+        ``operator_api.prepared_area``) open the ``.z`` form and re-hash it. A version
+        whose bytes a reading still needs (:meth:`_pending_rows`) keeps its bytes file, as
+        does one that would save less than ``min_saving``. Bounded by ``max_seconds``
+        (the caller holds the capture's cycle lock); a later run goes on where this one
+        stopped (a compressed original is no longer held as its bytes). Counts and bytes
+        only."""
+        started = monotonic()
+        out: dict[str, Any] = {"compressed": 0, "kept_saving_small": 0, "kept_pending": 0,
+                               "kept_absent": 0, "bytes_before": 0, "bytes_after": 0,
+                               "stopped_at_time": False}
+        for (digest,) in self.db.execute(
+                "SELECT sha256 FROM blobs WHERE kind <> 'text' AND dropped_at IS NULL "
+                "AND stored_bytes IS NULL AND kept_plain_at IS NULL ORDER BY sha256"
+        ).fetchall():
+            if max_seconds is not None and monotonic() - started > max_seconds:
+                out["stopped_at_time"] = True
+                break
+            raw = blob_path(self.blobs, digest)
+            if not raw.exists():
+                out["kept_absent"] += 1
+                continue
+            if self._pending_rows(digest):
+                out["kept_pending"] += 1
+                continue
+            size = raw.stat().st_size
+            outcome = self._compressed(digest, min_saving)
+            if outcome == "compressed":
+                out["compressed"] += 1
+                out["bytes_before"] += size
+                out["bytes_after"] += blob_path(self.blobs, digest,
+                                                COMPRESSED_SUFFIX).stat().st_size
+            elif outcome == "plain":
+                out["kept_saving_small"] += 1
+            else:   # unreadable, unverified, gone meanwhile: kept, tried again next run
+                out[f"kept_{outcome}"] = out.get(f"kept_{outcome}", 0) + 1
+        return out
 
     # The mail store's own measure and rewrite (same attributes: ``db``, ``path``,
     # ``root``, ``blobs``, ``_reopen``), one copy of each.
@@ -2798,19 +2924,24 @@ class SharePointCapture:
         return now + share * max(0.0, min(ends) - now)
 
     def _sliced_walk(self, roots_left: int | None, reader: Any, drive_id: str, root: str,
-                     *, reserve: float = 0.0, least: float = 0.0,
+                     *, reserve: float = 0.0, least: float = 0.0, until: float | None = None,
                      **walk: Any) -> dict[str, Any]:
         """:meth:`_walk` within the root's fair share of the budget left: the budget left
         above ``reserve`` (all of it once only the reserve is left) over ``roots_left``,
         the roots of the pass not reached yet, at least ``least`` (never past the run's
-        deadline; module docstring, Scheduling). ``roots_left`` None (a refresh) or a run without a budget: the run's deadline alone.
-        ``slice_cut``: the slice, not the run's budget, cut the walk and its position is
-        kept, so a later pass may resume it."""
+        deadline; module docstring, Scheduling); ``until``: the slice ends then instead.
+        ``roots_left`` None or a run without a budget: the
+        run's deadline alone. ``slice_cut``: the slice, not the run's budget, cut the walk
+        and its position is kept, so a later pass may resume it."""
         if roots_left is not None and self._deadline is not None:
-            left = max(0.0, self._deadline - self._monotonic())
-            share = (left - reserve if left > reserve else left) / max(1, roots_left)
-            self._slice_length = max(least, share)
-            self._slice = self._monotonic() + self._slice_length
+            now = self._monotonic()
+            if until is not None:
+                self._slice_length = max(0.0, until - now)
+            else:
+                left = max(0.0, self._deadline - now)
+                share = (left - reserve if left > reserve else left) / max(1, roots_left)
+                self._slice_length = max(least, share)
+            self._slice = now + self._slice_length
             # The slice cuts its walk only once this slice moved it on (a child read or a
             # folder ended): a slice shorter than one listing and its first child would
             # otherwise cut the walk where the last one did, every pass and every run.
@@ -3589,7 +3720,7 @@ class SharePointCapture:
     # ---------------------------------------------------------------- per root
 
     def _walk(self, reader: Any, drive_id: str, root: str, *, max_depth: int,
-              max_folders: int, why: str = "first_walk", cursor: str | None = None,
+              max_folders: int | None, why: str = "first_walk", cursor: str | None = None,
               cursor_read_at: str | None = None) -> dict[str, Any]:
         """List every folder under ``root`` (breadth first, bounded) and capture its
         files; every listed folder is recorded by item id for the change feed. A walk the
@@ -3638,7 +3769,8 @@ class SharePointCapture:
                 if self._spent():
                     cut = True
                     break
-                if not folder["listed"] and listed >= max_folders:
+                if (max_folders is not None and not folder["listed"]
+                        and listed >= max_folders):
                     reasons.add("folder_bound")
                     break
                 held: set[str] = set(folder["held"])
@@ -3772,18 +3904,23 @@ class SharePointCapture:
         return walk
 
     def _follow(self, reader: Any, drive_id: str, root: str, changes: Sequence[Mapping], *,
-                reread_since: str | None = None) -> dict[str, Any] | None:
+                reread_since: str | None = None, during_refresh: bool = False
+                ) -> dict[str, Any] | None:
         """Apply the drive's change-feed entries to one root whose last full walk was
         complete (module docstring, Incremental). ``reread_since``: its permission
         position is older than the bound, so an entry whose version is captured already is
         read again too, unless its permissions were read at or after this time (the first
         run of the re-read), after the changed entries (module docstring, Permission
         re-reads). ``None`` when an entry needs a full walk instead; nothing is reconciled
-        here."""
+        here. ``during_refresh``: the root's refresh is open (module docstring, Refresh
+        walks): only new or changed files under the folders the refresh listed again are
+        captured; whatever needs a walk is left to the refresh, and the root's state and
+        feed position stay as they are (the replay after the refresh applies the rest)."""
         store = self.store
         folders = store.walked_folders(drive_id, root)
         files: list[Mapping[str, Any]] = []
         rereads: list[Mapping[str, Any]] = []
+        deleted: list[str] = []   # captured files of the root the feed says were deleted
         for change in changes:
             known = folders.get(change["id"])
             if known is not None:
@@ -3792,15 +3929,26 @@ class SharePointCapture:
                             and change["parent_id"] != known["parent_id"])
                         or (change["name"] is not None and known["name"] is not None
                             and change["name"] != known["name"])):
+                    if during_refresh:
+                        continue
                     return None   # a walked folder renamed, moved, deleted or re-shared
                 continue
             current = store.current(drive_id, change["id"])
             in_root = current is not None and current["root_path"] == root
             if change["deleted"]:
-                if in_root:
-                    return None   # a captured file deleted (a deleted entry may lack its
-                continue          # file facet): the full walk reconciles it
+                if in_root and not during_refresh:
+                    # A captured file deleted: items holds files only, and a walked
+                    # folder was settled above (a deleted entry may lack its file facet,
+                    # and a stored record keeps no kind: it is known by its item id). It
+                    # is gone from where it was, as the walk's
+                    # reconcile would say, hidden from every reader; the rest of the
+                    # feed still applies (live 12-01..16: one deletion froze a library's
+                    # feed until a full walk).
+                    deleted.append(change["id"])
+                continue
             if change["kind"] == "folder" and change["parent_id"] in folders:
+                if during_refresh:
+                    continue
                 return None       # a folder new under a walked one (created or moved in)
             if change["kind"] != "file":
                 continue
@@ -3817,17 +3965,28 @@ class SharePointCapture:
                     rereads.append(change)   # its permissions may have changed unannotated
                     continue
                 files.append(change)
-            elif in_root:
+            elif in_root and not during_refresh:
                 return None       # moved out of the walked folders
         counts = _new_counts()
         counts["permissions_reread"] = len(rereads)
         files += rereads
         started = store.now()
-        store.save_root(drive_id, root, status="in_progress", reason=None,
-                        round_started_at=started)
+        before = store.root_state(drive_id, root) or {}
+
+        def walk_instead() -> None:
+            # the feed cannot settle it after all: the root's state back as it was
+            if not during_refresh:
+                store.save_root(drive_id, root, status=before.get("status", "complete"),
+                                reason=before.get("reason"))
+
+        if not during_refresh:
+            store.save_root(drive_id, root, status="in_progress", reason=FOLLOW_OPEN,
+                            round_started_at=started)
         reasons: set[str] = set()
         cut = False
         try:
+            for item_id in deleted:   # local writes, no source read: never cut
+                counts[ABSENT] += store.remove_deleted(drive_id, item_id)
             for change in files:
                 if self._spent():
                     # The root stays complete: its position is kept, and the next follow
@@ -3837,11 +3996,18 @@ class SharePointCapture:
                 try:
                     record = reader.get_item(self.actor, change["id"])
                 except (NotVisible, SourceNotFound, SourceUnavailable):
+                    if during_refresh:
+                        continue
+                    walk_instead()
                     return None   # withheld or gone since: the full walk records which
                 if record.get("kind") != "file" or not _under(record["path"], root):
+                    if during_refresh:
+                        continue
+                    walk_instead()
                     return None
                 counts["feed_changes"] += 1
                 self._capture_file(reader, drive_id, root, record, counts)
+                self._slice_moved = True   # its slice may cut it from here on
             if not cut and not self._spent():
                 # Versions an earlier reader could not read: a followed root is walked in
                 # full only every ``full_walk_hours``, so they are read again here too.
@@ -3854,17 +4020,8 @@ class SharePointCapture:
                     "why": None}
         return {"reader": reader, "drive_id": drive_id, "root": root, "started": started,
                 "reasons": reasons, "counts": counts, "round": "incremental", "why": None,
-                "cut": cut, "reread": reread_since is not None}
-
-    def _will_walk(self, drive_id: str, root: str, feed: Mapping[str, Any],
-                   hours: int) -> bool:
-        """The root's run is a walk (``capture``'s choice before it follows a change
-        feed): a stored walk position, a full walk due, an expired or missing cursor."""
-        if self.store.walk_position(drive_id, root) is not None:
-            return True
-        return (self._full_walk_due(drive_id, root, hours) is not None
-                or root in feed["expire"] or feed["changes"] is None
-                or self.store.position(drive_id, root) is None)
+                "cut": cut, "reread": reread_since is not None,
+                "during_refresh": during_refresh}
 
     def _full_walk_due(self, drive_id: str, root: str, hours: int) -> str | None:
         """Why this root's run must be a full walk, or ``None`` when its drive's change
@@ -3874,14 +4031,26 @@ class SharePointCapture:
         if walked is None:
             return "first_walk"
         state = self.store.root_state(drive_id, root) or {}
+        if (state.get("status") == "in_progress" and state.get("reason") == FOLLOW_OPEN
+                and self.store.walk_position(drive_id, root) is None):
+            # A follow the process was killed in (12-10, 12-14: child_timeout and a
+            # SIGKILL): a follow moves no feed position and forgets no walked folder until
+            # it ends, so the root follows again from where it was (the entries it applied
+            # pass by their eTags) instead of walking whole. A walk marks no FOLLOW_OPEN.
+            state = {**state, "status": "complete", "reason": None}
         if state.get("status") != "complete" and state.get("reason") != CONTENT_INCOMPLETE:
             return "incomplete_before"
         if self._age(walked) >= timedelta(hours=hours):
             return "walk_due"
-        if (self.store.position(drive_id, root) is not None
-                and self.store.permission_position(drive_id, root) is None):
+        if self._permissions_unknown(drive_id, root):
             return "permissions_unknown"   # nothing says which entries were re-read
         return None
+
+    def _permissions_unknown(self, drive_id: str, root: str) -> bool:
+        """The root has a feed position but no permission position (a store from before
+        it): nothing says which feed entries had their permissions re-read."""
+        return (self.store.position(drive_id, root) is not None
+                and self.store.permission_position(drive_id, root) is None)
 
     def _age(self, stamp: str) -> timedelta:
         return self.store._clock() - datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S.%fZ"
@@ -3908,12 +4077,18 @@ class SharePointCapture:
         return list(latest.values()), delta_url
 
     def _follows(self, drive_id: str, root: str, hours: int) -> dict[str, Any] | None:
-        """The root's feed position when its next run may follow the change feed (its
-        last full walk complete, or lacking only bytes, and not due; no walk cut)."""
-        if (self.store.walk_position(drive_id, root) is not None
-                or self._full_walk_due(drive_id, root, hours) is not None):
+        """The root's feed position when its next run may follow the change feed: its
+        last full walk complete (or lacking only bytes), no walk of it open, and no full
+        walk due but the refresh (``walk_due``): a root waiting for its refresh follows
+        its feed until the refresh starts (decision
+        2026-12-15-sharepoint-follow-until-refresh), so no other walk can hold its new
+        changes back."""
+        if self.store.walk_position(drive_id, root) is not None:
             return None
-        return self.store.position(drive_id, root)
+        why = self._full_walk_due(drive_id, root, hours)
+        if why == "walk_due" and not self._permissions_unknown(drive_id, root):
+            why = None
+        return None if why is not None else self.store.position(drive_id, root)
 
     def _feeds(self, plans: Sequence[tuple], hours: int) -> dict[str, dict[str, Any]]:
         """Per drive of the run, one feed read before any walk, from the oldest position
@@ -3931,6 +4106,8 @@ class SharePointCapture:
             roots = [p[3] for p in plans if p[2] == drive_id]
             self.store.seed_positions(drive_id, roots)
             following = {r: f for r in roots if (f := self._follows(drive_id, r, hours))}
+            refreshing = {r: f for r in roots if self._refresh_open(drive_id, r)
+                          and (f := self.store.position(drive_id, r))}
             reread = [r for r in following if self._reread_due(drive_id, r)]
             feed: dict[str, Any] = {"changes": None, "cursor": None, "read_at": None,
                                     "why": None, "expire": [], "reread": reread}
@@ -3940,8 +4117,8 @@ class SharePointCapture:
                 continue
             feed["read_at"] = self.store.now()
             try:
-                if following:
-                    starts = [*following.values(), *(
+                if following or refreshing:
+                    starts = [*following.values(), *refreshing.values(), *(
                         self.store.permission_position(drive_id, r) for r in reread)]
                     oldest = min(starts, key=lambda f: f["read_at"] or "")
                     feed["changes"], feed["cursor"] = self._feed(reader, drive_id,
@@ -3953,6 +4130,11 @@ class SharePointCapture:
                             cursor=self._fresh_cursor(reader, drive_id),
                             expire=sorted(following))
         return feeds
+
+    def _refresh_open(self, drive_id: str, root: str) -> bool:
+        """A refresh of the root is cut and open (its walk position says ``refresh``)."""
+        position = self.store.walk_position(drive_id, root)
+        return position is not None and bool(position.get("refresh"))
 
     def _fresh_cursor(self, reader: Any, drive_id: str) -> str | None:
         """The drive's current change-feed cursor (``token=latest``), or None."""
@@ -3969,6 +4151,13 @@ class SharePointCapture:
         store = self.store
         drive_id, root, reasons = walk["drive_id"], walk["root"], set(walk["reasons"])
         counts = walk["counts"]
+        if walk.get("during_refresh"):
+            # Its refresh is open: the root keeps its state until the refresh ends.
+            state = store.root_state(drive_id, root) or {}
+            return {"status": state.get("status"), "complete": state.get("status") == "complete",
+                    "reason": state.get("reason"), "round": "incremental",
+                    "full_walk_reason": None, "walk_position": None, "counts": counts,
+                    "during_refresh": True}
         try:
             if not reasons and walk["round"] == "full":
                 # Everything under the root was listed: what the walk did not see is gone
@@ -4051,6 +4240,29 @@ class SharePointCapture:
             return TERMINAL, ""
         return PENDING, ""
 
+    def _walk_rank(self, drive_id: str, root: str, why: str, hours: int
+                   ) -> tuple[int, str]:
+        """Where a root that walks this run stands among the walks (module docstring,
+        Scheduling): ``0`` an open walk (a cut refresh or a cut first walk), the one due
+        longest ago first (a refresh: when its last full walk became due again; any other
+        walk: when it started); ``1`` a walk not started yet (a first walk, a walk a
+        change the feed cannot settle forces); ``2`` a refresh not started yet, the root
+        walked longest ago first; ``3`` a root with a terminal reason. Ties keep the
+        schedule's order."""
+        position = self.store.walk_position(drive_id, root)
+        walked = self.store.walked_at(drive_id, root)
+        if position is not None:
+            if position.get("refresh") and walked is not None:
+                due = datetime.strptime(walked, "%Y-%m-%dT%H:%M:%S.%fZ") + timedelta(
+                    hours=hours)
+                return 0, due.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            return 0, position["started_at"]
+        if why == "walk_due":
+            return 2, walked or ""
+        if terminal_reason((self.store.root_state(drive_id, root) or {}).get("reason")):
+            return 3, ""
+        return 1, ""
+
     def _deferred(self, drive_id: str, root: str, hours: int) -> dict[str, Any]:
         """A root the time budget reached before reading anything (``deferred``): nothing
         is read, and its state, walked folders, walk position and feed position stay as
@@ -4084,7 +4296,7 @@ class SharePointCapture:
                            else "drive_delta" if follows else None)}
 
     def capture_root(self, reader: Any, drive_id: str, root: str, *, max_depth: int,
-                     max_folders: int) -> dict[str, Any]:
+                     max_folders: int | None) -> dict[str, Any]:
         """One root walked and finished on its own (``run`` walks all roots first)."""
         return self._finish(self._walk(reader, drive_id, root, max_depth=max_depth,
                                        max_folders=max_folders))
@@ -4165,116 +4377,194 @@ class SharePointCapture:
         self.first_tried, self.failed_reads, self.repaired = set(), set(), {}
         if self.retry_first is not None:
             self._retry_first(ordered)
-        feeds = self._feeds(ordered, scope.full_walk_hours)
-        # Brand-new daily refreshes of already-complete roots (not cut refreshes already
-        # in FRONTIER) wait until after
-        # Pass 1 and the reserve passes finish sliced walks, so an unsliced daily refresh
-        # never consumes the reserve while never-completed initial walks starve. When any
-        # such refresh is pending, TERMINAL roots wait behind them too so schedule_units
-        # priority (FRONTIER < PENDING < COMPLETE < TERMINAL) stays intact.
-        standings = [self._standing(drive_id, root)
-                     for _entry, _reader, drive_id, root, _target in ordered]
-        new_refresh = [
-            self.store.walk_position(drive_id, root) is None
-            and self._full_walk_due(drive_id, root, scope.full_walk_hours) == "walk_due"
-            for _entry, _reader, drive_id, root, _target in ordered
-        ]
-        has_new_refresh = any(new_refresh)
-        deferred_terminal = [
-            has_new_refresh and tier == TERMINAL
-            for tier, _key in standings
-        ]
-        # Which roots Pass 1 walks (resumed, first, incomplete or uncursored), not follows
-        # and not deferred brand-new daily refreshes: a root's fair slice is the budget
-        # left over the walks after it, never over followed roots or deferred refreshes.
-        walking = [
-            not is_new_refresh and not is_deferred_terminal
-            and self._will_walk(drive_id, root, feeds[drive_id], scope.full_walk_hours)
-            for is_new_refresh, is_deferred_terminal,
-                (_entry, _reader, drive_id, root, _target)
-            in zip(new_refresh, deferred_terminal, ordered)
-        ]
+        hours = scope.full_walk_hours
+        feeds = self._feeds(ordered, hours)
         results: dict[tuple[int, str], dict[str, Any]] = {}
         bounds: list[CaptureTarget] = []   # each walk's target (its depth and folder bounds)
-        pending_refreshes: list[tuple[dict[str, Any], Any, str, str, CaptureTarget]] = []
-        pending_terminals: list[tuple[dict[str, Any], Any, str, str, CaptureTarget]] = []
+        # First every root that follows its drive's change feed applies it, a root whose
+        # refresh is due too (it follows until its refresh starts; decision
+        # 2026-12-15-sharepoint-follow-until-refresh): a follow reads only what changed,
+        # so no walk, however long, holds back another library's new changes.
+        planned: list[tuple[tuple, str]] = []   # (plan, why) of each root that walks
+
+        def follows(plan: tuple) -> bool:
+            drive_id, root = plan[2], plan[3]
+            feed = feeds[drive_id]
+            if feed["changes"] is None or root in feed["expire"]:
+                return False
+            if self.store.walk_position(drive_id, root) is not None:
+                return self._refresh_open(drive_id, root)
+            return self._follows(drive_id, root, hours) is not None
+
+        # Each follow's slice of FOLLOW_PASS_SHARE of the budget left: a follow its slice
+        # cuts keeps its root complete and its feed position; every entry it applied is
+        # captured, so the next run passes those by their eTags and goes on from there.
+        following = [plan for plan in ordered if follows(plan)]
+        # without a walk to leave room for (every root only follows), the follows share
+        # the whole budget
+        walking = any(plan not in following or self.store.walk_position(plan[2], plan[3])
+                      is not None or self._full_walk_due(plan[2], plan[3], hours) is not None
+                      for plan in ordered)
+        follow_end = (None if self._deadline is None else self._monotonic()
+                      + (FOLLOW_PASS_SHARE if walking else 1.0)
+                      * max(0.0, self._deadline - self._monotonic()))
+        followed = 0
+
+        def follow(plan: tuple, **kwargs: Any) -> dict[str, Any] | None:
+            nonlocal followed
+            entry, reader, drive_id, root, _target = plan
+            if follow_end is not None:
+                now = self._monotonic()
+                self._slice = now + max(0.0, follow_end - now) / max(
+                    1, len(following) - followed)
+                self._slice_moved = False   # a slice cuts only after one entry applied
+            followed += 1
+            try:
+                return self._follow(reader, drive_id, root, feeds[drive_id]["changes"],
+                                    **kwargs)
+            finally:
+                self._slice, self._slice_moved = None, True
+
+        for plan in ordered:
+            entry, reader, drive_id, root, _target = plan
+            feed = feeds[drive_id]
+            if self._spent():
+                results[(entry["index"], root)] = self._deferred(drive_id, root, hours)
+                continue
+            if self.store.walk_position(drive_id, root) is not None:
+                if plan in following:
+                    # Its refresh is open: what changed under the folders it listed again
+                    # is captured now, not only once the refresh ends.
+                    walks.append((entry, follow(plan, during_refresh=True)))
+                    bounds.append(_target)
+                planned.append((plan, "resumed"))
+                continue
+            why = self._full_walk_due(drive_id, root, hours)
+            if plan in following:
+                held = (self.store.permission_position(drive_id, root)
+                        if root in feed["reread"] else None)
+                walk = follow(plan, reread_since=None if held is None
+                              else held["reread_at"] or feed["read_at"])
+                if walk is not None:
+                    walks.append((entry, walk))
+                    bounds.append(_target)
+                    if why is None:
+                        continue
+                else:
+                    # The feed cannot settle it: its copy is behind until a walk, so the
+                    # walk is its own (rank 1), never a turn in the refreshes' shared share, even when
+                    # its refresh is due too (live 12-01..16: 19 libraries due for their
+                    # refresh met one such change and waited 10-15 days in that share behind
+                    # the open walks, their feed position frozen).
+                    why = "structural_change"
+            elif why is None or why == "walk_due":
+                # It could not follow this run (its feed refused or unread, no feed
+                # position, an unknown permission position): behind like the above, so
+                # it walks on its own, never in the shared share of the refreshes whose roots
+                # follow their feeds meanwhile.
+                why = (feed["why"] if root in feed["expire"]
+                       else "permissions_unknown" if why == "walk_due"
+                       and self._permissions_unknown(drive_id, root)
+                       else feed["why"] or "no_cursor")
+            planned.append((plan, why))
+        # Then every walk gets a fair share of what is left (module docstring,
+        # Scheduling): open walks (a cut refresh or a cut first walk) the one due longest
+        # first, then walks not started yet, then refreshes not started, the one walked
+        # longest ago first, then roots with a terminal reason. The refreshes share one
+        # share between them: its root follows its feed until a refresh
+        # starts, so they run one after another, the open one first, and a cut of that share
+        # stops starting new ones, while every library with no current copy gets its own share.
+        planned.sort(key=lambda pair: self._walk_rank(pair[0][2], pair[0][3], pair[1], hours))
+        lane = [pair for pair in planned
+                if pair[1] == "walk_due" or self._refresh_open(pair[0][2], pair[0][3])]
+        units: list[Any] = []   # each walk on its own
+        for pair in planned:
+            if pair not in lane:
+                units.append(pair)
+            elif "lane" not in units:
+                units.append("lane")
         # The budget the first pass leaves for the walks its slices cut.
         reserve = (0.0 if self._deadline is None else (1 - FIRST_WALK_PASS_SHARE)
                    * max(0.0, self._deadline - self._monotonic()))
-        # The walk a run cut that started earliest (first in the schedule) resumes with at
-        # least ROOT_SLICE_MIN_SECONDS, so a root larger than one budget still completes
-        # within a bounded number of runs; only it, so it cannot starve the rest.
+        # The open walk due longest ago resumes with at least ROOT_SLICE_MIN_SECONDS, so a
+        # root larger than one budget still completes within a bounded number of runs;
+        # only it, so it cannot starve the rest.
         oldest_floored = False
-        for number, (entry, reader, drive_id, root, target) in enumerate(ordered):
-            if new_refresh[number]:
-                pending_refreshes.append((entry, reader, drive_id, root, target))
-                continue
-            if deferred_terminal[number]:
-                pending_terminals.append((entry, reader, drive_id, root, target))
-                continue
-            feed, walk = feeds[drive_id], None
-            if self._spent():
-                results[(entry["index"], root)] = self._deferred(drive_id, root,
-                                                                 scope.full_walk_hours)
-                continue
-            position = self.store.walk_position(drive_id, root)
-            if position is not None:
-                why = "resumed"
-            else:
-                why = self._full_walk_due(drive_id, root, scope.full_walk_hours)
-                if why is None and root in feed["expire"]:
-                    why = feed["why"]
-                elif why is None and (feed["changes"] is None
-                                      or self.store.position(drive_id, root) is None):
-                    why = feed["why"] or "no_cursor"
-                if why is None:
-                    held = (self.store.permission_position(drive_id, root)
-                            if root in feed["reread"] else None)
-                    walk = self._follow(reader, drive_id, root, feed["changes"],
-                                        reread_since=None if held is None
-                                        else held["reread_at"] or feed["read_at"])
-                    why = "structural_change"
-            if walk is None:
-                # A refresh is never sliced;
-                # any other walk gets its share.
-                refresh = (bool(position.get("refresh")) if position is not None
-                           else why == "walk_due")
-                # This root walks (a change feed can force a complete one to), and so
-                # do the planned walks after it.
-                floor = why == "resumed" and not refresh and not oldest_floored
-                oldest_floored = oldest_floored or floor
-                walk = self._sliced_walk(None if refresh else 1 + sum(walking[number + 1:]),
-                                         reader, drive_id, root, reserve=reserve,
-                                         least=ROOT_SLICE_MIN_SECONDS if floor else 0.0,
-                                         max_depth=target.max_depth,
-                                         max_folders=target.max_folders, why=why,
-                                         cursor=feed["cursor"], cursor_read_at=feed["read_at"])
+        waiting: dict[tuple[int, str], str] = {}   # roots the budget left unwalked: why
+        started: set[tuple[int, str]] = set()
+
+        def defer(entry: dict[str, Any], drive_id: str, root: str, why: str) -> None:
+            results[(entry["index"], root)] = self._deferred(drive_id, root, hours)
+            waiting[(entry["index"], root)] = why
+
+        def walk_one(pair: tuple, roots_left: int, least: float, *, res: float = 0.0,
+                     until: float | None = None) -> dict[str, Any]:
+            (entry, reader, drive_id, root, target), why = pair
+            feed = feeds[drive_id]
+            walk = self._sliced_walk(roots_left, reader, drive_id, root, reserve=res,
+                                     least=least, until=until, max_depth=target.max_depth,
+                                     max_folders=target.max_folders, why=why,
+                                     cursor=feed["cursor"], cursor_read_at=feed["read_at"])
             walks.append((entry, walk))
             bounds.append(target)
+            return walk
+
+        def run_lane(roots_left: int, least: float, res: float) -> None:
+            # One share for every refresh left: each refresh in turn until the share ends
+            # or one is cut (its slice ended it: the next run, or a reserve pass, resumes it).
+            until = None
+            if self._deadline is not None:
+                left = max(0.0, self._deadline - self._monotonic())
+                share = (left - res if left > res else left) / max(1, roots_left)
+                until = self._monotonic() + max(least, share)
+            for pair in lane:
+                (entry, _reader, drive_id, root, _target), why = pair
+                key = (entry["index"], root)
+                if key in started:
+                    continue
+                if self._spent() or (until is not None and self._monotonic() >= until):
+                    defer(entry, drive_id, root, why)
+                    continue
+                started.add(key)
+                results.pop(key, None)
+                waiting.pop(key, None)
+                if walk_one(pair, 1, 0.0, until=until).get("position") is not None:
+                    until = self._monotonic()   # cut: no other refresh starts this pass
+
+        for number, unit in enumerate(units):
+            if unit == "lane":
+                first = lane[0][1] == "resumed" and not oldest_floored
+                oldest_floored = oldest_floored or first
+                run_lane(len(units) - number, ROOT_SLICE_MIN_SECONDS if first else 0.0,
+                         reserve)
+                continue
+            (entry, _reader, drive_id, root, _target), why = unit
+            if self._spent():
+                defer(entry, drive_id, root, why)
+                continue
+            floor = why == "resumed" and not oldest_floored
+            oldest_floored = oldest_floored or floor
+            walk_one(unit, len(units) - number, ROOT_SLICE_MIN_SECONDS if floor else 0.0,
+                     res=reserve)
         for _pass in range(ROOT_PASSES_MAX):
-            # Budget left after every root had its share: resume walks slices cut,
-            # prioritizing roots that have never completed a full walk so they reach
-            # delta sync instead of starving behind re-walks of already-complete roots,
-            # then fewest folders left first.
-            again = sorted(
-                (k for k, (_e, w) in enumerate(walks) if w.get("slice_cut")),
-                key=lambda k: (
-                    self.store.walked_at(walks[k][1]["drive_id"],
-                                         walks[k][1]["root"]) is not None,
-                    walks[k][1]["position"]["folders_left"],
-                    k,
-                ))
-            if not again or self._spent():
+            # Budget left after every walk had its share: the walks slices cut resume in
+            # turn, each at least ROOT_SLICE_MIN_SECONDS, pass after pass, the one with the
+            # fewest folders left first (the nearest its end as far as the walk knows). Once none is cut, what is
+            # left starts the refreshes still waiting.
+            again = sorted((k for k, (_e, w) in enumerate(walks) if w.get("slice_cut")),
+                           key=lambda k: (walks[k][1]["position"]["folders_left"], k))
+            if self._spent():
                 break
-            never_done = [k for k in again
-                          if self.store.walked_at(walks[k][1]["drive_id"],
-                                                  walks[k][1]["root"]) is None]
-            batch = never_done or again
-            for number, k in enumerate(batch):
+            if not again:
+                if any((p[0][0]["index"], p[0][3]) not in started for p in lane):
+                    run_lane(1, 0.0, 0.0)
+                    continue
+                break
+            for number, k in enumerate(again):
                 if self._spent():
                     break
                 entry, earlier = walks[k]
-                walk = self._sliced_walk(len(batch) - number, earlier["reader"],
+                walk = self._sliced_walk(len(again) - number, earlier["reader"],
                                          earlier["drive_id"], earlier["root"],
                                          least=ROOT_SLICE_MIN_SECONDS,
                                          max_depth=bounds[k].max_depth,
@@ -4284,36 +4574,13 @@ class SharePointCapture:
                                   for key, value in walk["counts"].items()}
                 walk["why"], walk["slices"] = earlier["why"], earlier.get("slices", 1) + 1
                 walks[k] = (entry, walk)
-        for entry, reader, drive_id, root, target in pending_refreshes:
-            feed = feeds[drive_id]
-            if self._spent():
-                results[(entry["index"], root)] = self._deferred(drive_id, root,
-                                                                 scope.full_walk_hours)
-                continue
-            walk = self._sliced_walk(None, reader, drive_id, root,
-                                     max_depth=target.max_depth,
-                                     max_folders=target.max_folders, why="walk_due",
-                                     cursor=feed["cursor"], cursor_read_at=feed["read_at"])
-            walks.append((entry, walk))
-            bounds.append(target)
-        for number, (entry, reader, drive_id, root, target) in enumerate(pending_terminals):
-            feed = feeds[drive_id]
-            if self._spent():
-                results[(entry["index"], root)] = self._deferred(drive_id, root,
-                                                                 scope.full_walk_hours)
-                continue
-            why = self._full_walk_due(drive_id, root, scope.full_walk_hours) or "incomplete_before"
-            walk = self._sliced_walk(len(pending_terminals) - number, reader, drive_id, root,
-                                     max_depth=target.max_depth,
-                                     max_folders=target.max_folders, why=why,
-                                     cursor=feed["cursor"], cursor_read_at=feed["read_at"])
-            walks.append((entry, walk))
-            bounds.append(target)
         finished = [(entry, walk, self._finish(walk)) for entry, walk in walks]
         for entry, walk, result in finished:
             drive_id, root = walk["drive_id"], walk["root"]
             feed = feeds[drive_id]
-            if walk["round"] == "incremental" and not walk.get("cut") and not walk["reasons"]:
+            if walk.get("during_refresh"):
+                pass   # its feed position stays the one read before its refresh (replayed)
+            elif walk["round"] == "incremental" and not walk.get("cut") and not walk["reasons"]:
                 # Every entry applied: the root moves to the run's new cursor. A re-read
                 # that ended moves its permission position to the cursor of its first run
                 # (every entry since read again at or after it).
@@ -4331,7 +4598,7 @@ class SharePointCapture:
                 if result["reason"] in (None, CONTENT_INCOMPLETE):
                     self.store.save_permission_position(drive_id, root, walk["walk_cursor"],
                                                         walk["cursor_read_at"])
-            if walk.get("cut"):
+            if walk.get("cut") and not walk.get("during_refresh"):
                 result["deferred"] = True   # complete, its follow left for a later run
                 if walk["reread"]:   # the next run resumes it past what it read
                     self.store.open_reread(drive_id, root, feed["cursor"], feed["read_at"])
@@ -4349,10 +4616,21 @@ class SharePointCapture:
             follows = self._follows(walk["drive_id"], walk["root"],
                                     scope.full_walk_hours) is not None
             result["cursor"] = ("walk_position" if walk.get("position") is not None
+                                or walk.get("during_refresh")
                                 else "drive_delta" if follows else None)
             if walk.get("slices", 1) > 1:
                 result["walk_slices"] = walk["slices"]   # resumed by this run's later passes
-            results[(entry["index"], walk["root"])] = result
+            key = (entry["index"], walk["root"])
+            followed = results.get(key)
+            if followed is not None and followed.get("round") == "incremental":
+                # It followed its feed, then its walk started: one result, every count.
+                result["counts"] = {name: followed["counts"].get(name, 0) + value
+                                    for name, value in result["counts"].items()}
+                result["followed"] = True
+            elif key in waiting and walk["round"] == "incremental":
+                # It followed its feed; the walk due after it waits for a later run.
+                result.update(deferred=True, walk_deferred=waiting[key])
+            results[key] = result
         for entry, _reader, _drive_id, root, _target in plans:   # in the scope's order
             entry["roots"].append(results[(entry["index"], root)])
         for entry in targets:
@@ -4682,6 +4960,56 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
                         help="each run first captures every SharePoint item a case original "
                              "under <state-dir>/case-originals names (named items first; "
                              "within the scope and the people exclusion only)")
+
+
+def library_currency(state_dir: Path | str) -> list[dict[str, Any]] | None:
+    """Every root of the capture store at ``state_dir`` and how current it is, read-only
+    (the one definition the capture freshness alarm reads, ``ops_alarms``):
+    ``current_at`` is the moment up to which the root holds every change its drive's feed
+    listed (its feed position: a follow that applied every entry moves it, a walk that
+    ended sets the cursor read before it; None: none kept), given only for a root that
+    completed a full walk (``walked_at``); a root that never did is ``first_seen`` (its
+    first captured version, else when its open walk started). ``open_walk``: a walk of it
+    is cut and open (``refresh``: a refresh, during which the root follows no feed).
+    ``terminal``: a terminal reason (``not_visible``, ``source_error:http_403``). Names:
+    the planned library's site and library (none for a named target); never a path or a
+    file. None when the store cannot be read."""
+    import sqlite3
+    path = Path(state_dir) / STORE_DIR / DB_FILE
+    if not path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = conn.execute(
+                "SELECT r.drive_id, r.root_path, r.status, r.reason, w.walked_at, c.read_at, "
+                "p.started_at, p.position, l.site_name, l.library_name, l.personal "
+                "FROM roots r LEFT JOIN root_walks w USING (drive_id, root_path) "
+                "LEFT JOIN root_cursors c USING (drive_id, root_path) "
+                "LEFT JOIN walk_positions p USING (drive_id, root_path) "
+                "LEFT JOIN planned_libraries l USING (drive_id)").fetchall()
+            out = []
+            for (drive_id, root, status, reason, walked, read_at, started, position, site,
+                 library, personal) in rows:
+                first = None
+                if walked is None:
+                    first = conn.execute(
+                        "SELECT min(recorded_at) FROM items WHERE drive_id = ? AND "
+                        "root_path = ?", (drive_id, root)).fetchone()[0] or started
+                refresh = bool(json.loads(position).get("refresh")) if position else False
+                out.append({"status": status, "terminal": bool(terminal_reason(reason)),
+                            "walked_at": walked,
+                            "current_at": read_at if walked is not None else None,
+                            "first_seen": first,
+                            "open_walk": None if started is None else {
+                                "started_at": started, "refresh": refresh},
+                            "site": site, "library": library,
+                            "personal": None if personal is None else bool(personal)})
+            return out
+        finally:
+            conn.close()
+    except (sqlite3.Error, ValueError):
+        return None
 
 
 def budget_cut_causes(run: Mapping[str, Any]) -> dict[str, dict[str, int]]:
@@ -5261,7 +5589,17 @@ def compact_cli(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--defer-ocr", action="store_true",
                         help="also drop the bytes of scans whose OCR is pending (status "
                              "ocr_deferred; a later walk re-fetches and OCR-reads them)")
+    parser.add_argument("--compress-originals", action="store_true",
+                        help="only store the kept originals zlib-compressed "
+                             "(SharePointCaptureStore.compress_originals); no drop, no vacuum")
+    parser.add_argument("--max-seconds", type=float, default=None,
+                        help="with --compress-originals: stop after this long (resumable)")
     args = parser.parse_args(argv)
+    if args.compress_originals:
+        return _locked(args.state_dir, lambda store: store.compress_originals(
+            max_seconds=args.max_seconds),
+            open_store=lambda state: SharePointCaptureStore(state, max_store_bytes=None),
+            exists=store_exists, missing="sharepoint_capture_missing")
     return _locked(args.state_dir, lambda store: store.compact(
         vacuum=not args.no_vacuum, defer_ocr=args.defer_ocr),
         open_store=lambda state: SharePointCaptureStore(state, max_store_bytes=None),

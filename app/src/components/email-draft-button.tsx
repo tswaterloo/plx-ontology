@@ -4,7 +4,7 @@ import { Mail } from "@/lib/icons";
 import { useState } from "react";
 import { ActionDialog } from "@/components/card-actions";
 import { useViewingAs } from "@/components/view-as";
-import { prepareEmailDraft } from "@/lib/api";
+import { makeFileByModel, prepareEmailDraft } from "@/lib/api";
 import { plainError } from "@/lib/errors";
 import type { ActionResult, CardActionOffer, EmailDraftPrepared, EmailDraftRequest } from "@/lib/types";
 
@@ -39,6 +39,7 @@ export function EmailDraftButton({
   const [draft, setDraft] = useState<EmailDraftPrepared | null>(null);
   const [sentNote, setSentNote] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  const [making, setMaking] = useState<string | null>(null);
 
   if (viewing) return null;
 
@@ -47,19 +48,34 @@ export function EmailDraftButton({
     setProblem(null);
     setSentNote(null);
     try {
+      // a Word, PowerPoint or PDF attachment is made by the model first (owner 12-14: no house
+      // layout), then attached; a workbook of the data is the server's plain export
+      let attachment: string | undefined;
+      if (attachFile && format !== "xlsx") {
+        const brief = [title, summary].filter(Boolean).join("\n\n");
+        const made = await makeFileByModel(
+          charts && charts.length === 1 && !summary
+            ? { kind: format, name: title || "Brief", chart: charts[0] }
+            : { kind: format, name: title || "Brief", text: brief },
+          setMaking,
+        );
+        attachment = made.file_id;
+      }
       const got = await prepareEmailDraft({
         title: title.trim() || "Workbench brief",
         summary,
         charts: charts && charts.length > 0 ? charts : undefined,
         citations: citations && citations.length > 0 ? citations : undefined,
         format,
-        attach_file: attachFile,
+        attach_file: attachFile && !attachment,
+        ...(attachment ? { attachment_file_id: attachment } : {}),
       });
       setDraft(got);
     } catch (err) {
       setProblem(plainError(err));
     } finally {
       setBusy(false);
+      setMaking(null);
     }
   };
 
@@ -75,6 +91,7 @@ export function EmailDraftButton({
         {busy ? "Drafting" : label}
       </button>
       {sentNote && <span className="text-[12px] text-muted" data-testid="email-draft-done">{sentNote}</span>}
+      {making && <span className="text-[12px] text-muted" role="status">{making}</span>}
       {problem && <span className="text-[12px] text-late" role="alert">{problem}</span>}
       {draft && (
         <ActionDialog

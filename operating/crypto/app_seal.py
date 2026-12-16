@@ -147,7 +147,6 @@ _READ_RK = _rk("source", "message_key")
 _MATTER_RK = _rk("matter_id")
 _PRECEDENT_RK = _rk("action_key")
 _ACTION_RK = _rk("action_key")
-_JOURNAL_RK = _rk("prepared_id", "event")
 _CLOSE_RK = _rk("handle", "action", "by_person")
 _DRAFT_RK = _rk("owner", "object_id")
 _CARD_RK = _rk("reader", "card_id")
@@ -196,8 +195,6 @@ COLUMNS: tuple[Column, ...] = (
     # column's contract is field -> value), sealed whole under the acting person's scope
     Column("assist.actions", "fields", "json", "operating.assist_actions", *_ACTION_RK, None,
            *_ACTION_SCOPE),
-    *(Column("assist.write_journal", c, "json", "operating.assist_sheets", *_JOURNAL_RK)
-      for c in ("target", "before", "after", "undo", "sources", "refusal")),
     Column("assist.po_closures", "reason", "text", "operator_api.po_closing", *_CLOSE_RK),
     # the app's state files (coverage.json "files", form rows): the value inside the store is
     # sealed, the store's own keys (owner, card id, reader) stay plain for the reader's door
@@ -209,7 +206,6 @@ BY_NAME = {c.name: c for c in COLUMNS}
 
 # the scope source (crypto.comms_scopes) of the tables whose rows are not one message's
 SOURCES: Mapping[str, str] = {
-    "assist.write_journal": "app:assist.write_journal",
     "assist.po_closures": "app:assist.po_closures",
     STATE_REPLY_DRAFTS: "app:reply-drafts",
     STATE_EMAIL_DRAFTS: "app:email-drafts",
@@ -285,7 +281,6 @@ READ_THROUGH: Mapping[str, tuple[str, ...]] = {
     "assist.matters": ("assist.matters", "assist.matter_items"),
     "assist.precedents": ("assist.precedents",),
     "assist.actions": ("assist.actions",),
-    "assist.write_journal": ("assist.write_journal",),
     "assist.po_closures": ("assist.po_closures",),
 }
 # state stores: their one reader each

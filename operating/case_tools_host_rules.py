@@ -66,6 +66,12 @@ class _Recording(CitationReader):
     def original_text(self, handle: str, actor: Any) -> dict[str, Any] | None:
         return self.reader.original_text(handle, actor)
 
+    def original_search_text(self, handle: str, actor: Any) -> dict[str, Any] | None:
+        return self.reader.original_search_text(handle, actor)
+
+    def derived_dir(self) -> Any:
+        return self.reader.derived_dir()
+
     def field_text(self, handle: str, field_path: str, actor: Any) -> str | None:
         return self.reader.field_text(handle, field_path, actor)
 

@@ -116,7 +116,13 @@ ASSUMPTIONS_LINE = (
     "was trusted where sources disagreed, and what could not be verified. Write them as one "
     "```assumptions [\"...\", \"...\"] ``` block; the host shows them beside the answer. An "
     "assumption that changes a figure is also said in the answer's own words, in a short "
-    "clause next to that figure.")
+    "clause next to that figure. A judgment call that materially moves the result (a "
+    "valuation basis, a threshold, a date window, which source wins, or any other choice a "
+    "careful reader could make differently) is said up front, without being asked, as Claude "
+    "flags a judgment call: the alternatives side by side with what each does to the result, "
+    "worked out from the data, the one you recommend and why, and the answer on it; a file "
+    "made from the answer carries the same alternatives and their effect where its reader "
+    "sees them. A choice that changes nothing material is only listed.")
 _ASSUMPTIONS = re.compile(r"```[ \t]*assumptions\b[ \t]*\n?(.*?)\n?[ \t]*```[ \t]*\n?",
                           re.S | re.I)
 

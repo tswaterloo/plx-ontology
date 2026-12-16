@@ -27,13 +27,16 @@ if TYPE_CHECKING:
 # Sampled at most every ``*_EVERY_MINUTES`` (their result is kept in the alarm state and
 # re-reported each pass in between), small reads only.
 
-GROWTH_EVERY_MINUTES, GROWTH_KEEP_DAYS, GROWTH_WINDOW_DAYS = 55, 14, 7
+# The days-left alarm (owner 12-15): a disk's days left at the rate of its last
+# ``GROWTH_WINDOW_DAYS`` (3) days of samples; the same window names the growers. A week's
+# rate hid a disk losing 20-34 GB a day behind the cleanups of the days before.
+GROWTH_EVERY_MINUTES, GROWTH_KEEP_DAYS, GROWTH_WINDOW_DAYS = 55, 14, 3
 GROWTH_MIN_SAMPLES, GROWTH_MIN_SPAN_HOURS = 6, 12
 PG_HEALTH_EVERY_MINUTES = 60
 DRIFT_EVERY_DAYS = 7
 PG_DATA_ENV = "PLX_OPS_PG_DATA_DIR"
 DISK_ENV = "PLX_OPS_DISK_PATH"   # the disk the growth forecast and free-space check read
-FORECAST_TIERS = ((3, "critical"), (7, "high"))   # days to full -> level; else warning
+FORECAST_TIERS = ((3, "critical"), (7, "high"))   # days left -> level; else warning
 # The capacity plan (owner 12-13: the disks must last a year untouched): one point per UTC
 # day and disk, the day's lowest free space (builds and copies swing a day by tens of GB;
 # the lows are what is left), kept ``CAPACITY_KEEP_DAYS``; the rate is the slope of the
@@ -181,6 +184,27 @@ def _slope_per_day(points: Sequence[tuple[float, float]]) -> float:
     return 0.0 if var == 0 else sum((p[0] - mx) * (p[1] - my) for p in points) / var * 86400
 
 
+def _typical_step_per_day(points: Sequence[tuple[float, float]]) -> float:
+    """The median of the per-interval rates between consecutive samples (bytes a day): the
+    disk's typical growth, which a one-off free inside the window (a cleanup, a repack) does
+    not cancel. 12-15 live: /data's 3-day least-squares rate read 'not growing' after the
+    12-13/14 cleanups freed ~110 GB, while it was adding ~24 GB a day."""
+    import statistics
+    rates = [(b[1] - a[1]) / (b[0] - a[0]) * 86400 for a, b in zip(points, points[1:])
+             if b[0] > a[0]]
+    return statistics.median(rates) if rates else 0.0
+
+
+def growth_rate(points: Sequence[tuple[float, float]]) -> tuple[float, float, float]:
+    """(rate, net, typical) bytes a day of a disk's used space over ``points``: ``net`` the
+    least-squares slope, ``typical`` the median step (``_typical_step_per_day``); ``rate``
+    the larger, so neither a one-off free nor a one-off copy that came and went hides
+    growth. The one definition the days-left alarm uses."""
+    net = _slope_per_day(points)
+    typical = _typical_step_per_day(points)
+    return max(net, typical), net, typical
+
+
 def growth_floors(environ: Mapping[str, str]) -> dict[str, float]:
     """The floor (bytes) of each forecast target's file system: the one table in
     ``operating.disk_floor`` (``/data``'s is the disk budget's)."""
@@ -262,14 +286,16 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
                     floors: Optional[Mapping[str, float]] = None,
                     growers: Sequence[tuple[str, Optional[float]]] = (),
                     dir_growers: Sequence[tuple[str, Optional[float]]] = ()) -> list[Check]:
-    """``disk_forecast:<target>``: days until its free space reaches the floor of its
+    """``disk_forecast:<target>``: the box's disk alarm (owner 12-15: it replaced the
+    percentage-used warning): the days left until its free space reaches the floor of its
     file system (``floors``: target -> bytes, ``operating.disk_floor``, the line under which
     the jobs that write there are refused or stopped; 0 when not given) at the last
-    ``GROWTH_WINDOW_DAYS``' rate (least squares over the samples); a breach under
-    ``disk_forecast_days`` (high under 7, critical under 3; already under the floor is 0
-    days). Above the floor, unknown while there are fewer than ``GROWTH_MIN_SAMPLES`` samples over
-    ``GROWTH_MIN_SPAN_HOURS``. ``growers`` (``top_growers``) are named in the Postgres
-    forecast: the tables to look at first."""
+    ``GROWTH_WINDOW_DAYS`` (3) days' rate (``growth_rate``: the larger of the least-squares
+    slope and the median step, so a cleanup inside the window never reads as no growth); a
+    breach under ``disk_forecast_days`` (10; high under 7, critical under 3; already under
+    the floor is 0 days). Above the floor, unknown while there are fewer than ``GROWTH_MIN_SAMPLES``
+    samples over ``GROWTH_MIN_SPAN_HOURS``. ``growers`` (``top_growers``) are named in the
+    Postgres forecast: the tables to look at first."""
     bound = t["disk_forecast_days"]
     out = []
     since = now.timestamp() - GROWTH_WINDOW_DAYS * 86400
@@ -286,8 +312,13 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
             if name != "postgres" or points:
                 out.append(_check(key, None, bound, None, "days", "collecting samples"))
             continue
-        rate = _slope_per_day([(p[0], p[1]) for p in points])
+        rate, net, typical = growth_rate([(p[0], p[1]) for p in points])
         free = points[-1][2]
+        # said when the typical growth is what counts (it differs from the net rate at the
+        # precision shown): the net rate was lowered by a free
+        gb_net, gb_typical = round(net / 1024 ** 3, 1), round(typical / 1024 ** 3, 1)
+        basis = (f"typical hourly growth; net {gb_net:+,.1f} GB/day after frees"
+                 if gb_typical > gb_net else "")
         what = "the Postgres database's disk" if name == "postgres" else name
         line = f"its {_gb(floor)} floor" if floor else "full"
         note = _swing_note(points) if name == "/data" else ""
@@ -296,7 +327,8 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
             detail = (f"{what} is already under {line} ({_gb(free)} free): jobs that write "
                       "there are refused or stopped" if floor else f"{what} is full")
         elif rate <= 0:
-            detail = f"{what}: not growing at the least-squares rate ({_gb(free)} free)"
+            detail = (f"{what}: not growing over the last {GROWTH_WINDOW_DAYS:g} days "
+                      f"({_gb(free)} free)")
             if note:
                 detail += "; " + note
             if name == "/data" and dir_growers:
@@ -308,10 +340,11 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
         else:
             horizon = (free - floor) / rate
             days = round(horizon, 1)
-            reach = f"reaches {line}" if floor else "fills"
-            detail = (f"{what} {reach} in about {days:g} days at {_gb(rate)}/day "
-                      f"({_gb(free)} free"
-                      + (f"; full in about {round(free / rate, 1):g} days)" if floor else ")"))
+            reach = f"until {line}" if floor else "until full"
+            detail = (f"{what}: about {days:g} days left {reach} at {_gb(rate)}/day over "
+                      f"the last {GROWTH_WINDOW_DAYS:g} days ({_gb(free)} free"
+                      + (f"; full in about {round(free / rate, 1):g} days" if floor else "")
+                      + (f"; {basis}" if basis else "") + ")")
         if note:
             detail += "; " + note
         if name in ("/data", "postgres"):

@@ -1,13 +1,13 @@
-// The work preview's one reading of the live Assist lists (useAssist's de-duplicated queues and
-// the person's draft quotes): what Assist moved, as calm sentences, and the one decision it needs.
+// The work preview's one reading of the live Assist lists (useAssist's de-duplicated queues):
+// what Assist moved, as calm sentences, and the one decision it needs.
 // Nothing here reads or writes; it only words what the server already said. No sample data.
-import type { AssistJob, AssistPiece, PreparedItem, QuoteView } from "@/lib/api";
+import type { AssistJob, AssistPiece, PreparedItem } from "@/lib/api";
 import type { ProactiveSuggestion } from "@/lib/types";
 import { formatPersonName } from "@/lib/format";
 import { itemTitle, jobTitle } from "@/app/_core/data";
 
-export type MovedKind = "decision" | "draft" | "change" | "quote" | "todo" | "wait" | "noticed";
-export type OpenKey = string; // "job:<id>" | "item:<id>" | "quote:<id>" | "sugg:<id>"
+export type MovedKind = "decision" | "draft" | "change" | "todo" | "wait" | "noticed";
+export type OpenKey = string; // "job:<id>" | "item:<id>" | "sugg:<id>"
 
 export type Moved = {
   key: OpenKey;
@@ -134,57 +134,15 @@ function movedKindOf(item: PreparedItem): MovedKind {
   return "todo";
 }
 
-export function quoteSentence(q: QuoteView): { noticed: string; prepared: string } {
-  const d = q.draft;
-  const h = q.headline ?? {};
-  const cust = d.customer?.name || "a customer";
-  const product = d.product?.name || "a product";
-  const cur = q.figures?.currency || d.customer?.currency || "";
-  const price = h.price ? `${cur ? `${cur} ` : ""}${h.price} per ${h.unit || "unit"}` : null;
-  const margin = h.margin_pct ? `${h.margin_pct}% margin` : null;
-  const qty = h.quantity ? `${h.quantity} ${h.unit || ""}`.trim() : null;
-  const prepared = [qty && price ? `${qty} at ${price}` : price, margin].filter(Boolean).join(", ");
-  return {
-    noticed: sentence(`Quote for ${cust}: ${product}`),
-    prepared: prepared ? sentence(`Draft priced: ${prepared}`) : "Draft started; no price yet.",
-  };
-}
-
-/** Open draft quotes, one group per customer (a customer's quote request is usually several
- *  products at once), in the order the server listed them. */
-export function quoteGroups(quotes: QuoteView[]): { customer: string; quotes: QuoteView[] }[] {
-  const out = new Map<string, QuoteView[]>();
-  for (const q of quotes) {
-    if (q.draft.status !== "draft") continue;
-    const c = q.draft.customer?.customer_code || q.draft.customer?.name || q.draft.id;
-    out.set(c, [...(out.get(c) ?? []), q]);
-  }
-  return [...out.values()].map((qs) => ({ customer: qs[0].draft.customer?.name || "a customer", quotes: qs }));
-}
-
-function quoteGroupSentence(g: { customer: string; quotes: QuoteView[] }): { noticed: string; prepared: string } {
-  const pcts = g.quotes.map((q) => Number(q.headline?.margin_pct)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
-  const losing = g.quotes.filter((q) => q.headline?.making_money === false).length;
-  const unpriced = g.quotes.length - pcts.length;
-  const parts = [pcts.length ? `priced at ${pcts[0].toFixed(1)}% to ${pcts.at(-1)!.toFixed(1)}% margin` : "not priced yet"];
-  parts.push(losing ? `${losing} ${losing === 1 ? "loses" : "lose"} money` : pcts.length === g.quotes.length ? "all make money" : "");
-  if (unpriced && pcts.length) parts.push(`${unpriced} not priced yet`);
-  return {
-    noticed: sentence(`Quote for ${g.customer}: ${g.quotes.length} products drafted`),
-    prepared: sentence(parts.filter(Boolean).join("; ")),
-  };
-}
-
 export type MovedLists = { ready: Moved[]; waiting: Moved[]; noticed: Moved[] };
 
-/** Everything Assist moved, from the queues `useAssist` already de-duplicated, and the person's
- *  open draft quotes. Order: decisions, then drafts and changes, then quotes, then to-dos. */
+/** Everything Assist moved, from the queues `useAssist` already de-duplicated. Order: decisions,
+ *  then drafts and changes, then to-dos. */
 export function buildMoved(args: {
   readyJobs: AssistJob[];
   readyItems: PreparedItem[];
   waitingItems: PreparedItem[];
   suggestions: ProactiveSuggestion[];
-  quotes: QuoteView[];
 }): MovedLists {
   const ready: Moved[] = [];
   for (const job of args.readyJobs) {
@@ -211,12 +169,8 @@ export function buildMoved(args: {
       due: item.due_at ?? null,
     });
   }
-  for (const g of quoteGroups(args.quotes)) {
-    const s = g.quotes.length === 1 ? quoteSentence(g.quotes[0]) : quoteGroupSentence(g);
-    ready.push({ key: `quote:${g.quotes.map((q) => q.draft.id).join(",")}`, kind: "quote", noticed: s.noticed, prepared: s.prepared, who: null, when: g.quotes.map((q) => q.draft.updated_at ?? "").sort().at(-1) || null });
-  }
-  const rank: Record<MovedKind, number> = { decision: 0, draft: 1, change: 1, quote: 2, todo: 3, wait: 4, noticed: 5 };
-  // decisions first, then drafts and changes, quotes, to-dos; within each, due soonest first, then newest
+  const rank: Record<MovedKind, number> = { decision: 0, draft: 1, change: 1, todo: 3, wait: 4, noticed: 5 };
+  // decisions first, then drafts and changes, to-dos; within each, due soonest first, then newest
   ready.sort((a, b) => rank[a.kind] - rank[b.kind] || (a.due ? 0 : 1) - (b.due ? 0 : 1) || (a.due ?? "").localeCompare(b.due ?? "") || (b.when ?? "").localeCompare(a.when ?? ""));
 
   const waiting: Moved[] = args.waitingItems.map((item) => ({

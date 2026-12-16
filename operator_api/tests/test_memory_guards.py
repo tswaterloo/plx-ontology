@@ -448,7 +448,9 @@ class PerPerson(StoreCase):
                                                  "Lot K-15 waits at dock four.",
                                                  facts=[("Lot K-15 is at dock four.",
                                                          "api://lot/K-15#row.dock")]))
-        self.assertEqual(len(got), 3)   # question, answer, standing instruction (no answer fact)
+        # question and answer; no answer fact, and no instruction guessed from its words
+        # (what the person asked to keep is the model's to read: ``Memory.distill``)
+        self.assertEqual(len(got), 2)
         self.assertIn("dock four", self.everything_read(self.store, ana))
         self.db.statements.clear()
         self.assertNotIn("K-15", self.everything_read(self.store, ben))
@@ -572,14 +574,9 @@ class FinanceNeverKept(StoreCase):
 # ---- the plx.memory tool ----------------------------------------------------------------------
 
 class MemoryTool(StoreCase):
-    def test_the_memory_tool_is_never_evidence_and_never_logged_as_a_tool_call(self):
+    def test_the_memory_tool_is_never_evidence(self):
         from operating import agent_session, answer_gate
         self.assertIn(mem.TOOL_NAME, agent_session.NOT_EVIDENCE_TOOLS)
-        got = self.store.from_tools(reader("ana"), "c1", "a1", [
-            {"name": mem.TOOL_NAME, "arguments": {"query": "Kestrel"}},
-            {"name": "plx.find", "arguments": {"query": "lot K-1"}}])
-        self.assertEqual(len(got), 1)
-        self.assertNotIn(mem.TOOL_NAME, self.db.texts())
         # the final reply's names: what plx.memory returned backs nothing
         skipped, real = [], answer_gate.returned_names
         events = [{"type": "tool_call", "name": mem.TOOL_NAME,

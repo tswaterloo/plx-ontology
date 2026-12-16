@@ -37,6 +37,16 @@ feedback store cleans it (no secret-looking string, no excluded person's id or a
 **Memory.** ``recall`` reads one person's log for a window, a record or words (the
 memory-recall eval reads it); no text here decides what a question is about.
 
+**Sealed Ask history** (security plan v4, record door; ``PLX_RECORD_SEAL``, off by default):
+with it on, an Ask event's question (``title``) and its kept answer are written sealed for the
+asking person (``operating.record_door.context.seal_value``, owner = the reader key's
+``employee:<oid>``); ``detail`` then holds only what the log's own SQL reads (service,
+outcome, status, ids, the answer's timing and step count) plus ``_sealed``. Every read opens a
+page's sealed values in one door call per column (``_unseal``); word searches over Ask text
+run on the opened text (``_word_match``) when sealing is not off. A value the reader may not
+open shows as such (``not_opened``), never as empty. A service session's ask (no person) is
+written plain. Chat names (``thread.name``) are not sealed yet.
+
 Stored at ``<state>/work-log/work-log.sqlite`` (``PLX_WORK_LOG_DIR`` overrides; memory
 without a state directory), 0600 in a 0700 folder.
 """
@@ -45,6 +55,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 import json
+from collections import OrderedDict
 import logging
 import os
 import re
@@ -69,7 +80,7 @@ from operating.file_modes import keep_private, make_absent
 log = logging.getLogger("operator_api.work_log")
 
 VERBS: dict[str, frozenset[str]] = {
-    "ask": frozenset({"asked", "failed"}),
+    "ask": frozenset({"asked", "failed", "stopped"}),
     "alert": frozenset({"seen", "dismissed", "snoozed", "reopened", "rated"}),
     "autopilot": frozenset({"prepared", "edited", "accepted", "rejected", "snoozed",
                             "sent"}),
@@ -91,6 +102,120 @@ _KEPT_CORE = ("question", "conversation_id", "answer_id", "outcome", "latency_ms
               "answer", "markdown", "summary", "_door_mark", "_sql_tables", "service")
 PARTIAL_TURN = ("This answer was too large to keep in full: its drafts and the question "
                 "are kept. Ask again to see the whole answer.")
+
+
+SEAL_TABLE = "work_log.event"
+# what the log's own SQL reads of an Ask event (chats, observed, status): kept plain beside the
+# sealed answer
+_PLAIN_META = ("service", "outcome", "status", "answer_id", "conversation_id", "latency_ms",
+               "_kept")
+
+
+def _owner_oid(reader_key: Any) -> str:
+    key = str(reader_key or "")
+    return key[len("employee:"):] if key.startswith("employee:") and "," not in key else ""
+
+
+def _seal_key(reader_key: str, at: str, thread: str, source_id: Optional[str]) -> str:
+    return f"{reader_key}|{at}|{thread}|{source_id or ''}"
+
+
+def _review_numbers(review: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(review, Mapping):
+        return None
+    cost = review.get("cost") if isinstance(review.get("cost"), Mapping) else {}
+    steps = review.get("steps")
+    return {"stream_ms": review.get("stream_ms"), "error": review.get("error"),
+            "cost": {"cost_usd_estimate": cost.get("cost_usd_estimate")},
+            "steps": [{}] * len(steps) if isinstance(steps, list) else None}
+
+
+def _sealed_ask(reader_key: str, at: str, thread: str, source_id: Optional[str], title: str,
+                detail: Optional[str]) -> tuple[str, Optional[str]]:
+    """(title, detail) of an Ask event as stored: sealed when ``PLX_RECORD_SEAL`` is on and
+    the reader is a person; else as given."""
+    from operating.record_door import sealed
+    from operating.record_door.context import seal_value
+    oid = _owner_oid(reader_key)
+    if sealed.mode() != "on" or not oid:
+        return title, detail
+    key = _seal_key(reader_key, at, thread, source_id)
+    try:
+        parsed = json.loads(detail) if detail else None
+    except ValueError:
+        parsed = None
+    meta = {k: parsed[k] for k in _PLAIN_META if isinstance(parsed, dict) and k in parsed}
+    review = _review_numbers(parsed.get("_review")) if isinstance(parsed, dict) else None
+    if review is not None:
+        meta["_review"] = review
+    stored = {**meta, "_sealed": seal_value(SEAL_TABLE, "detail", key, oid, detail)} \
+        if detail is not None else None
+    return (seal_value(SEAL_TABLE, "title", key, oid, title),
+            json.dumps(stored, ensure_ascii=False) if stored is not None else None)
+
+
+def _unseal(rows: Iterable[Any]) -> list[dict[str, Any]]:
+    """``rows`` as dicts with sealed Ask titles and answers opened through the record door:
+    one call per column for all of them. A value not opened: ``title`` "" and ``detail`` the
+    plain meta plus ``_not_opened`` (why), and ``not_opened`` on the row."""
+    from operating.record_door import sealed
+    out = [dict(r) for r in rows]
+    holders = []
+    for r in out:
+        d = r.get("detail")
+        inner = None
+        if isinstance(d, str) and '"_sealed"' in d:
+            try:
+                parsed = json.loads(d)
+                inner = parsed.get("_sealed") if isinstance(parsed, dict) else None
+            except ValueError:
+                inner = None
+            if not sealed.is_sealed(inner):
+                inner = None
+        holders.append(inner)
+    if not any(sealed.is_sealed(r.get("title")) for r in out) and not any(holders):
+        return out
+    from operating.record_door.context import NotOpened, open_values
+    keys = [(_seal_key(r.get("reader"), r.get("at"), r.get("thread"), r.get("source_id")),
+             _owner_oid(r.get("reader"))) for r in out]
+    titles = open_values(SEAL_TABLE, "title", [(k, o, r.get("title"))
+                                               for (k, o), r in zip(keys, out)],
+                         purpose="ask history")
+    details = open_values(SEAL_TABLE, "detail", [(k, o, h) for (k, o), h in zip(keys, holders)],
+                          purpose="ask history")
+    for r, t, d, h in zip(out, titles, details, holders):
+        if isinstance(t, NotOpened):
+            r["title"], r["not_opened"] = "", t.why
+        else:
+            r["title"] = t
+        if h is None:
+            continue
+        if isinstance(d, NotOpened):
+            meta = json.loads(r["detail"])
+            meta.pop("_sealed", None)
+            r["detail"] = json.dumps({**meta, "_not_opened": d.why})
+            r["not_opened"] = d.why
+        else:
+            r["detail"] = d
+    return out
+
+
+# what ``WorkLog.asks_reduced`` holds for every reader together (a memory bound on a kept
+# result, not on what is read: a result larger than this is read anew each time)
+ASKS_KEPT_BYTES = 128 << 20
+
+
+def _word_match(row: Mapping[str, Any], words: Sequence[str], *extra: Any) -> bool:
+    """Any of ``words`` in the row's (opened) title, Ask detail or ``extra`` texts."""
+    said = " ".join([str(row.get("title") or ""), *[str(x or "") for x in extra],
+                     str(row.get("detail") or "") if row.get("kind", "ask") == "ask"
+                     else ""]).lower()
+    return any(w in said for w in words)
+
+
+def _sealing() -> bool:
+    from operating.record_door import sealed
+    return sealed.mode() != "off"
 
 
 def _trimmed_full_detail(detail: Mapping[str, Any]) -> Optional[str]:
@@ -430,6 +555,10 @@ class WorkLog:
         self.auto_titler = auto_titler
         self._last_title_thread: Optional[threading.Thread] = None
         self._lock = threading.RLock()
+        # ``asks_reduced``: per reader and use, the reduced scan with its stamp and size
+        self._asks_kept: "OrderedDict[tuple[Any, ...], tuple[tuple[Any, ...], list[Any], int]]" \
+            = OrderedDict()
+        self._asks_kept_bytes = 0
         if self.directory is None:
             self._conn = sqlite3.connect(":memory:", check_same_thread=False,
                                          isolation_level=None)
@@ -510,12 +639,21 @@ class WorkLog:
             # a service session's event (the quality walk) is marked by its session, so what
             # counts people's own asks (the watch's speed line) leaves it out
             detail = {**detail, "service": service}
+        # a service's ask is also listed by seq (``ask_service``), so the chats list never
+        # reads every answer to find them (12-15: /api/ask/chats 2.5 s on a first load)
+        service_ask = kind == "ask" and isinstance(detail, dict) and detail.get("service") is not None
         if isinstance(detail, (dict, list)):
             detail = _kept_detail(detail)
         else:
             detail = fb.clean(detail, guard, 4000)
-        row = (_iso(self.clock()), reader.key, fb.clean(reader.display_name, guard, 120), kind,
-               verb, fb.clean(title, guard, 300) or verb, detail, thread, source,
+        at = _iso(self.clock())
+        shown_title = fb.clean(title, guard, 300) or verb
+        if kind == "ask":
+            shown_title, detail = _sealed_ask(
+                reader.key, at, thread, str(source_id)[:400] if source_id else None,
+                shown_title, detail)
+        row = (at, reader.key, fb.clean(reader.display_name, guard, 120), kind,
+               verb, shown_title, detail, thread, source,
                (str(source_id)[:400] if source_id else None),
                json.dumps(refs, ensure_ascii=False), json.dumps(people),
                json.dumps(dict(awaiting), sort_keys=True) if awaiting else None, once)
@@ -530,8 +668,13 @@ class WorkLog:
                 seq = cur.lastrowid
                 self._conn.executemany("INSERT OR IGNORE INTO event_record VALUES (?, ?)",
                                        [(seq, oid) for oid in ids])
-                if kind == "ask":
-                    # asked again in a deleted chat: it is back on the chats list
+                if service_ask:
+                    self._conn.execute("INSERT OR IGNORE INTO ask_service (seq) VALUES (?)",
+                                       (seq,))
+                if kind == "ask" and verb == "asked":
+                    # asked again in a deleted chat: it is back on the chats list (a run
+                    # that ended unanswered, logged at its end, never brings back a chat
+                    # deleted while it ran)
                     self._conn.execute("DELETE FROM thread_hidden WHERE reader = ? AND "
                                        "thread = ?", (reader.key, thread))
                     if MACHINE_ASK.get() or isinstance(service, str):
@@ -695,22 +838,22 @@ class WorkLog:
             return None
         with self._lock:
             rows = self._conn.execute(
-                "SELECT e.seq, e.reader, e.people, e.verb, e.thread, e.title, e.at FROM event e "
+                "SELECT e.seq, e.reader, e.people, e.verb, e.thread, e.title, e.at, "
+                "e.source_id FROM event e "
                 "WHERE e.reader = ? AND e.kind = 'ask' AND e.thread LIKE 'ask:%' AND "
                 "e.thread != 'ask:failed' AND "
                 "e.thread NOT IN (SELECT thread FROM thread_hidden WHERE reader = ?) AND "
-                "NOT (e.detail LIKE '%\"service\":%' AND json_valid(e.detail) "
-                "AND json_extract(e.detail, '$.service') IS NOT NULL) "
+                "e.seq NOT IN (SELECT seq FROM ask_service) "
                 "ORDER BY e.seq", (reader_key, reader_key)).fetchall()
             meta = {r["thread"]: r for r in self._conn.execute(
                 "SELECT thread, name, pinned FROM thread WHERE reader = ? AND thread LIKE "
                 "'ask:%'", (reader_key,))}
         found: dict[str, dict[str, Any]] = {}
-        for r in rows:
-            if _row_excluded(guard, r):
-                continue
+        for r in _unseal(r for r in rows if not _row_excluded(guard, r)):
             if r["verb"] == "failed":
-                continue
+                continue    # a failed ask alone is no chat in the list (it still opens)
+            # a question the person stopped is one they asked in the chat: listed, as it
+            # was while it ran
             chat = found.setdefault(r["thread"], {"thread": r["thread"], "first": r["title"],
                                                   "questions": [], "last_at": r["at"]})
             chat["questions"].append(str(r["title"] or ""))
@@ -1094,7 +1237,9 @@ class WorkLog:
             where.append("t.pinned = 1")
         if open_loops:
             where.append("e.awaiting IS NOT NULL AND t.closed_at IS NULL")
-        for word in (q or "").split()[:8]:
+        words = [w.lower() for w in (q or "").split()[:8]]
+        sealing = _sealing() and bool(words)
+        for word in ([] if sealing else (q or "").split()[:8]):
             like = "%" + word.lower().replace("\\", "\\\\").replace("%", "\\%") \
                 .replace("_", "\\_") + "%"
             where.append("(lower(e.title) LIKE ? ESCAPE '\\' OR lower(e.records) LIKE ? "
@@ -1104,6 +1249,19 @@ class WorkLog:
             args += [like] * 4
         sql = (" FROM event e LEFT JOIN thread t ON t.reader = e.reader AND "
                "t.thread = e.thread WHERE " + " AND ".join(where))
+        if sealing:
+            # sealed Ask text cannot be matched in SQL: every candidate is opened (one door
+            # call per column) and the words matched on what the reader may see
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT e.*, t.name AS t_name, t.pinned AS t_pinned, t.case_id AS t_case, "
+                    "t.closed_at AS t_closed" + sql + " ORDER BY e.seq DESC", args).fetchall()
+            kept = [r for r in rows if not _row_excluded(guard, r)]
+            opened = _unseal(kept)
+            hits = [(r, o) for r, o in zip(kept, opened)
+                    if all(_word_match(o, [w], o.get("records"), o.get("t_name"))
+                           for w in words)]
+            return ([self._event(r, o) for r, o in hits[offset:offset + limit]], len(hits))
         with self._lock:
             # the guard re-checks every match now (an exclusion added later hides a row):
             # the light columns of all of them, then the page's rows in full
@@ -1127,7 +1285,7 @@ class WorkLog:
                 "t.closed_at AS t_closed FROM event e LEFT JOIN thread t ON t.reader = "
                 "e.reader AND t.thread = e.thread WHERE e.seq IN (SELECT value FROM "
                 "json_each(?)) ORDER BY e.seq DESC", (json.dumps(page),)).fetchall()
-        return [self._event(r) for r in rows], matched
+        return [self._event(r, o) for r, o in zip(rows, _unseal(rows))], matched
 
     def observed(self) -> Optional[dict[str, Any]]:
         """How the Ask has been doing, from what each answer kept beside it (``_review``: the
@@ -1142,7 +1300,7 @@ class WorkLog:
         failures: list[dict[str, Any]] = []
         with self._lock:
             cursor = self._conn.execute(
-                "SELECT e.seq, e.at, e.reader, e.people, e.verb, e.title, e.source_id, "
+                "SELECT e.seq, e.at, e.reader, e.people, e.verb, e.title, e.source_id, e.thread, "
                 "json_extract(e.detail, '$._review.stream_ms') AS ms, "
                 "json_extract(e.detail, '$._review.error') AS err, "
                 "json_extract(e.detail, '$._review.cost.cost_usd_estimate') AS cost, "
@@ -1155,10 +1313,14 @@ class WorkLog:
                 day = days.setdefault(str(r["at"])[:10], {"day": str(r["at"])[:10], "answered": 0,
                                                           "failed": 0, "unavailable": 0, "ms": [],
                                                           "steps": [], "costs": []})
+                if r["verb"] == "stopped":
+                    continue      # ended before an answer, not by a fault: neither count
                 if r["verb"] == "failed":
                     day["failed"] += 1
                     failures.append({"at": r["at"], "question": r["title"] or "",
-                                     "error": r["err"] or "unknown"})
+                                     "error": r["err"] or "unknown",
+                                     "_row": {k: r[k] for k in ("reader", "at", "thread",
+                                                                "source_id", "title")}})
                     continue
                 day["answered"] += 1
                 if r["unavailable"]:
@@ -1181,6 +1343,8 @@ class WorkLog:
                         "median_ms": ms[len(ms) // 2] if ms else None,
                         "slowest_ms": ms[-1] if ms else None,
                         "median_steps": steps[len(steps) // 2] if steps else None})
+        for failure, opened in zip(failures, _unseal(f.pop("_row") for f in failures)):
+            failure["question"] = opened.get("title") or ""   # a sealed question, opened
         return {"days": out, "failures": list(reversed(failures))}
 
     def ask_detail(self, reader_key: str, answer_id: str) -> Optional[dict[str, Any]]:
@@ -1195,6 +1359,7 @@ class WorkLog:
                              "source_id": str(answer_id)}, order_by=("seq",), descending=True)
         if row is None or _row_excluded(guard, row):
             return None
+        row = _unseal([row])[0]
         try:
             detail = json.loads(row["detail"] or "null")
         except ValueError:
@@ -1213,6 +1378,55 @@ class WorkLog:
         guard = self.guard()
         if guard is None or getattr(guard, "unavailable", "absent"):
             return None
+        return [{k: r[k] for k in ("seq", "at", "reader", "reader_name", "title", "detail")}
+                for r in self.asks_matching_unchecked(
+                    reader, words, keep=lambda row: not _row_excluded(guard, row))]
+
+    def asks_reduced(self, reader: str, name: str, words: Sequence[str],
+                     reduce: Callable[[dict[str, Any]], Any]) -> Optional[list[Any]]:
+        """``reduce(row)`` of every ``asks_matching(reader, words)`` row, kept per reader and
+        ``name`` (one entry per reader for each use, never per search words) while nothing the
+        scan reads has changed (events are only appended; a hidden chat changes its stamp), so
+        the scan of a heavy asker's whole records (76 MB, 145 ms live 12-15) runs once. Only
+        what ``reduce`` keeps is held (never the records), all entries together within
+        ``ASKS_KEPT_BYTES``, least recently used first out. The people exclusion is decided
+        on every call, never kept. None while it cannot decide (fail closed)."""
+        guard = self.guard()
+        if guard is None or getattr(guard, "unavailable", "absent"):
+            return None
+        key = (reader, name)              # one per person and use, never per words
+        with self._lock:
+            stamp = self._asks_stamp(reader)
+            hit = self._asks_kept.get(key)
+            if hit is not None and hit[0] == stamp:
+                self._asks_kept.move_to_end(key)
+                kept = hit[1]
+            else:
+                kept = None
+        if kept is None:
+            rows = self.asks_matching_unchecked(reader, words)
+            kept = [(r["reader"], r["people"], reduce(r)) for r in rows]
+            size = sum(len(json.dumps(k[2], default=str)) + len(k[0] or "") + len(k[1] or "")
+                       for k in kept)
+            with self._lock:
+                old = self._asks_kept.pop(key, None)
+                if old is not None:
+                    self._asks_kept_bytes -= old[2]
+                if size <= ASKS_KEPT_BYTES:
+                    self._asks_kept[key] = (stamp, kept, size)
+                    self._asks_kept_bytes += size
+                    while self._asks_kept_bytes > ASKS_KEPT_BYTES and self._asks_kept:
+                        _k, (_s, _v, n) = self._asks_kept.popitem(last=False)
+                        self._asks_kept_bytes -= n
+        return [v for rdr, people, v in kept
+                if v is not None and not _row_excluded(guard, {"reader": rdr, "people": people})]
+
+    def asks_matching_unchecked(self, reader: Optional[str], words: Sequence[str], *,
+                                keep: Optional[Callable[[Any], bool]] = None
+                                ) -> list[dict[str, Any]]:
+        """``asks_matching``'s rows opened, with ``people``; ``keep`` (the people exclusion)
+        decided before any is opened. Without it the caller decides the exclusion on every
+        use (``asks_reduced``)."""
         where = ["e.kind = 'ask'", "e.verb = 'asked'",
                  "NOT EXISTS (SELECT 1 FROM thread_hidden h WHERE h.reader = e.reader "
                  "AND h.thread = e.thread)"]
@@ -1221,7 +1435,8 @@ class WorkLog:
             where.append("e.reader = ?")
             args.append(reader)
         said = [w.lower() for w in words if w and w.strip()]
-        if said:
+        sealing = _sealing()
+        if said and not sealing:
             ors = []
             for word in said:
                 like = "%" + word.replace("\\", "\\\\").replace("%", "\\%") \
@@ -1232,11 +1447,26 @@ class WorkLog:
             where.append("(" + " OR ".join(ors) + ")")
         with self._lock:
             rows = self._conn.execute(
-                "SELECT e.seq, e.at, e.reader, e.reader_name, e.title, e.detail, e.people "
-                "FROM event e WHERE " + " AND ".join(where) + " ORDER BY e.seq DESC",
-                args).fetchall()
-        return [{k: r[k] for k in ("seq", "at", "reader", "reader_name", "title", "detail")}
-                for r in rows if not _row_excluded(guard, r)]
+                "SELECT e.seq, e.at, e.reader, e.reader_name, e.title, e.detail, e.people, "
+                "e.thread, e.source_id FROM event e WHERE " + " AND ".join(where)
+                + " ORDER BY e.seq DESC", args).fetchall()
+        opened = _unseal(r for r in rows if keep is None or keep(r))
+        if said and sealing:
+            opened = [r for r in opened if _word_match(r, said)]
+        return opened
+
+    def _asks_stamp(self, reader: Optional[str]) -> tuple[Any, ...]:
+        """What ``asks_matching``'s scan depends on, read cheaply (under ``_lock``): the
+        newest event (one reader's, or anyone's) and the hidden-chat rows."""
+        if reader is None:
+            ev = self._conn.execute("SELECT max(seq) FROM event").fetchone()
+            hid = self._conn.execute("SELECT count(*), max(at) FROM thread_hidden").fetchone()
+        else:
+            ev = self._conn.execute("SELECT max(seq) FROM event WHERE reader = ?",
+                                    (reader,)).fetchone()
+            hid = self._conn.execute("SELECT count(*), max(at) FROM thread_hidden "
+                                     "WHERE reader = ?", (reader,)).fetchone()
+        return (ev[0], hid[0], hid[1])
 
     def written(self, keys: Sequence[str]) -> set[str]:
         """Which of these ``once`` keys are already in the log."""
@@ -1245,14 +1475,21 @@ class WorkLog:
                 "SELECT once FROM event WHERE once IN (SELECT value FROM json_each(?))",
                 (json.dumps(list(keys)),))}
 
-    def _event(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _event(self, row: sqlite3.Row, opened: Optional[Mapping[str, Any]] = None
+               ) -> dict[str, Any]:
+        """One event as served; ``opened``: the same row through ``_unseal`` (its sealed
+        title and detail opened), else the row as stored."""
         out = {k: row[k] for k in ("seq", "at", "reader", "reader_name", "kind", "verb",
                                    "title", "thread", "source", "source_id")}
+        if opened is not None:
+            out["title"] = opened.get("title")
+            if opened.get("not_opened"):
+                out["not_opened"] = opened["not_opened"]
         out["records"] = json.loads(row["records"] or "[]")
         out["people"] = json.loads(row["people"] or "[]")
         out["thread_name"], out["pinned"] = row["t_name"], bool(row["t_pinned"])
         out["case_id"] = row["t_case"]
-        out["detail"] = row["detail"]
+        out["detail"] = opened.get("detail") if opened is not None else row["detail"]
         if out["kind"] == "action" and out["verb"] != "prepared" and \
                 _outcome(row) == "dry_run":
             # Logged before dry runs had their own verb: it was never sent, never say so.
@@ -1389,12 +1626,17 @@ def resume(thread: str, events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     turns = []
     if scheme == "ask":
         for event in sorted(events, key=lambda e: e["seq"]):
+            if event.get("verb") in ENDED_VERBS:
+                turns.append(_ended_turn(event))
+                continue
             if event.get("verb") != "asked":
                 continue
             try:
                 answer = json.loads(event.get("detail") or "null")
             except ValueError:
                 answer = None
+            kept_review = answer.get("_review") if isinstance(answer, dict) else None
+            order = kept_review.get("asked_at") if isinstance(kept_review, Mapping) else None
             if isinstance(answer, dict) and answer.get("_kept") in ("partial", "none"):
                 # API-010: when partial keeps a valid direct_answer with decidable cited
                 # handles, render it with safe defaults for omitted fields (and preserve
@@ -1433,11 +1675,12 @@ def resume(thread: str, events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                     }
                     restored.pop("_review", None)
                     turns.append({"question": restored.get("question") or event["title"],
-                                  "answer": restored, "at": event["at"], "_seq": event["seq"]})
+                                  "answer": restored, "at": event["at"], "_seq": event["seq"],
+                                  "_order": order})
                 else:
                     turns.append({"question": answer.get("question") or event["title"],
                                   "answer": None, "withheld": PARTIAL_TURN, "at": event["at"],
-                                  "_seq": event["seq"]})
+                                  "_seq": event["seq"], "_order": order})
             elif isinstance(answer, dict):
                 answer = dict(answer)
                 if answer.get("outcome") is None:
@@ -1448,8 +1691,67 @@ def resume(thread: str, events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                     answer["latency_ms"] = sms if isinstance(sms, int) else 0
                 answer.pop("_review", None)    # the usage review's, not the person's view
                 turns.append({"question": answer.get("question") or event["title"],
-                              "answer": answer, "at": event["at"], "_seq": event["seq"]})
+                              "answer": answer, "at": event["at"], "_seq": event["seq"],
+                              "_order": order})
+    # a run that ended unanswered is logged when it ends, which can be after a follow-up
+    # sent over it was answered: each turn in the order it was asked (``asked_at``, kept
+    # with each turn since 12-15; an older turn by when it was kept)
+    turns.sort(key=lambda t: _asked_order(t.pop("_order", None), t.get("at")))
     return {"href": href, "turns": turns}
+
+
+def _asked_order(asked_at: Any, at: Any) -> float:
+    if isinstance(asked_at, (int, float)) and not isinstance(asked_at, bool):
+        return float(asked_at)
+    moment = _instant(at)
+    return moment.timestamp() if moment is not None else 0.0
+
+
+ENDED_VERBS = ("failed", "stopped")
+# how a turn that ended before its answer ended (``AskRun.ended_reason``): the reason kept,
+# else (an older row) by its verb
+_ENDED_REASONS = ("stopped", "restart", "stalled", "error")
+
+
+def _ended_turn(event: Mapping[str, Any]) -> dict[str, Any]:
+    """A turn whose run ended before its answer (``ask_failed``, ``ask_stopped``): the
+    question as asked and how it ended, never an answer."""
+    try:
+        detail = json.loads(event.get("detail") or "null")
+    except ValueError:
+        detail = None
+    detail = detail if isinstance(detail, dict) else {}
+    verb = event.get("verb")
+    reason = detail.get("ended")
+    if reason not in _ENDED_REASONS:
+        reason = "error" if verb == "failed" else "stopped"
+    ended: dict[str, Any] = {"reason": reason}
+    if isinstance(detail.get("message"), str) and detail["message"].strip():
+        ended["message"] = detail["message"]
+    docs = detail.get("documents")
+    if isinstance(docs, list) and docs:
+        from .models import AskDocument
+        kept = []
+        for d in docs:
+            try:
+                kept.append(AskDocument.model_validate(d).model_dump(mode="json"))
+            except (ValueError, TypeError) as error:
+                # said in the log; the turn still opens with the files that read
+                log.warning(json.dumps({"ask_ended_document_unreadable": type(error).__name__,
+                                        "thread": str(event.get("thread") or "")[:90]}))
+        if kept:
+            ended["documents"] = kept
+    review = detail.get("_review") if isinstance(detail.get("_review"), Mapping) else {}
+    steps: list[str] = []
+    for s in review.get("steps") or ():
+        said = str(s.get("message") or "") if isinstance(s, Mapping) else ""
+        if said and (not steps or steps[-1] != said):
+            steps.append(said)
+    if steps:
+        ended["steps"] = steps
+    return {"question": detail.get("question") or event.get("title") or "", "answer": None,
+            "ended": ended, "at": event["at"], "_seq": event["seq"],
+            "_order": detail.get("asked_at")}
 
 
 # ---- memory: one person's own log ---------------------------------------------------------
@@ -1470,7 +1772,7 @@ def recall(store: WorkLog, reader_key: str, *, since: Optional[str] = None,
 
 _SAY = {"asked": "Asked", "seen": "Read", "dismissed": "Dismissed", "snoozed": "Snoozed",
         "reopened": "Reopened", "rated": "Rated", "prepared": "Prepared for you",
-        "failed": "Asked, no answer", "edited": "Edited", "accepted": "Approved",
+        "failed": "Asked, no answer", "stopped": "Asked, stopped", "edited": "Edited", "accepted": "Approved",
         "rejected": "Rejected", "sent": "Sent",
         "replied": "Replied", "forwarded": "Forwarded", "messaged": "Messaged",
         "follow_up": "Follow-up set", "done": "Marked done", "assigned": "Assigned",
@@ -1585,7 +1887,7 @@ class Notes:
 
     def ask(self, reader: Any, answer: Any, review: Optional[Mapping[str, Any]] = None,
             *, door_mark: Optional[str] = None, raw: Optional[str] = None,
-            untrusted_by: Sequence[str] = ()) -> None:
+            untrusted_by: Sequence[str] = (), about: Sequence[str] = ()) -> None:
         """An answer as its reader saw it.
         ``door_mark``: the reader's permission door digest at answer time so reopening a
         saved turn that cites ephemeral ``sql://`` results can re-verify permissions fail-closed.
@@ -1593,7 +1895,8 @@ class Notes:
         beside it (``_raw``) so a reopen prints it with the host's code of the day it is
         reopened; never in memory. ``untrusted_by``: what tainted the session that answered
         (``operating.taint``), kept (``_untrusted_by``) so a session reading the answer later
-        is tainted by it (``ask_history``)."""
+        is tainted by it (``ask_history``). ``about``: the record it was asked on, told
+        to the person's memory (the records its turn is about)."""
         data = _dump(answer)
         if review:
             data = {**data, "_review": dict(review)}
@@ -1614,9 +1917,11 @@ class Notes:
                         source_id=data.get("answer_id"),
                         records=linked_records(data), detail=data,
                         once=f"ask:{data.get('answer_id')}")
-        self._remember("answer", reader, {k: v for k, v in data.items()
-                                          if k not in ("_review", "_door_mark", "_raw",
-                                                       "_untrusted_by", "_sql_tables")})
+        self._remember("answer", reader, {**{k: v for k, v in data.items()
+                                             if k not in ("_review", "_door_mark", "_raw",
+                                                          "_untrusted_by", "_sql_tables")},
+                                          "_about": [str(a) for a in about if a],
+                                          "_machine": bool(MACHINE_ASK.get())})
         service = data.get("service") or getattr(getattr(reader, "session", None), "service", None)
         if seq is not None and not MACHINE_ASK.get() and not service:
             raw_preview = str(data.get("direct_answer") or data.get("summary")
@@ -1629,16 +1934,49 @@ class Notes:
                 reader.key, thread, str(data.get("question") or ""), preview)
 
     def ask_failed(self, reader: Any, request: Any, code: str, *,
-                   steps: Sequence[Mapping[str, Any]] = (), stream_ms: int = 0) -> None:
+                   steps: Sequence[Mapping[str, Any]] = (), stream_ms: int = 0,
+                   message: Optional[str] = None, asked_at: Optional[float] = None) -> None:
         """A question that ended in an error (no answer): kept so the usage review sees it
-        and "continue" can ask it again."""
+        and reopening the chat shows the question with what the person was told
+        (``message``), to ask again."""
+        self._ask_ended(reader, request, "failed", "error", message=message,
+                        asked_at=asked_at,
+                        review={"error": str(code)[:80], "steps": list(steps),
+                                "stream_ms": stream_ms})
+
+    def ask_stopped(self, reader: Any, request: Any, reason: str, *,
+                    steps: Sequence[Mapping[str, Any]] = (), stream_ms: int = 0,
+                    asked_at: Optional[float] = None,
+                    documents: Sequence[Mapping[str, Any]] = ()) -> None:
+        """A question whose run ended before its answer without failing: the person
+        stopped it (Stop, or a follow-up sent over it: ``stopped``), the Workbench
+        restarted under it (``restart``) or it went silent (``stalled``). Kept so the chat
+        reopens with the question as it ended, on any device and after a reload (12-15: a
+        chat stopped before its first answer could not be opened), with the files it had
+        made by then."""
+        self._ask_ended(reader, request, "stopped", reason, asked_at=asked_at,
+                        documents=[dict(d) for d in documents],
+                        review={"stopped": str(reason)[:40], "steps": list(steps),
+                                "stream_ms": stream_ms})
+
+    def _ask_ended(self, reader: Any, request: Any, verb: str, reason: str, *,
+                   review: Mapping[str, Any], message: Optional[str] = None,
+                   asked_at: Optional[float] = None,
+                   documents: Sequence[Mapping[str, Any]] = ()) -> None:
         conversation = getattr(request, "conversation_id", None) or "failed"
         thread = f"ask:{conversation}"
-        self._put(reader, kind="ask", verb="failed", title=request.question or "",
+        detail: dict[str, Any] = {"question": request.question,
+                                  "outcome": "error" if verb == "failed" else "stopped",
+                                  "ended": str(reason)[:40], "_review": dict(review)}
+        if message:
+            detail["message"] = str(message)[:400]
+        if isinstance(asked_at, (int, float)):
+            detail["asked_at"] = float(asked_at)
+        if documents:
+            detail["documents"] = list(documents)
+        self._put(reader, kind="ask", verb=verb, title=request.question or "",
                   thread=thread if valid_thread(thread) else "ask:failed", source="ask",
-                  detail={"question": request.question, "outcome": "error",
-                          "_review": {"error": str(code)[:80], "steps": list(steps),
-                                      "stream_ms": stream_ms}})
+                  detail=detail)
 
     def alert_state(self, reader: Any, done: Any, request: Any) -> None:
         data = _dump(done)

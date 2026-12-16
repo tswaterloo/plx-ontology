@@ -982,14 +982,14 @@ def claude_call(model: str, system: str, prompt: str, *, feature: str = FEATURE,
     from operating import chat_ask_model as cam
     from operating import humanize, model_ledger
     from operating.agent_environment import agent_environment
-    from operating.card_text import mask_served
+    from operating.card_text import mask_served, mask_model
     run = call or subprocess.run
     exe = os.environ.get(cam.BINARY_ENV) or cam.BINARY
     home = os.environ.get(cam.HOME_ENV) or cam.CLAUDE_HOME
     if not cam.credential_path_safe(exe, home):
         log.error("%s: the model's config is not safe; nothing called", feature)
         return None
-    prompt = mask_served(prompt)
+    prompt = mask_model(prompt)
     argv = [exe, "-p", "--setting-sources", "", "--tools", "", "--no-session-persistence",
             "--max-turns", "1", "--output-format", "json",
             "--system-prompt", system, "--exclude-dynamic-system-prompt-sections",
@@ -999,7 +999,8 @@ def claude_call(model: str, system: str, prompt: str, *, feature: str = FEATURE,
         env = dict(agent_environment(os.environ))
         env["HOME"] = home
         env["CLAUDE_CONFIG_DIR"] = os.path.join(home, ".claude")
-        done = run(argv, input=prompt, capture_output=True, text=True, timeout=seconds,
+        from operating.card_text import run_model   # the one masked model entry
+        done = run_model(argv, runner=run, input=prompt, capture_output=True, text=True, timeout=seconds,
                    env=env, cwd=humanize.neutral_dir(), start_new_session=True)
         reply = json.loads(done.stdout or "{}")
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
@@ -1022,7 +1023,7 @@ def claude_read(model: str, *, seconds: float = SECONDS,
     ledger."""
 
     def read(batch: Sequence[Mapping[str, Any]]) -> Optional[Sequence[Any]]:
-        from operating.card_text import mask_served
+        from operating.card_text import mask_served, mask_model
         got = claude_call(model, system_prompt(), batch_lines(batch), seconds=seconds, call=call)
         return parse(got, [{**m, "text": mask_served(m["text"])} for m in batch]
                      ) if got is not None else None

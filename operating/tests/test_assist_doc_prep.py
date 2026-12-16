@@ -16,8 +16,10 @@ import datetime as dt
 import json
 from pathlib import Path
 import re
+import os
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 from operating import assist_doc_prep as doc_prep
@@ -532,7 +534,25 @@ class ProactiveDocumentGenerationTests(unittest.TestCase):
 
 class EndToEndAssistIntegrationTests(unittest.TestCase):
     setUpClass = classmethod(base.Matters.setUpClass.__func__)
-    setUp = base.Matters.setUp
+
+    def setUp(self):
+        # the documents are items of the one store of made things in this database
+        base.Matters.setUp(self)
+        from operating import made_store
+        self.pg.execute(made_store._migration_sql())
+        self.pg.execute("TRUNCATE made.items CASCADE")
+        patcher = mock.patch.dict(os.environ, {"PLX_PG_DSN": self.dsn})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def assertKeptFor(self, doc, person):
+        """The prepared document is a made item of the matter's person, its link its own."""
+        self.assertNotIn("path", doc)            # nothing under the state dir
+        self.assertEqual(doc["download_url"], f"/api/instruct/files/{doc['file_id']}")
+        got = self.pg.execute(
+            "SELECT i.owner_key, i.origin, v.size FROM made.items i JOIN made.versions v "
+            "USING (item_id) WHERE v.file_id = %s", (doc["file_id"],)).fetchall()
+        self.assertEqual(got, [(person, "assist", doc["size_bytes"])])
     biz_tables = base.Matters.biz_tables
     mail = base.Matters.mail
     read = base.Matters.read
@@ -585,7 +605,7 @@ class EndToEndAssistIntegrationTests(unittest.TestCase):
         self.assertEqual(len(docs), 1)
         self.assertTrue(docs[0]["download_ready"])
         self.assertEqual(docs[0]["kind"], "xlsx")
-        self.assertTrue(Path(docs[0]["path"]).is_file())
+        self.assertKeptFor(docs[0], base.ANN)
 
     def test_assist_prepared_serve_attaches_proactive_documents_without_false_write_refusals(self):
         t0 = base.NOW - dt.timedelta(hours=1)
@@ -629,7 +649,7 @@ class EndToEndAssistIntegrationTests(unittest.TestCase):
         self.assertEqual(len(docs), 1)
         self.assertEqual(docs[0]["kind"], "pptx")
         self.assertTrue(docs[0]["download_ready"])
-        self.assertTrue(Path(docs[0]["path"]).is_file())
+        self.assertKeptFor(docs[0], base.ANN)
 
 
 class StaticHygieneTests(unittest.TestCase):

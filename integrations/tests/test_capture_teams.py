@@ -119,6 +119,8 @@ class FakeTeamsGraph:
         self.activity: list[dict] = [{"teamId": TEAM, "details": [
             {"reportPeriod": "30", "channelMessages": 12}]}]
         self.calls: list[tuple[str, str]] = []
+        # pictures pasted into chat messages, by hosted content id (bytes answered)
+        self.pictures: dict[str, bytes] = {}
 
     def _stamp(self) -> str:
         self.seq += 1
@@ -263,6 +265,13 @@ class FakeTeamsGraph:
                              path)
         if found:
             return self._page(base, self.replies.get((found[1], found[2]), []), query, end={})
+        found = re.fullmatch(rf"/v1\.0/chats/{re.escape(CHAT)}/messages/([^/]+)/"
+                             r"hostedContents/([^/]+)/\$value", path)
+        if found:
+            data = self.pictures.get(found[2])
+            if data is None:
+                return j(404, {"error": {"code": "NotFound"}})
+            return 200, {"Content-Type": "image/png"}, data
         if path == f"/v1.0/chats/{CHAT}/messages":
             items = sorted(self.chat.values(), key=lambda m: m["lastModifiedDateTime"],
                            reverse=True)
@@ -366,6 +375,136 @@ class CaptureCase(unittest.TestCase):
 
 
 class GetOnlyTests(CaptureCase):
+    def test_pictures_pasted_into_a_message_are_kept_and_said_for_its_members_only(self):
+        """12-15: an image-only chat message reached Ask as an empty message (the capture
+        never read a message's hosted contents). Its pictures are fetched within the run's
+        bound, kept beside it, said in its text as [image n], and read only through the
+        message's own door: a member sees them, an outsider does not."""
+        from integrations import teams_hosted as th
+        self.graph.epoch = datetime.now(timezone.utc) - timedelta(days=2)
+        src = ("https://graph.microsoft.com/v1.0/chats/" + CHAT + "/messages/3003/"
+               "hostedContents/{}/$value")
+        self.graph.post_chat("3003", "".join(f'<img src="{src.format(c)}">'
+                                             for c in ("aWQ9b25l", "aWQ9dHdv", "aWQ9b25l")))
+        png = b"\x89PNG\r\n\x1a\n" + b"x" * 64
+        self.graph.pictures = {"aWQ9b25l": png, "aWQ9dHdv": png + b"2"}
+        with mock.patch.object(th, "PER_RUN", 1):
+            first = self.capture.run(scope())
+        chat = self.by_kind(first)["chat:oneOnOne"]["counts"]
+        self.assertEqual((chat["hosted_stored"], chat["hosted_waiting"]), (1, 1), chat)  # bounded
+        second = TeamsCapture(self.store, self.capture.api, self.audience, CAPTURE).run(scope())
+        self.assertEqual(self.by_kind(second)["chat:oneOnOne"]["counts"]["hosted_stored"], 1)
+        shown = next(r for r in self.visible(MEMBER, CHAT) if r["row"]["id"] == "3003")
+        self.assertEqual(shown["row"]["body_text"], "[image 1] [image 2] [image 1]")
+        handle = shown["citation"]
+        opens = {actor: (lambda h, a=actor: bool(self.store.resolve(h, a).get("ok")))
+                 for actor in (MEMBER, OUTSIDER)}
+        name, data = th.read(self.tmp.name, handle + "#image=2", opens[MEMBER])
+        self.assertEqual((name, data), ("teams-image-2.png", png + b"2"))
+        with self.assertRaises(th.NotOpen) as refused:
+            th.read(self.tmp.name, handle + "#image=1", opens[OUTSIDER])
+        self.assertEqual(str(refused.exception), "message_not_open")
+        # the dry run counts what is kept and due, and the bytes measured
+        plan = th.plan(self.tmp.name)
+        self.assertEqual((plan["messages"], plan["pictures"], plan["kept"], plan["due"]),
+                         (1, 2, 2, 0))
+        self.assertEqual(plan["kept_bytes"], 2 * len(png) + 1)
+
+    def test_a_picture_follows_its_message_door_and_its_retention(self):
+        """A member added to the chat after a message reads its pictures only when his
+        visible history covers it (the message's own rule); a picture whose message the
+        store no longer holds is deleted on the next run (kept as long as its message)."""
+        from integrations import teams_hosted as th
+        self.graph.epoch = datetime.now(timezone.utc) - timedelta(days=2)
+        src = (f"https://graph.microsoft.com/v1.0/chats/{CHAT}/messages/3003/hostedContents/"
+               "aWQ9b25l/$value")
+        self.graph.post_chat("3003", f'<img src="{src}">')
+        self.graph.pictures = {"aWQ9b25l": b"\x89PNG\r\n\x1a\npic"}
+        self.graph.chat_members.append((U_VINCE, VINCE))
+        made = self.graph.chat["3003"]["createdDateTime"]
+        opens = lambda h: bool(self.store.resolve(h, VINCE_ONLY).get("ok"))  # noqa: E731
+        for start, sees in (("2030-01-01T00:00:00Z", False), (FULL_HISTORY, True)):
+            self.graph.history[U_VINCE] = start
+            self.capture.run(scope())
+            handle = next(r["citation"] for r in self.visible(COS_ONLY, CHAT)
+                          if r["row"]["id"] == "3003")
+            with self.subTest(start=start, created=made):
+                if sees:
+                    self.assertEqual(th.read(self.tmp.name, handle + "#image=1", opens)[1],
+                                     b"\x89PNG\r\n\x1a\npic")
+                else:
+                    with self.assertRaises(th.NotOpen):
+                        th.read(self.tmp.name, handle + "#image=1", opens)
+        # retention: a picture of a message the store no longer holds goes on the next run
+        pictures = th.HostedStore(th.path_of(self.tmp.name))
+        pictures.note("teams-chat://gone%3Athread/9999", 1, "aWQ9Z29uZQ", kind="teams_chat",
+                      unit="teams:chat:gone", created_at=None, status="stored",
+                      acl=None, data=b"x", now="2026-12-15T00:00:00Z")
+        pictures.close()
+        run = TeamsCapture(self.store, self.capture.api, self.audience, CAPTURE).run(scope())
+        self.assertEqual(sum(c["counts"]["hosted_pruned"] for c in run["conversations"]), 1)
+        pictures = th.HostedStore(th.path_of(self.tmp.name), read_only=True)
+        self.addCleanup(pictures.close)
+        self.assertEqual(pictures.stats()["pictures"]["stored"]["n"], 1)   # 3003's stays
+
+    def test_the_pictures_store_has_the_capture_stores_modes_for_the_apis_group(self):
+        """The capture (plx-ingest's user) writes hosted.sqlite; Ask reads it as the API's
+        own user through the shared state group. In the shared state's setgid directory the
+        pictures store and its -wal/-shm are group read-write exactly as the Teams capture
+        store beside it is (``capture_store.keep_store_modes``); others get nothing; outside
+        a setgid directory owner-only."""
+        import os
+        import stat
+        from integrations import teams_hosted as th
+        state = Path(self.tmp.name) / "shared"
+        (state / capture_teams.STORE_DIR).mkdir(parents=True)
+        shared = state / capture_teams.STORE_DIR
+        os.chmod(shared, 0o2770)              # g+rwxs: as api_user_setup.sh makes it
+        old = os.umask(0o077)                 # the host units' UMask
+        try:
+            capture = open_store(state, self.audience)
+            pictures = th.HostedStore(th.path_of(state))
+            pictures.note("teams-chat://x/1", 1, "aWQ9b25l", kind="teams_chat", unit="u",
+                          created_at=None, status="stored", acl=None, data=b"png",
+                          now="2026-12-16T00:00:00Z")
+        finally:
+            os.umask(old)
+        self.addCleanup(capture.close)
+        self.addCleanup(pictures.close)
+        group = os.stat(shared).st_gid
+        for suffix in ("", "-wal", "-shm"):
+            mine = Path(f"{th.path_of(state)}{suffix}")
+            theirs = Path(f"{shared / 'capture.db'}{suffix}")
+            with self.subTest(file=mine.name):
+                self.assertEqual(stat.S_IMODE(mine.stat().st_mode), 0o660)
+                self.assertEqual(stat.S_IMODE(mine.stat().st_mode),
+                                 stat.S_IMODE(theirs.stat().st_mode))
+                self.assertEqual(mine.stat().st_gid, group)   # the state group reads it
+        # outside the shared state: owner only
+        private = Path(self.tmp.name) / "private"
+        own = th.HostedStore(th.path_of(private))
+        self.addCleanup(own.close)
+        self.assertEqual(stat.S_IMODE(th.path_of(private).stat().st_mode), 0o600)
+
+    def test_a_message_held_before_its_pictures_were_said_is_saved_again_with_them(self):
+        from integrations import teams_hosted as th
+        self.graph.epoch = datetime.now(timezone.utc) - timedelta(days=2)
+        src = (f"https://graph.microsoft.com/v1.0/chats/{CHAT}/messages/3003/hostedContents/"
+               "aWQ9b25l/$value")
+        self.graph.post_chat("3003", f'<img src="{src}">')
+        self.graph.pictures = {"aWQ9b25l": b"\x89PNG\r\n\x1a\nold"}
+        with mock.patch.object(capture_teams, "html_text", lambda content: ""), \
+                mock.patch.object(th, "PER_RUN", 0):
+            self.capture.run(scope())          # held as before: no text, nothing fetched
+        held = next(r for r in self.visible(MEMBER, CHAT) if r["row"]["id"] == "3003")
+        self.assertEqual(held["row"]["body_text"], "")
+        self.graph.chat.clear()                # an old message: not listed again
+        run = TeamsCapture(self.store, self.capture.api, self.audience, CAPTURE).run(scope())
+        counts = self.by_kind(run)["chat:oneOnOne"]["counts"]
+        self.assertEqual((counts["hosted_text_saved"], counts["hosted_stored"]), (1, 1))
+        again = next(r for r in self.visible(MEMBER, CHAT) if r["row"]["id"] == "3003")
+        self.assertEqual(again["row"]["body_text"], "[image 1]")
+
     def test_every_request_is_a_grammar_get_and_writes_are_refused(self):
         run = self.capture.run(scope())
         self.assertTrue(run["complete"], run)

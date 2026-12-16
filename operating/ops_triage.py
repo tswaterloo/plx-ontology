@@ -31,7 +31,6 @@ from typing import Any, Mapping, Optional
 # its target", never "a job stopped": a stopped producer shows as that job's unit alarm.
 QUALITY_CHECKS: dict[str, str] = {
     "numbers_check": "numbers on screen that match the database",
-    "quality_watch": "nightly Ask, Needs-you and page scores",
     "source_coverage": "each record kind's share of its usual count",
     "zero_defaults": "columns whose zeros have no decision",
     "invoice_lines_reconcile": "invoice lines that add up to their invoice",

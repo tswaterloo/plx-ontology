@@ -227,6 +227,16 @@ class ZeroReadingsAndTheAlarm(unittest.TestCase):
                       "AND \"column\" = '(zero) unit_price'")
             got = {x["name"]: x for x in ch.alarm_checks(c, "biz")}
             self.assertEqual(got["zero_defaults"]["state"], "ok")
+            # every undeclared column is named, none cut from the line (12-15: the line
+            # named 8 and four more PO columns were found only after those were decided)
+            names = [f"undeclared_{i}" for i in range(11)]
+            for name in names:
+                c.execute('INSERT INTO biz.column_health (view, "column", fill, kind) '
+                          "VALUES ('purchase_orders', %s, 0.5, 'zero')", (f"(zero) {name}",))
+            got = {x["name"]: x for x in ch.alarm_checks(c, "biz")}["zero_defaults"]
+            self.assertEqual(got["value"], 11)
+            for name in names:
+                self.assertIn(f"purchase_orders.{name} (50%)", got["detail"])
 
     def test_ask_lists_zero_readings_apart_with_what_a_zero_means(self):
         import psycopg

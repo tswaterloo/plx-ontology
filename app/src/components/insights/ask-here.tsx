@@ -185,10 +185,6 @@ export function InsightsAsk({
                     { label: "Mode", value: modeMeta.label },
                     ...(cleanInstruction ? [{ label: "Session rule", value: cleanInstruction }] : []),
                   ],
-                  suggestedPrompts: [
-                    "Break down the main drivers here",
-                    "Check underlying records behind these numbers",
-                  ],
                 })
               }
               title="Continue this conversation on the Ask page, with its sources"

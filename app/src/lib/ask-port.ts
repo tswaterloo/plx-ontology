@@ -583,19 +583,6 @@ export function briefPortPayload(
     ? { kind: "brief", object_type: subject.type, object_id: subject.object_id }
     : undefined;
 
-  const suggestedPrompts =
-    kind === "weekly"
-      ? [
-          "What shifted most this week and why?",
-          "Which open risks need an owner today?",
-          "Draft an executive Monday status update from this review.",
-        ]
-      : [
-          `What should I know and decide before ${title}?`,
-          "Which linked POs, suppliers, or deliveries have open risks?",
-          "Draft concise talking points and owners for this meeting.",
-        ];
-
   return {
     kind,
     title,
@@ -607,7 +594,6 @@ export function briefPortPayload(
     summaryMarkdown: briefSectionsToMarkdown(brief),
     metadata,
     linkedRecords: collectBriefRecords(brief),
-    suggestedPrompts,
     prefillPrompt: opts?.prefillPrompt,
     autoSubmit: opts?.autoSubmit,
     matchQuery: opts?.matchQuery,
@@ -712,11 +698,6 @@ export function meetingPortPayload(
     summaryMarkdown: sections.join("\n\n"),
     metadata,
     linkedRecords,
-    suggestedPrompts: [
-      `Prepare me for "${cleanReadableText(meeting.object.label)}"`,
-      "What decisions and open risks need resolution here?",
-      "Which orders or suppliers should I review before this call?",
-    ],
     prefillPrompt: opts?.prefillPrompt,
     autoSubmit: opts?.autoSubmit,
     matchQuery: opts?.matchQuery,
@@ -790,11 +771,6 @@ export function followUpPortPayload(followUp: FollowUpLike, opts?: { backHref?: 
     summaryMarkdown: parts.join("\n\n"),
     metadata,
     linkedRecords: followUp.linked_records ?? undefined,
-    suggestedPrompts: [
-      `Summarize overdue actions and owners from ${title}`,
-      "Draft a follow-up note with deadlines for attendees",
-      "Check current status of every order mentioned in these notes",
-    ],
   };
 }
 
@@ -831,11 +807,7 @@ export function recordPortPayload(input: {
     summaryMarkdown: input.summaryMarkdown,
     metadata,
     linkedRecords: input.linkedRecords,
-    suggestedPrompts: input.suggestedPrompts ?? [
-      `Summarize current status and open blockers for ${input.label}`,
-      `What recent messages and documents mention ${input.label}?`,
-      `Are there any late lines or risks tied to ${input.label}?`,
-    ],
+    suggestedPrompts: input.suggestedPrompts,
     prefillPrompt: input.prefillPrompt,
     autoSubmit: input.autoSubmit,
     matchQuery: input.matchQuery,
@@ -931,11 +903,6 @@ export function insightTilePortPayload(
     sql: (data?.sql ?? item.sql) ?? undefined,
     summaryMarkdown: summaryParts.join("\n\n"),
     metadata,
-    suggestedPrompts: [
-      `Break down "${item.title}" by supplier and month`,
-      `What is driving changes in "${item.title}"?`,
-      `Which specific orders sit behind "${item.title}"?`,
-    ],
     prefillPrompt: opts?.prefillPrompt,
     autoSubmit: opts?.autoSubmit,
     matchQuery: opts?.matchQuery,
@@ -982,11 +949,6 @@ export function assistItemPortPayload(
     context: opts?.isJob ? { kind: "autopilot", item_id: item.id } : { kind: "autopilot", item_id: item.id },
     summaryMarkdown: parts.join("\n\n"),
     metadata,
-    suggestedPrompts: [
-      `Verify every figure and date in "${title}" against live records`,
-      `What context am I missing before acting on "${title}"?`,
-      `Rewrite or sharpen this draft with supporting PO details`,
-    ],
     prefillPrompt: opts?.prefillPrompt,
   };
 }
@@ -1013,11 +975,6 @@ export function documentPortPayload(doc: {
     context: doc.handle ? { kind: "source", handle: doc.handle } : undefined,
     summaryMarkdown: doc.excerpt,
     metadata: doc.metadata,
-    suggestedPrompts: [
-      `Summarize key commitments, dates, and pricing in "${cleanReadableText(doc.title)}"`,
-      `Cross-check "${cleanReadableText(doc.title)}" against open POs`,
-      "List any obligations, exceptions, or renewal dates here",
-    ],
     prefillPrompt: doc.prefillPrompt,
     autoSubmit: doc.autoSubmit,
     matchQuery: doc.matchQuery,

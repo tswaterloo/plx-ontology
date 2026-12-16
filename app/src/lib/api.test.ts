@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { prefetchSource, beginAuthCheck, setBundlePrincipal, settleAuth, ask, ASK_STALL_MS, getApprovals, onHomeBundleFresh, startHomeBundle, IDLE_STALL_MS, getHomeNeeds, getLateList, getMe, getOpsAlarms, getObject, getRecordViews, getSharePointFolders, getSuggestions, getTeamPerson, getWeeklyReview, askPanel, peekPane, peekSessionFresh, prefetchFriendlyRecord, prefetchRecord, prefetchRouteData, suggest, streamInsights, getInsight, saveInsight, logout, getObjectSection, getSource, bizPage, bizPagePath, mergeSection, READING_MOST_MS, READING_POLL_MS, readingDelay, setTokenProvider, PANE_REUSE_MS } from "./api";
+import { prefetchSource, beginAuthCheck, setBundlePrincipal, settleAuth, ask, ASK_STALL_MS, getApprovals, onHomeBundleFresh, startHomeBundle, IDLE_STALL_MS, getHomeNeeds, getLateList, getMe, getOpsAlarms, getObject, getRecordViews, getSharePointFolders, getSuggestions, getTeamPerson, getWeeklyReview, askPanel, peekPane, peekSessionFresh, prefetchFriendlyRecord, prefetchRecord, prefetchRouteData, suggest, streamInsights, getInsight, saveInsight, logout, getObjectSection, getSource, bizPage, bizPagePath, mergeSection, READING_MOST_MS, READING_POLL_MS, readingDelay, setTokenProvider, PANE_REUSE_MS, onUnauthorized } from "./api";
 import { ApiError } from "./errors";
 import { resetSessionCaches } from "./session-cache";
 import type { AskEvent, ObjectPage, ObjectSection } from "./types";
@@ -151,6 +151,114 @@ describe("identity on every call", () => {
     const init = (f.mock.calls[0] as unknown as [string, RequestInit])[1];
     expect((init.headers as Record<string, string>).Authorization).toBeUndefined();
     expect(init.credentials).toBe("same-origin");
+  });
+});
+
+// 12-15: a single 401 signed the person out. A refused token is renewed and the request sent
+// once more; only a refusal of the renewed token reaches the auth layer.
+describe("a refused Microsoft token is renewed before anyone is signed out", () => {
+  afterEach(() => setTokenProvider(null));
+  const refused = () => new Response(JSON.stringify({ error: { code: "sign_in_required" } }), { status: 401, headers: { "Content-Type": "application/json" } });
+
+  it("renews once and answers: the session stays", async () => {
+    const out = vi.fn();
+    const off = onUnauthorized(out);
+    const f = vi.fn(async (_u: string, init: RequestInit) =>
+      (init.headers as Record<string, string>).Authorization === "Bearer new" ? new Response("{}", { status: 200 }) : refused());
+    vi.stubGlobal("fetch", f);
+    const provider = vi.fn(async (o?: { rejected?: string | null }) => (o?.rejected === "old" ? "new" : "old"));
+    setTokenProvider(provider);
+    await getSource("bc://x/renew");
+    const first = await ask({ question: "q" }).next();   // the Ask stream too
+    expect(first.value).toMatchObject({ event: "error", data: { code: "stream_interrupted" } });   // 200 "{}" in this stub: sent, not refused
+    expect(provider).toHaveBeenCalledWith({ rejected: "old" });
+    expect(out).not.toHaveBeenCalled();
+    off();
+  });
+
+  it("a renewed token refused too, or none to renew: the auth layer hears it once per request", async () => {
+    const out = vi.fn();
+    const off = onUnauthorized(out);
+    vi.stubGlobal("fetch", vi.fn(async () => refused()));
+    setTokenProvider(async (o?: { rejected?: string | null }) => (o?.rejected ? "also-refused" : "first"));
+    await expect(getSource("bc://x/refused")).rejects.toMatchObject({ status: 401 });
+    expect(out).toHaveBeenCalledTimes(1);
+    setTokenProvider(async () => null);   // Microsoft needs the person: nothing to renew
+    await expect(getSource("bc://x/none")).rejects.toMatchObject({ status: 401 });
+    expect(out).toHaveBeenCalledTimes(2);
+    off();
+  });
+
+  it("a read that left in the instant before the token was installed is sent again with it (reopened chat, 12-15)", async () => {
+    const out = vi.fn();
+    const off = onUnauthorized(out);
+    const f = vi.fn(async (_u: string, init: RequestInit) => {
+      if ((init.headers as Record<string, string>).Authorization === "Bearer tok") return new Response("{}", { status: 200 });
+      setTokenProvider(async () => "tok");   // the sign-in check installs the token while this read is out
+      return refused();
+    });
+    vi.stubGlobal("fetch", f);
+    await expect(getSource("bc://x/early")).resolves.toBeTruthy();
+    expect(f).toHaveBeenCalledTimes(2);
+    // ... and when the installed token is itself refused (it ran out while the tab slept): renewed too
+    const g = vi.fn(async (_u: string, init: RequestInit) => {
+      const auth = (init.headers as Record<string, string>).Authorization;
+      if (auth === "Bearer renewed") return new Response("{}", { status: 200 });
+      if (!auth) setTokenProvider(async (o?: { rejected?: string | null }) => (o?.rejected === "stale" ? "renewed" : "stale"));
+      return refused();
+    });
+    vi.stubGlobal("fetch", g);
+    setTokenProvider(null);
+    await expect(getSource("bc://x/early-stale")).resolves.toBeTruthy();
+    expect(g.mock.calls.map((c) => ((c as unknown as [string, RequestInit])[1].headers as Record<string, string>).Authorization ?? null))
+      .toEqual([null, "Bearer stale", "Bearer renewed"]);
+    expect(out).not.toHaveBeenCalled();
+    off();
+  });
+
+  it("an Ask sent while the sign-in check is choosing waits for it and goes with the token", async () => {
+    const f = vi.fn(async () => streamResponse(['event: error\ndata: {"code":"timeout","message":""}\n\n']));
+    vi.stubGlobal("fetch", f);
+    beginAuthCheck();
+    const asked = ask({ question: "q" }).next();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(f).not.toHaveBeenCalled();
+    setTokenProvider(async () => "tok-ask");
+    settleAuth();
+    await asked;
+    expect(((f.mock.calls[0] as unknown as [string, RequestInit])[1].headers as Record<string, string>).Authorization).toBe("Bearer tok-ask");
+  });
+
+  it("Microsoft unreachable: the request fails as a plain retryable notice, nobody is signed out", async () => {
+    const out = vi.fn();
+    const off = onUnauthorized(out);
+    const f = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", f);
+    setTokenProvider(async () => {
+      throw new ApiError(503, "sign_in_unreachable");
+    });
+    await expect(getSource("bc://x/offline")).rejects.toMatchObject({ status: 503, code: "sign_in_unreachable" });
+    expect(f).not.toHaveBeenCalled();   // never sent without the token
+    expect(out).not.toHaveBeenCalled();
+    off();
+  });
+
+  it("the server's access check unavailable for a moment (503) is read again, never 'no access'", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let n = 0;
+      vi.stubGlobal("fetch", vi.fn(async () =>
+        ++n === 1
+          ? new Response(JSON.stringify({ error: { code: "access_check_unavailable" } }), { status: 503, headers: { "Content-Type": "application/json", "Retry-After": "2" } })
+          : new Response(JSON.stringify({ ok: 1 }), { status: 200 })));
+      setTokenProvider(async () => "tok");
+      const got = getSource("bc://x/held");
+      await vi.advanceTimersByTimeAsync(1500);
+      await expect(got).resolves.toBeTruthy();
+      expect(n).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

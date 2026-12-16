@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 from tools import reviews_ledger
+from tools.tests.test_api_contracts import GEN_PRISMA
 
 ROOT = Path(__file__).resolve().parents[2]
 LANDER = ROOT / "deploy" / "ops" / "lander" / "batch_land.sh"
@@ -160,6 +161,61 @@ class BatchLanderShellTests(unittest.TestCase):
 
     def text(self, path: Path) -> str:
         return path.read_text() if path.exists() else ""
+
+    def with_prisma(self) -> dict[str, str]:
+        """main holds the real api_contracts.py, a stand-in prisma generator and one migration
+        with its schema; returns the env the generator logs through."""
+        log = self.tmp / "prisma.log"
+        env = {"PRISMA_LOG": str(log)}
+        (self.repo / "tools" / "api_contracts.py").write_text((ROOT / "tools" / "api_contracts.py").read_text())
+        (self.repo / "tools" / "gen_prisma.py").write_text(GEN_PRISMA)
+        (self.repo / "operating" / "pg" / "migrations").mkdir(parents=True)
+        (self.repo / "operating" / "pg" / "migrations" / "0001_base.sql").write_text("SELECT 0;\n")
+        subprocess.run([sys.executable, "tools/gen_prisma.py", "pg", "--scratch-cluster"], cwd=self.repo,
+                       check=True, env={**os.environ, **env})
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "prisma")
+        git(self.repo, "push", "-q", "origin", "HEAD:main")
+        return env
+
+    def test_a_lane_adding_a_migration_lands_with_its_prisma_schema_regenerated(self) -> None:
+        # 12-15: four landings added migrations 0131-0136 and left prisma/schema.prisma naming the old digest
+        env = self.with_prisma()
+        a = self.lane("a", files={"operating/pg/migrations/0002_a.sql": "SELECT 1;\n"})
+        self.queue.write_text(self.queue_line("a", a) + "\n")
+        self.assertEqual(self.start(**env).wait(timeout=120), 0)
+        self.assertTrue(self.on_main(a))
+        self.assertEqual(git(self.repo, "log", "-1", "--format=%s", "origin/main"), "Batch: regenerate API contracts")
+        self.assertIn("// 0002_a.sql", git(self.repo, "show", "origin/main:prisma/schema.prisma"))
+
+    def test_a_generator_that_fails_on_the_tree_refuses_the_batch_with_its_reason(self) -> None:
+        env = self.with_prisma()
+        a = self.lane("a", files={"operating/pg/migrations/0002_a.sql": "SELEC 1;\n"})
+        self.queue.write_text(self.queue_line("a", a) + "\n")
+        self.assertEqual(self.start(STANDIN_PRISMA_FAIL="code", **env).wait(timeout=120), 0)
+        self.assertFalse(self.on_main(a))
+        self.assertFalse(self.started.exists(), "no test run for a batch whose generated files are unknown")
+        failed = self.text(self.failed)
+        self.assertTrue(failed.startswith(f"lane/a|{a}|"), failed)
+        self.assertIn("|regenerate failed: python3 tools/gen_prisma.py", failed)
+        self.assertIn("syntax error", failed)
+        self.assertFalse(self.inflight.exists())
+
+    def test_a_generator_that_fails_on_the_host_requeues_alarms_and_never_drops_the_lane(self) -> None:
+        env = self.with_prisma()
+        a = self.lane("a", files={"operating/pg/migrations/0002_a.sql": "SELECT 1;\n"})
+        self.queue.write_text(self.queue_line("a", a) + "\n")
+        self.assertEqual(self.start(STANDIN_PRISMA_FAIL="infra", **env).wait(timeout=120), 0)
+        self.assertFalse(self.on_main(a))
+        self.assertFalse(self.started.exists())
+        self.assertEqual(self.text(self.failed), "", "never the failed list for the host's failure")
+        self.assertEqual(self.text(self.queue).count(f"lane/a|{a}|"), 1, self.text(self.queue))
+        self.assertFalse(self.inflight.exists())
+        self.assertIn("raise lander-generator", self.text(self.alarms))
+        self.assertIn("no_postgres_with_pgvector_installed", self.text(self.alarms))
+        self.assertEqual(self.start(**env).wait(timeout=120), 0)
+        self.assertTrue(self.on_main(a))
+        self.assertEqual(self.text(self.alarms).splitlines()[-1], "clear lander-generator")
 
     def test_a_killed_batch_keeps_its_lanes_on_disk_and_the_restart_lands_them(self) -> None:
         a, b = self.lane("a"), self.lane("b")
@@ -393,6 +449,46 @@ class BatchLanderShellTests(unittest.TestCase):
         self.assertIn("release gate: open", (self.scratch / "landq-batch.log").read_text())
         self.assertTrue(self.started.exists(), "an open gate did not land")
 
+    def test_a_holding_gate_takes_only_the_lanes_reviewed_as_the_fix_for_its_alarm(self) -> None:
+        """A
+        pick that fails or names none takes nothing."""
+        rel = self.tmp / "gate-release"
+        (rel / "operating").mkdir(parents=True)
+        (rel / "operating" / "__init__.py").write_text("")
+        picks = self.tmp / "picks"
+        (rel / "operating" / "release_gate.py").write_text(
+            "print('release gate: landings held: 1 broken alarm(s) opened within 60 min')\n"
+            "raise SystemExit(3)\n")
+        (rel / "tools").mkdir()
+        (rel / "tools" / "__init__.py").write_text("")
+        (rel / "tools" / "reviews_ledger.py").write_text(   # the live release's gate-pick
+            "import sys\n"
+            "assert 'gate-pick' in sys.argv, sys.argv\n"
+            f"text = open({str(picks)!r}).read()\n"
+            "if text == 'crash':\n"
+            "    raise RuntimeError('boom')\n"
+            "for line in text.splitlines():\n"
+            "    print(line)\n"
+            "    print('release gate: ' + line.split('|')[0] + ' is the reviewed fix for unit:plx-x.service',"
+            " file=sys.stderr)\n")
+        fix, other = self.lane("fix"), self.lane("other")
+        lines = [self.queue_line("other", other), self.queue_line("fix", fix)]
+        self.queue.write_text("\n".join(lines) + "\n")
+        for body in ("", "crash"):   # none named, or the pick itself broken: nothing is taken
+            picks.write_text(body)
+            self.start(LAND_GATE_PY=sys.executable).wait(timeout=120)
+            self.assertFalse(self.started.exists(), f"a batch was taken past a closed gate ({body!r})")
+            self.assertEqual(self.queue.read_text().splitlines(), lines)
+        self.assertIn("release gate pick failed (exit 1): every lane held",
+                      (self.scratch / "landq-batch.log").read_text())
+        picks.write_text(lines[1] + "\n")
+        self.start(LAND_GATE_PY=sys.executable).wait(timeout=300)
+        self.assertTrue(self.on_main(fix), "the reviewed fix did not land past its alarm")
+        self.assertFalse(self.on_main(other), "an unrelated lane landed past a holding gate")
+        self.assertEqual(self.queue.read_text().splitlines(), [lines[0]])
+        self.assertIn("lane/fix is the reviewed fix for unit:plx-x.service: taken while the gate holds",
+                      (self.scratch / "landq-batch.log").read_text())
+
 class ReviewsLedgerTests(unittest.TestCase):
     """What carries a PASS from a reviewed commit to a later one: git decides, not the claim."""
 
@@ -445,6 +541,49 @@ class ReviewsLedgerTests(unittest.TestCase):
         ok, why = reviews_ledger.check(self.ledger, self.repo, merged)
         self.assertFalse(ok)
         self.assertIn("CHANGES_REQUIRED", why)
+
+    def test_fixes_ride_only_on_a_pass_carry_through_equivalence_and_go_with_a_withdrawal(self) -> None:
+        git(self.repo, "checkout", "-q", "-b", "lane/f")
+        reviewed = self.commit("pkg/code.py", "y = 2\n")
+        for bad in (dict(verdict_="FAIL", fixes=["unit:a"]),
+                    dict(verdict_="PASS", fixes=["two words"]), dict(verdict_="PASS", fixes=["a|b"])):
+            with self.assertRaises(reviews_ledger.LedgerError):
+                reviews_ledger.add(self.ledger, self.repo, reviewed, reviewer="rev", **bad)
+        self.assertEqual(reviews_ledger.reviewed_fixes([], reviewed), frozenset())
+        reviews_ledger.add(self.ledger, self.repo, reviewed, "PASS", "rev",
+                           fixes=["unit:plx-a.service", " timer_late:box:system:plx-a.timer ", ""])
+        entries = reviews_ledger.read(self.ledger)
+        self.assertEqual(reviews_ledger.reviewed_fixes(entries, reviewed),
+                         {"unit:plx-a.service", "timer_late:box:system:plx-a.timer"})
+        later = self.commit("pkg/tests/test_code.py", "import unittest\n")
+        reviews_ledger.add(self.ledger, self.repo, later, "PASS", "sup", of=reviewed)
+        entries = reviews_ledger.read(self.ledger)
+        self.assertIn("unit:plx-a.service", reviews_ledger.reviewed_fixes(entries, later))
+        reviews_ledger.add(self.ledger, self.repo, reviewed, "CHANGES_REQUIRED", "rev2")
+        entries = reviews_ledger.read(self.ledger)
+        self.assertEqual(reviews_ledger.reviewed_fixes(entries, later), frozenset())
+        self.assertEqual(reviews_ledger.reviewed_fixes(entries, reviewed), frozenset())
+
+    def test_the_gate_pick_reads_the_ledger_and_a_damaged_one_picks_nothing(self) -> None:
+        from datetime import datetime, timezone
+        from operating import release_gate
+        sha = git(self.repo, "rev-parse", "HEAD")
+        reviews_ledger.add(self.ledger, self.repo, sha, "PASS", "rev", fixes=["unit:plx-x.service"])
+        queue = self.tmp / "queue.txt"
+        queue.write_text(f"lane/a|{sha[:10]}|m|a\nlane/b|0123456789|m|b\n")
+        switched = datetime(2026, 12, 13, 22, 57, tzinfo=timezone.utc)
+        verdict = release_gate.judge(
+            {"running": True, "open": [{"key": "unit:plx-x.service",
+                                        "opened_at": "2026-12-13T23:07:00Z"}]},
+            "r1", switched, [], switched)
+        self.assertTrue(verdict["blocked"])
+        with mock.patch.object(release_gate, "check", return_value=verdict):
+            got = reviews_ledger.gate_pick(self.ledger, self.repo, self.tmp, queue)
+            self.assertEqual(got, [(f"lane/a|{sha[:10]}|m|a", ["unit:plx-x.service"])])
+            with open(self.ledger, "a") as handle:
+                handle.write("{damaged\n")
+            with self.assertRaises(reviews_ledger.LedgerError):
+                reviews_ledger.gate_pick(self.ledger, self.repo, self.tmp, queue)
 
     def test_a_damaged_ledger_or_unknown_commit_is_needs_review_never_a_pass(self) -> None:
         sha = git(self.repo, "rev-parse", "HEAD")

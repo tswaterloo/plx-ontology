@@ -404,7 +404,8 @@ class Checker:
             env = dict(agent_environment(os.environ))
             env["HOME"] = self.home
             env["CLAUDE_CONFIG_DIR"] = os.path.join(self.home, ".claude")
-            done = self.call(argv, input=text, capture_output=True, text=True,
+            from operating.card_text import run_model   # the one masked model entry
+            done = run_model(argv, runner=self.call, input=text, capture_output=True, text=True,
                              timeout=SECONDS, env=env, cwd=humanize.neutral_dir(),
                              start_new_session=True)
             reply = json.loads(done.stdout or "{}")

@@ -2,25 +2,14 @@
 
 // A record a person can read: the system it lives in, the number people use for it (OR1000154282,
 // SO100108, BC-26323F, TASK-5871) instead of a database id, who it is for, and where it opens.
-// Names come from the record itself (the source read); nothing is guessed from the handle.
+// Names come from the record itself (the source read); nothing is guessed from the handle, and where
+// it opens is the server's link (source_links), never one built here.
 import { useEffect, useState } from "react";
 import { getSource } from "@/lib/api";
 import type { SourceView } from "@/lib/types";
 
 /** Mission Control task pages (the host the MC integration uses). */
 export const MC_TASKS = "https://mc.plxcustomer.io/tasks/";
-/** The live Portal. Record pages are keyed by each database's own ids, and the live Portal reads
- *  the production database while Workbench reads the staging replica, so a generated id is not
- *  proven to exist there. Links therefore open the Portal's own list filtered by the number people
- *  use (its list pages take ?q=, read from the Portal's routes), which finds the record in any
- *  database; FileMaker order entries keep their FileMaker number and open their page directly. */
-export const PORTAL = "https://www.plxcustomer.io";
-const PORTAL_LISTS: Record<string, string> = {
-  "batch": "/operations/batch-records?q=",
-  "sales order": "/mrp/sales-orders?q=",
-  "purchase order": "/mrp/purchase-orders?q=",
-  "manufacturing order": "/operations/manufacturing-orders?q=",
-};
 /** SharePoint search across the company tenant, for files a job found by searching. */
 export const spSearch = (q: string) => `https://petrasoap.sharepoint.com/_layouts/15/search.aspx?q=${encodeURIComponent(q)}`;
 
@@ -42,7 +31,6 @@ const ID_KEYS = [
   "ordnumber", "invnumber", "document_no", "row.displayName", "task_id", "key", "number", "name", "title", "subject", "filename", "file_name",
 ];
 const WHO_KEYS = ["row.customerName", "row.vendorName", "row.buyFromVendorName", "customer_name", "vendor_name", "supplier_name", "bilname", "customer"];
-const URL_KEYS = ["web_url", "webUrl", "row.webUrl", "url", "link"];
 const clean = (v?: string | null) => {
   const s = (v ?? "").trim();
   return !s || /^\*+\s*new\s*\*+$/i.test(s) || /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(s) || /^c[a-z0-9]{16,}$/.test(s) ? null : s;
@@ -60,15 +48,11 @@ export function quickRef(h: string): RecordRef {
   if (/^sharepoint:\/\/r\.[a-z0-9]+$/.test(h)) return { ...base, system: "SharePoint", kind: "file" }; // a job's own short reference: only its search leads back
   if (h.startsWith("sharepoint://")) return { ...base, system: "SharePoint", kind: "file", ready: false };
   if (/^[^@\s/]+@[^@\s/]+\.[a-z]{2,}$/i.test(h)) return { ...base, system: "Directory", kind: "person", id: h };
-  const api = /^api:\/\/([a-z]+)\.([a-z_]+)\/([^@]*)/.exec(h);
+  const api = /^api:\/\/([a-z]+)\.([a-z_]+)\//.exec(h);
   if (api) {
     const sys = api[1] === "public" ? "Portal" : api[1] === "sage" ? "Sage" : api[1] === "fm" ? "FileMaker" : api[1];
     const kind = api[2].replace(/^(app|oe|ar|ap)_/, "").replace(/_(record|header)$/, "").replace(/_/g, " ");
-    let href: string | null = null;
-    if (api[1] === "public" && api[2] === "order_entry") {
-      try { const key = JSON.parse(decodeURIComponent(api[3])) as { id?: string | number }; if (key.id != null) href = `${PORTAL}/mrp/orders/${encodeURIComponent(String(key.id))}`; } catch { /* no page */ }
-    }
-    return { ...base, system: sys, kind, href, ready: false };
+    return { ...base, system: sys, kind, ready: false };
   }
   const bc = /^bc:\/\/[^/]+\/[^/]+\/([A-Za-z]+)\//.exec(h);
   if (bc) return { ...base, system: "Business Central", kind: bc[1].replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().replace(/s$/, ""), ready: false };
@@ -78,9 +62,7 @@ export function quickRef(h: string): RecordRef {
     const sys = rawSys === "bc" ? "Business Central" : rawSys === "mc" ? "Mission Control" : rawSys === "portal" ? "Portal" : rawSys === "sage" ? "Sage" : rawSys === "fm" ? "FileMaker" : typed[2];
     const kind = typed[1].replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase();
     const id = clean(typed[3]);
-    const list = sys === "Portal" && id ? PORTAL_LISTS[kind] : undefined;
-    const href = sys === "Mission Control" && id ? MC_TASKS + id : list && id ? PORTAL + list + encodeURIComponent(id) : null;
-    return { ...base, system: sys, kind, id, href, ready: false };
+    return { ...base, system: sys, kind, id, ready: false };
   }
   return { ...base, system: "Source", kind: "record", ready: false };
 }
@@ -92,10 +74,9 @@ export function refFromView(h: string, v: SourceView): RecordRef {
   const system = SYSTEM[v.system] ?? v.system ?? q.system;
   const kind = (v.label || "").replace(new RegExp(`^(${v.system}|${system})\\s+`, "i"), "").trim().toLowerCase() || q.kind;
   const id = clean(v.title) && !/ record$/i.test(v.title ?? "") ? clean(v.title) : pick(f, ID_KEYS);
-  const url = pick(f, URL_KEYS);
-  const taskId = id && /^TASK-\d+$/.test(id) ? id : null;
-  const list = system === "Portal" && id ? PORTAL_LISTS[kind.replace(/^batch record$/, "batch")] : undefined;
-  const href = taskId ? MC_TASKS + taskId : url && /^https:\/\//.test(url) ? url : list ? PORTAL + list + encodeURIComponent(id!) : q.href;
+  // where it opens is the server's link for this reader (its system's own page), never one made
+  // here from the record's fields or a list search
+  const href = v.external_url && /^https:\/\//.test(v.external_url) ? v.external_url : q.href;
   const nice = kind.replace(/^batch record$/, "batch").replace(/^oe order header$/, "sales order").replace(/^oe invoice header$/, "invoice").replace(/^oe credit header$/, "credit note").replace(/^oe shipment header$/, "shipment").replace(/^ar customer$/, "customer").replace(/^ap vendor$/, "supplier");
   return { handle: h, system, kind: nice, id, who: pick(f, WHO_KEYS)?.replace(/\s+/g, " ") ?? null, href, ready: true };
 }

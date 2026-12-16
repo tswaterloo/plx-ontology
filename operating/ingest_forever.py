@@ -354,6 +354,31 @@ def portal_mirror(state: Path) -> Path:
     return state / CASE_RUNTIME_DIR / MIRROR_FILE
 
 
+# The share of a Portal cycle's budget the deletion rotation gets when the section names no
+# ``absence_rotation_seconds``, and its seconds when the section names no budget either. A
+# scan its time stops resumes first next cycle, so every relation is confirmed in turn; the
+# cost is bounded by these seconds of key-only pages a cycle (one connection).
+ABSENCE_ROTATION_SHARE = 0.1
+ABSENCE_ROTATION_SECONDS = 300.0
+
+
+def absence_rotation_seconds(options: Mapping[str, Any]) -> float:
+    """The seconds of a Portal cycle reserved for the deletion rotation: the section's
+    ``absence_rotation_seconds``, else ``ABSENCE_ROTATION_SHARE`` of its budget, else
+    ``ABSENCE_ROTATION_SECONDS``. Never zero and always below the budget (the sync refuses
+    a rotation as long as its budget): a value the section gives outside that is refused
+    here, never passed on to fail every cycle."""
+    budget = options.get("budget_seconds")
+    given = options.get("absence_rotation_seconds")
+    if given is None:
+        return round(float(budget) * ABSENCE_ROTATION_SHARE, 1) if budget \
+            else ABSENCE_ROTATION_SECONDS
+    if not 0 < float(given) or (budget is not None and float(given) >= float(budget)):
+        raise ValueError("portal absence_rotation_seconds must be above 0 and below "
+                         "budget_seconds")
+    return float(given)
+
+
 def _portal_argv(state: Path, options: Mapping[str, Any]) -> list[str]:
     database = _private_parent(portal_mirror(state))
     args = [_python(), "-m", "integrations.source_mirror", "--db", str(database),
@@ -370,6 +395,10 @@ def _portal_argv(state: Path, options: Mapping[str, Any]) -> list[str]:
     # left the relations of 1M rows or more 4-5 days old)
     from integrations.source_mirror_values import MAX_SYNC_WORKERS
     args += ["--workers", str(options.get("workers") or MAX_SYNC_WORKERS)]
+    # deletions: key-only absence scans of the relations confirmed longest ago, in seconds
+    # reserved from the budget (12-15 audit: the rotation had no caller, so an incremental
+    # refresh never saw a deleted row; six large Sage OE relations last confirmed 12-08)
+    args += ["--absence-rotation-seconds", str(absence_rotation_seconds(options))]
     # summarize_portal reads the runs only: the sync's coverage (whole reads of the
     # mirror after the capture, no budget) outran the child's timeout (11-13)
     return args + ["--no-coverage"] + _budget(options)
@@ -646,6 +675,15 @@ def summarize_portal(report: Mapping[str, Any]) -> dict[str, Any]:
                             "http_status": run.get("http_status"),
                             "error_code": run.get("failure_class") or outcome,
                             "cause": _PORTAL_CAUSES[outcome]})
+    # the deletion rotation (``absence_rotation_seconds``): a scan that failed is an
+    # incomplete unit with its code, so the source reads partial and says why; one its time
+    # stopped resumes next cycle (complete for this run)
+    rotation = report.get("absence_rotation")
+    for scan in _rows(rotation.get("scans") if isinstance(rotation, Mapping) else None):
+        if scan.get("outcome") == "failed":
+            units.append({"complete": False, "resumed": False, "resumable": False,
+                          "reason": "absence_scan_" + (code(scan.get("error_code"))
+                                                       or "failed")})
     pages = sum(count(run.get("pages")) or 0 for run in runs)
     # Relations the catalog lists but does not serve (no key, unavailable) and the mirror
     # never held: outside the served set, counted as excluded (the sync names them).
@@ -660,7 +698,7 @@ SOURCES: dict[str, SourceSpec] = {spec.name: spec for spec in (
                {"audience": "path", "relations": "strs", "principal": "str",
                 "clearance": "str", "tenant": "str", "budget_seconds": "seconds",
                 "relation_budget_seconds": "seconds", "full_below_rows": "int",
-                "workers": "int"},
+                "workers": "int", "absence_rotation_seconds": "seconds"},
                frozenset({"audience"}), PORTAL_ENV, projected="portal_api",
                served_store=portal_mirror, writes=lambda state: (portal_mirror(state),)),
     SourceSpec("bc", "business-central", _bc_argv, summarize_bc,
@@ -768,11 +806,11 @@ def _option(kind: str, value: Any, base: Path) -> Any:
             and all(_string(v) for v in value):
         return list(value)
     if kind == "dir" and _string(value):   # a directory another job writes (never Git)
-        path = (base / value).resolve()
+        path = config_path(base, value)
         if path.is_dir():
             return str(path)
     if kind == "path" and _string(value):
-        path = (base / value).resolve()
+        path = config_path(base, value)
         if path.is_file():
             return str(path)
     raise IngestError("source_config_invalid")
@@ -1302,6 +1340,35 @@ def max_parallel(settings: Mapping[str, Any], configured: int) -> int:
     return max(1, min(settings.get("max_parallel") or configured, MAX_PARALLEL))
 
 
+# ``repo:<path>`` in a host config: a file of the code this host runs (its release,
+# ``/data/plx-releases/current`` when deployed), never of a git checkout. 12-15: the live
+# config named /data/OntologyProject/integrations/sharepoint_estate_scope.json (the main
+# checkout, whatever it had checked out), so a scope fix landed and deployed in a release
+# never reached the capture.
+REPO_PREFIX = "repo:"
+CODE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def config_path(base: Path, value: str) -> Path:
+    """A config path: ``repo:<path>`` under the running code's root (refused when it
+    leaves it), else resolved against ``base`` (the config file's directory)."""
+    if value.startswith(REPO_PREFIX):
+        path = (CODE_ROOT / value[len(REPO_PREFIX):]).resolve()
+        if path != CODE_ROOT and CODE_ROOT not in path.parents:
+            raise IngestError("source_config_invalid")
+        return path
+    return (base / value).resolve()
+
+
+def outside_release(path: Path | str) -> bool:
+    """``path`` is a file of a git work tree that is not the running code:
+    a config naming one is warned about (``<key>:outside_release``)."""
+    path = Path(path).resolve()
+    if path == CODE_ROOT or CODE_ROOT in path.parents:
+        return False
+    return any((parent / ".git").exists() for parent in path.parents)
+
+
 def section_options(spec: SourceSpec, section: Any, base: Path,
                     defaults: Mapping[str, Any], warnings: list[str] | None = None,
                     name: str = "source") -> dict[str, Any]:
@@ -1327,6 +1394,9 @@ def section_options(spec: SourceSpec, section: Any, base: Path,
     for key, value in defaults.items():
         if key in spec.fields and key not in options and value is not None:
             options[key] = _option(spec.fields[key], str(value), base)
+    if warnings is not None:
+        warnings.extend(f"{name}.{key}:outside_release" for key, value in options.items()
+                        if fields.get(key) == "path" and outside_release(value))
     if spec.required - set(options):
         raise IngestError("source_config_invalid")
     if warnings is not None and spec.unlisted is not None:

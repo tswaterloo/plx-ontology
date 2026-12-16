@@ -27,10 +27,18 @@ export type UnderstoodEntity = S["UnderstoodEntity"];
 export type Understanding = S["UnderstandingEvent"];
 export type Intent = Understanding["intent"];
 export type StatusEvent = S["StatusEvent"];
+/** Client-side only (never an SSE frame): how long the server's run had been going when its
+ * stream's response arrived (``X-PLX-Run-Elapsed-Ms``) and when, by this browser's clock. The
+ * turn's timer counts from ``received_ms - elapsed_ms``: the run's own start. */
+export interface RunClock {
+  elapsed_ms: number;
+  received_ms: number;
+}
 export type SourcesEvent = S["SourcesEvent"];
 export type TokenEvent = S["TokenEvent"];
 export type VerdictEvent = S["VerdictEvent"];
 export type ChartsEvent = S["ChartsEvent"];
+export type DocumentsEvent = S["DocumentsEvent"];
 /** A question the running Ask asked the person (plx.ask_person); the run waits on the answer. */
 export type AskPersonEvent = S["AskPersonEvent"];
 export type AskPersonReply = S["AskPersonReply"];
@@ -157,8 +165,10 @@ export type AskEvent =
   | { event: "sources"; data: SourcesEvent }
   | { event: "verdict"; data: VerdictEvent }
   | { event: "charts"; data: ChartsEvent }
+  | { event: "documents"; data: DocumentsEvent }
   | { event: "token"; data: TokenEvent }
   | { event: "ask_person"; data: AskPersonEvent }
+  | { event: "run"; data: RunClock }
   | { event: "answer"; data: Answer }
   | { event: "error"; data: ApiErrorBody };
 
@@ -241,6 +251,13 @@ export type EntryConfirm = S["EntryConfirm"];
 export type UploadPreview = S["UploadPreview"];
 export type PreparedWrite = S["PreparedWrite"];
 export type TeamView = S["TeamView"];
+export type WhoDoesWhat = S["WhoDoesWhat"];
+export type WhoRow = S["WhoRow"];
+export type WhoCell = S["WhoCell"];
+export type WhoQuestion = S["WhoQuestion"];
+export type WhoEditRequest = S["WhoEditRequest"];
+export type WhoEditDone = S["WhoEditDone"];
+export type WhoActivity = S["WhoActivity"];
 export type Workload = S["Workload"];
 export type WorkloadTeam = S["WorkloadTeam"];
 export type WorkloadPerson = S["WorkloadPerson"];
@@ -295,6 +312,7 @@ export type WorkLogOrganise = S["WorkLogOrganise"];
 export type WorkLogSave = S["WorkLogSave"];
 export type AskActiveRun = S["AskActiveRun"];
 export type AskInterruptedRun = S["AskInterruptedRun"];
+export type AskTurnEnded = S["AskTurnEnded"];
 export type AskRunStop = S["AskRunStop"];
 export type AskChat = S["AskChat"];
 export type AskChats = S["AskChats"];

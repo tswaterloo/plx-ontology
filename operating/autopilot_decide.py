@@ -53,6 +53,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from . import autopilot_propose as pp
 from . import needs_judgement
+from . import org_raci
 
 LOG = logging.getLogger("operating.autopilot_decide")
 
@@ -153,6 +154,7 @@ class OpenDecision:
     model: str = ""
     sure: bool = True
     unfound: tuple[str, ...] = ()
+    activity: str = ""                  # the RACI activity the work is (``org_raci``), if any
 
     @property
     def capability(self) -> str:
@@ -170,7 +172,8 @@ class OpenDecision:
                 **({"tools": list(self.tools)} if self.tools else {}),
                 **({"runs": list(self.runs)} if self.runs else {}),
                 **({"refused": list(self.refused)} if self.refused else {}),
-                **({"evidence_not_in_event": list(self.unfound)} if self.unfound else {})}
+                **({"evidence_not_in_event": list(self.unfound)} if self.unfound else {}),
+                **({"activity": self.activity} if self.activity else {})}
 
     def as_step2(self) -> pp.Decision:
         return pp.Decision(self.capability, self.why, self.evidence, self.model, True,
@@ -189,6 +192,15 @@ needs nothing from them (a notice, a newsletter, an automatic message, something
 someone else, a thanks that needs no answer, something already done or that someone else will \
 do). Never decide by a word alone: read what the event means for this person.
 
+The company's RACI matrix lists its activities after the tools (who does each, decides it, is \
+asked and is told), and the person's own part in it is with their notes. For each piece of work, \
+look through the activities and name in "activity" the one the work is or touches (a count \
+discrepancy, a batch to plan, a formula to adjust, a supplier to set up); the person is then \
+shown who does it, who decides and who should know. The matrix never takes work away from the \
+person: what an event asks of them, or leaves waiting on them, is theirs whatever the matrix \
+says; it tells who else does, decides or should know, and what the person may hold that no one \
+asked them directly.
+
 For work, name its kind in your own words (a few plain words, as the person would say it), and \
 list in "prepare" the tools below that would get it ready (none when no tool fits: the work \
 then shows on their list with your title). Only tools from the list; a tool only for an event \
@@ -200,12 +212,14 @@ Answer with JSON only:
 "kind": "<for work: its kind, your own words>", \
 "title": "<for work: what needs them, a few plain words>", \
 "when": "<for work: now, today, soon or later>", \
+ACTIVITY, \
 "prepare": ["<tool name>", ...], \
 "evidence": ["<exact words copied from that event's listing>", ...]SURE}]}
 Every listed event gets one decision. Evidence is copied word for word from that event's \
 listing (its text, subject or a field value) and is shown to the person with the work. For \
 work, the kind, title, why and evidence are what the person sees, as you wrote them; WHEN"""
-SYSTEM = SYSTEM.replace("WHEN", needs_judgement.WHEN_PROMPT)
+SYSTEM = SYSTEM.replace("WHEN", needs_judgement.WHEN_PROMPT).replace(
+    "ACTIVITY", org_raci.ACTIVITY_REPLY)
 FIRST = SYSTEM.replace("SURE", ', "sure": <true or false>') + """
 "sure": true when what is listed lets you tell whether there is work for them and what it is; \
 false only when it does not (a stronger model then reads the same listing)."""
@@ -218,7 +232,8 @@ def tool_block(tool_list: Mapping[str, str]) -> str:
 
 
 def prompt_of(person: pp.Person, tool_list: Mapping[str, str], recent: str,
-              lines: Sequence[str], *, page_no: int, page_count: int, preferences: str) -> str:
+              lines: Sequence[str], *, page_no: int, page_count: int, preferences: str,
+              raci: str = "") -> str:
     who = person.name or person.owner
     head = [f"The person: {who}" + (f" ({', '.join(person.addresses)})" if person.addresses
                                     else "")]
@@ -232,6 +247,8 @@ def prompt_of(person: pp.Person, tool_list: Mapping[str, str], recent: str,
                     "corrections first):\n" + "\n".join(f"- {n}" for n in person.notes))
     else:
         head.append("Notes about them: none kept yet.")
+    if raci:
+        head.append(raci)
     if preferences.strip():
         head.append(preferences.strip())
     head.append(recent.strip())
@@ -244,11 +261,13 @@ def prompt_of(person: pp.Person, tool_list: Mapping[str, str], recent: str,
 
 def parse(text: str, keyed: Mapping[str, tuple[pp.Candidate, str]], refused: Counter, *,
           registry: Mapping[str, Any], known: Mapping[str, Tool], model: str = "",
-          first: bool = False, reported: Optional[Counter] = None) -> dict[str, OpenDecision]:
+          first: bool = False, reported: Optional[Counter] = None,
+          matrix: Optional[org_raci.Matrix] = None) -> dict[str, OpenDecision]:
     """key -> OpenDecision for the events of this page. An unknown key is refused; a tool not
     in ``known``, one that cannot read the event or is not offered to the person is refused
     for running (counted, kept on the decision as ``refused``) and the work stands. An event
-    left out of the reply has no decision (it waits)."""
+    left out of the reply has no decision (it waits). An ``activity`` the matrix does not
+    hold is reported (``activity_unknown``) and left off; the work stands."""
     said = reported if reported is not None else refused
     got: dict[str, OpenDecision] = {}
     raw = pp._json_of(text)
@@ -298,10 +317,13 @@ def parse(text: str, keyed: Mapping[str, tuple[pp.Candidate, str]], refused: Cou
         kind = " ".join(str(row.get("kind") or "").split())
         if not kind:
             said["kind_unstated"] += 1
+        activity, bad = org_raci.activity_of(row.get("activity"), matrix)
+        if bad:
+            said[bad] += 1
         got[key] = OpenDecision(True, why, kind, " ".join(str(row.get("title") or "").split()),
                                 when, tuple(x for x in stated if x not in unfound),
                                 tuple(dict.fromkeys(asked)), tuple(runs), tuple(refusals),
-                                model, sure, unfound)
+                                model, sure, unfound, activity)
     return got
 
 
@@ -334,12 +356,16 @@ class OpenDecider(pp.Proposer):
 
     def __init__(self, call: Any, *, shadow: bool = False, recent: Any = None,
                  flags: Optional[Callable[[Sequence[Mapping[str, Any]]], Mapping[str, str]]]
-                 = None, **kw: Any) -> None:
+                 = None, raci: Optional[Callable[[], tuple[Any, str]]] = None,
+                 **kw: Any) -> None:
         super().__init__(call, **kw)
+        # the company's RACI matrix, read once per cycle (``org_raci.cached_matrix``)
+        self.raci_reader = raci or org_raci.cached_matrix
         self.shadow = shadow
         self.recent = recent
         self.flags = flags
         self._registry: Mapping[str, Any] = {}
+        self._raci: Optional[org_raci.Matrix] = None
         self._known: dict[str, Tool] = {}
         self._recent_said: dict[str, str] = {}
         self._lock = threading.Lock()
@@ -391,8 +417,12 @@ class OpenDecider(pp.Proposer):
                  for t in self._known.values()}
         whole = {t.name: f"{t.does} (reads: {'; '.join(t.reads)})"
                  for t in self._known.values()}
-        self.system_first = FIRST + "\n\n" + tool_block(brief)
-        self.system_strong = SYSTEM + "\n\n" + tool_block(whole)
+        # the company's RACI activities, the same for everyone (``org_raci``): in the cached
+        # system prompt; each person's own part rides with their notes (``_prompt``)
+        self._raci, raci_said = self.raci_reader()
+        raci = org_raci.activity_block(self._raci, raci_said)
+        self.system_first = FIRST + "\n\n" + tool_block(brief) + "\n\n" + raci
+        self.system_strong = SYSTEM + "\n\n" + tool_block(whole) + "\n\n" + raci
         return whole
 
     def _offered(self, cands: Sequence[pp.Candidate], caps: Mapping[str, str]
@@ -447,13 +477,14 @@ class OpenDecider(pp.Proposer):
                             person.owner, exc)
                 recent = f"Their recent work could not be read ({type(exc).__name__})."
         return prompt_of(person, offered, recent, lines,
-                         page_no=page_no, page_count=page_count, preferences=preferences)
+                         page_no=page_no, page_count=page_count, preferences=preferences,
+                         raci=org_raci.person_block(self._raci, person.owner))
 
     def _parse(self, text: str, keyed: Mapping[str, tuple[pp.Candidate, str]],
                refused: Counter, *, model: str, first: bool, reported: Counter
                ) -> dict[str, Any]:
         return parse(text, keyed, refused, registry=self._registry, known=self._known,
-                     model=model, first=first, reported=reported)
+                     model=model, first=first, reported=reported, matrix=self._raci)
 
     def _done(self, queue: Any, event_id: str) -> Mapping[str, Any]:
         if self.shadow:

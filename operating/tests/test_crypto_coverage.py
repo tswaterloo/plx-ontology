@@ -103,6 +103,29 @@ class ManifestRatchetTest(unittest.TestCase):
         paths = {f["path"] for f in self.manifest.raw["files"]}
         self.assertTrue({"~/oldmail-store", "/data/plx-state/mail-capture/capture.db"} <= paths)
 
+    def test_the_mail_layout_why_is_kept_only_while_the_model_sees_counts_alone(self):
+        """biz.mail_layout_images.why is kept plaintext because the model that writes it is shown
+        only a picture's type, size and counts (operating/mail_layout.py line_of): a planted
+        subject, name or file name on the row never reaches the model's input. Adding any field
+        to what the model reads fails here, so the manifest decision is looked at again."""
+        from operating import mail_layout
+        self.assertEqual(self.manifest.decision("biz.mail_layout_images", "why").treatment,
+                         "keep_plaintext")
+        row = {c: None for c in mail_layout._COLS}
+        row.update(sha256="ab" * 32, content_type="image/png", bytes=4100, width=120, height=40,
+                   inline_copies=9, messages=8, conversations=3, mailboxes=2, senders=1,
+                   subject="PLANTED-SUBJECT", name="PLANTED-NAME.png", sender="planted@x.test",
+                   body="PLANTED-BODY")
+        shown = json.loads(mail_layout.line_of(1, row))
+        self.assertEqual(set(shown), {"n", "type", "bytes", "width", "height", "copies",
+                                      "messages", "senders", "mailboxes", "conversations",
+                                      "first", "last"})
+        self.assertNotIn("PLANTED", json.dumps(shown))
+        self.assertNotIn("ab" * 32, json.dumps(shown))
+        # the row hash is the one trace of a sealed view value left beside it: keyed, never kept
+        self.assertEqual(self.manifest.decision("biz.row_hashes", "row_hash").treatment,
+                         "blind_index")
+
     def test_unknown_manifest_input_fails_closed(self):
         base = {"reasons": {"ids": "ids"}, "databases": {"plx": {}}, "tables": {}}
         bad = [

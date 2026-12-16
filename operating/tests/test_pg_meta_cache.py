@@ -69,6 +69,23 @@ class UnitCacheTests(unittest.TestCase):
         self.assertEqual(c.get_or_compute(("k", 1), compute, ttl_s=0.05), 2)
         self.assertEqual(calls, 2)
 
+    def test_a_superseded_watermarks_copy_is_dropped_once_past_the_ttl(self) -> None:
+        # Live 12-15: the door's class caches held 32 copies (~65 MB each), one per
+        # watermark the door had moved through, none of them ever read again.
+        c = meta_cache.WatermarkCache(max_entries=32)
+        now = [1000.0]
+        with mock.patch.object(meta_cache.time, "monotonic", lambda: now[0]):
+            for wm in range(5):
+                c.get_or_compute(("db", "biz", wm), lambda: object())
+                now[0] += meta_cache.MAX_SAFETY_TTL_S + 1
+            self.assertEqual(len(c), 1)          # only the newest watermark's copy is kept
+            c.put(("db", "biz", 9), "fresh")
+            self.assertEqual(c.get(("db", "biz", 9)), (True, "fresh"))
+            now[0] += 1
+            c.put(("db", "biz", 10), "fresher")  # inside the TTL: both still served
+            self.assertEqual(c.get(("db", "biz", 9)), (True, "fresh"))
+            self.assertEqual(len(c), 2)
+
     def test_single_flight_coalesces_concurrent_misses_and_propagates_errors(self) -> None:
         c = meta_cache.WatermarkCache(max_entries=8, ttl_s=10.0)
         calls = 0

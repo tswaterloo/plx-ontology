@@ -77,10 +77,6 @@ class GenieMcpTests(unittest.TestCase):
                 "genie_sql",
                 "genie_list_views",
                 "genie_space_context",
-                "plx.purchase_order_package",
-                "plx.party_relationship_brief",
-                "plx.shipment_cost_package",
-                "plx.pricing_catalog_brief",
             ],
         )
 
@@ -286,20 +282,18 @@ class GenieMcpTests(unittest.TestCase):
         self.assertEqual(one_data["sample"]["rows_you_can_read"], 5)
         self.assertEqual(calls, [("plx.sql", {"describe": True}), ("plx.sql", {"describe": "sales_invoices"})])
 
-    def test_package_tools_dispatch_through_reader_worker(self) -> None:
+    def test_retired_package_tools_are_refused_and_never_reach_the_reader(self) -> None:
+        # the one-shot package tools were removed 12-15 (genie_sql reads the same views): a
+        # client still naming one gets "unknown tool" and nothing is read for it
         backend = MockBackend()
-        calls: list[tuple[str, dict]] = []
+        calls: list[str] = []
 
-        class _FakeView:
-            def _call(self, tool: str, arguments: dict) -> dict:
-                calls.append((tool, dict(arguments)))
-                return {"ok": True, "tool": tool, "args": dict(arguments)}
-
-        class _FakeWorker:
+        class _Worker:
             def run(self, reader, fn, *, timeout=None):
-                return fn(_FakeView())
+                calls.append("run")
+                return {}
 
-        backend.reads = _FakeWorker()  # type: ignore[attr-defined]
+        backend.reads = _Worker()  # type: ignore[attr-defined]
         app = create_app(
             backend,
             DevAuth(fixture_identity("plx", ["staff:demo"]), mode="mock"),
@@ -307,21 +301,12 @@ class GenieMcpTests(unittest.TestCase):
         )
         client = TestClient(app, base_url="http://testserver")
         assert client.post("/api/auth/dev-login", json={}).status_code == 200
-
-        for name, arguments in (
-            ("plx.purchase_order_package", {"po": "PO7712"}),
-            ("plx.party_relationship_brief", {"overdue_customers": True}),
-            ("plx.shipment_cost_package", {"carrier": "Summit"}),
-            ("plx.pricing_catalog_brief", {"query": "shampoo"}),
-        ):
-            resp = _rpc(client, "tools/call", {"name": name, "arguments": arguments})
+        for name in ("plx.purchase_order_package", "plx.party_relationship_brief",
+                     "plx.shipment_cost_package", "plx.pricing_catalog_brief", "plx.business"):
+            resp = _rpc(client, "tools/call", {"name": name, "arguments": {}})
             self.assertEqual(resp.status_code, 200)
-            res = resp.json()["result"]
-            self.assertFalse(res["isError"])
-            parsed = json.loads(res["content"][0]["text"])
-            self.assertTrue(parsed["ok"])
-            self.assertEqual(parsed["tool"], name)
-        self.assertEqual(len(calls), 4)
+            self.assertEqual(resp.json()["error"]["code"], -32601, name)
+        self.assertEqual(calls, [])
 
     def test_unexpected_tool_exceptions_are_sanitized_and_logged(self) -> None:
         from operator_api.errors import UserFacing
@@ -348,7 +333,6 @@ class GenieMcpTests(unittest.TestCase):
         for tool_name, arguments in (
             ("genie_list_views", {}),
             ("genie_sql", {"sql": "SELECT 1"}),
-            ("plx.purchase_order_package", {"po": "PO7712"}),
         ):
             with self.assertLogs("operator_api.genie_mcp", "WARNING") as logs:
                 resp = _rpc(client, "tools/call", {"name": tool_name, "arguments": arguments})

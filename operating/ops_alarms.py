@@ -49,22 +49,27 @@ until ``/etc/plx/ops-notify.json`` names a sender, 11-14: nobody may have to wat
   ``operating.ask_canary``), ``truth_checked_share`` (claims the truth check could judge),
   ``exclusion_leak`` (an excluded person's data still served or indexed,
   ``operating.exclusion_leak``; critical), ``capture_mail_coverage`` (mail against Graph's
-  folder counts) and ``capture_newest:<source>`` (the newest record a source has given;
-  BC not while a recent read of BC itself finds nothing newer, ``bc_confirmed_quiet``) and
+  folder counts) and ``capture_newest:<source>`` (every source's newest item and new
+  records a day against its own measured weeks, ``operating.ops_alarms_freshness``; BC
+  not while a recent read of BC itself finds nothing newer, ``bc_confirmed_quiet``) and
   ``numbers_check`` (the numbers people are shown against independent database queries,
   nightly: ``operating.numbers_check``, ``operating.ops_alarms_numbers``).
-* ``quality_watch`` (the nightly quality watch: the Ask's question-bank score, Needs-you
-  precision and recall, the feature census; ``evals.watch``, ``operating.ops_alarms_watch``).
-* the delta (``projection/delta/cycles.jsonl``): ``delta_apply_cost``, the apply's
-  Postgres seconds (with the cycle's bare mentions refresh) per owned record over ``delta_apply_cost_factor`` times its best of
+* the delta (``projection/delta/cycles.jsonl``): ``delta_apply_cost``, the seconds of the
+  apply's parts that compare and write the owned objects' rows per 1,000 rows compared
+  (``ops_alarms_holds.apply_cost``; per row, never per record: a Portal catch-up brings ~8x
+  the rows a record of a Teams cycle) over ``delta_apply_cost_factor`` times its best of
   ``delta_apply_cost_window_days`` on the last two cycles of at least
   ``delta_apply_cost_min_owned`` records (unknown once the newer of them is older than
-  ``delta_apply_cost_fresh_hours``); ``delta_backlog``, a deferred backlog carried
+  ``delta_apply_cost_fresh_hours``, and while fewer than three measured their parts; a
+  warning once that has lasted ``delta_apply_cost_unknown_days`` while large cycles of the
+  measuring code kept applying); the
+  line says where the time went, the lock wait and who ran beside it; ``delta_backlog``, a deferred backlog carried
   through every finished cycle for over ``delta_backlog_minutes``; ``delta_step_failed:<step>``
   (high), a whole-store step run after the layers failed (``operating.ops_alarms_delta``).
 * ``served_lag:<source>`` (high): a record captured over ``served_lag_hours`` ago that the
   delta has not reached, or the delta's newest cycle skipped the source (``mail_skipped``)
   (``served_lag_checks``): the capture and the delta both run, yet nothing new is served.
+* ``shared_merge`` (high): shared items' edits cannot be merged (node or yjs missing) or fail to.
 * ``app_sessions_store`` (high): the app's sign-in sessions store the API failed to write,
   or one owned by another user than the API's (``app_sessions_checks``).
 * ``capture_listing_cap:teams`` (high): the newest host-ledger cycle that recorded Teams
@@ -88,7 +93,9 @@ passed (``operating.ops_alarms_pauses``).
 
 Bounds are ``ops_health.DEFAULT_TARGETS`` (``PLX_OPS_TARGETS`` overrides). A breach opens
 an incident keyed by its check; an incident recovers after two passing runs in a row and
-moves to the recovered list. An unknown result neither opens nor closes one.
+moves to the recovered list. An unknown result neither opens nor closes one;
+unknown past its bound is ``<check>:unknown_too_long`` (``operating.ops_alarms_unknown``).
+Output freshness: ``output_late:<producer>`` (``operating.ops_alarms_outputs``).
 
 Writes ``<STATE>/ops-alarms/state.json`` (incidents, memory samples, the slow checks'
 readings, with a private state-full.json or state-memory.json when the accounts
@@ -122,22 +129,31 @@ from . import ops_alarms_coverage as _coverage
 from . import ops_alarms_source_classes as _source_classes
 from . import ops_alarms_raw_sources as _raw_sources
 from . import ops_alarms_invoices as _invoices
+from . import ops_alarms_mirror_captures as _mirror_captures
 from . import ops_alarms_numbers as _numbers
 from . import ops_alarms_timers as _timers
+from . import ops_alarms_outputs as _outputs
+from . import ops_alarms_unknown as _unknown
+from . import ops_alarms_freshness as _freshness
 from . import ops_alarms_spend as _spend
 from . import ops_alarms_egress as _egress
 from . import session_breaker as _breaker
+from . import ops_alarms_sharepoint as _sharepoint
 from . import api_speed as _api_speed
 from . import ask_slots as _ask_slots
-from . import ops_alarms_watch as _watch
 from . import ops_alarms_portal as _portal
 from . import ops_alarms_portal_copies as _portal_copies
 from . import claude_logins as _logins
+from . import ops_alarms_history as _history
 from .ops_health import Check, _check, _minutes, targets
+from .ops_alarms_outcomes import (  # noqa: F401 - re-exported (size)
+    CANARY_TIMER, LEAK_LABELS, LEAK_TIMER, _status_file, _timer_enabled, canary_check,
+    expected_outcome_checks, leak_check)
 
 ALARM_DIR, STATE_FILE, STATUS_FILE, LOCK_FILE = ("ops-alarms", "state.json", "status.json",
                                                  "run.lock")
 STATUS_SCHEMA = "plx-ops-alarms/v1"
+STATUS_MODE = 0o640   # group plx-state (the dir's setgid group): ops-watch reads it
 EVERY_MINUTES = 5
 STALE_MINUTES = 15      # a status older than this: the checks are not running
 RECOVER_AFTER_RUNS = 2  # passing runs in a row before an incident is closed
@@ -164,7 +180,7 @@ BACKUP_UNITS = {"plx-backup.service": "backup", "plx-restore-test.service": "res
 # the off-box restore test is ``backup_offbox`` (its restore-status.json: failed, missing,
 # stale or a copy left behind are breaches there, ``ops_alarms_backup.restore_verdict``)
 BACKUP_CHECKED_UNITS = set(BACKUP_UNITS) | {"plx-offbox-restore-test.service"}
-UNIT_PROPS = ("Id", "Type", "LoadState", "ActiveState", "SubState", "Result",
+UNIT_PROPS = ("Id", "Description", "Type", "LoadState", "ActiveState", "SubState", "Result",
               "UnitFileState", "NextElapseUSecRealtime", "NextElapseUSecMonotonic", "Unit",
               "StateChangeTimestamp", "ExecMainExitTimestamp", "NRestarts", "TimeoutStartUSec")
 _SPAN_UNITS = {"us": 1e-6, "ms": 1e-3, "s": 1, "sec": 1, "min": 60, "m": 60, "h": 3600,
@@ -198,6 +214,7 @@ LABELS = {"disk_free": "Disk", "memory_available": "Memory",
           "memory_pressure": "Memory pressure (early warning)", "pg_connections": "Postgres",
           "pg_idle_in_transaction": "Postgres", "credential_expiry": "Credential expiry",
           "pg_follow": "Postgres copy", "link_marks": "Link marks cache",
+          "pg_follow_facts": "Traverse facts not kept for the current data",
           "backup": "Nightly backup", "restore_test": "Backup restore test",
           "ingest_start": "Capture service start loop",
           "ingest_service": "Capture service", "units:system": "System plx units checked",
@@ -214,6 +231,7 @@ LABELS = {"disk_free": "Disk", "memory_available": "Memory",
           "autopilot_decide": "Autopilot open decider (spend ceiling or failed calls)",
           "load_high": "Host overload", "delta_apply_cost": "Data refresh apply cost",
           "app_sessions_store": "App sign-in sessions store",
+          "shared_merge": "Shared items: merging their edits",
           "capture_mail_coverage": "Mail capture against Graph's counts",
           "capture_completeness": "Capture completeness",
           "search_dense_failing": "Search without meaning match",
@@ -221,9 +239,9 @@ LABELS = {"disk_free": "Disk", "memory_available": "Memory",
           "truth_checked_share": "Truth check coverage",
           "ask_canary": "Live Ask canary",
           "exclusion_leak": "People exclusion leak scan",
-          "maintenance_window": "Planned maintenance", _coverage.NAME: _coverage.LABEL,
+          "maintenance_window": "Planned maintenance", _sharepoint.NAME: _sharepoint.LABEL, _coverage.NAME: _coverage.LABEL,
           _source_classes.NAME: _source_classes.LABEL, _raw_sources.NAME: _raw_sources.LABEL,
-          _invoices.NAME: _invoices.LABEL, _numbers.NAME: _numbers.LABEL, _watch.NAME: _watch.LABEL, _spend.NAME: _spend.LABEL, _egress.NAME: _egress.LABEL, _breaker.NAME: _breaker.LABEL, "mounts": "Disk mounts",
+          _invoices.NAME: _invoices.LABEL, _mirror_captures.NAME: _mirror_captures.LABEL, _numbers.NAME: _numbers.LABEL, _spend.NAME: _spend.LABEL, _egress.NAME: _egress.LABEL, _breaker.NAME: _breaker.LABEL, _breaker.HELD_NAME: _breaker.HELD_LABEL, "mounts": "Disk mounts",
           **_backup_stores.LABELS, **_portal.LABELS, **_portal_copies.LABELS}
 # systemd's own result words, said plainly in the alarm line
 _RESULT_WORDS = {"exit-code": "it ended with an error", "timeout": "it ran out of time",
@@ -242,7 +260,8 @@ PREFIX_LABELS = (("credential_expiry:", "Credential expiry"),
                  ("applied_lag", "Captured but not in the ontology"),
                  ("alarm_check_error:", "Alarm check failed"),
                  (_delta_steps.PREFIX, _delta_steps.LABEL),
-                 (_delta_steps.AWAITED, _delta_steps.AWAITED_LABEL), *_timers.LABELS)
+                 (_delta_steps.AWAITED, _delta_steps.AWAITED_LABEL), *_timers.LABELS,
+                 *_outputs.LABELS)
 
 
 # ---- probes (injected in tests) ----------------------------------------------------------
@@ -364,6 +383,7 @@ class Probes:
         default=lambda dsn: _timers.standby_read(dsn))
     logins: bool = False   # the model logins' token and probe checks (main: on; tests read no host login)
     slow: bool = False   # the forecast, Postgres health and drift checks (main: on)
+    outputs: bool = False   # output freshness over the live stores (main: on; tests: their own)
     # the backup directory the backup ages are read from (main: PLX_BACKUP_DIR or
     # /data/backups); None: from systemd alone
     backup_root: Optional[Path] = None
@@ -468,7 +488,7 @@ def unit_checks(scope: str, units: Sequence[Mapping[str, str]], now: datetime,
                 detail = "stopped: no next run" if state != "active" else "no next run"
         if detail:
             out.append(_check(ops_notify.unit_key(uid, scope), since, 0, True, "h",
-                              detail, ) | {"_unit": uid})
+                              detail, ) | {"_unit": uid, "_about": u.get("Description") or ""})
     # instances of one template (sixteen tunnels to one Spark) are one incident
     grouped: dict[str, list[Check]] = {}
     for c in out:
@@ -659,6 +679,32 @@ APP_SESSIONS_HEALTH_SCHEMA = "plx.app_sessions_health.v1"
 API_USER_ENV, API_USER_DEFAULT = "PLX_API_USER", "plx-workbench"
 
 
+def shared_merge_checks(state: Path) -> list[Check]:
+    """``shared_merge`` (high): the API cannot merge shared items' edits (no node or no yjs:
+    every edit stays stored until an item's size bound, then edits are refused) or merging
+    fails for some items (``operator_api.shared_items.write_merge_health``). Nothing while
+    no shared item was ever stored."""
+    path = state / "shared-items" / "merge-health.json"
+    if not path.is_file():
+        return []
+    try:
+        health = json.loads(path.read_text(encoding="utf-8")[:262144])
+        if not isinstance(health, dict) or health.get("schema") != "plx.shared_merge_health.v1":
+            raise ValueError("schema")
+    except (OSError, ValueError, UnicodeDecodeError):
+        check = _check("shared_merge", None, 0, None, "problems", "its health file is unreadable")
+        check["level"] = "high"
+        return [check]
+    failing = health.get("failing") if isinstance(health.get("failing"), dict) else {}
+    problems = ([f"merging is off: {str(health['off'])[:200]}"] if health.get("off") else []) + \
+        ([f"{len(failing)} item(s) fail to merge ({', '.join(sorted(failing)[:3])})"]
+         if failing else [])
+    check = _check("shared_merge", len(problems), 0, bool(problems), "problems",
+                   "; ".join(problems) if problems else f"merging (as of {health.get('at')})")
+    check["level"] = "high"
+    return [check]
+
+
 def app_sessions_checks(state: Path, environ: Mapping[str, str]) -> list[Check]:
     """``app_sessions_store`` (high): the API could not write its sessions store (its
     health file says so: since when, the error, sign-outs not yet saved), or a store, lock
@@ -721,19 +767,6 @@ def app_sessions_checks(state: Path, environ: Mapping[str, str]) -> list[Check]:
 # the canary and the leak scan run in their own units and write what they found.
 
 ET_ZONE = "America/New_York"
-BUSINESS_DAY = (7, 19)   # weekday hours (ET) a business system's records change in
-# sources measured in wall-clock hours (mail arrives on any day and night: notices,
-# suppliers abroad); the rest, chats included, in business hours. Sources not here
-# (mail_backlog writes mail's store; brain) are skipped.
-NEWEST_CLOCK = {"mail": "wall", "teams": "business", "portal": "business", "bc": "business",
-                "mc": "business", "meetings": "business", "sharepoint": "business",
-                "sharepoint_lists": "business"}
-MAIL_NEWEST_ROWS = 5000   # the newest stored mail rows read for the newest received time
-COUNTED_SOURCES = {"mail": "capture_mail_coverage"}   # sources that give their own count
-# BC: a read of Business Central itself this recent that returned rows confirms that a
-# quiet BC is quiet (``bc_confirmed_quiet``). Its capture runs every ~30 minutes.
-BC_CONFIRM_HOURS = 2.0
-_BC_SEEN_MAX = "seen_max:"   # integrations.bc_read.SEEN_MAX_MARK
 
 
 def _et_zone() -> Any:
@@ -742,28 +775,6 @@ def _et_zone() -> Any:
         return ZoneInfo(ET_ZONE)
     except Exception:  # noqa: BLE001 - no tz database: UTC
         return timezone.utc
-
-
-def business_hours(start: datetime, end: datetime) -> float:
-    """Hours between ``start`` and ``end`` that fall on a weekday between 7 AM and 7 PM
-    US Eastern."""
-    from datetime import time as clock
-    zone = _et_zone()
-    s, e = start.astimezone(zone), end.astimezone(zone)
-    if e <= s:
-        return 0.0
-    total, day = 0.0, s.date()
-    for _ in range(400):
-        if day > e.date():
-            break
-        if day.weekday() < 5:
-            lo = datetime.combine(day, clock(BUSINESS_DAY[0]), zone)
-            hi = datetime.combine(day, clock(BUSINESS_DAY[1]), zone)
-            a, b = max(lo, s), min(hi, e)
-            if b > a:
-                total += (b - a).total_seconds()
-        day += timedelta(days=1)
-    return total / 3600
 
 
 def _ro_scalar(path: Path, sql: str, args: Sequence[Any] = ()) -> Any:
@@ -781,24 +792,11 @@ def _ro_scalar(path: Path, sql: str, args: Sequence[Any] = ()) -> Any:
     return row[0] if row else None
 
 
-def newest_record_at(state: Path, source: str) -> tuple[Optional[datetime], str]:
-    """When ``source``'s newest record is from, and what that time is: mail's newest
-    received time among its newest stored rows (a backlog that stores old mail never makes
-    it look fresh), the Portal's newest capture that brought a new or changed row, else
-    when the newest version its capture store holds was stored."""
-    if source == "mail":
-        stamp = _ro_scalar(state / "mail-capture" / "capture.db",
-                           "SELECT max(json_extract(record, '$.received_at')) FROM messages "
-                           "WHERE rowid > (SELECT max(rowid) FROM messages) - ?",
-                           (MAIL_NEWEST_ROWS,))
-        return ops_health._parse(stamp), "newest mail received"
-    if source == "portal":
-        stamp = _ro_scalar(state / ops_health.MIRROR_PATH,
-                           "SELECT coalesce(finished_at, started_at) FROM capture "
-                           "WHERE keys_new + keys_changed > 0 "
-                           "ORDER BY capture_id DESC LIMIT 1")
-        return ops_health._parse(stamp), "newest new or changed row"
-    return ops_health.newest_record(state, source), "newest record stored"
+COUNTED_SOURCES = {"mail": "capture_mail_coverage"}   # sources that give their own count
+# BC: a read of Business Central itself this recent that returned rows confirms that a
+# quiet BC is quiet (``bc_confirmed_quiet``). Its capture runs every ~30 minutes.
+BC_CONFIRM_HOURS = 2.0
+_BC_SEEN_MAX = "seen_max:"   # integrations.bc_read.SEEN_MAX_MARK
 
 
 def bc_confirmed_quiet(state: Path, now: datetime
@@ -871,40 +869,26 @@ def configured_sources(state: Path) -> list[str]:
 
 def newest_checks(state: Path, now: datetime, t: Mapping[str, float],
                   sources: Optional[Sequence[str]] = None) -> list[Check]:
-    """``capture_newest:<source>``: the age of the newest record each configured source
-    has given us, against ``capture_newest_<source>_hours`` (business sources counted in
-    business hours). A capture whose runs all succeed while nothing new arrives is
-    stale here (row 20). Unknown when the store cannot be read."""
-    out = []
-    for source in (configured_sources(state) if sources is None else sources):
-        clock = NEWEST_CLOCK.get(source)
-        bound = t.get(f"capture_newest_{source}_hours")
-        if clock is None or not bound:
-            continue
-        name = f"capture_newest:{source}"
-        when, what = newest_record_at(state, source)
-        if when is None:
-            out.append(_check(name, None, bound, None, "h", f"{source}: {what} unreadable"))
-            continue
-        age = (business_hours(when, now) if clock == "business"
-               else max(0.0, (now - when).total_seconds() / 3600))
-        span = (f"{age:.1f} business hours" if clock == "business" else _span(age * 60))
-        detail = (f"{source}: {what} {ops_health._et(when, now)} ({span} ago; "
-                  f"target {bound:g} {'business ' if clock == 'business' else ''}h)")
-        breach = age > bound
-        if breach and source == "bc":
-            quiet = bc_confirmed_quiet(state, now)
-            if quiet is not None:   # Business Central itself has nothing newer
-                checked, changed = quiet
-                breach = False
-                detail += ("; no change in Business Central since "
-                           + (f"{ops_health._et(changed, now)} (its lastModifiedDateTime)"
-                              if changed is not None else "then")
-                           + f", read back from it {ops_health._et(checked, now)}")
-        check = _check(name, round(age, 1), bound, breach, "h", detail)
-        check["level"] = "high"
-        out.append(check)
-    return out
+    """``capture_newest:<source>``: every captured source (and the ones a capture carries:
+    Sage and FileMaker in the Portal mirror, calendar and Planner in meetings, OneDrive in
+    SharePoint, the org directory) against its own measured weeks
+    (``operating.ops_alarms_freshness``: no hand-set bound per source). A quiet BC is
+    not silent while a recent read of BC itself finds nothing newer
+    (``bc_confirmed_quiet``)."""
+    def quiet(source: str) -> Optional[str]:
+        if source != "bc":
+            return None
+        found = bc_confirmed_quiet(state, now)
+        if found is None:
+            return None
+        checked, changed = found
+        return ("no change in Business Central since "
+                + (f"{ops_health._et(changed, now)} (its lastModifiedDateTime)"
+                   if changed is not None else "then")
+                + f", read back from it {ops_health._et(checked, now)}")
+    configured = configured_sources(state) if sources is None else list(sources)
+    return _freshness.checks(state, state / ALARM_DIR / _freshness.STATE_FILE, now,
+                             configured, quiet)
 
 
 def completeness_check(state: Path, sources: Optional[Sequence[str]] = None) -> Check:
@@ -913,7 +897,8 @@ def completeness_check(state: Path, sources: Optional[Sequence[str]] = None) -> 
     source looks checked that is not (row 19). Never a breach itself."""
     names = configured_sources(state) if sources is None else list(sources)
     counted = [s for s in names if s in COUNTED_SOURCES]
-    rest = [s for s in names if s not in COUNTED_SOURCES and s in NEWEST_CLOCK]
+    rest = [s for s in names if s not in COUNTED_SOURCES
+            and any(carrier == s for _, carrier in _freshness.SOURCES.values())]
     return _check("capture_completeness", len(counted), 0, None, "sources",
                   "compared with the source's own count: " + (", ".join(counted) or "none")
                   + ("; no count from the source (newest record age only): "
@@ -1103,108 +1088,6 @@ def truth_checked_check(state: Path, now: datetime, t: Mapping[str, float],
     return check
 
 
-CANARY_TIMER = "plx-ask-canary.timer"
-LEAK_TIMER = "plx-exclusion-leak.timer"
-
-
-def _status_file(path: Path) -> Optional[dict[str, Any]]:
-    try:
-        value = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return None
-    return value if isinstance(value, dict) else None
-
-
-def canary_check(state: Path, now: datetime, t: Mapping[str, float], installed: bool
-                 ) -> Optional[Check]:
-    """``ask_canary``: the live Ask's answer to the host's known question
-    (``operating.ask_canary``): a breach when its last two runs failed (wrong, missing,
-    over ``ask_canary_seconds``, an error), when it has not run within
-    ``ask_canary_age_minutes``, has no question configured, or is installed and never
-    ran. None where it is not installed and never ran."""
-    bound = t["ask_canary_age_minutes"]
-    status = _status_file(state / "ask-canary" / "status.json")
-    if status is None:
-        if not installed:
-            return None
-        return _check("ask_canary", None, bound, True, "runs",
-                      "installed but has not run: the live Ask is not being checked")
-    runs = [r for r in status.get("runs") or () if isinstance(r, dict)]
-    age = _minutes(now, ops_health._parse(status.get("checked_at")))
-    if age is None or age > bound:
-        return _check("ask_canary", None, bound, True, "runs",
-                      "last ran " + ("never" if age is None else f"{_span(age)} ago")
-                      + f" (every 20 min; target {_span(bound)})")
-    if not status.get("configured"):
-        return _check("ask_canary", None, bound, True, "runs",
-                      "no canary question configured (/etc/plx/ask-canary.json)")
-    last = runs[:3]
-    failed = sum(1 for r in last if not r.get("ok"))
-    newest = last[0] if last else {}
-    if newest.get("skipped") or str(newest.get("verdict") or "").startswith("skipped:"):
-        check = _check("ask_canary", 0, 2, False, "runs",
-                       f"skipped in Entra SSO mode ({newest.get('verdict', 'skipped')}; "
-                       "dev-login disabled)")
-        check["level"] = "high"
-        return check
-    cost = (f"{newest.get('seconds')} s"
-            + (", model answered" if newest.get("model") else ", no model step"))
-    breach = len(last) >= 2 and not last[0].get("ok") and not last[1].get("ok")
-    check = _check("ask_canary", failed, 2, breach, "runs",
-                   f"last answer {newest.get('verdict', 'none')} ({cost}); "
-                   f"{failed} of the last {len(last)} runs failed")
-    check["level"] = "high"
-    return check
-
-
-LEAK_LABELS = (("business_rows_not_owners", "business rows of the people set not the owner's"),
-               ("comms_rows_unflagged", "mail and chat rows of the people set unflagged"),
-               ("mailbox_versions", "records of an excluded mailbox outside the people set"),
-               ("calendar_versions", "records of an excluded person's own calendar "
-                                     "outside the people set"))
-
-
-def leak_check(state: Path, now: datetime, t: Mapping[str, float], installed: bool
-               ) -> Optional[Check]:
-    """``exclusion_leak`` (critical): anything of an excluded person's still served or in
-    the search index (``operating.exclusion_leak``, hourly), counts only. A breach on
-    more than 0, a scan that could not run (fails closed), one older than
-    ``exclusion_leak_age_hours``, or one installed that never ran."""
-    bound = t["exclusion_leak_age_hours"]
-    status = _status_file(state / "exclusion-leak" / "status.json")
-    if status is None:
-        if not installed:
-            return None
-        check = _check("exclusion_leak", None, 0, True, "rows",
-                       "installed but has not run: nobody checks the exclusion held")
-    else:
-        age = _minutes(now, ops_health._parse(status.get("checked_at")))
-        served = status.get("served") or {}
-        total = status.get("served_total")
-        if age is None or age > bound * 60:
-            check = _check("exclusion_leak", None, 0, True, "rows",
-                           "the leak scan last ran "
-                           + ("never" if age is None else f"{_span(age)} ago")
-                           + f" (target {bound:g} h)")
-        elif not status.get("ok") or not isinstance(total, int):
-            check = _check("exclusion_leak", None, 0, True, "rows",
-                           f"the leak scan could not run: {status.get('error') or 'no counts'}")
-        else:
-            parts = [f"{served[k]:,} {label}" for k, label in LEAK_LABELS
-                     if isinstance(served.get(k), int) and served[k] > 0]
-            check = _check("exclusion_leak", total, 0, total > 0, "rows",
-                           "served to others: " + "; ".join(parts) if parts else
-                           f"nothing of the {status.get('excluded_people', 0)} excluded "
-                           "people served to anyone but the owner")
-    check["level"] = "critical"
-    return check
-
-
-def _timer_enabled(units: Optional[Sequence[Mapping[str, str]]], name: str) -> bool:
-    return any(u.get("Id") == name and u.get("UnitFileState") == "enabled"
-               for u in units or ())
-
-
 LISTING_CAP = "cap:chat_listing_"
 LISTING_CAP_SQL = ("SELECT json_extract(report, '$.sources.teams.reasons') FROM cycle "
                    "WHERE finished_at IS NOT NULL "
@@ -1242,6 +1125,8 @@ def outcome_checks(state: Path, now: datetime, t: Mapping[str, float], probes: "
     """The outcome checks of one pass; ``units``: the system units read this pass."""
     sources = configured_sources(state)
     out = newest_checks(state, now, t, sources)
+    if "sharepoint" in sources:   # per library: the source's newest record hides one stalling
+        out.append(_sharepoint.check(state, now, t))
     if sources:
         out.append(completeness_check(state, sources))
     out += dense_check(dsn, t, probes)
@@ -1250,17 +1135,13 @@ def outcome_checks(state: Path, now: datetime, t: Mapping[str, float], probes: "
     out += listing_cap_checks(state)
     out += served_lag_checks(state, now, t)
     out += applied_lag_checks(state, now, t, dsn)
-    for found in (canary_check(state, now, t, _timer_enabled(units, CANARY_TIMER)),
-                  leak_check(state, now, t, _timer_enabled(units, LEAK_TIMER)),
-                  _coverage.coverage_check(state, now, _timer_enabled(units, _coverage.TIMER)),
-                  _numbers.numbers_check(state, now, _timer_enabled(units, _numbers.TIMER)),
-                  _watch.quality_check(state, now, _timer_enabled(units, _watch.TIMER)),
-                  _egress.egress_check(state, now, _timer_enabled(units, _egress.TIMER)),
-                  _source_classes.classes_check(state),
-                  _raw_sources.lag_wait_check(state, now),
-                  _breaker.alarm_check(state, now)):
+    out += expected_outcome_checks(state, now, os.environ, units, t)
+    for found in (_source_classes.classes_check(state), _raw_sources.lag_wait_check(state, now),
+                  _breaker.alarm_check(state, now), _breaker.held_check(state, now)):
         if found is not None:
             out.append(found)
+    if probes.outputs:
+        out += guarded("outputs", lambda: _outputs.checks(state, now, dsn, held))
     return out
 
 
@@ -1677,6 +1558,7 @@ def collect(state: Path, now: datetime, environ: Mapping[str, str], probes: Prob
     if probes.logins:
         checks += guarded("claude_logins", lambda: _logins.login_checks(state, now, environ))
     checks += guarded("delta_cycle", lambda: delta_cycle_checks(state, now, t))
+    checks += guarded("mirror_captures", lambda: _mirror_captures.stalled_checks(state, now))
     checks += guarded("portal_freshness", lambda: _portal.checks(state, now, dsn))
     checks += guarded("portal_copies", lambda: _portal_copies.checks(state, now, dsn, environ))
     checks += guarded("delta_steps", lambda: _delta_steps.delta_step_checks(
@@ -1684,6 +1566,7 @@ def collect(state: Path, now: datetime, environ: Mapping[str, str], probes: Prob
     checks += guarded("delta_awaited", lambda: _delta_steps.awaited_checks(
         _delta_cycles(state), now))
     checks += guarded("app_sessions", lambda: app_sessions_checks(state, environ))
+    checks += guarded("shared_merge", lambda: shared_merge_checks(state))
     checks += guarded("graph_subscriptions", lambda: graph_subscription_checks(state, now))
     checks += guarded("outcomes", lambda: outcome_checks(state, now, t, probes, dsn, held,
                                                          system_units))
@@ -1713,7 +1596,8 @@ from .ops_alarms_slow import (  # noqa: E402,F401
     GROWTH_MIN_SAMPLES, GROWTH_MIN_SPAN_HOURS, GROWTH_WINDOW_DAYS, PG_DATA_ENV,
     CAPACITY_KEEP_DAYS, capacity_checks, capacity_lows,
     PG_HEALTH_EVERY_MINUTES, PG_HEALTH_SQL, PG_SIZE_SQL, _gb, _norm, _PIN, _slope_per_day,
-    disk_usage, drift_check, drift_findings, forecast_checks, growth_floors, growth_sample,
+    disk_usage, drift_check, drift_findings, forecast_checks, growth_floors, growth_rate,
+    growth_sample,
     mount_check, pg_health_checks, pg_health_probe, pg_size, pg_table_sizes, slow_checks,
     dir_sample, dir_sizes, table_sample, top_growers)
 from .ops_alarms_pauses import (  # noqa: E402,F401
@@ -1729,24 +1613,28 @@ from .ops_alarms_holds import (  # noqa: E402,F401
 
 # ---- incidents --------------------------------------------------------------------------
 
-def line(check: Mapping[str, Any]) -> str:
-    """One check in words for the banner and the status page."""
+def words(check: Mapping[str, Any]) -> tuple[str, str]:
+    """One check as (title, now): the check's own short name (its label; a systemd unit's own
+    ``Description``) and what it measured now, with its numbers. The one source of the
+    banner line (``line``), the mail and the status page's headline and its second line."""
     name, value, detail = check["name"], check.get("value"), check.get("detail") or ""
     if name == _invoices.NAME and check.get("state") in ("breach", "unknown"):
         if check["state"] == "unknown":
-            headline = "Invoice totals could not be checked"
-        else:
-            headline = "1 invoice needs review" if value == 1 else f"{value} invoices need review"
-        return f"{headline}: {detail}" if detail else headline
+            return "Invoice totals could not be checked", detail
+        return ("1 invoice needs review" if value == 1 else f"{value} invoices need review"), detail
     if name.startswith("unit:"):
         unit = name.split(":")[-1]
-        return f"{unit} ({'user' if name.startswith('unit:user:') else 'system'}): {detail}"
+        about = str(check.get("_about") or "").strip()
+        if about.startswith("PLX "):      # the units' own naming prefix, not words about them
+            about = about[4:]
+        return (about or f"{unit} ({'user' if name.startswith('unit:user:') else 'system'})"), \
+            (f"{unit}: {detail}" if about else detail)
     if name.startswith(("capture_failing:", "capture_exclusion:")) and detail:
-        return detail   # "mail: ExclusionUnavailable since 5:15 AM ET (4 runs failed ..."
+        head, _, rest = detail.partition(": ")
+        return (f"{head} capture failing", rest) if rest else (detail, "")
     if name == "ingest_service":
-        return (f"Capture service: {detail}"
-                + (f" ({_span(value)} ago)" if check.get("state") == "breach"
-                   and isinstance(value, (int, float)) else ""))
+        return "Capture service", detail + (f" ({_span(value)} ago)" if check.get("state") ==
+                                            "breach" and isinstance(value, (int, float)) else "")
     if check.get("unit") == "min" and isinstance(value, (int, float)):
         what = {"delta_last_cycle": "Data refresh (delta) last finished",
                 "proactive_last_pass": "Proactive alerts last good pass",
@@ -1758,14 +1646,25 @@ def line(check: Mapping[str, Any]) -> str:
             f"{name.split(':', 1)[-1]} capture last refreshed"
             if name.startswith("capture:") else name)
         tail = " ago" if not name.endswith("runtime") else ""
-        return (f"{what} {_span(value)}{tail} (target {_span(check['target'])})"
-                + (f"; {detail}" if detail and not detail.startswith(("running", "idle"))
-                   else ""))
-    label = LABELS.get(name) or next((v for k, v in PREFIX_LABELS if name.startswith(k)),
-                                     name)
+        return what, (f"{_span(value)}{tail} (target {_span(check['target'])})"
+                      + (f"; {detail}" if detail and not detail.startswith(("running", "idle"))
+                         else ""))
+    label = ("Could not judge for too long" if name.endswith(_unknown.SUFFIX) else
+             LABELS.get(name) or next((v for k, v in PREFIX_LABELS if name.startswith(k)), name))
     if detail:
-        return f"{label}: {detail}"
-    return f"{label}: {value} {check.get('unit', '')} (target {check.get('target')})".strip()
+        return label, detail
+    return label, f"{value} {check.get('unit', '')} (target {check.get('target')})".strip()
+
+
+def line(check: Mapping[str, Any]) -> str:
+    """One check in words for the banner and the status page (``words``, joined)."""
+    title, now = words(check)
+    if check["name"].startswith(("capture_failing:", "capture_exclusion:")) and check.get("detail"):
+        return check["detail"]   # "mail: ExclusionUnavailable since 5:15 AM ET (4 runs failed ..."
+    if check.get("unit") == "min" and isinstance(check.get("value"), (int, float)) \
+            and not check["name"].startswith("unit:") and check["name"] != "ingest_service":
+        return f"{title} {now}"
+    return f"{title}: {now}" if now else title
 
 
 def _covered(key: str, by_name: Mapping[str, Check]) -> bool:
@@ -1813,7 +1712,8 @@ def advance(held: dict[str, Any], checks: Sequence[Check], now: datetime,
         open_ = incidents.get(c["name"])
         if open_ is None:
             open_ = incidents[c["name"]] = {"key": c["name"], "opened_at": stamp}
-        open_.update(line=line(c), last_seen_at=stamp, ok_runs=0,
+        title, now_words = words(c)
+        open_.update(line=line(c), title=title, now=now_words, last_seen_at=stamp, ok_runs=0,
                      level=ops_notify.NAMES[ops_notify.level_for(c["name"], c)])
     for key, incident in incidents.items():
         p = pause_for(key, pauses)
@@ -1863,21 +1763,26 @@ def _pass_state(home: Path, memory_only: bool) -> tuple[Path, dict[str, Any]]:
     return path, held if isinstance(held, dict) else {}
 
 
-def _write(path: Path, value: Mapping[str, Any]) -> None:
+def _write(path: Path, value: Mapping[str, Any], mode: int = 0o600) -> None:
+    """Atomic; ``mode`` set on the file whatever the umask or an old temp file held (the
+    status is 0640: ops-watch reads it as plx-ops through the state dir's group)."""
     tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    os.fchmod(fd, mode)
     with os.fdopen(fd, "w") as handle:
         json.dump(value, handle, indent=1, sort_keys=True)
     os.replace(tmp, path)
 
 
 def _public(incident: Mapping[str, Any]) -> dict[str, Any]:
-    keep = ("key", "line", "opened_at", "last_seen_at", "closed_at", "level", "paused")
+    keep = ("key", "line", "title", "now", "opened_at", "last_seen_at", "closed_at", "level",
+            "paused")
     return {k: incident[k] for k in keep if k in incident}
 
 
 SLOW_KEYS = ("growth", "capacity_lows", "table_sizes", "dir_sizes", "pg_health", "drift", "load_samples",
-             "truth_checked", "timer_runs", _invoices.HELD_KEY)
+             "truth_checked", "timer_runs", _invoices.HELD_KEY, _outputs.HELD_KEY,
+             _unknown.HELD_KEY)
 
 
 def notify(held: Mapping[str, Any], checks: Sequence[Check], now: datetime,
@@ -1900,7 +1805,6 @@ def notify(held: Mapping[str, Any], checks: Sequence[Check], now: datetime,
         if lines:
             extra.append("Disk forecast: " + "; ".join(lines) + ".")
         extra += [_numbers.digest_line(c) for c in checks if c["name"] == _numbers.NAME]
-        extra += [_watch.digest_line(c) for c in checks if c["name"] == _watch.NAME]
     try:
         done = ops_notify.run_alarms(live, now, cfg=cfg, transport=probes.notify,
                                      paused=paused, extra=extra, fallback_dir=home,
@@ -1940,6 +1844,9 @@ def run_pass(state_dir: Any, *, now: Optional[datetime] = None,
                 checks, samples = collect(state, now, environ, probes, dsn, samples, slow)
         except Exception as exc:  # noqa: BLE001 - the status still says the checks broke
             checks = [check_error("memory" if memory_only else "collect", _crash_detail(exc))]
+        if not memory_only:   # a check unknown past its bound becomes a breach
+            checks = [*checks, *guarded("unknown", lambda: _unknown.long_unknowns(
+                slow, checks, now))]
         window_pauses, window_check, window = read_maintenance(state, now)
         if not memory_only and window_check is not None:
             checks = [*checks, window_check]
@@ -1949,7 +1856,9 @@ def run_pass(state_dir: Any, *, now: Optional[datetime] = None,
         failed = any(c["name"].startswith(CHECK_ERROR_PREFIX) for c in checks)
         only = (MEMORY_CHECKS if memory_only else
                 tuple(c["name"] for c in checks) if failed else None)
+        prior_history = held.get(_history.KEY)
         held = advance(held, checks, now, only=only, pauses=pauses)
+        held[_history.KEY] = _history.update(prior_history, held, now)   # the release gate's
         held.update(slow, memory_samples=samples)
         _write(state_path, held)
         cfg = None
@@ -1989,10 +1898,11 @@ def run_pass(state_dir: Any, *, now: Optional[datetime] = None,
                   "maintenance": window,
                   "notify": mailed,
                   "recovered": [_public(i) for i in held["recovered"]],
+                  _history.KEY: held[_history.KEY],
                   "checks": [dict(c, line=line(c)) for c in checks]}
         if memory_only:
             status["memory_checked_at"] = now.isoformat().replace("+00:00", "Z")
-        _write(home / STATUS_FILE, status)
+        _write(home / STATUS_FILE, status, STATUS_MODE)
     # Mail after the status is written and the pass lock released: a slow or unreachable
     # Graph never holds up the alarms (ops_notify bounds its own send time).
     if cfg is not None:
@@ -2073,6 +1983,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     probes = Probes()
     probes.slow = True
     probes.logins = True
+    probes.outputs = True
     probes.backup_root = Path(os.environ.get(BACKUP_DIR_ENV) or "/data/backups")
     probes.usage_dir = _spend.usage_dir(os.environ)
     status = run_pass(args.state_dir, dsn=getattr(args, "pg_dsn", None) or None,

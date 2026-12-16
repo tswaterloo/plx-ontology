@@ -1,0 +1,15 @@
+{
+ "people": {
+  "default": {
+   "10m": 19560,
+   "day": 105624,
+   "source": "seed 2026-12-14: work log work-log.sqlite (1012 Asks, 6 readers) + notebook (514 notes); per window the reader's most Asks x their kept values (every Ask re-reading all of their history); default = the busiest"
+  }
+ },
+ "jobs": {},
+ "global": {
+  "day": 105624,
+  "source": "seed 2026-12-14: work log work-log.sqlite (1012 Asks, 6 readers) + notebook (514 notes); per window the reader's most Asks x their kept values (every Ask re-reading all of their history); global = the busiest day, all readers"
+ },
+ "note": "Measured normals per window (values opened); the budget is session_breaker.TRIP_FACTOR (10) times these. Written by tools/record_door_budgets.py seed (12-14, a pessimistic proxy before the door has counts); recompute with its measure command from the door audit after two weeks. A job with no entry opens nothing."
+}

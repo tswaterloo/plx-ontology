@@ -1,0 +1,116 @@
+{
+ "Version": "2012-10-17",
+ "Id": "plx",
+ "Statement": [
+  {
+   "Sid": "KeyAdministrationNeverUse",
+   "Effect": "Allow",
+   "Principal": {
+    "AWS": "arn:aws:iam::<CRYPTO_ACCOUNT_ID>:root"
+   },
+   "Action": [
+    "kms:Create*",
+    "kms:Describe*",
+    "kms:Enable*",
+    "kms:List*",
+    "kms:Put*",
+    "kms:Update*",
+    "kms:Revoke*",
+    "kms:Disable*",
+    "kms:Get*",
+    "kms:Delete*",
+    "kms:TagResource",
+    "kms:UntagResource",
+    "kms:ScheduleKeyDeletion",
+    "kms:CancelKeyDeletion",
+    "kms:RotateKeyOnDemand"
+   ],
+   "Resource": "*",
+   "Condition": {
+    "ArnLike": {
+     "aws:PrincipalArn": "arn:aws:iam::<CRYPTO_ACCOUNT_ID>:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_PLX-CryptoChange_*"
+    }
+   }
+  },
+  {
+   "Sid": "Cutoff",
+   "Effect": "Allow",
+   "Principal": {
+    "AWS": "arn:aws:iam::<SECURITY_TOOLING_ACCOUNT_ID>:role/plx-key-cutoff"
+   },
+   "Action": [
+    "kms:DisableKey",
+    "kms:DescribeKey"
+   ],
+   "Resource": "*"
+  },
+  {
+   "Sid": "DecryptOnlyClassMonthPurpose",
+   "Effect": "Allow",
+   "Principal": {
+    "AWS": [
+     "arn:aws:iam::<CRYPTO_ACCOUNT_ID>:role/plx-record-door"
+    ]
+   },
+   "Action": "kms:Decrypt",
+   "Resource": "*",
+   "Condition": {
+    "ForAllValues:StringEquals": {
+     "kms:EncryptionContextKeys": [
+      "class",
+      "month",
+      "purpose"
+     ]
+    },
+    "Null": {
+     "kms:EncryptionContext:class": "false"
+    }
+   }
+  },
+  {
+   "Sid": "WritersGenerateOnly",
+   "Effect": "Allow",
+   "Principal": {
+    "AWS": [
+     "arn:aws:iam::479557894611:role/<SERVER_ROLE>",
+     "arn:aws:iam::<M365_ACCOUNT_ID>:role/plx-mail-pickup"
+    ]
+   },
+   "Action": [
+    "kms:GenerateDataKey",
+    "kms:DescribeKey"
+   ],
+   "Resource": "*",
+   "Condition": {
+    "ForAllValues:StringEquals": {
+     "kms:EncryptionContextKeys": [
+      "class",
+      "month",
+      "purpose"
+     ]
+    }
+   }
+  },
+  {
+   "Sid": "RewrapEncryptOnly",
+   "Effect": "Allow",
+   "Principal": {
+    "AWS": "arn:aws:iam::479557894611:role/plx-door-rewrap"
+   },
+   "Action": [
+    "kms:Encrypt",
+    "kms:DescribeKey"
+   ],
+   "Resource": "*",
+   "Condition": {
+    "ForAllValues:StringEquals": {
+     "kms:EncryptionContextKeys": [
+      "class",
+      "month",
+      "purpose"
+     ]
+    }
+   }
+  }
+ ]
+}

@@ -15,11 +15,25 @@ import { resetSessionCaches } from "@/lib/session-cache";
 import { captureTicket, takeTicket, ticketComing } from "@/lib/ticket";
 import type { AuthConfig, Me } from "@/lib/types";
 
+/** The last guard on the Microsoft library hanging at sign-in (each of its calls has its own
+ *  bound; renewal retries take up to ~35 s on a bad network). */
+const MSAL_WATCHDOG_MS = 45_000;
+/** Codes of a sign-in check that could not be made just now (still signed in). */
+const RETRY_CODES = new Set(["sign_in_unreachable", "access_check_unavailable", "network", "busy", "connection_stalled"]);
+
+/** Where the person is (path and query): a sign-in redirect comes back here. */
+function currentPath(): string {
+  if (typeof window === "undefined") return "/";
+  // on the sign-in page itself: where it was going to send the person
+  if (window.location.pathname === "/signin") return safeNext(new URLSearchParams(window.location.search).get("next") ?? "/");
+  return window.location.pathname + window.location.search;
+}
+
 export type AuthState =
   | { status: "loading"; config: AuthConfig | null; exchanging?: boolean }
   | { status: "signed-in"; config: AuthConfig; me: Me }
   | { status: "signed-out"; config: AuthConfig; message?: string }
-  | { status: "error"; config: AuthConfig | null; message: string };
+  | { status: "error"; config: AuthConfig | null; message: string; retrying?: boolean };
 
 interface AuthCtx {
   state: AuthState;
@@ -48,6 +62,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const statusRef = useRef<AuthState["status"]>("loading");
   const refreshRunRef = useRef(0);
   const pathname = usePathname();
+  // The sign-in check is open from this provider's first render, before any page's effects run
+  // (a child's effects run before its parent's): a read a page starts at once is then known to
+  // be sent before the sign-in mode, and in Microsoft mode is sent again with the token (12-15:
+  // a chat reopened by its link was read without the token and said "Your session has ended").
+  useState(() => {
+    if (typeof window !== "undefined") beginAuthCheck();
+    return null;
+  });
 
   // Any page an access link opens: take the #ticket= out of the URL first.
   useLayoutEffect(() => captureTicket(), []);
@@ -63,23 +85,49 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setSavedUser(principal);
   }, [state]);
 
-  // If an active session's Entra token or cookie expires mid-visit (e.g. after 60-90 min),
-  // any settled 401 transitions immediately to signed-out -> /signin instead of trapping the user
-  // on a frozen page of skeletons/errors.
+  // A settled 401 that survived a token renewal (`sendWithIdentity`): the session is over. In
+  // Microsoft mode, first a sign-in Microsoft can finish without the person (its own session is
+  // usually still live when the app's 24 h refresh token runs out): the page comes back signed in.
   useEffect(() => {
     return onUnauthorized(() => {
       if (statusRef.current !== "signed-in") return;
       const cfg = configRef.current;
       if (!cfg) return;
-      if (cfg.mode === "entra") {
-        setTokenProvider(null);
-        void import("@/lib/msal").then((m) => m.clearEntraActiveAccount()).catch(() => undefined);
-      }
-      resetSessionCaches();
-      setBundlePrincipal(null);
-      setState({ status: "signed-out", config: cfg });
+      const end = () => {
+        if (statusRef.current !== "signed-in") return;
+        if (cfg.mode === "entra") {
+          setTokenProvider(null);
+          void import("@/lib/msal").then((m) => m.clearEntraActiveAccount()).catch(() => undefined);
+        }
+        resetSessionCaches();
+        setBundlePrincipal(null);
+        setState({ status: "signed-out", config: cfg });
+      };
+      if (cfg.mode !== "entra") return end();
+      void import("@/lib/msal")
+        .then((m) => m.entraSilentSignIn(currentPath()))
+        .then((navigating) => { if (!navigating) end(); }, end);
     });
   }, []);
+
+  // Microsoft or the server's access check could not be reached at sign-in: not signed out.
+  // The check runs again on its own (sooner when the browser says it is back online).
+  const retryRef = useRef(0);
+  useEffect(() => {
+    if (state.status !== "error" || !state.retrying) {
+      if (state.status === "signed-in") retryRef.current = 0;
+      return;
+    }
+    const wait = [2000, 5000, 10_000, 20_000, 30_000][Math.min(retryRef.current, 4)];
+    retryRef.current += 1;
+    const again = () => refreshRef.current();
+    const t = setTimeout(again, wait);
+    window.addEventListener("online", again);
+    return () => {
+      clearTimeout(t);
+      window.removeEventListener("online", again);
+    };
+  }, [state]);
 
   // Open the long-lived SSE push stream only once signed in and inside the app (never on /signin
   // right before navigating away to the workspace).
@@ -105,14 +153,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (refreshRunRef.current === runId) settleAuth();
       setBundlePrincipal(null);
       const cfg = configRef.current;
-      if (cfg?.mode === "entra") {
-        setTokenProvider(null);
-        void import("@/lib/msal").then((m) => m.clearEntraActiveAccount()).catch(() => undefined);
-        setState({ status: "signed-out", config: cfg });
-      } else {
-        setState({ status: "error", config: cfg, message: "Sign-in check took too long. Please try again." });
-      }
-    }, 6500);
+      // every Microsoft call below has its own bound (a hung socket); this is the last guard
+      // against the library itself hanging. Not a sign-out: the account is kept, the check
+      // runs again on its own.
+      setState({ status: "error", config: cfg, message: plainError(new ApiError(503, "sign_in_unreachable")), retrying: cfg?.mode === "entra" });
+    }, MSAL_WATCHDOG_MS);
     (async () => {
       let config = configRef.current;
       try {
@@ -136,17 +181,33 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             setTokenProvider(null);
             setBundlePrincipal(null);
             settleAuth();
-            setState({ status: "signed-out", config });
+            if (start.unreachable) {
+              setState({ status: "error", config, message: plainError(new ApiError(503, "sign_in_unreachable")), retrying: true });
+            } else {
+              setState({ status: "signed-out", config });
+            }
             return;
           }
           // Pre-acquire the access token once before waking waiting page reads so 12 parallel
           // Home/Sidebar requests never stampede acquireTokenSilent or hang on an expired session.
-          const tok = await msal.entraToken();
+          const got = await msal.entraTokenOutcome();
           if (c.signal.aborted) return;
-          if (!tok) {
-            msal.clearEntraActiveAccount();
+          if (!("token" in got)) {
             setTokenProvider(null);
             setBundlePrincipal(null);
+            if (got.need === "retry") {
+              // Microsoft could not be reached: still signed in (the account and its refresh
+              // token are kept); the check runs again on its own
+              settleAuth();
+              setState({ status: "error", config, message: plainError(new ApiError(503, "sign_in_unreachable")), retrying: true });
+              return;
+            }
+            // Microsoft needs the person: first a sign-in it can finish on its own
+            if (await msal.entraSilentSignIn(currentPath())) {
+              clearTimeout(watchdog);
+              return;   // navigating to Microsoft and back
+            }
+            msal.clearEntraActiveAccount();
             settleAuth();
             setState({ status: "signed-out", config });
             return;
@@ -187,6 +248,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setBundlePrincipal(null);   // nobody is known: nothing kept for anyone is shown
         if (e instanceof ApiError && e.status === 401 && config) {
           if (config.mode === "entra") {
+            // refused even after a renewal, or Microsoft needs the person (the 24 h refresh
+            // token ran out): first a sign-in Microsoft can finish on its own
+            const msal = await import("@/lib/msal");
+            if (await msal.entraSilentSignIn(currentPath())) return;
             setTokenProvider(null);
             void import("@/lib/msal").then((m) => m.clearEntraActiveAccount()).catch(() => undefined);
           }
@@ -197,7 +262,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           // Signed in, but no Workbench access: say so plainly, offer sign-out.
           setState({ status: "signed-out", config, message: plainError(e) });
         } else {
-          setState({ status: "error", config, message: plainError(e) });
+          // a check that could not be made now (Microsoft, the access check or the network
+          // failed for a moment) runs again on its own; anything else waits for "Try again"
+          const transient = e instanceof TypeError || (e instanceof ApiError && RETRY_CODES.has(e.code));
+          setState({ status: "error", config, message: plainError(e), retrying: transient });
         }
       } finally {
         clearTimeout(watchdog);
@@ -239,6 +307,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return true;
   }, []);
 
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
   useEffect(() => refresh(), [refresh]);
   // Keyed by who is signed in: a different person remounts every page, so no component
   // keeps state or an in-flight read from the last one.
@@ -292,6 +362,7 @@ export function RequireAuth({ children, fallback }: { children: React.ReactNode;
         <div className="rounded-[16px] border border-[var(--w-line)] bg-[var(--w-canvas)] p-6 shadow-sm">
           <h2 className="text-[17px] font-semibold text-[var(--w-ink)]">Could not check your session</h2>
           <p className="mt-2 text-[14px] leading-5 text-[var(--w-ink-2)]">{state.message}</p>
+          {state.retrying && <p className="mt-1 text-[13px] leading-5 text-[var(--w-ink-2)]" data-testid="auth-retrying">Trying again on its own.</p>}
           <div className="mt-4 flex items-center gap-2.5">
             <button type="button" onClick={refresh} className="btn btn-primary">Try again</button>
             <a href="/signin" className="btn">Go to sign in</a>

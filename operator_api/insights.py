@@ -76,6 +76,7 @@ REFUSED = {
                            "keeps failing, tell the Workbench team.", 503),
     "not_found": ("No such insight.", 404),
     "filter_unworkable": ("That filter can't be applied: {detail}.", 422),
+    "statement_unreadable": ("That statement can't be read: {detail}.", 422),
     "view_as_statement": ("Changed filters aren't read while you view as someone else.", 403),
 }
 
@@ -773,6 +774,16 @@ def work_of(sql: str) -> Optional[m.QueryWork]:
     return m.QueryWork(**got) if got else None
 
 
+def statement_as_is(sql: str) -> str:
+    """``sql`` read as it is (no filter changed: an answer's chart opened to show its work),
+    checked as ``plx.sql`` checks any statement; ``Refused`` in plain words otherwise."""
+    from operating.ontology_tools_sql import ToolError, check
+    try:
+        return check(sql)
+    except ToolError as exc:
+        raise Refused("statement_unreadable", exc.message) from None
+
+
 def filtered_sql(sql: str, edits: Sequence[Any]) -> str:
     """``sql`` with the reader's filter edits (``sql_work.edited``), checked as ``plx.sql``
     checks any statement; ``Refused`` in plain words otherwise."""
@@ -1217,7 +1228,7 @@ class InsightsMixin:
         if store is None:
             raise Refused("unavailable")
         store._writable(reader)
-        changed = filtered_sql(sql, edits)
+        changed = filtered_sql(sql, edits) if edits else statement_as_is(sql)
         read = read_now(self, reader, changed)
         got = read["got"]
         rows = [[_text(c) for c in r.get("cells", [])] for r in got.get("rows") or ()

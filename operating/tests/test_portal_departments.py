@@ -131,31 +131,7 @@ class DoorTests(unittest.TestCase):
         self.assertIn("entra_department:catalogue_unavailable", got.notes)
 
 
-class DepartmentAlarmTests(unittest.TestCase):
-    def test_staff_departments_the_portal_does_not_know_are_named_with_counts(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp)
-            fixture.mirror(state)
-            held = {"Finance": 3, "QA/QC": 2, "Customer Service": 5, "Marketing": 1}
-            check = copies.departments_check(state, "dsn", people=lambda dsn: held)
-            self.assertEqual((check["state"], check["value"], check["level"]),
-                             ("breach", 2, "warning"))
-            self.assertIn("'Customer Service' (5, unknown)", check["detail"])
-            self.assertIn("'Marketing' (1, unknown)", check["detail"])
-            self.assertIn("6 active staff", check["detail"])
-            ok = copies.departments_check(state, "dsn", people=lambda dsn: {"Finance": 3})
-            self.assertEqual(ok["state"], "ok", ok["detail"])
-            gone = copies.departments_check(state, "dsn", people=lambda dsn: {"Finance": 3},
-                                            routed_codes=lambda: frozenset({"FIN", "CS"}))
-            self.assertEqual((gone["state"], gone["value"]), ("breach", 1))
-            self.assertIn("routed to are not Portal departments: CS", gone["detail"])
-            unknown = copies.departments_check(state, None, people=lambda dsn: held)
-            self.assertEqual(unknown["state"], "unknown")
-            fixture.mirror(state, captured=False)
-            broken = copies.departments_check(state, "dsn", people=lambda dsn: held)
-            self.assertEqual((broken["state"], broken["level"]), ("breach", "high"))
-            self.assertIn("relation_not_captured", broken["detail"])
-
+class PortalCopiesHostTests(unittest.TestCase):
     def test_no_portal_source_on_the_host_no_checks(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(copies.checks(Path(tmp), NOW, None, {}), [])

@@ -325,6 +325,15 @@ export function answerMarks(text: string, sources: Source[], figures: false | ((
       links.set(w.f, groups);
     }
   }
+  // one mark after the claims it backs (12-15 walk A2: "[1–2, 4] … [1–2, 4]" back to back): a
+  // mark whose next one in the same paragraph names the same sources is left to that one
+  const order = [...at.keys()].sort((a, b) => a - b);
+  const same = (x: Set<number>, y: Set<number>) => x.size === y.size && [...x].every((n) => y.has(n));
+  for (let k = 0; k < order.length - 1; k++) {
+    const here = order[k];
+    const next = order[k + 1];
+    if (!text.slice(here, next).includes("\n") && same(at.get(here)!, at.get(next)!)) at.delete(here);
+  }
   for (const [p, ns] of at) slot(p).cite = citeToken([...ns].sort((a, b) => a - b));
   let out = "";
   let last = 0;

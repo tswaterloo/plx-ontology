@@ -496,6 +496,77 @@ class ProviderFailureTests(unittest.TestCase):
         self.assertEqual((out / "readings.jsonl").read_text(), prior)
         self.assertEqual(gather.call_count, 1)
 
+    def test_export_past_its_time_budget_ends_with_what_it_read_and_counts_the_rest(self):
+        """12-14: a 48k backlog ran into the unit's 8 h limit and every reading of the run was
+        lost. With ``seconds`` no page is begun past the budget: the run ends ok with its
+        readings in hand, and what it did not begin is counted as left."""
+        patch = unittest.mock.patch
+        out = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch("psycopg.connect"))
+        self.enterContext(patch.object(dr, "_covered", return_value=1))
+        self.enterContext(patch("operating.assist_readings.staff_of")).return_value.domains = ["example.test"]
+        self.enterContext(patch.object(dr, "documents", return_value={
+            key: doc(key) for key in ("a", "b", "c", "d", "e")}))
+        self.enterContext(patch.object(dr, "PAGE", 2))
+        gather = self.enterContext(patch.object(dr, "gather"))
+        now = [0.0]
+
+        def read_page(page, sink, **_kw):
+            for d in page:
+                sink({"doc_key": d.key, "status": "ok"})
+            now[0] += 600.0                      # one page: ten minutes
+            return {"read": len(page), "escalated": 0, "changed_type": 0,
+                    "failed": {}, "withheld": {}}
+
+        self.enterContext(patch.object(dr, "read_documents", side_effect=read_page))
+        result = dr.export("fixture", out, local=None, local_model="", escalate=None,
+                           escalate_model="", mapper=None, seconds=900, clock=lambda: now[0])
+        self.assertEqual((result["status"], result["stopped"], result["left"], result["read"]),
+                         ("ok", "time_budget", 1, 4))
+        self.assertEqual(gather.call_count, 2)            # the third page was never begun
+        kept = [json.loads(l)["doc_key"] for l in (out / "readings.jsonl").read_text().splitlines()]
+        self.assertEqual(kept, ["a", "b", "c", "d"])
+        self.assertEqual(json.loads((out / "counts.json").read_text()), result)
+        self.assertEqual(json.loads((out / "progress.json").read_text())["done"], 4)
+        # the next run into the same folder reads only what was left
+        now[0] = 0.0
+        again = dr.export("fixture", out, local=None, local_model="", escalate=None,
+                          escalate_model="", mapper=None, seconds=900, clock=lambda: now[0])
+        self.assertEqual((again["status"], again["read"], again.get("stopped")), ("ok", 1, None))
+
+    def test_export_refuses_a_time_budget_that_is_not_a_positive_number(self):
+        for bad in ("0", "-5", "nan", "inf"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit) as raised:
+                dr.main(["export", "--dsn", "fixture", "--out", "/nonexistent",
+                         "--escalate", "haiku", "--seconds", bad])
+            self.assertIn("--seconds", str(raised.exception))
+
+    def test_runner_passes_the_unit_time_budget_and_refuses_a_malformed_one(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runner = folder / "document_readings.sh"
+        runner.write_text((ROOT / "deploy/spark/document_readings.sh").read_text())
+        fake = folder / "spark_run.sh"
+        fake.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$(dirname "$0")/args"\nexit 0\n')
+        fake.chmod(0o700)
+        env = {"PATH": "/usr/bin:/bin", "DOC_READINGS_SHA": "fixture",
+               "DOC_READINGS_HOSTS": "fixture", "DOC_READINGS_APPLY": "0",
+               "DOC_READINGS_PYTHON": "/bin/false", "SPARK_SKIP_LOGIN_CHECK": "1",
+               "CLAUDE_CODE_OAUTH_TOKEN": "fixture-token"}
+        for budget, code, passed in (("9000", 0, ["--seconds", "9000"]), ("", 0, []),
+                                     ("2.5h", 1, None), ("-1", 1, None)):
+            with self.subTest(budget=budget):
+                (folder / "args").unlink(missing_ok=True)
+                run = subprocess.run(["bash", str(runner), str(folder / "out")],
+                                     env={**env, "DOC_READINGS_SECONDS": budget},
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode, code, run.stderr)
+                if passed is None:
+                    self.assertFalse((folder / "args").exists())   # nothing read on a bad value
+                    continue
+                args = (folder / "args").read_text().split("\n")
+                tail = args[args.index("--types") + 2:-1]
+                self.assertEqual(tail, passed)
+
     def test_runner_checks_the_selected_profile_and_retains_a_failed_load(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         runner = folder / "document_readings.sh"
@@ -653,6 +724,8 @@ class ApplyTests(_PgCase):
         self.conn.execute("TRUNCATE ontology.objects, ontology.object_versions, "
                           f"ontology.link_rows, {dr.TABLE}, {dr.TYPES_TABLE}")
         self.conn.execute(f"DELETE FROM {dr.UNDO} WHERE what = 'object_type'")
+        self.conn.execute("DELETE FROM ontology.own_issued_documents WHERE evidence::jsonb"
+                          "->>'rule' = 'reading'")
 
     def seed(self, n, *, record_type, held="SupplierInvoice", links=3, member=None,
              confidence="high", status="ok", side="own", listed=False):
@@ -739,26 +812,80 @@ class ApplyTests(_PgCase):
         self.assertEqual(self.conn.execute(f"SELECT count(*) FROM {dr.UNDO} WHERE run_id = "
                                            "'migration:0126'").fetchone()[0], 0)
 
-    def test_a_listed_object_leaves_the_list_only_once_read_at_high_confidence(self):
+    def test_a_rule_row_leaves_the_list_only_when_a_sure_reading_contradicts_it(self):
+        """12-15: a read object left the list whatever the reading said, so ~30k objects the
+        model ALSO read as PLX's own showed as supplier documents again outside
+        ``business_views``. A rule row now leaves only on a high reading that it IS the
+        supplier type it is held as."""
         self.conn.execute("DELETE FROM ontology.own_issued_documents WHERE object_id <> "
                           "'SupplierInvoice:old:1'")
         own, _ = self.seed(11, record_type=dr.NONE, listed=True)              # read: PLX's
         theirs, _ = self.seed(12, record_type="SupplierInvoice", side="outside", listed=True)
-        unsure, _ = self.seed(13, record_type=dr.NONE, confidence="medium", listed=True)
+        # read as no supplier record, issuer misread as outside (an own entity the reading
+        # did not know): the reading does not say it is a supplier's document, so it stays
+        third, _ = self.seed(15, record_type=dr.NONE, side="outside", listed=True)
+        unsure, _ = self.seed(13, record_type="SupplierInvoice", confidence="medium",
+                              side="outside", listed=True)
         failed, _ = self.seed(14, record_type=None, status="failed", listed=True)
+        everything = {"SupplierInvoice:old:1", own, theirs, third, unsure, failed}
         dry = dr.apply(self.dsn, dry_run=True)
-        self.assertEqual(dry["own_issued_retired"], 2)
-        self.assertEqual(self.listed(), {"SupplierInvoice:old:1", own, theirs, unsure, failed})
+        self.assertEqual((dry["own_issued_retired"], dry["own_issued_listed"]), (1, 0))
+        self.assertEqual(self.listed(), everything)
         got = dr.apply(self.dsn)
-        self.assertEqual(got["own_issued_retired"], 2)
-        # an unread, failed or unsure object stays listed: nothing comes in unread
-        self.assertEqual(self.listed(), {"SupplierInvoice:old:1", unsure, failed})
-        # PLX's own (read) stays out of supplier facts by its reading; the supplier's comes in
+        self.assertEqual(got["own_issued_retired"], 1)
+        self.assertEqual(self.listed(), everything - {theirs})
         self.assertEqual(dr.own_issued_ids(self.conn, ["SupplierInvoice"]), {own})
         self.assertEqual(dr.apply(self.dsn)["own_issued_retired"], 0)   # idempotent
         back = dr.undo(self.dsn, got["run"])
-        self.assertEqual(back["own_issued_restored"], 2)
-        self.assertEqual(self.listed(), {"SupplierInvoice:old:1", own, theirs, unsure, failed})
+        self.assertEqual(back["own_issued_restored"], 1)
+        self.assertEqual(self.listed(), everything)
+
+    def test_every_object_a_sure_reading_says_plx_issued_is_listed_for_every_reader(self):
+        """The producer the 12-09 retirement left out: a supplier-typed object read since
+        (no rule row) is listed by its reading, so ``own_issued.hidden_ids`` and every SQL
+        reader of the list keep it out of supplier documents; an unsure, outside or
+        non-supplier-typed reading lists nothing; a re-read that is no longer PLX's lets the
+        row go; undo takes back exactly what a run listed; N=1/10/60 lists each once."""
+        self.conn.execute("DELETE FROM ontology.own_issued_documents WHERE object_id <> "
+                          "'SupplierInvoice:old:1'")
+        new_own, key = self.seed(41, record_type=dr.NONE)
+        conf, _ = self.seed(42, record_type=dr.NONE, held="SupplierConfirmation")
+        self.seed(43, record_type=dr.NONE, confidence="medium")
+        self.seed(44, record_type="SupplierInvoice", side="outside")
+        self.seed(45, record_type="FormulaSheet", held="Attachment")      # not a supplier type
+        got = dr.apply(self.dsn)
+        self.assertEqual((got["own_issued_listed"], got["own_issued_unkeyed"]), (2, 0))
+        self.assertEqual(self.listed(), {"SupplierInvoice:old:1", new_own, conf})
+        row = self.conn.execute("SELECT object_type, content_sha256, evidence FROM "
+                                "ontology.own_issued_documents WHERE object_id = %s",
+                                (new_own,)).fetchone()
+        self.assertEqual(row[0], "SupplierInvoice")
+        self.assertEqual(row[1], key[:64])
+        self.assertEqual(json.loads(row[2])["run"], got["run"])
+        self.assertEqual(dr.status(self.conn)["own_read_unlisted"], 0)
+        self.assertEqual(dr.apply(self.dsn)["own_issued_listed"], 0)       # idempotent
+        # a later reading says a supplier issued it: the reading's row goes (kept for undo)
+        self.conn.execute(f"UPDATE {dr.TABLE} SET issuer = jsonb_set(issuer, '{{side}}', "
+                          "'\"outside\"'), record_type = 'SupplierInvoice' WHERE doc_key = %s",
+                          (key,))
+        reread = dr.apply(self.dsn)
+        self.assertEqual(reread["own_issued_retired"], 1)
+        self.assertNotIn(new_own, self.listed())
+        dr.undo(self.dsn, reread["run"])
+        self.assertIn(new_own, self.listed())
+        dr.undo(self.dsn, got["run"])
+        self.assertEqual(self.listed(), {"SupplierInvoice:old:1"})
+        for n_docs in (1, 10, 60):
+            self.setUp()
+            self.conn.execute("DELETE FROM ontology.own_issued_documents WHERE object_id <> "
+                              "'SupplierInvoice:old:1'")
+            for n in range(n_docs):
+                self.seed(7000 + n, record_type=dr.NONE, links=0)
+                self.seed(8000 + n, record_type="SupplierInvoice", side="outside", links=0)
+            self.assertEqual(dr.apply(self.dsn)["own_issued_listed"], n_docs)
+            self.assertEqual(self.conn.execute(
+                "SELECT count(*), count(DISTINCT object_id) FROM ontology.own_issued_documents"
+                ).fetchone(), (n_docs + 1, n_docs + 1))
 
     def test_supplier_facts_leave_out_the_list_and_what_a_reading_says_plx_issued(self):
         from operating.pg import own_issued

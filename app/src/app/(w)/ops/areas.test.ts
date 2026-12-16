@@ -1,32 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { areaOf, nextStep } from "./areas";
+import { areaOf, beingDone } from "./areas";
 
-describe("Admin check guidance", () => {
-  it("covers both overdue tables and long-running vacuum workers", () => {
-    expect(areaOf("pg_vacuum")).toBe("Postgres");
-    expect(nextStep("pg_vacuum")).toMatch(/long-running vacuum.*dead rows/);
-    expect(nextStep("pg_idle_in_transaction")).toContain("idle");
-    expect(nextStep("pg_connections")).not.toContain("idle");
-  });
-
-  it("distinguishes a running transfer from a completed and tested copy", () => {
-    for (const key of ["backup", "backup_capture", "backup_set_partial", "backup_offbox",
-      "backup_physical", "backup_physical_restore", "restore_test"]) {
-      expect(areaOf(key)).toBe("Backups");
-      expect(nextStep(key)).not.toMatch(/run again|run the backup|restart|retry/i);
-    }
-    expect(nextStep("backup")).toContain("running");
-    expect(nextStep("backup_offbox")).toMatch(/progress.*completed.*restore test/);
-    expect(nextStep("backup_physical_restore")).toBe(nextStep("restore_test"));
-  });
-
-  it("points to invoice reconciliation without asserting a cause", () => {
-    expect(areaOf("invoice_lines_reconcile")).toBe("Data quality");
-    expect(nextStep("invoice_lines_reconcile")).toMatch(/missing or unpriced.*currency.*subtotal/);
-    expect(nextStep("numbers_check")).not.toContain("invoice");
-  });
-
+describe("Admin reliability areas and what is being done", () => {
   it.each([
+    ["pg_vacuum", "Postgres"],
+    ["backup_offbox", "Backups"],
+    ["restore_test", "Backups"],
+    ["invoice_lines_reconcile", "Data quality"],
     ["unit_failed:host:user:example.service", "Services"],
     ["timer_late:example.timer", "Services"],
     ["ingest_service", "Services"],
@@ -34,11 +14,18 @@ describe("Admin check guidance", () => {
     ["disk_used:host:/data", "Machine"],
     ["pg_follow", "Data freshness"],
     ["search_follow_lag", "Data freshness"],
-    ["pg_upkeep_blocked:example", "Postgres"],
     ["capture:backup_offbox", "Data freshness"],
     ["unrecognized", "Other"],
-  ])("routes %s by check identity and suggests observation only", (key, area) => {
+  ])("routes %s by check identity", (key, area) => {
     expect(areaOf(key)).toBe(area);
-    expect(nextStep(key)).not.toMatch(/restart|stop the|close the|free disk|Ask IT/i);
+  });
+
+  it("says what is being done from the data, never advice per type", () => {
+    // 12-15 owner: every issue showed the same canned line for its area
+    expect(beingDone({ known: { owner: "Alex", why: "disk request with IT" } })).toBe("With Alex: disk request with IT");
+    expect(beingDone({ paused: { until: "2026-12-16T00:00:00Z", why: "planned move" } })).toBe("Paused: planned move");
+    const a = beingDone({});
+    expect(a).toBe("Nobody has taken this yet.");
+    expect(beingDone({ known: null, paused: null })).toBe(a);
   });
 });

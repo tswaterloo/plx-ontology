@@ -16,6 +16,9 @@ import os
 from typing import Any, Mapping, Optional
 
 LEADERS_ENV = "PLX_TEAM_LEADERS"
+# who may edit the company's RACI matrix beside the full readers (owner call 12-15: full readers,
+# Luis and Vince): object ids or addresses, comma separated, set by config
+RACI_EDITORS_ENV = "PLX_RACI_EDITORS"
 
 
 def named_leaders(environ: Optional[Mapping[str, str]] = None) -> frozenset[str]:
@@ -54,4 +57,25 @@ def is_leader(backend: Any, reader: Any, environ: Optional[Mapping[str, str]] = 
     if has_full_read_access(session):
         return True
     named = named_leaders(environ)
+    return bool(named and held_ids(reader) & named)
+
+
+def may_edit_raci(backend: Any, reader: Any, environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Who may edit the RACI matrix (``operator_api.who_tool``): the owner-open reader, a full
+    reader, or a reader ``PLX_RACI_EDITORS`` names. Decided from the signed-in session only; a
+    view-as session never edits; undecidable: no (fail closed)."""
+    session = getattr(reader, "session", None)
+    if session is None or getattr(session, "view_as", False):
+        return False
+    decide = getattr(backend, "_is_owner", None)
+    try:
+        if callable(decide) and decide(reader):
+            return True
+    except Exception:  # noqa: BLE001 - an undecidable reader edits nothing
+        return False
+    from .feedback import has_full_read_access
+    if has_full_read_access(session):
+        return True
+    raw = (environ if environ is not None else os.environ).get(RACI_EDITORS_ENV) or ""
+    named = frozenset(v.strip().lower() for v in raw.split(",") if v.strip())
     return bool(named and held_ids(reader) & named)

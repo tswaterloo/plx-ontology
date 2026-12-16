@@ -813,9 +813,30 @@ class MeetingsCaptureTest(unittest.TestCase):
                          (403, "OnlineMeetings.Read.All:application_access_policy"))
         self.assertIn("blocked:missing_permission:OnlineMeetings.Read.All:"
                       "application_access_policy", report["transcripts"]["reasons"])
-        self.assertEqual(len(self.graph.gets(r"/onlineMeetings")), 1)   # stops at the first
+        # every organizer is asked once (the policy is granted per user or tenant-wide),
+        # never once per meeting
+        self.assertEqual(len(self.graph.gets(r"/onlineMeetings")), 2)
+        self.assertEqual(part["organizers_refused"], 2)
+        self.assertEqual(report["transcripts"]["grant"]["status"], "refused")
         self.assertEqual(len(self.rows(cm.EVENT_KIND)), 5)              # calendars still held
         self.assertEqual(self.rows(cm.TRANSCRIPT_KIND), {})
+
+    def test_one_refused_organizer_never_stops_the_others(self) -> None:
+        # 12-15: a Teams application access policy granted per user refuses (403) the
+        # organizers it does not name; the run stopped at the first refusal, so the
+        # organizers it does name were never asked and no transcript was ever kept
+        self.graph.forbidden = [rf"/users/{X_ID}/onlineMeetings$"]
+        report, _ = self.capture()
+        self.assertEqual(transcript_ids(self), {"TranscriptOne", "TranscriptThree"})
+        self.assertEqual(report["transcripts"]["status"], "incomplete")
+        self.assertIn("refused:organizers:1", report["transcripts"]["reasons"])
+        part = next(p for p in report["blocked_upstream"]
+                    if p["part"] == "meetings.online_meetings")
+        self.assertEqual(part["organizers_refused"], 1)
+        self.assertEqual(report["counts"]["organizers_answered"], 1)
+        # the grant as Teams answered it is kept, never assumed
+        self.assertEqual(report["transcripts"]["grant"]["status"], "partial")
+        self.assertEqual(json.loads(self.store.state(cm.TRANSCRIPT_GRANT))["status"], "partial")
 
     def test_scope_records_the_transcript_grant(self) -> None:
         # The ingest child gets no grant variable from the host's environment (2026-11-18:

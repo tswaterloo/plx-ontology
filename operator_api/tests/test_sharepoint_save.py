@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from integrations import capture_sharepoint as cs
 from integrations import live_source_guard as guard
@@ -66,6 +66,7 @@ class Graph:
 
     def __init__(self):
         self.folders = {QUOTES: "/Quotes", Q2026: "/Quotes/2026"}
+        self.parents = {QUOTES: ROOT + SITE_DRIVE[-3:], Q2026: QUOTES}
         self.perms = {}
         self.files = {}
         self.down = False
@@ -85,13 +86,24 @@ class Graph:
         item = path.rsplit("/items/", 1)[1]
         if item not in self.folders:
             raise SourceNotFound("no such folder")
-        return {"id": item, "folder": {"childCount": 0},
-                "webUrl": "https://host/sites/ops" + self.folders[item]}
+        return self._item(item)
+
+    def _item(self, item):
+        where = self.folders[item]
+        got = {"id": item, "folder": {"childCount": 0}, "name": where.rsplit("/", 1)[1],
+               "webUrl": "https://host/sites/ops" + where}
+        if item in self.parents:   # a library's root has no parent
+            got["parentReference"] = {"driveId": SITE_DRIVE, "id": self.parents[item],
+                                      "path": f"/drives/{SITE_DRIVE}/root:" + where.rsplit("/", 1)[0]}
+        return got
 
     def get_pages(self, url, *, max_pages, max_items, **_kw):
         if self.down:
             raise SourceUnavailable("graph down")
-        item = unquote(urlsplit(url).path).split("/items/", 1)[1].split("/")[0]
+        path = unquote(urlsplit(url).path)
+        item = path.split("/items/", 1)[1].split("/")[0]
+        if path.endswith("/children"):
+            return [self._item(f) for f, up in self.parents.items() if up == item], {"complete": True}
         return list(self.perms.get(item, ())), {"complete": True}
 
 
@@ -131,9 +143,15 @@ class SharePointSaveTest(Desk):
         b.autopilot_adapters = {"sharepoint_write": wa.SharePointAdapter(transport, environ={})}
         b.writes_environ = {**b.writes_environ, aw.APPROVED_ENV: "sharepoint_write"}
         self.graph.perms[Q2026] = [_user(("write",), ANA[0])]
+        # a file Ana made in Ask (as plx.build_file keeps one): the only kind of file saved
+        from operating import plain_files
+        ana_key = f"staff:{ANA[0].split('@')[0]}"   # Ana's session key (Desk.client)
+        made = b._uploads().prepare(ana_key, name="Lavender plan.docx", kind="docx",
+                                    data=plain_files.document("docx", "# Lavender plan\n\n"
+                                                              "Ship 4 Nov."), target=None)
+        self.made_url = f"/api/instruct/files/{made['file_id']}"
         self.body = {"title": "Lavender plan", "format": "docx", "drive_id": SITE_DRIVE,
-                     "folder_id": Q2026, "content_markdown": "# Lavender plan\n\nShip 4 Nov.",
-                     "confirm": True}
+                     "folder_id": Q2026, "source_url": self.made_url, "confirm": True}
 
     def save(self, client=None, **change):
         got = (client or self.ana).post("/api/artifacts/sharepoint-upload",
@@ -175,6 +193,31 @@ class SharePointSaveTest(Desk):
         found = self.ana.get("/api/sharepoint/browse?q=quotes 2026").json()
         self.assertEqual([(f["drive_id"], f["folder_id"]) for f in found["folders"]],
                          [(SITE_DRIVE, Q2026)])
+
+    def test_a_folder_made_since_the_last_walk_is_read_live_opened_and_checked(self):
+        """The walk records folders now and then; a folder made since is read live when its
+        parent is opened (merged with the walked ones, each once), opens with its trail and
+        is checked like any other. SharePoint unreachable: the walked folders stand, said."""
+        self.graph.folders["01NEW"] = "/Quotes/2027 plans"
+        self.graph.parents["01NEW"] = QUOTES
+        quotes = self.ana.get(f"/api/sharepoint/browse?drive_id={SITE_DRIVE}&folder_id={QUOTES}").json()
+        self.assertEqual([f["name"] for f in quotes["folders"]], ["2026", "2027 plans"])
+        self.assertEqual(quotes["live"]["status"], "ok")
+        new = self.ana.get(f"/api/sharepoint/browse?drive_id={SITE_DRIVE}&folder_id=01NEW").json()
+        self.assertEqual(new["folder"]["location"].split(" › ")[-2:], ["Quotes", "2027 plans"])
+        self.assertEqual([t["name"] for t in new["trail"]][-2:], ["Quotes", "2027 plans"])
+        self.graph.perms["01NEW"] = [_user(("write",), ANA[0])]
+        got = self.ana.get(f"/api/sharepoint/check?drive_id={SITE_DRIVE}&folder_id=01NEW"
+                           "&name=Plan.docx").json()
+        self.assertEqual(got["status"], "ok")
+        self.graph.down = True
+        down = self.ana.get(f"/api/sharepoint/browse?drive_id={SITE_DRIVE}&folder_id={QUOTES}").json()
+        self.assertEqual(([f["name"] for f in down["folders"]], down["live"]["status"]),
+                         (["2026"], "unreachable"))
+        # another library's folder id is never read into this one
+        self.graph.down = False
+        self.assertEqual(self.ana.get(f"/api/sharepoint/browse?drive_id={FIN_DRIVE}&folder_id=01NEW"
+                                      ).status_code in (403, 404), True)
 
     def test_every_folder_is_reached_page_by_page(self):
         """No cut-off: 1, 10 and 450 folders under a root all come back, each once, a
@@ -263,6 +306,39 @@ class SharePointSaveTest(Desk):
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.save(name="Lavender plan (2).docx")["status"], "saved")
 
+    def test_a_made_file_is_saved_as_its_own_kind_under_one_extension(self):
+        # 12-15 owner: an interactive page was offered as ``petra-fy-growth.html.docx``; the
+        # file saved is the page itself, named with its own kind's extension and no other
+        page = self.backend._uploads().prepare(
+            f"staff:{ANA[0].split('@')[0]}", name="petra-fy-growth.html", kind="html",
+            data=b"<!doctype html><p>FY growth", target=None)
+        url = f"/api/instruct/files/{page['file_id']}"
+        for asked, kept in (("petra-fy-growth.html.docx", "petra-fy-growth.html"),
+                            ("petra-fy-growth (2).docx", "petra-fy-growth (2).html")):
+            got = self.save(source_url=url, format="docx", name=asked)
+            self.assertEqual((got["status"], got["filename"]), ("saved", kept), asked)
+            self.assertTrue(self.sent[-1]["url"].endswith(
+                f":/{quote(kept, safe='()')}:/content?@microsoft.graph.conflictBehavior=fail"))
+            # the page's own bytes, sent as a page
+            self.assertEqual(self.sent[-1]["body_bytes"], len(b"<!doctype html><p>FY growth"))
+            self.assertEqual(self.sent[-1]["headers"]["Content-Type"], "text/html; charset=utf-8")
+        # a document named for another kind keeps its own
+        self.assertEqual(self.save(name="Lavender plan.pdf")["filename"], "Lavender plan.docx")
+
+    def test_the_folders_a_person_saved_into_come_first_theirs_only(self):
+        """The destination picker's Recent: the folders this person's files were saved
+        into, the latest first, each once; a refused save is not one; another person
+        sees none of them."""
+        self.assertEqual(self.ana.get("/api/sharepoint/browse").json()["recent"], [])
+        self.save(confirm=False)                        # not saved: not a recent place
+        self.assertEqual(self.ana.get("/api/sharepoint/browse").json()["recent"], [])
+        self.save()
+        self.save(title="Rose plan")
+        recent = self.ana.get("/api/sharepoint/browse").json()["recent"]
+        self.assertEqual([(r["drive_id"], r["folder_id"]) for r in recent], [(SITE_DRIVE, Q2026)])
+        self.assertIn("2026", recent[0]["location"])
+        self.assertEqual(self.ben.get("/api/sharepoint/browse").json()["recent"], [])
+
     def test_every_failure_is_a_reason_the_person_reads(self):
         """No silent failure: each refusal or SharePoint answer is a typed outcome with
         its sentence; retry offered only where a retry cannot overwrite."""
@@ -301,37 +377,55 @@ class SharePointSaveTest(Desk):
 
     def test_only_the_readers_own_made_file_is_saved(self):
         self.assertEqual(self.ana.post("/api/artifacts/sharepoint-upload", json={
-            **self.body, "content_markdown": "",
-            "source_url": "/api/instruct/files/f_" + "0" * 24}).status_code, 404)
-        got = self.ana.post("/api/artifacts/sharepoint-upload",
-                            json={**self.body, "content_markdown": ""})
-        self.assertEqual((got.status_code, got.json()["error"]["code"]),
-                         (422, "nothing_to_save"))
-        # an unknown format is refused, never quietly made as another one
-        got = self.ana.post("/api/artifacts/sharepoint-upload", json={**self.body, "format": "odt"})
-        self.assertEqual(got.status_code, 422)
+            **self.body, "source_url": "/api/instruct/files/f_" + "0" * 24}).status_code, 404)
+        self.assertEqual(self.ben.post("/api/artifacts/sharepoint-upload",
+                                       json=self.body).status_code, 404)
+        # owner 12-14: an answer's words are never laid out as a document here; the person
+        # has the model make the file first, then saves that file
+        for words in ({"source_url": None, "content_markdown": "# Lavender plan\n\nShip 4 Nov."},
+                      {"source_url": None, "content_markdown": ""}):
+            got = self.ana.post("/api/artifacts/sharepoint-upload",
+                                json={**self.body, **words})
+            self.assertEqual((got.status_code, got.json()["error"]["code"]),
+                             (422, "no_made_file"), words)
+            self.assertIn("POST /api/model-files", got.json()["error"]["message"])
         self.assertEqual(self.sent, [])
 
-    def test_a_chat_answer_is_saved_as_its_own_words_and_downloadable(self):
-        """A chat artifact with no made file is saved as the answer's own text (never a
-        stand-in), and the file is downloadable whatever the save's outcome."""
-        import base64
-        import io
-        import zipfile
+    def test_a_chat_answer_saves_the_file_it_made_and_nothing_made_from_its_words(self):
+        """A chat artifact saves the file its answer made (the model's own); a chat whose
+        answer made no file is refused with why, never laid out from its words here. The
+        file stays downloadable whatever the save's outcome."""
+        documents: list = []
 
         class Log:
             def events(self, *, reader=None, thread=None, limit=50, offset=0):
                 if thread == "ask:conv-42" and offset == 0:
                     return ([{"detail": json.dumps({"direct_answer":
-                                                    "Late PO exposure is $142,500."})}], 1)
+                                                    "Late PO exposure is $142,500.",
+                                                    "documents": documents})}], 1)
                 return ([], 1)
         self.backend.work_log = Log()
-        got = self.save(content_markdown="", artifact_id="chat:conv-42")
+        no_file = self.ana.post("/api/artifacts/sharepoint-upload", json={
+            **self.body, "source_url": None, "artifact_id": "chat:conv-42"})
+        self.assertEqual(no_file.json()["error"]["code"], "no_made_file")
+        # the page then has the model make the file of that answer and saves that file
+        runs: list = []
+        self.backend._model_file_spawn = runs.append
+        job = self.ana.post("/api/model-files", json={"kind": "docx", "name": "Exposure",
+                                                      "chat": "chat:conv-42"}).json()
+        runs[0]()
+        self.assertIn("Late PO exposure is $142,500.", self.backend.asked[-1])
+        made = self.ana.get(f"/api/model-files/{job['job_id']}").json()
+        saved = self.save(source_url=made["download_url"], artifact_id="chat:conv-42",
+                          name="Exposure.docx")
+        self.assertEqual(saved["status"], "saved", saved)
+        self.sent.clear()
+        documents.append({"name": "Lavender plan.docx", "kind": "docx",
+                          "download_url": self.made_url})
+        got = self.save(source_url=None, artifact_id="chat:conv-42")
         self.assertEqual(got["status"], "saved")
-        with zipfile.ZipFile(io.BytesIO(base64.b64decode(self.sent[0]["body_b64"]))) as z:
-            self.assertIn("$142,500", z.read("word/document.xml").decode())
         self.graph.perms[Q2026] = [_user(("read",), ANA[0])]
-        refused = self.save(content_markdown="", artifact_id="chat:conv-42", name="B.docx")
+        refused = self.save(source_url=None, artifact_id="chat:conv-42", name="B.docx")
         self.assertEqual(refused["status"], "no_write")
         self.assertEqual(self.ana.get(refused["download_url"]).status_code, 200)
 

@@ -66,7 +66,7 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 from . import notebook as nb
 
 LOG = logging.getLogger("operator_api.org_document")
-PREFIX = "orgdoc:"
+PREFIX = nb.ORG_DOCUMENT_PREFIX   # one definition (notebook: plx.notes leaves them to plx.who)
 AUTHOR = "org-document"
 AUTHOR_NAME = "the company's own documents, shared by the owner"
 ACCESS, CREDENTIALS = nb.OWNER_ONLY

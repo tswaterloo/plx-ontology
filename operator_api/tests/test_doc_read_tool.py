@@ -1,5 +1,5 @@
-"""The Ask's whole-document read (``plx.read_document``) and the tables a made file holds
-(``plx.make_document`` ``tables``), through the real backend mixins on the mock backend.
+"""The Ask's whole-document read (``plx.read_document``), through the real backend mixins on
+the mock backend.
 
 Read: the person's own file and a SharePoint file their host opens are read to the end
 (pages, find, a sheet's rows counted and totalled); another reader's file, a SharePoint
@@ -251,6 +251,35 @@ class ReadDocument(Base):
             table = ask.call({"citation": att, "table": True})
             self.assertNotIn("page_numbers_available", table)
             self.assertEqual(table["rows"][0]["cells"][1:], ["Orchid", "ocr"])
+
+    def test_a_teams_picture_is_read_only_by_who_may_open_its_message(self):
+        """A picture pasted into a Teams message (``teams_hosted``) reaches the model as an
+        image through ``plx.read_document`` for a reader whose host opens the message; for
+        anyone else the message's own refusal, never the picture."""
+        from integrations import teams_hosted as th
+        from operator_api import doc_read_tool as drt, simple_ask
+        base = "teams-chat://19%3A0422ecfe57ad42619c67bd517d7ad949%40thread.v2/1797365074010"
+        handle = base + "@a1b2c3d4e5f60718-5"
+        store = th.HostedStore(th.path_of(self.b.state_dir))
+        store.note(base, 1, "aWQ9b25l", kind="teams_chat",
+                   unit="teams:chat:19:0422ecfe57ad42619c67bd517d7ad949@thread.v2", created_at=None,
+                   status="stored", acl={"identities": [OWNER[1]]},
+                   data=b"\x89PNG\r\n\x1a\npicture", now="2026-12-15T20:05:00Z")
+        store.close()
+        self.b._host_opens = lambda reader, h: reader.key == self.ana.key and h == handle
+        reading = doc_read.Reading("image", "", parts=1)
+        for who, wanted in ((self.ana, None), (self.sam, "not_readable")):
+            tool = next(t for t in simple_ask.ask_tools(self.b, who)
+                        if t.spec["name"] == "plx.read_document")
+            with mock.patch.object(drt, "KEPT", drt._Kept()), \
+                    mock.patch.object(doc_read, "_image", return_value=reading):
+                got = tool.call({"citation": handle + "#image=1"})
+            with self.subTest(reader=who.key):
+                self.assertEqual((got.get("error") or {}).get("code"), wanted, got)
+                if wanted is None:
+                    self.assertEqual(got["name"], "teams-image-1.png")
+                else:
+                    self.assertIn("not one this reader can open", got["error"]["message"])
 
     def test_ask_paged_pdf_keeps_real_page_numbers_after_blank_cover(self):
         from integrations import document_understanding as du
@@ -841,90 +870,6 @@ class FakeReads:
                 "truncated": len(rows) > self.page}
 
 
-class Tables(Base):
-    SQL = ("SELECT customer, order_number, value FROM sales_orders WHERE status = 'open' "
-           "ORDER BY value DESC")
-
-    def make(self, reader, kind="xlsx", content="# Open orders\n[table 1]", sql=SQL):
-        return self.tools(reader)["plx.make_document"].call(
-            {"name": "Open orders", "kind": kind, "content": content,
-             "tables": [{"sql": sql, "title": "Open orders"}]})
-
-    def file_rows(self, reader, made):
-        data = self.b._uploads().file(reader.key, made["file_id"])
-        return re.findall(r"(OR-\d+)", doc_read.read("f", data, ocr=False).text)
-
-    def test_every_row_as_the_person_reads_it(self):
-        rows = {self.ana.key: [], self.sam.key: [["Beta", "OR-90001", 5]]}
-        fake = FakeReads(rows)
-        with mock.patch("operator_api.insights.read_sql", fake):
-            for n in (1, 10, 60, 450):
-                with self.subTest(rows=n):
-                    rows[self.ana.key][:] = [[f"Cust {i % 7}", f"OR-{i:05d}", i % 113]
-                                             for i in range(n)]
-                    made = self.make(self.ana)
-                    self.assertNotIn("refused", made)
-                    self.assertEqual(made["tables"][0]["rows"], n)
-                    got = self.file_rows(self.ana, made)
-                    self.assertEqual(sorted(got), sorted(f"OR-{i:05d}" for i in range(n)))
-                    # the statement's own order (value DESC) is the file's
-                    values = [r[2] for r in rows[self.ana.key]]
-                    by_code = {r[1]: r[2] for r in rows[self.ana.key]}
-                    self.assertEqual([by_code[c] for c in got], sorted(values, reverse=True))
-            theirs = self.make(self.sam)
-            self.assertEqual(self.file_rows(self.sam, theirs), ["OR-90001"])
-            # a CSV of one table needs only the placement
-            csv = self.make(self.ana, kind="csv", content="[table 1]")
-            self.assertEqual(len(self.file_rows(self.ana, csv)), 450)
-
-    def test_a_table_that_cannot_be_held_whole_is_refused(self):
-        rows = {self.ana.key: [[f"C{i}", f"OR-{i:05d}", i] for i in range(120)]}
-        fake = FakeReads(rows)
-        with mock.patch("operator_api.insights.read_sql", fake):
-            fake.drift = True
-            self.assertIn("changed while", self.make(self.ana)["refused"])
-            fake.drift = False
-            # no Workbench row limit: a long table goes on continued slides; only a file
-            # kind's own limit refuses (here Excel's, made small)
-            self.assertNotIn("refused", self.make(self.ana, kind="pptx"))
-            with mock.patch("operating.instruct_files.MAX_TABLE_ROWS",
-                            {"xlsx": 100, "csv": None, "docx": None, "pdf": None, "pptx": None}):
-                self.assertIn("refused", self.make(self.ana))
-            self.assertIn("refused", self.tools(self.ana)["plx.make_document"].call(
-                {"name": "x", "kind": "xlsx", "content": "[table 1]",
-                 "tables": [{"sql": self.SQL, "where": "1=1"}]}))
-        self.assertEqual(len(self.b._uploads()._rows()), 1)   # only the long deck was made; no refusal made a file
-
-    def test_cut_cells_and_an_oversized_row_are_said(self):
-        long = {"untrusted_text": "x" * 400, "truncated": True}
-        rows = {self.ana.key: [["C", "OR-00001", long]]}
-        with mock.patch("operator_api.insights.read_sql", FakeReads(rows)):
-            made = self.make(self.ana)
-            self.assertIn("400 characters", made["tables"][0]["cells_cut"])
-        from operator_api import doc_tables
-        pages = iter([{"columns": ["a"], "rows": [], "truncated": True},
-                      {"columns": ["plx_rows"], "rows": [{"cells": [3]}]},
-                      {"columns": ["a"], "rows": [], "truncated": True}])
-        with self.assertRaises(doc_tables.TableRefused) as why:
-            doc_tables.read_all(lambda q: next(pages), "SELECT a FROM t")
-        self.assertIn("larger than one read", str(why.exception))
-
-    def test_model_rows_are_never_cut_or_capped(self):
-        """Owner 12-08: no row count of ours: 2,500 typed rows are all in the file (never
-        refused, never cut)."""
-        import io
-        import zipfile
-        content = "\n".join(f"OR-{i} | {i}" for i in range(2500))
-        got = self.tools(self.ana)["plx.make_document"].call(
-            {"name": "x", "kind": "xlsx", "content": content})
-        self.assertNotIn("refused", got)
-        data, _kind, _name = self.b.instruct_file(self.ana, got["file_id"])
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            text = "".join(z.read(n).decode("utf-8", "ignore") for n in z.namelist()
-                           if n.startswith("xl/"))
-        self.assertIn("OR-2499", text)
-
-
 class OrderKeys(unittest.TestCase):
     def test_the_statements_own_order_is_kept_when_it_names_columns(self):
         from operator_api.doc_tables import order_keys
@@ -941,67 +886,49 @@ class OrderKeys(unittest.TestCase):
         self.assertIsNone(order_keys("SELECT * FROM t ORDER BY value * 2", cols))
 
 
-class DocumentCitationsApiTest(Base):
-    def test_make_document_schema_declares_and_accepts_citations(self):
-        from operator_api.assistant_tools import DOCUMENT_SPEC
-        schema = DOCUMENT_SPEC["inputSchema"]
-        self.assertIn("citations", schema["properties"])
-        cite_props = schema["properties"]["citations"]["items"]["properties"]
-        for key in ("label", "title", "sql", "as_of", "count", "measure"):
-            self.assertIn(key, cite_props)
-        payload = {
-            "name": "Cited summary", "kind": "xlsx", "content": "# Summary\n5 open POs.",
-            "citations": [{"title": "Open POs", "sql": "SELECT count(*) AS n FROM purchase_orders",
-                           "as_of": "2026-11-24", "count": 5,
-                           "measure": {"id": "open_pos", "name": "Open POs", "owner": "Ops",
-                                       "version": "v1", "definition": "Count of open POs"}}],
-        }
-        # Verify every payload key is declared when additionalProperties is False
-        self.assertFalse(schema.get("additionalProperties", True))
-        self.assertTrue(set(payload).issubset(set(schema["properties"])))
-        self.assertTrue(set(payload["citations"][0]).issubset(set(cite_props)))
-        got = self.tools(self.ana)["plx.make_document"].call(payload)
-        self.assertNotIn("refused", got)
-        data = self.b._uploads().file(self.ana.key, got["file_id"])
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            self.assertIn('name="Sources"', z.read("xl/workbook.xml").decode())
-            self.assertIn("SELECT count(*) AS n FROM purchase_orders",
-                          z.read("xl/worksheets/sheet2.xml").decode())
-
-    def test_make_document_handles_non_integer_citation_count_cleanly(self):
-        got = self.tools(self.ana)["plx.make_document"].call({
-            "name": "Report", "kind": "docx", "content": "# Summary\nOpen POs.",
-            "citations": [{"title": "Open POs", "sql": "SELECT 1", "count": "not-an-int"}],
-        })
-        self.assertNotIn("refused", got)
-        self.assertIn("file_id", got)
-
-    def test_citations_and_measures_naming_an_excluded_person_are_kept_and_served(self):
-        """A document the Ask makes keeps every name its
-        citations, tables and measures carry, and is served to its reader even after a
-        person it names is excluded."""
-        cases = {
-            "table_sql": {"tables": [{"title": "T", "lines": "| a |\n| 1 |", "count": 1,
-                                      "sql": f"SELECT '{HIDDEN[0]}'"}], "citations": []},
-            "cite_title": {"tables": [], "citations": [{"title": f"F {HIDDEN[0]}",
-                                                        "sql": "SELECT 1"}]},
-            "cite_measure": {"tables": [], "citations": [
-                {"label": "F", "measure": {"id": HIDDEN[1], "name": "M", "owner": HIDDEN[0],
-                                           "version": "v1", "definition": "D"}}]},
-        }
-        for case_name, extra in cases.items():
-            with self.subTest(case=case_name):
-                self.guard = PeopleExclusion([HIDDEN[1]])
-                d = self.b._prepare_document(
-                    self.ana, {"kind": "docx", "name": f"Check {case_name}",
-                               "content": "# Hi\nBody."}, [], self.guard, **extra)
-                fid = d.download_url.rsplit("/", 1)[-1]
-                data, _kind, _name = self.b.instruct_file(self.ana, fid)
-                with zipfile.ZipFile(io.BytesIO(data)) as z:
-                    xml = "".join(z.read(n).decode("utf-8", "replace") for n in z.namelist())
-                self.assertIn(HIDDEN[0], xml)
-                self.guard = PeopleExclusion([HIDDEN[1], STAFF[1]])
-                self.assertEqual(self.b.instruct_file(self.ana, fid)[0], data)
-
 if __name__ == "__main__":
     unittest.main()
+
+
+class MadeFilesReopen(Base):
+    """12-15 owner: a page Ask made could not be reopened in a later turn (``plx.look``,
+    ``plx.read_document``, a build copying it all failed with a KeyError: the reopen path
+    typed files from its own table, which had no "html"). Every kind a build keeps reopens
+    through the person's own door, typed from the one table (``instruct_files.content_type``)."""
+
+    def test_every_kind_a_build_keeps_reopens_with_look_read_and_build(self):
+        from operating import instruct_files as files
+        from operating import plain_files
+        from operator_api import doc_layout, file_build
+        office = {k: plain_files.document(k, "# Growth\n\nFY 2026 up 12%.")
+                  for k in ("docx", "xlsx", "pptx", "pdf", "csv")}
+        made = {**office,
+                "html": b"<!doctype html><title>Growth</title><p>FY 2026 up 12%",
+                "md": b"# Growth\n\nFY 2026 up 12%.", "txt": b"FY 2026 up 12%.",
+                "json": b'{"growth": 0.12}', "svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+                "dat": b"\x00\x01raw"}
+        readable = {"html", "docx", "xlsx", "pptx", "pdf", "csv", "md", "txt"}
+        read = self.tools(self.ana)["plx.read_document"]
+        for kind, data in made.items():
+            row = self.b._uploads().prepare(self.ana.key, name=f"growth.{kind}", kind=kind,
+                                            data=data, target=None, people=[])
+            handle = f"file:{row['file_id']}"
+            own = self.b._pw_file(self.ana, row["file_id"])
+            self.assertEqual(own["content_type"], files.content_type(kind), kind)
+            # plx.look and a build copying it open it through this door, its bytes whole
+            self.assertEqual(doc_layout._opened(self.b, self.ana, handle, text=False),
+                             (f"growth.{kind}", data), kind)
+            got = read.call({"citation": handle})
+            if kind in readable:
+                self.assertNotIn("error", got, (kind, got))
+            else:   # bytes with no text: said, never a crash
+                self.assertIn(got.get("error", {}).get("code"), (None, "unreadable",
+                                                                  "not_readable"), (kind, got))
+            # never another person's
+            self.assertIsNone(self.b._pw_file(self.sam, row["file_id"]))
+            if kind == "html" and file_build._chromium() is not None:
+                looked = file_build.look(self.b, self.ana, {"file": handle})
+                self.assertNotIn("refused", looked)
+                self.assertEqual(looked["name"], "growth.html")
+        self.assertEqual(files.content_type("html"), "text/html; charset=utf-8")
+        self.assertEqual(files.content_type("never-a-kind"), files.UNKNOWN_CONTENT_TYPE)

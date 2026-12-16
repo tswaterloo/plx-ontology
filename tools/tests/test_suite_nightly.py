@@ -84,6 +84,19 @@ class NightlyTests(unittest.TestCase):
                 self.assertIn("spark log:", text)
                 self.assertNotIn("PG invoked", text)
 
+    def test_an_incomplete_run_says_how_far_it_got_not_infrastructure_failure(self):
+        """12-15: the lander preempted the suite's Spark share until it gave up, and the alarm
+        said "infrastructure failure" with no count of what ran or failed."""
+        result, text = self.dispatch(95, aggregate="incomplete: 1700 of 1984 modules ran, 3 failed")
+        self.assertEqual(result.returncode, 95, result.stderr)
+        for report in (result.stdout, text):
+            self.assertIn("incomplete: 1700 of 1984 modules ran, 3 failed; no full suite verdict", report)
+            self.assertNotIn("infrastructure failure", report)
+        self.assertNotIn("PG invoked", text)
+        # only spark_test's own incomplete line counts: any other exit stays an infrastructure failure
+        result, text = self.dispatch(96, aggregate="incomplete: 1700 of 1984 modules ran, 3 failed")
+        self.assertIn("Spark infrastructure failure (spark_test exit 96)", result.stdout)
+
     def test_missing_or_invalid_aggregate_never_starts_pg(self):
         for code, aggregate in (
             (0, "no summary"), (1, ""), (1, "0 modules: 0 pass, 0 known red, 0 FAIL"),

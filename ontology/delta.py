@@ -60,6 +60,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import functools
 import json
 import os
 from pathlib import Path
@@ -74,7 +75,9 @@ from urllib.parse import unquote
 from operating import declared_schema as _schemas
 from operating.declared_schema import delta_held as _DELTA_HELD
 from operating.declared_schema import delta_state as _DELTA_STATE
+from ontology import delta_kept
 from ontology import parent_watch
+from ontology import worker_peaks
 
 FORMAT = "plx-delta/v1"
 POINTER = "CURRENT.json"
@@ -173,7 +176,7 @@ def _now() -> str:
 
 from ontology.delta_io import _chunks, _ro  # noqa: E402,F401
 from ontology.delta_awaited import AwaitedMixin, awaited_arrivals, projects_as, waits_of  # noqa
-from ontology.delta_restamp import Restamps, _restamped  # noqa: E402,F401
+from ontology.delta_restamp import Restamps, _restamped, served_captures  # noqa: E402,F401
 from ontology.delta_reproject import reproject_requests  # noqa: E402,F401
 
 
@@ -213,6 +216,15 @@ def record_of_handle(handle: str) -> tuple[str, Any] | None:
         path = rest.split("#", 1)[0].rsplit("@", 1)[0]
         return (KIND_FAMILY[kind], (kind, path)) if path else None
     return None
+
+
+def portal_capture(handle: str) -> tuple[int, str | None] | None:
+    """(capture id, minting mirror generation) of a Portal L1 handle; None when not one."""
+    from integrations.source_mirror import _parse_handle
+    try:
+        return _parse_handle(handle)[3:5]
+    except ValueError:
+        return None
 
 
 def handle_prefix(source: str, key: Any) -> str:
@@ -664,6 +676,12 @@ class State(AwaitedMixin):
             return self.marks(source)
         return self.marks_for(source, candidates)
 
+    def settle_marks(self, source: str, marks: Mapping[Any, str]) -> None:
+        """Closed records with no mark take these (the baseline a restamp was judged by)."""
+        self.conn.executemany(
+            "UPDATE changed SET mark = ? WHERE source = ? AND key = ? AND mark IS NULL "
+            "AND closed = 1", [(mark, source, json.dumps(k)) for k, mark in marks.items()])
+
     def counts(self) -> dict[str, int]:
         """source -> records held as changed since the generation (every state)."""
         found = dict(self.conn.execute("SELECT source, count(*) FROM changed GROUP BY source"))
@@ -886,13 +904,25 @@ def _first_rowid(conn: sqlite3.Connection, floor: int) -> int:
     return low
 
 
-def portal_changes(mirror: Path, base: Base, state: State, plan: "Plan") -> int:
+def _first_in_flight(conn: sqlite3.Connection) -> int | None:
+    """The lowest capture the mirror holds in progress (``capture_state``), None when none
+    is or the mirror keeps no capture state (an older mirror: its captures are written
+    whole, in capture order)."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND "
+                    "name = 'capture_state'").fetchone() is None:
+        return None
+    return conn.execute("SELECT MIN(capture_id) FROM capture_state "
+                        "WHERE state = 'in_progress'").fetchone()[0]
+
+
+def portal_changes(mirror: Path, base: Base, state: State, plan: "Plan", *,
+                   workers: int = 1) -> int:
     bound = plan.relations("portal_api")
     conn = _ro(mirror)
     try:
         marks = {rel: base.mark("portal_api", rel) for rel in bound}
-        # rows are scanned from the first one past the newest capture already scanned
-        # (a rowid is not a cursor: the last row deleted and inserted again keeps it)
+        # rows are scanned from the first one past the capture cursor (a rowid is not a
+        # cursor: the last row deleted and inserted again keeps it)
         seen = state.get("portal_capture")
         if seen is None:
             known = [m for m in marks.values() if m is not None]
@@ -901,16 +931,30 @@ def portal_changes(mirror: Path, base: Base, state: State, plan: "Plan") -> int:
         keys: set[tuple[str, str]] = set()
         captured: dict[tuple[str, str], int] = {}   # each key's newest version found
         newest = seen
-        for row in conn.execute("SELECT relation, key_json, capture_id FROM row_current "
-                                "WHERE rowid >= ?", (start,)):
-            newest = max(newest, row[2])
-            if row[0] not in bound or row[1] is None:
-                continue
-            mark = marks.get(row[0])
-            if row[2] > (-1 if mark is None else mark):
-                key = (row[0], row[1])
-                keys.add(key)
-                captured[key] = max(captured.get(key, row[2]), row[2])
+        # The captures in progress and the rows, one snapshot. A capture's id is taken when
+        # it starts and its rows are written when it ends, so captures end out of id order:
+        # one still running (12-14: sage.ap_tcr 19:31-23:05) writes rows of a lower id
+        # after a later capture's. The cursor never passes a capture in progress, so every
+        # row written after this scan is of a capture past it and the next scan's start
+        # (``_first_rowid``) lands at or before it (12-14: two Sage invoice-line captures
+        # written behind the cursor were never read; 18 invoices served without lines).
+        conn.execute("BEGIN")
+        try:
+            in_flight = _first_in_flight(conn)
+            for row in conn.execute("SELECT relation, key_json, capture_id FROM row_current "
+                                    "WHERE rowid >= ?", (start,)):
+                newest = max(newest, row[2])
+                if row[0] not in bound or row[1] is None:
+                    continue
+                mark = marks.get(row[0])
+                if row[2] > (-1 if mark is None else mark):
+                    key = (row[0], row[1])
+                    keys.add(key)
+                    captured[key] = max(captured.get(key, row[2]), row[2])
+        finally:
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+        cursor = newest if in_flight is None else min(newest, in_flight - 1)
         # removal stretches opened or closed since the generation may have read the mirror
         # (``read_since``: its build time is later than its reads; a stretch found again
         # under the same mark reopens nothing)
@@ -946,27 +990,54 @@ def portal_changes(mirror: Path, base: Base, state: State, plan: "Plan") -> int:
         candidates = (sorted(key for key in keys if key not in stretches)
                       if stretches else sorted(keys))
         held = state.restamp_marks("portal_api", candidates)
+        # A record opened without a discovery mark (reproject queue, back-link) is
+        # judged against the version served for it (``delta_restamp.served_captures``).
+        unmarked = [key for key in candidates if key in held and held[key] is None]
+        served = served_captures(base, conn, unmarked) if unmarked else {}
         restamped = set()
+        settled: dict[tuple[str, str], str] = {}
         has_reason = any(r[1] == "reason" for r in conn.execute("PRAGMA table_info(capture)"))
         checks = Restamps(state, plan, has_reason)
-        # Probe adjacent mirror index entries together. Queue order remains _order below.
+        # Each candidate's comparison (``Restamps.same_many``: at once by worker
+        # processes when there are many, each over its own key; 12-15 a Portal ETL run
+        # restamps 5,682 orders and 305k order lines at once), then decided in order.
+        jobs: list[tuple[tuple[str, str], int | None, int]] = []
+        baseline: dict[tuple[str, str], int] = {}
         for key in candidates:
             if key not in held:
-                if checks.same(conn, key, marks.get(key[0]), captured[key]):
-                    restamped.add(key)
+                jobs.append((key, marks.get(key[0]), captured[key]))
                 continue
             was = _mark_capture(held[key])
-            if was is not None and key in captured and (
-                    captured[key] <= was or checks.same(conn, key, was, captured[key])):
+            if was is None:
+                was = served.get(key)
+            if was is not None and key in captured:
+                baseline[key] = was
+                if captured[key] > was:
+                    jobs.append((key, was, captured[key]))
+        same = dict(zip((job[0] for job in jobs),
+                        checks.same_many(conn, mirror, jobs, workers=workers)))
+        for key in candidates:
+            if key not in held:
+                if same[key]:
+                    restamped.add(key)
+                continue
+            if key in baseline and (captured[key] <= baseline[key] or same[key]):
                 restamped.add(key)
+                if held[key] is None:   # the baseline it was judged by, kept as its mark
+                    settled[key] = json.dumps([baseline[key], []])
         found = sorted(keys - restamped, key=_order)
         input_marks = {key: json.dumps([captured.get(key),
                                         sorted(stretches.get(key, []), key=str)])
                        for key in found}
         with state.transaction():   # the keys and the cursor past them, at once
             checks.save()
+            state.settle_marks("portal_api", settled)
+            # this scan's count, for the cycle report (``discover``)
+            state.put("portal_unmarked", {"judged": len(unmarked), "served": len(served),
+                                          "settled": len(settled)})
             state.put("portal_restamped", (state.get("portal_restamped") or 0) + len(restamped))
-            state.put("portal_capture", newest)
+            state.put("portal_compared", dict(checks.compared, restamped=len(restamped)))
+            state.put("portal_capture", cursor)
             return state.add("portal_api", found, input_marks)
     finally:
         conn.close()
@@ -1091,21 +1162,40 @@ def discover(mirror: Path, state_dir: Path, base: Base, state: State, plan: "Pla
         # the capture's own last refresh from its system, read before its scan begins
         refreshed[source], overdue[source] = capture_refresh_state(source, opener, base.bound)
         read_from[source] = _now()
+    # each source's scan seconds (12-15: discovery took 51-1,459 s a cycle, unattributed)
+    took = report.setdefault("discover_seconds", {})
+    clock = [time.monotonic()]
+
+    def lap(source: str) -> None:
+        now = time.monotonic()
+        took[source] = round(now - clock[0], 2)
+        clock[0] = now
     began("portal_api", lambda: project.MirrorCaptures(mirror))
-    added = {"portal_api": portal_changes(mirror, base, state, plan)}
+    from ontology import project_parallel as par
+    # the restamp comparisons' workers, sized and measured as every pool's
+    with PEAKS.stage("restamps"):
+        added = {"portal_api": portal_changes(
+            mirror, base, state, plan,
+            workers=fit_workers(par.workers(None), report, "restamps"))}
+    report["portal_unmarked"] = state.get("portal_unmarked")
+    report["portal_compared"] = state.get("portal_compared")
+    lap("portal_api")
     began("graph_mail", lambda: project.MailCaptures(state_dir))
     if unavailable is None:
         added["graph_mail"] = mail_changes(state_dir / "mail-capture" / "capture.db",
                                            base, state, exclusion)
     else:   # no people-exclusion guard: mail is never read (fail closed)
         report["mail_skipped"] = unavailable
+    lap("graph_mail")
     for family, path in stores.items():
         began(family, lambda family=family, path=path: project.capture_source(family, path))
         added[family] = store_changes(family, path, base, state)
+        lap(family)
     drive, lists = sharepoint_paths(state_dir)
     if drive.is_file() or lists.is_file():
         began("sharepoint", lambda: project.SharePointCaptures(state_dir))
         added["sharepoint"] = sharepoint_changes(drive, lists, base, state)
+        lap("sharepoint")
     return added
 
 
@@ -1150,6 +1240,7 @@ def _described(source: str, opener: Callable[[], Any]) -> Any:
         with contextlib.closing(opener()) as captures:
             return (_mail_refreshes(captures) if source == "graph_mail"
                     else _teams_refreshes(captures) if source == "teams"
+                    else _portal_refreshes(captures) if source == "portal_api"
                     else captures.describe())
     except Exception:  # noqa: BLE001 - not readable: no capture time
         return None
@@ -1238,6 +1329,35 @@ def _teams_refreshes(captures: Any) -> dict[str, Any]:
                                "last_refresh_at": min(times) if times else None,
                                "unit_times": list(times)}
     return described
+
+
+def _portal_refreshes(captures: Any) -> Any:
+    """The Portal mirror's refresh times as ``MirrorCaptures.describe`` states them, less
+    the relations the Portal's current catalog no longer offers (``upstream_catalog``):
+    the mirror never reads one again, so its last read is the capture's last word on it
+    (12-15: ``public.app_agent_access``, dropped from the catalog, held served Portal
+    freshness at 12-05 and "stale" while every other relation read within the hour). Its
+    rows stay served as they were and ``source_checked`` says it is no longer offered. An
+    unreadable catalog leaves every relation counted."""
+    described = captures.describe()
+    relations = described.get("relations") if isinstance(described, Mapping) else None
+    offered = portal_offered(captures._conn)
+    if not isinstance(relations, dict) or offered is None:
+        return described
+    return {**described, "relations": {r: state for r, state in relations.items()
+                                       if r in offered}}
+
+
+def portal_offered(conn: Any) -> set[str] | None:
+    """The relations the Portal's newest catalog read offers (the mirror's
+    ``upstream_catalog``), or None when it cannot be read."""
+    try:
+        row = conn.execute("SELECT relations_json FROM upstream_catalog ORDER BY id DESC "
+                           "LIMIT 1").fetchone()
+        catalog = json.loads(row[0]) if row and row[0] else None
+    except Exception:  # noqa: BLE001 - unreadable: nothing is left out
+        return None
+    return set(catalog) if isinstance(catalog, dict) and catalog else None
 
 
 # What a cycle read of each source, kept in its layer's ``store_meta`` (``READS_KEY``)
@@ -1340,6 +1460,22 @@ def sharepoint_changes(drive: Path, lists: Path, base: Base, state: State) -> in
 
 _MEETING_RELATIONS = {"calendar_event": "calendarEvents", "planner_task": "plannerTasks",
                       "meeting_transcript": "meetings"}
+
+
+def record_relation(source: str, key: Any) -> str | None:
+    """The relation of the record ``key`` its bindings are declared over (``Plan``
+    ``by_relation``): a Portal relation, or a capture store's (a Teams conversation's own
+    record is of the conversation relation, its messages of the message one)."""
+    if source == "portal_api":
+        return key[0]
+    if source == "teams":
+        from integrations.capture_teams import CONVERSATION, CONVERSATION_RELATIONS, RELATIONS
+        if key[1].rpartition("/")[2] == CONVERSATION:
+            return CONVERSATION_RELATIONS.get(key[0])
+        return RELATIONS.get(key[0])
+    if source in STORE_FAMILIES:
+        return _store_relation(source, key[0], key[1])
+    return None
 
 
 def _store_relation(family: str, kind: str, path: str) -> str | None:
@@ -1662,8 +1798,11 @@ def _key_target_ids(ttid: str, target: str, theirs: str, value: Any,
 # --------------------------------------------------------------------------- closure
 
 def closure(plan: Plan, base: Base, captures: Captures, changed: Mapping[str, list[Any]],
-            report: dict[str, Any], state: "State | None" = None) -> dict[str, set[Any]]:
-    """Every record (source -> keys) the projection of the changed records reads."""
+            report: dict[str, Any], state: "State | None" = None, *,
+            keep: Mapping[str, set[Any]] | None = None) -> dict[str, set[Any]]:
+    """Every record (source -> keys) the projection of the changed records reads; the link
+    partners of the records ``keep`` names are not (their served links stay:
+    ``ontology.delta_kept``)."""
     from ontology import identifiers
     from ontology.project import _cell, object_id_of
 
@@ -1700,10 +1839,14 @@ def closure(plan: Plan, base: Base, captures: Captures, changed: Mapping[str, li
     counts["changed_objects_in_base"] = len(owned_base)
     timed("objects")
 
-    # 1. the other end of every link they hold, and every record those links cite
+    # 1. the other end of every link they hold, and every record those links cite (but
+    # of the records that keep their served links)
     partners: set[str] = set()
     cited: set[str] = set()
-    for link in base.links_of(sorted(owned_base)):
+    keeping = {oid for oid, (source, key) in owned_base.items()
+               if key in (keep or {}).get(source, ())}
+    counts["links_kept"] = counts.get("links_kept", 0) + len(keeping)
+    for link in base.links_of(sorted(set(owned_base) - keeping)):
         partners.update((link["from_object"], link["to_object"]))
         try:
             cited.update(h for h in json.loads(link["evidence_handles"] or "[]")
@@ -1715,6 +1858,7 @@ def closure(plan: Plan, base: Base, captures: Captures, changed: Mapping[str, li
 
     # 2. the records their own values name through the schema's link bindings
     named: set[str] = set()
+    kept_named: set[str] = set()   # what kept records name: awaited targets only
     idkeys: set[tuple[str, str]] = set()
     wanted: dict[str, set[tuple[str, str]]] = {}
     # per record the forms of each object it names by key, and what the records project as:
@@ -1723,6 +1867,8 @@ def closure(plan: Plan, base: Base, captures: Captures, changed: Mapping[str, li
     arriving: set[str] = set()
     for source in SOURCES:
         for key in changed.get(source, ()):
+            kept_record = key in (keep or {}).get(source, ())
+            into = kept_named if kept_record else named
             relation = _relation_of(source, key)
             bids = plan.by_relation.get((source, relation), [])
             rows = captures.rows(source, key) if bids else []
@@ -1744,9 +1890,9 @@ def closure(plan: Plan, base: Base, captures: Captures, changed: Mapping[str, li
                                 if list(tb.get("key") or ()) == [theirs]:
                                     ids = _key_target_ids(ttid, target, theirs, value, kind)
                                     if ids:
-                                        named.update(ids)
+                                        into.update(ids)
                                         hops.append(ids)
-                                if kind:
+                                if kind and not kept_record:
                                     try:
                                         normalized = identifiers.normalize(kind, value)
                                     except Exception:  # noqa: BLE001 - unparsed: no lookup
@@ -1761,11 +1907,14 @@ def closure(plan: Plan, base: Base, captures: Captures, changed: Mapping[str, li
         counts["capped_lookups"] += capped
         named.update(found)
     # an object the generation does not hold may be one an earlier cycle projected
-    earlier = state.owned_records(named) if state is not None and named else {}
+    asked = named | kept_named
+    earlier = state.owned_records(asked) if state is not None and asked else {}
     for _oid, (source, key) in earlier.items():
-        records[source].add(key)
+        if _oid in named:   # a kept record's targets stay as served: no context
+            records[source].add(key)
+    held_kept = base.exists(sorted(kept_named - named)) if kept_named - named else set()
     named = base.exists(sorted(named)) if named else set()
-    report["_awaits"] = waits_of(keyed, named | set(earlier))
+    report["_awaits"] = waits_of(keyed, named | held_kept | set(earlier))
     report["_arriving"] = arriving
     counts["awaiting_records"] = sum(1 for k in report["_awaits"].values() for w in k.values() if w)
     timed("named")
@@ -1889,10 +2038,10 @@ def mention_targets(mail_state: Path, base: Base, report: dict[str, Any], *,
               else SharePointCaptures(mail_state))
     with opened as source:
         groups = [load.portable() for _key, load in source.document_groups()]
-    count = workers or max(1, min(12, (os.cpu_count() or 2) - 2))
+    count = fit_workers(par.workers(workers), report, f"mentions_{family}")
     if count > 1 and len(groups) > 8:
         specs = par._kept_stores()
-        with ProcessPoolExecutor(min(count, len(groups)),
+        with PEAKS.stage(f"mentions_{family}"), ProcessPoolExecutor(min(count, len(groups)),
                                  mp_context=multiprocessing.get_context("spawn"),
                                  **parent_watch.pool_init(
                                      _worker_function("_open_mail"),
@@ -1961,7 +2110,35 @@ def store_mention_targets(family: str, live: Path, keys: Sequence[tuple[str, str
 # --------------------------------------------------------------------------- subsets
 
 from ontology.delta_subsets import (  # noqa: E402,F401
-    _attach_copy, _copy_schema, mail_subset, mirror_subset, sharepoint_subset, store_subset)
+    _attach_copy, _copy_schema, mail_subset, sharepoint_subset, store_subset)
+from ontology import delta_subsets as _subsets  # noqa: E402
+from ontology.delta_subsets import build_all as build_subsets  # noqa: E402
+
+
+def _snapshot_mark(conn: sqlite3.Connection, schema: str) -> tuple[Any, ...] | None:
+    """What every write a projection reads moves in the live mirror (its change epoch and
+    the count and sum of its change counters, ``integrations.source_mirror``
+    ``relation_change``), read in ``conn``'s open transaction (``schema``: where the live
+    mirror is attached); None when the file has no counters that cover every such write
+    (a counter trigger missing, no epoch)."""
+    from integrations.source_mirror import CHANGE_EPOCH, CHANGE_TRIGGERS
+    names = {row[0] for row in conn.execute(
+        f"SELECT name FROM {schema}.sqlite_master WHERE type IN ('trigger', 'table')")}
+    if not CHANGE_TRIGGERS <= names or "relation_change" not in names:
+        return None
+    epoch = conn.execute(f"SELECT value FROM {schema}.mirror_meta WHERE name = ?",
+                         (CHANGE_EPOCH,)).fetchone()
+    if epoch is None:
+        return None
+    total = conn.execute(f"SELECT count(*), coalesce(sum(n), 0) FROM {schema}.relation_change"
+                         ).fetchone()
+    return (epoch[0], total[0], total[1])
+
+
+def mirror_subset(live: Path, out: Path, keys: Iterable[tuple[str, str]]) -> dict[str, Any]:
+    """``delta_subsets.mirror_subset`` read by several connections on one snapshot, each
+    checked by the live mirror's change mark (:func:`_snapshot_mark`)."""
+    return _subsets.mirror_subset(live, out, keys, mark=_snapshot_mark)
 
 
 # --------------------------------------------------------------------------- build
@@ -1999,6 +2176,11 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
     base = Base(base_path or served_store(state_dir), postgres=pg_base,
                 workers=lookup_workers(environ))
     state = State(delta_dir / "state.sqlite")
+    # every pool this cycle opens is sized by the worker peak the last cycles measured
+    PEAKS.peaks.clear()   # this cycle's stages' own
+    peak = worker_peak(state)
+    report["workers_sized"] = {"peak_bytes": peak["peak_bytes"], "peak_basis": peak["basis"],
+                               "stage_peaks": peak["stage_peaks"]}
     captures: Captures | None = None
     busy = contextlib.ExitStack()
     from ontology.reading_budget import BUDGET_ENV
@@ -2076,13 +2258,26 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
         else:
             added = discover(mirror, state_dir, base, state, plan, stores, exclusion,
                              unavailable, report)
+            step = time.monotonic()
             reproject_requests(state, base, environ, report, excluded)
+            report["discover_seconds"]["reproject"] = round(time.monotonic() - step, 2)
+            step = time.monotonic()
             awaited_arrivals(state, base, report)
+            report["discover_seconds"]["awaited"] = round(time.monotonic() - step, 2)
             # held records come back from their queue a batch a cycle, never all at once
+            step = time.monotonic()
             taken = take_held(state, environ, report,
                               skip=("graph_mail",) if unavailable is not None else ())
+            report["discover_seconds"]["held"] = round(time.monotonic() - step, 2)
         if unavailable is not None:   # mail is never read without the guard, forced or not
             report["mail_skipped"] = unavailable
+        # records whose links are projected again whatever their content: a migration's
+        # (reproject queue) and the held documents' (``ontology.delta_kept``)
+        never_keep: dict[str, set[Any]] = {src: set() for src in SOURCES}
+        for src, keys in (report.pop("_reprojected", None) or {}).items():
+            never_keep.setdefault(src, set()).update(_tuple(k) for k in keys)
+        for src, keys in (taken or {}).items():
+            never_keep.setdefault(src, set()).update(_tuple(k) for k in keys)
         t = lap("discover", t)
         snapshot = [dict(layer) for layer in state.get("layers") or []]
         if compact_only and base.postgres:
@@ -2145,10 +2340,37 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
         opened_as: dict[str, dict[str, Any]] | None = (
             {s: state.opened(s, fresh[s]) for s in SOURCES} if checkpoint else None)
 
+        # owned records whose content did not change keep their served links (owner
+        # decision 12-15, ``ontology.delta_kept``): over Postgres, in a publishing cycle
+        keeping = bool(base.postgres) and publish and not force_changed and not compact_only
+        own_rows = delta_kept.own_rows_bindings(schema) if keeping else frozenset()
+        judge = delta_kept.Judge(plan, own_rows, mirror, stores) if keeping else None
+        kept_records: dict[str, dict[Any, int]] = {}   # source -> record -> served capture
+        kept_counts = {"candidates": 0, "kept": 0, "lost_on_recheck": 0}
+
+        def keepable(part: Mapping[str, Iterable[Any]]) -> dict[str, set[Any]]:
+            """The records of ``part`` that keep their links (``delta_kept``)."""
+            if judge is None:
+                return {}
+            out: dict[str, set[Any]] = {}
+            for src in delta_kept.KEPT_SOURCES:
+                keys = [_tuple(k) for k in part.get(src, ())
+                        if _tuple(k) not in never_keep.get(src, set())
+                        and delta_kept.eligible(plan, own_rows, src, _tuple(k))]
+                if not keys:
+                    continue
+                served = delta_kept.served_captures(base, src, keys)
+                kept_counts["candidates"] += len(served)
+                same = judge.same(src, keys, served)
+                if same:
+                    out[src] = same
+                    kept_records.setdefault(src, {}).update({k: served[k] for k in same})
+            return out
+
         def close(part: Mapping[str, list[Any]], counts: dict[str, Any]) -> dict[str, set[Any]]:
             """The closure of ``part`` (records of ``fresh``) with its back-links; a
             back-linked record is opened and joins ``fresh``."""
-            got = closure(plan, base, captures, part, counts, state)
+            got = closure(plan, base, captures, part, counts, state, keep=keepable(part))
             awaits = [counts.pop("_awaits", {})]
             # records waiting on an object these project as: projected with it (a back-link)
             waiting = state.waiting_on(counts.pop("_arriving", set()))
@@ -2172,7 +2394,8 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
                     set(keys) - following[source] - set(extra[source]), key=_order))
             if extra:
                 again: dict[str, Any] = {}
-                more = closure(plan, base, captures, extra, again, state)
+                more = closure(plan, base, captures, extra, again, state,
+                               keep=keepable(extra))
                 awaits.append(again.pop("_awaits", {}))
                 for source in SOURCES:
                     got[source] |= more[source]
@@ -2309,36 +2532,86 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
         t = lap("closure", t)
 
         sub_state = work / "state"
-        mail_keys = {k for k in records["graph_mail"] if not excluded(k[0])}
         for key in fresh["graph_mail"]:   # each followed message's mailbox is decided or kept
             excluded(key[0])
-        if undecided:   # a count only: the mailboxes are people's addresses
-            report["mail_undecided_mailboxes"] = len(undecided)
         sources: dict[str, Any] = {}
+        outs: dict[str, Path] = {}
+
+        def subset_jobs() -> tuple[dict[str, Callable[[], Any]], set[Any]]:
+            """The subset builds of ``records`` (each its own file: ``build_all``) and the
+            mail records among them."""
+            jobs: dict[str, Callable[[], Any]] = {}
+            mail = {k for k in records["graph_mail"] if not excluded(k[0])}
+            if mail:
+                jobs["graph_mail"] = functools.partial(
+                    mail_subset, state_dir, sub_state, sorted(mail, key=_order))
+            if records["portal_api"]:
+                jobs["portal_api"] = functools.partial(
+                    mirror_subset, mirror, work / "mirror.sqlite",
+                    sorted(records["portal_api"], key=_order))
+            if records["sharepoint"]:
+                jobs["sharepoint"] = functools.partial(
+                    sharepoint_subset, state_dir, sub_state,
+                    sorted(records["sharepoint"], key=_order))
+            outs.clear()
+            for family, live in stores.items():
+                if records[family]:
+                    outs[family] = out = sub_state / live.relative_to(state_dir)
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    jobs[family] = functools.partial(
+                        store_subset, live, out, sorted(records[family], key=_order))
+            return jobs, mail
         with contextlib.ExitStack() as stack:
+            # the subset files are built at once, then seeded and opened in the order they
+            # always were
+            jobs, mail_keys = subset_jobs()
+            report["subsets"] = build_subsets(jobs)
+            if kept_records:
+                # the kept records judged again on this snapshot, the one the projection
+                # reads: one whose captures moved since is closed with its partners
+                again = delta_kept.Judge(
+                    plan, own_rows, work / "mirror.sqlite" if records["portal_api"] else None,
+                    dict(outs))
+                lost: dict[str, list[Any]] = {}
+                for src, served in kept_records.items():
+                    same = again.same(src, served, served)
+                    lost_keys = sorted(set(served) - same, key=_order)
+                    if lost_keys:
+                        lost[src] = lost_keys
+                        for key in lost_keys:
+                            del served[key]
+                if lost:
+                    kept_counts["lost_on_recheck"] = sum(len(v) for v in lost.values())
+                    reread = Captures(state_dir, mirror)
+                    try:
+                        more = closure(plan, base, reread, lost, {}, state)
+                    finally:
+                        reread.close()
+                    for src in SOURCES:
+                        found[src] |= more[src]
+                        records[src] |= more[src]
+                    jobs, mail_keys = subset_jobs()
+                    report["subsets_again"] = build_subsets(jobs)
+            kept_counts["kept"] = sum(len(v) for v in kept_records.values())
+            report["links_kept"] = dict(kept_counts)
+            if undecided:   # a count only: the mailboxes are people's addresses
+                report["mail_undecided_mailboxes"] = len(undecided)
             if mail_keys:
-                mail_subset(state_dir, sub_state, sorted(mail_keys, key=_order))
                 readings.close()
                 report["readings_seeded"] = report.get("readings_seeded", 0) + seed_readings(
                     state_dir, delta_dir, _mail_digests(sub_state))
                 sources["graph_mail"] = stack.enter_context(project.MailCaptures(
                     sub_state, internal_domains=_internal_domains(environ)))
             if records["portal_api"]:
-                mirror_subset(mirror, work / "mirror.sqlite", sorted(records["portal_api"], key=_order))
                 sources["portal_api"] = stack.enter_context(
                     project.MirrorCaptures(work / "mirror.sqlite"))
             if records["sharepoint"]:
-                sharepoint_subset(state_dir, sub_state, sorted(records["sharepoint"], key=_order))
                 readings.close()
                 report["readings_seeded"] = report.get("readings_seeded", 0) + seed_readings(
                     state_dir, delta_dir, _drive_digests(sub_state))
                 sources["sharepoint"] = stack.enter_context(project.SharePointCaptures(sub_state))
-            for family, live in stores.items():
-                if records[family]:
-                    out = sub_state / live.relative_to(state_dir)
-                    out.parent.mkdir(parents=True, exist_ok=True)
-                    store_subset(live, out, sorted(records[family], key=_order))
-                    sources[family] = stack.enter_context(project.capture_source(family, out))
+            for family, out in outs.items():
+                sources[family] = stack.enter_context(project.capture_source(family, out))
             report["records"] = {s: len(v) for s, v in records.items()}
             t = lap("subset", t)
             readings.close()   # the build keeps its own readings (the same files)
@@ -2357,6 +2630,13 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
         if not force_changed and not compact_only:
             reads = cycle_reads(report, _left_open(report, fresh, undecided))
         owned_ids = finish_store(store, base, mine, reads)
+        if kept_records:
+            # the owned objects whose served links to unowned objects stay as served
+            # (``ontology.delta_kept``; read by ``operating.pg.ontology_delta``)
+            keeps = sorted(oid for oid, (src, key) in owned_ids.items()
+                           if _tuple(key) in kept_records.get(src, {}))
+            delta_kept.note_kept(store, keeps)
+            report["links_kept"]["objects"] = len(keeps)
         # the files pending are those of every held record, queued or held by this layer
         projected = {s: {_tuple(k) for k in keys} for s, keys in mine.items()}
         waiting = {s: [k for k in keys if k not in projected.get(s, set())]
@@ -2441,15 +2721,13 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
                         state_dir=state_dir, environ=environ)
                     if report["postgres"].get("stalled"):   # loud: the cycle's status too
                         report["status"] = "postgres_stalled"
-                    # the traverse facts of the version Postgres holds now, kept here:
-                    # folded over the layers since the kept version, else read in full
-                    # (no fold when nothing was kept for this fact code: a deploy that
-                    # changed it, a fresh facts folder). Never left to a host's request,
-                    # where every record page and Home waited minutes on them, per
-                    # process, after each such cycle (``_keep_facts``: never raises)
+                    # the traverse facts of the version Postgres holds now, folded over
+                    # the layers since the kept version; never read in full in the cycle
+                    # (12-14: hours under the unit's memory bound, the next cycle waiting):
+                    # the follower reads them in full when no fold can (``_keep_facts``)
                     from operating.pg.ontology_delta import _keep_facts
                     _keep_facts(pg_config.dsn(environ), report["postgres"],
-                                base.path if base.path.is_file() else None)
+                                base.path if base.path.is_file() else None, whole=False)
                 except Exception as exc:  # noqa: BLE001 - reported; SQLite layers serve
                     report["postgres"] = {"applied": False,
                                           "error": f"{type(exc).__name__}"[:120]}
@@ -2481,6 +2759,13 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
             readings.close()
         busy.close()
         base.close()
+        try:
+            note_worker_peak(state, report)
+        except sqlite3.Error as exc:   # said in the journal; the next cycle sizes by the last kept
+            print(f"delta: worker peak not kept: {type(exc).__name__}: {exc}",
+                  file=sys.stderr, flush=True)
+        finally:
+            PEAKS.peaks.clear()   # one cycle's: kept in the state above, never carried on
         state.close()
 
 
@@ -3082,25 +3367,111 @@ def held_documents(log: Path, state: Path, owned: Mapping[str, Iterable[Any]],
     return held, timed
 
 
-# The memory a cycle's projection workers may take together (``PLX_DELTA_MEMORY_BYTES``;
-# 0 or no number: no bound) and what one worker peaks at: measured 11-13, 14 workers
-# peaked at 9.7 GB together (~0.7 GB each) against a 2-4 GB target (GA-F5). The worker
-# count is cut to fit (at least one); the cycle reports the bound it ran under.
-DELTA_MEMORY_BYTES = 4 << 30
+# Worker counts (one definition for every process pool a cycle opens: the mention reading,
+# the projection and its build steps). A pool gets the workers the memory left at its start
+# holds, never more than its ceiling (``--workers``, else ``PLX_BUILD_WORKERS``, else the
+# CPUs less two up to ``project_parallel.MAX_WORKERS``):
+#   workers = clamp((room - WORKER_RESERVE_BYTES) // peak, 1, ceiling)
+# ``room`` (:func:`memory_room`, bound "high") is the least of the system's available memory
+# and, at the unit's cgroup and every slice above it with a bound, that bound (memory.high,
+# else memory.max) less what it holds (``ontology.cgroup_room``: anonymous, shared and
+# active file pages; the views refresh sizes its workers by the same room, so the two in
+# plx-bg.slice see each other's hot memory and not each other's cold cache); ``peak`` is the
+# stage's own: the largest of its workers over the last ``WORKER_PEAKS_KEPT`` cycles that ran
+# it (``ontology.worker_peaks``, kept as ``worker_stage_peaks``; 12-15: one mention or
+# finishing worker's 3.78 GB had sized the projection, whose workers peak at 0.6 GB, to 2),
+# else the largest child of those cycles (``resource.getrusage``, ``worker_peaks``), else
+# :data:`WORKER_PEAK_BYTES`. Each pool's count, its room and its peak are in the cycle
+# record (``workers_sized``).
+# Measured 12-15 on the box (3 s cgroup samples of plx-delta.service, 597 samples of one
+# cycle, 14 workers under a 13G High): a worker peaked at 0.47 GB (11-13: 0.7 GB, the prior
+# below), the cycle process held 4.3 GB anonymous at its pools' start and grew to 6.7 GB,
+# and its own hot file pages were 2.2 GB (p50) to 4.2 GB (p90); under a 10G High those
+# pages were reclaimed and read again (memory.pressure "full" 32-83%, cycles 16-56 min).
+# ``WORKER_RESERVE_BYTES`` keeps the process's growth (2.4 GB) and those pages (p50)
+# resident beside the workers.
 WORKER_PEAK_BYTES = 700 << 20
+# This process's stages' worker peaks (one cycle's: cleared as each cycle begins).
+PEAKS = worker_peaks.Watch()
+WORKER_RESERVE_BYTES = 9 << 29   # 4.5 GiB
+WORKER_PEAKS_KEPT = 10
 
 
-def memory_workers(count: int, environ: Mapping[str, str], report: dict[str, Any]) -> int:
-    """``count`` workers cut to what ``PLX_DELTA_MEMORY_BYTES`` holds at
-    :data:`WORKER_PEAK_BYTES` each (at least one)."""
-    budget = _env_number(environ, "PLX_DELTA_MEMORY_BYTES", DELTA_MEMORY_BYTES)
-    if not budget or budget <= 0:
-        return count
-    fits = max(1, int(budget // WORKER_PEAK_BYTES))
-    if fits < count:
-        report["workers_memory_bound"] = {"asked": count, "budget_bytes": int(budget),
-                                          "workers": fits}
-    return min(count, fits)
+def memory_room(bound: str = "max", *, proc: Path = Path("/proc"),
+                cgroup_root: Path = Path("/sys/fs/cgroup")) -> int | None:
+    """Bytes this process may still take (``ontology.cgroup_room``, the one definition the
+    views refresh sizes its workers by too): the system's available memory, within what its
+    cgroup and every cgroup above it leave under their bound (``bound`` "high": memory.high
+    where one is set, else memory.max; "max": memory.max) less what each holds (anonymous,
+    shared and active file pages; cold file cache is reclaimed first and is not held).
+    None when the system does not say its available memory."""
+    from ontology import cgroup_room
+    system = cgroup_room.available(proc / "meminfo")
+    if system is None:
+        return None
+    return cgroup_room.room(bound, system=system, cgroup_file=proc / "self" / "cgroup",
+                            root=cgroup_root)[0]
+
+
+def worker_peak(state: "State") -> dict[str, Any]:
+    """The per-worker memory the next pools are sized by: ``stage_peaks``, each stage's
+    largest worker of the last ``WORKER_PEAKS_KEPT`` cycles that measured it
+    (``ontology.worker_peaks``: its own workers), by which a stage that has one is sized;
+    else ``peak_bytes``, the largest child of the last cycles (any pool's), else
+    :data:`WORKER_PEAK_BYTES`."""
+    by_stage = state.get("worker_stage_peaks") or {}
+    stage_peaks = {stage: max(v for v in values if isinstance(v, int) and v > 0)
+                   for stage, values in sorted(by_stage.items())
+                   if isinstance(values, list)
+                   and any(isinstance(v, int) and v > 0 for v in values)}
+    kept = [int(v) for v in (state.get("worker_peaks") or []) if isinstance(v, int) and v > 0]
+    if kept:
+        return {"peak_bytes": max(kept), "basis": f"measured_last_{len(kept)}",
+                "stage_peaks": stage_peaks}
+    return {"peak_bytes": WORKER_PEAK_BYTES, "basis": "prior", "stage_peaks": stage_peaks}
+
+
+def note_worker_peak(state: "State", report: dict[str, Any]) -> None:
+    """Keep the largest worker this cycle ran (its children's peak resident memory), when
+    one of its pools ran workers, for the next cycles' sizing."""
+    import resource
+    sized = report.get("workers_sized") or {}
+    if not any(isinstance(v, dict) and v.get("workers", 0) > 1 for v in sized.values()):
+        return
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024   # KiB on Linux
+    if peak <= 0:
+        return
+    report["worker_peak_measured"] = peak
+    kept = [int(v) for v in (state.get("worker_peaks") or []) if isinstance(v, int)]
+    state.put("worker_peaks", (kept + [peak])[-WORKER_PEAKS_KEPT:])
+    # each stage's own workers (``ontology.worker_peaks``), the stages that ran
+    staged = dict(PEAKS.peaks)
+    if staged:
+        report["worker_stage_peaks_measured"] = staged
+        held = dict(state.get("worker_stage_peaks") or {})
+        for stage, value in staged.items():
+            values = [int(v) for v in (held.get(stage) or []) if isinstance(v, int)]
+            held[stage] = (values + [int(value)])[-WORKER_PEAKS_KEPT:]
+        state.put("worker_stage_peaks", held)
+
+
+def fit_workers(ceiling: int, report: dict[str, Any], stage: str, *,
+                room: int | None | object = ...) -> int:
+    """``ceiling`` workers cut to what the memory left now holds (module note above), at
+    least one; the count, its room and its peak go in ``report["workers_sized"][stage]``.
+    A host that does not say its memory runs the ceiling, said so (``room`` None)."""
+    sized = report.setdefault("workers_sized", {})
+    own = (sized.get("stage_peaks") or {}).get(stage)
+    peak = int(own or sized.get("peak_bytes") or WORKER_PEAK_BYTES)
+    if room is ...:
+        room = memory_room("high")
+    if room is None:
+        count = ceiling
+    else:
+        count = max(1, min(ceiling, int((room - WORKER_RESERVE_BYTES) // peak)))
+    sized[stage] = {"ceiling": ceiling, "room_bytes": room, "workers": count,
+                    "peak_bytes": peak, "peak_basis": "stage" if own else "cycle"}
+    return count
 
 
 def project_layer(store: Path, schema: Any, sources: Mapping[str, Any], steps: Any, *,
@@ -3116,9 +3487,8 @@ def project_layer(store: Path, schema: Any, sources: Mapping[str, Any], steps: A
     from ontology.project_incremental import build_generation
     from ontology.project_parallel import workers as worker_count
 
-    # an explicit --workers is taken as asked; the configured count fits the memory bound
-    count = worker_count(workers) if workers is not None else memory_workers(
-        worker_count(None), os.environ if environ is None else environ, report)
+    # --workers (else the configured count) is the ceiling; the memory left decides
+    count = fit_workers(worker_count(workers), report, "project")
     report["workers"] = count
     if count < 2:
         with kept(delta_dir, []):
@@ -3126,12 +3496,27 @@ def project_layer(store: Path, schema: Any, sources: Mapping[str, Any], steps: A
                                        post_project=steps)
     gen = work / "gen"
     gen.mkdir()
-    generation = build_generation(gen, schema, sources, previous=None,
-                                  normalizer=normalizer, post_project=steps,
-                                  workers=count,
-                                  kept=lambda blobs: kept(delta_dir, blobs))
+    with PEAKS.stage("project"):   # its pools: the projection, documents, finishing steps
+        generation = build_generation(gen, schema, sources, previous=None,
+                                      normalizer=normalizer, post_project=steps,
+                                      workers=count,
+                                      kept=lambda blobs: kept(delta_dir, blobs))
+    # the projection's longest tasks (a cycle ends on its longest: 12-15 two link units
+    # over the Portal orders' and products' histories ran 30 min after the rest were done)
+    try:
+        tasks = ((json.loads((generation.store.parent / "units.json").read_text(
+            encoding="utf-8")).get("parallel") or {}).get("seconds") or {})
+        report["project_tasks"] = {
+            "count": len(tasks), "longest": dict(sorted(tasks.items(),
+                                                        key=lambda kv: -kv[1])[:10])}
+    except (OSError, ValueError, AttributeError) as exc:
+        report["project_tasks"] = {"unreadable": type(exc).__name__}
     os.replace(generation.store, store)
     report["build_seconds"] = dict(generation.seconds)
+    # the build's stages and steps of a second or more, in the cycle record (where a long
+    # cycle's projection went)
+    report["build_slow"] = {k: v for k, v in sorted(generation.seconds.items())
+                            if isinstance(v, (int, float)) and v >= 1}
     return generation.report
 
 
@@ -3444,30 +3829,6 @@ def _resume(delta_dir: Path, key: str, state: "State") -> dict[str, Any] | None:
     return resumed
 
 
-def _memory_room() -> int | None:
-    """Bytes this process may still take: the system's available memory, within what its
-    cgroup (a unit's ``MemoryMax``) leaves; None when the system does not say."""
-    room = None
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemAvailable:"):
-                room = int(line.split()[1]) * 1024
-    except (OSError, ValueError, IndexError):
-        return None
-    try:
-        group = Path("/proc/self/cgroup").read_text().splitlines()[0].split("::", 1)[1]
-        cg = Path("/sys/fs/cgroup") / group.lstrip("/")
-        limit = (cg / "memory.max").read_text().strip()
-        if room is not None and limit != "max":
-            # what the group holds that is not file cache (the cache it was charged for
-            # reading the captures is given back under pressure)
-            held = dict(line.split() for line in (cg / "memory.stat").read_text().splitlines())
-            room = min(room, int(limit) - int(held["anon"]) - int(held.get("shmem", 0)))
-    except (OSError, ValueError, IndexError, KeyError):
-        pass   # no cgroup v2 limit: the system's
-    return room
-
-
 def preflight(records: int, delta_dir: Path, environ: Mapping[str, str]
               ) -> dict[str, Any] | None:
     """None when a cycle following ``records`` records has room (``PREFLIGHT_*``): free
@@ -3491,7 +3852,7 @@ def preflight(records: int, delta_dir: Path, environ: Mapping[str, str]
         held[1] += need
     short = {f"disk:{where}": {"need": want, "free": free}
              for where, want, free in wanted.values() if free < want}
-    memory = _memory_room()
+    memory = memory_room("max")
     want = PREFLIGHT_FLOOR + PREFLIGHT_MEMORY_PER_RECORD * records
     if memory is not None and memory < want:
         short["memory"] = {"need": want, "free": memory}
@@ -3738,7 +4099,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "projected", "seconds", "mail_skipped", "closure", "postgres", "bare_mentions",
                         "documents", "swept", "status", "resumed", "resumed_since",
                         "preflight", "followed", "deferred", "held_queue", "released",
-                        "workers_memory_bound", "pruned", "reproject", "awaited")}
+                        "workers", "workers_sized", "worker_peak_measured", "build_slow",
+                        "pruned", "reproject", "awaited",
+                        "portal_unmarked")}
                     line["command"] = args.command
                     purged = exclusion_journal(state_dir, os.environ)
                     if purged is not None:

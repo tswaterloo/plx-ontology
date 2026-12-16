@@ -3,9 +3,7 @@
    ``append_rows``, ``named_cells``) with formula-injection, XML control-char, size-cap,
    people-exclusion, and ``mask_served`` safety over both private ``file:`` and SharePoint
    ``sharepoint://`` targets.
-2. ``operating/repo_templates.py`` & ``templates/petra/`` wired into ``plx.template``
-   (``list``, ``get``, ``render``) returning downloadable private ``file:f_<id>`` workbooks
-   and Markdown drafts, integrated with ``assistant_tools.documents``.
+2. (Repo templates were removed, owner 12-14: no house blueprints.)
 3. VM vs Spark systemd distribution, ``plx-bg.slice`` harmonization, ``plx-bare-mentions``
    worker cap, ``plx-assist-worker.timer`` fork-storm fix, and ``plx-learning.service``
    load-gate stamp path fix.
@@ -276,7 +274,6 @@ class Wave22CExcelOpsInEditDocumentTests(unittest.TestCase):
 
     def test_neon_p0_p1_formula_placeholder_bypass_quotes_history_bounds_and_masking(self) -> None:
         from xml.etree import ElementTree as ET
-        from operating import repo_templates as rt
 
         citation = self._seed_own_xlsx("adversarial.xlsx")
         tool = self._edit_tool(self.ana)
@@ -334,8 +331,9 @@ class Wave22CExcelOpsInEditDocumentTests(unittest.TestCase):
             names = [el.attrib["name"] for el in root.iter() if el.tag.endswith("}sheet")]
             self.assertIn('Q4 "Final" Rollup', names)
 
-        # Also verify repo_templates._pack_xlsx escapes quotes in sheet names
-        packed = rt._pack_xlsx([('Summary "v2"', rt._build_sheet_xml({}, col_widths=()))])
+        # the plain workbook escapes quotes in sheet names too
+        from operating import plain_files
+        packed = plain_files.workbook([plain_files.Sheet('Summary "v2"', [["x"]])])
         with zipfile.ZipFile(io.BytesIO(packed)) as zf:
             root = ET.fromstring(zf.read("xl/workbook.xml"))
             names = [el.attrib["name"] for el in root.iter() if el.tag.endswith("}sheet")]
@@ -387,177 +385,18 @@ class Wave22CExcelOpsInEditDocumentTests(unittest.TestCase):
             self.assertNotIn("(unverified)", s2)
 
 
-class Wave22CRepoTemplatesInPlxTemplateTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.ana = _reader(ANA)
-        self.guard = Guard()
-        self.backend = World()
-        self.backend.people_guard = lambda: self.guard
-        self.backend.autopilot_guard = self.guard
-        self.backend.autopilot_write_state = self.root / "autopilot-write"
-        self.backend.autopilot_owner = lambda r: r.session.subject_oid == ANA[1]
-        self.backend.writes_environ = {}
-        self.backend.template_store = lambda: _ManualStoreStub()
-        self.backend.template_roles = lambda r: (set(), set())
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
-
-    def _template_tool(self):
-        return {t.spec["name"]: t for t in self.backend.assistant_tools(self.ana)}["plx.template"]
-
-    def _edit_tool(self):
-        return {t.spec["name"]: t for t in self.backend.prepared_tools(self.ana)}["plx.edit_document"]
-
-    def test_list_and_get_surface_repo_templates_with_filtering_and_guard(self) -> None:
-        tpl = self._template_tool()
-        listed = tpl.call({"action": "list"})
-        self.assertNotIn("refused", listed, listed)
-        repo_ids = {r["repo_id"] for r in listed.get("repo_templates", [])}
-        self.assertIn("gallon_quote_tiers", repo_ids)
-        self.assertIn("formula_cost_sheet", repo_ids)
-        self.assertIn("po_eta_followup", repo_ids)
-
-        # doc_type filter
-        quotes = tpl.call({"action": "list", "doc_type": "quote"})
-        self.assertEqual([r["repo_id"] for r in quotes.get("repo_templates", [])], ["gallon_quote_tiers"])
-
-        # get by repo:<id> and bare id
-        got = tpl.call({"action": "get", "template_id": "repo:gallon_quote_tiers"})
-        self.assertEqual(got["source"], "repo")
-        self.assertEqual(got["format"], ".xlsx")
-        self.assertEqual([t["name"] for t in got["tabs"]],
-                         ["Summary", "Tier Pricing", "Formula Costing", "Batch & Stock"])
-        self.assertIn("fx_rate", got["required_fields"])
-
-        got_bare = tpl.call({"action": "get", "template_id": "po_eta_followup"})
-        self.assertEqual(got_bare["source"], "repo")
-        self.assertEqual(got_bare["format"], ".md")
-        self.assertIn("po_number", got_bare["placeholders"])
-
-        # The repo's own templates name nobody: listed and read whatever the exclusion list
-        self.backend.people_guard = lambda: None
-        self.assertTrue(tpl.call({"action": "list"})["repo_templates"])
-        self.assertEqual(tpl.call({"action": "get", "template_id": "repo:gallon_quote_tiers"})
-                         ["source"], "repo")
-
-    def test_render_quote_workbook_and_markdown_draft_and_chain_edit(self) -> None:
-        tpl = self._template_tool()
-        edit = self._edit_tool()
-
-        # Missing FX attribution refuses fail-closed
-        bad_fx = tpl.call({
-            "action": "render",
-            "template_id": "repo:gallon_quote_tiers",
-            "data": {"quote_number": "QT-2026-01", "customer_name": "Harbor Co"},
-        })
-        self.assertIn("refused", bad_fx)
-
-        # Render full dual-currency live-formula workbook
-        rendered = tpl.call({
-            "action": "render",
-            "template_id": "repo:gallon_quote_tiers",
-            "name": "Harbor Gallon Quote",
-            "data": {
-                "quote_number": "QT-2026-099",
-                "quote_date": "2026-12-03",
-                "customer_name": "Harbor Naturals",
-                "item_code": "SKU-GAL-01",
-                "item_name": "Botanical Wash 1 Gal",
-                "fx_rate": "1.3850",
-                "fx_source": "Bank of Canada daily noon rate",
-                "fx_date": "2026-12-03",
-                "formula_components": [
-                    {"component_code": "RM-01", "description": "Base Surfactant", "category": "Raw Material",
-                     "qty_per_unit": "0.5", "uom": "KG", "unit_cost": "4.20", "currency": "CAD"},
-                ],
-                "tiers": [
-                    {"min_qty": 250, "target_margin_pct": 35.0},
-                    {"min_qty": 1000, "target_margin_pct": 30.0},
-                ],
-            },
-        })
-        self.assertNotIn("refused", rendered, rendered)
-        self.assertTrue(rendered["file_id"].startswith("f_"))
-        self.assertEqual(rendered["citation"], f"file:{rendered['file_id']}")
-        self.assertEqual(rendered["name"], "Harbor Gallon Quote.xlsx")
-        self.assertEqual(rendered["tabs"], ["Summary", "Tier Pricing", "Formula Costing", "Batch & Stock"])
-
-        raw_xlsx = self.backend._uploads().file(self.ana.key, rendered["file_id"])
-        self.assertIsNotNone(raw_xlsx)
-        meta = deo.inspect_workbook(raw_xlsx)
-        self.assertEqual(meta["sheet_names"], ["Summary", "Tier Pricing", "Formula Costing", "Batch & Stock"])
-        self.assertGreater(sum(s["formula_count"] for s in meta["sheets"]), 10)
-
-        # Rendered workbook is included by assistant_tools.documents()
-        docs = at.documents([{"type": "tool_call", "name": "mcp__plx__plx.template", "result": rendered}])
-        self.assertEqual(len(docs), 1)
-        self.assertEqual(docs[0]["download_url"], rendered["download_url"])
-
-        # Can chain plx.edit_document on the rendered file: citation
-        chained = edit.call({
-            "citation": rendered["citation"],
-            "add_sheet": {
-                "name": "Notes",
-                "headers": ["Topic", "Detail"],
-                "rows": [["Freight", "FOB Origin"]],
-            },
-            "reason": "Add freight note tab",
-        })
-        self.assertNotIn("refused", chained, chained)
-
-        # Render Markdown template
-        md = tpl.call({
-            "action": "render",
-            "template_id": "repo:po_eta_followup",
-            "data": {"po_number": "PO-9991", "supplier_name": "Coastal Packaging"},
-        })
-        self.assertNotIn("refused", md, md)
-        self.assertEqual(md["format"], ".md")
-        self.assertIn("PO-9991", md["text"])
-        self.assertIn("[TBD - confirm eta_date]", md["text"])
-
-        # A person named in the render data is rendered like any other value
-        excl = tpl.call({
-            "action": "render",
-            "template_id": "repo:po_eta_followup",
-            "data": {"po_number": "PO-9992", "supplier_contact": EXCLUDED_EMAIL},
-        })
-        self.assertNotIn("refused", excl, excl)
-        self.assertIn("PO-9992", excl["text"])
-
-        # P1-6: malformed nested render data returns clean refused dict (never TypeError/AttributeError)
-        for bad_data in (
-            {"fx_rate": "1.38", "fx_source": "BoC", "fx_date": "2026-12-03", "tiers": ["not-a-dict"]},
-            {"fx_rate": "1.38", "fx_source": "BoC", "fx_date": "2026-12-03", "formula_components": 123},
-        ):
-            bad_res = tpl.call({
-                "action": "render",
-                "template_id": "repo:gallon_quote_tiers",
-                "data": bad_data,
-            })
-            self.assertIn("refused", bad_res, bad_data)
-
-        # P1-6: custom_name on Markdown render is masked via mask_served
-        masked_md = tpl.call({
-            "action": "render",
-            "template_id": "repo:po_eta_followup",
-            "name": "PO Card 4532 0151 1283 0366 (unverified)",
-            "data": {"po_number": "PO-9993", "supplier_name": "Coastal"},
-        })
-        self.assertNotIn("refused", masked_md, masked_md)
-        self.assertNotIn("4532 0151 1283 0366", masked_md["name"])
-        self.assertNotIn("(unverified)", masked_md["name"])
-
-
 class Wave22CVmSparkSystemdTests(unittest.TestCase):
     def test_plx_bg_slice_rendered_and_harmonized(self) -> None:
         slice_path = DEPLOY / "systemd" / "plx-bg.slice"
         text = slice_path.read_text(encoding="utf-8")
-        self.assertRegex(text, r"(?m)^MemoryHigh=16G$")
-        self.assertRegex(text, r"(?m)^MemoryMax=20G$")
+
+        def bound(src: str, key: str) -> int:
+            # the slice's own value (sized by measurement), in bytes
+            m = re.search(rf"(?m)^{key}=(\d+)([KMGT])$", src)
+            self.assertIsNotNone(m, f"{key} is a fixed size in plx-bg.slice")
+            return int(m.group(1)) * 1024 ** "KMGT".index(m.group(2)) * 1024
+        high, top = bound(text, "MemoryHigh"), bound(text, "MemoryMax")
+        self.assertLess(high, top)   # throttled before it is killed: a bound, never unbounded
         with tempfile.TemporaryDirectory() as tmp:
             env = Path(tmp, "deploy.env")
             env.write_text("PLX_USER=someone\nPLX_HOME=/srv/someone\nPLX_RELEASES=/srv/rel\n")
@@ -565,7 +404,10 @@ class Wave22CVmSparkSystemdTests(unittest.TestCase):
                 [sys.executable, str(DEPLOY / "render.py"), "--out", f"{tmp}/out", "--env", str(env)],
                 check=True, capture_output=True,
             )
-            self.assertTrue((Path(tmp) / "out" / "plx-bg.slice").is_file())
+            rendered = (Path(tmp) / "out" / "plx-bg.slice").read_text(encoding="utf-8")
+            # harmonized: what is installed carries the slice's own bounds
+            self.assertEqual((bound(rendered, "MemoryHigh"), bound(rendered, "MemoryMax")),
+                             (high, top))
 
     def test_bare_mentions_workers_capped_at_4_and_in_bg_slice(self) -> None:
         text = (DEPLOY / "systemd" / "plx-bare-mentions.service").read_text(encoding="utf-8")
@@ -605,7 +447,6 @@ class Wave22CVmSparkSystemdTests(unittest.TestCase):
         rw_lines = re.findall(r"(?m)^ReadWritePaths=(.+)$", text)
         joined = " ".join(rw_lines)
         self.assertIn("/data/plx-state/learning", joined)
-        self.assertIn("/var/lib/plx-ops/load-gate", joined)
 
 
 def setUpModule():

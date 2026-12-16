@@ -116,6 +116,23 @@ class Budget(unittest.TestCase):
             self.assertEqual(len(st["reservations"]), n)
         self.assertLess(took[60], 3 * took[1] + 0.05)
 
+    def test_the_start_condition_reads_a_read_only_ledger_and_skips_only_below_the_floor(self):
+        """``check 0`` is the only skip of the background units (no load gates, 12-16); a
+        unit with a read-only state dir (plx-learning) must get an answer, not an error."""
+        db.reserve("held", 4, environ=self.env)
+        ledger = os.path.join(self.tmp.name, db.STATE_NAME)
+        os.chmod(ledger, 0o444)
+        os.chmod(self.tmp.name, 0o555)
+        self.addCleanup(os.chmod, self.tmp.name, 0o755)
+        if os.access(ledger, os.W_OK):   # root ignores modes: the read-only case is not testable
+            self.skipTest("running as root")
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch("sys.stdout", new_callable=lambda: __import__("io").StringIO()):
+            self.assertEqual(db.main(["check", "0"]), 0)          # 10 free - 4 held >= 0
+            with mock.patch.object(db, "free_gb", return_value=db.FLOOR_GB + 3):
+                self.assertEqual(db.main(["check", "0"]), 75)     # 3 - 4 < 0: below the floor
+        self.assertEqual(json.load(open(ledger))["reservations"]["held"]["gb"], 4)
+
     def test_a_bad_floor_setting_is_refused(self):
         for value in ("lots", "nan", "inf", "-Infinity", "-1"):
             with self.subTest(value=value), self.assertRaises(RuntimeError):

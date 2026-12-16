@@ -5,8 +5,7 @@
    and ``sales_orders`` cross-system twin linkage
 3. 1,000-row SQL cap + loud truncation metadata, safe read-only PG functions, measure ``default_filters``,
    and ``sales_order_lines JOIN sales_orders`` nested-loop join plan guard
-4. ``plx.purchase_order_package`` ``_fit_budget()`` post-firewall envelope sizing (with
-   ``pilot_purchase_orders`` + preserved ``status_counts`` & ``draft_purchase_orders``)
+4. (removed 12-15 with the package tools)
 5. ``plx.search`` ``paged()`` shared outer deadline + in-memory trim without slow retry stacking
 """
 from __future__ import annotations
@@ -21,7 +20,6 @@ from unittest import mock
 
 from ontology.json_contract import validate
 from operating import measures as mmod
-from operating import ontology_tools_packages as pkg
 from operating import ontology_tools_search as ots
 from operating import ontology_tools_sql as sqlt
 from operating import ontology_tools_sql_catalog as sql_cat
@@ -573,128 +571,6 @@ class SqlCapFunctionsMeasuresAndJoinPlanTests(unittest.TestCase):
         self.assertNotIn("SET LOCAL enable_nestloop = on", seen_sql)
 
 
-# --------------------------------------------------------------------------- Fix 4
-
-class PurchaseOrderPackageBudgetTests(unittest.TestCase):
-    def test_large_supplier_package_with_pilot_pos_fits_mcp_envelope_and_preserves_summary(self) -> None:
-        from operating import mcp_server
-
-        pos = []
-        for i in range(45):
-            st = "open" if i < 3 else ("draft" if i < 7 else "closed")
-            pos.append({
-                "po_number": f"PO-{2000 + i}",
-                "supplier_po_number": f"FM-{5000 + i}",
-                "supplier": "Specialty Ingredients Ltd.",
-                "order_date": f"2026-{(i % 12) + 1:02d}-10",
-                "status": st,
-                "verdict": "late" if st == "open" else "closed",
-                "total": f"{1200 + i * 10}.00",
-                "total_currency": "USD",
-                "source_systems": "filemaker,portal",
-                "pilot": False,
-                "handle": f"api://public.app_purchase_order/po-{i:03d}@v1",
-                "verdict_reason": "Detailed status explanation " * 8,
-            })
-        pilot_pos = [
-            {
-                "po_number": f"BC-PO-{3000 + i}",
-                "supplier_po_number": None,
-                "supplier": "Specialty Ingredients Ltd.",
-                "order_date": f"2026-11-{(i % 28) + 1:02d}",
-                "status": "draft" if i < 2 else "open",
-                "verdict": "draft" if i < 2 else "on_time",
-                "total": f"{500 + i * 25}.00",
-                "total_currency": "CAD",
-                "source_systems": "bc",
-                "pilot": True,
-                "handle": f"bc://prod/co1/purchaseOrders/p-{i:03d}@v1",
-            }
-            for i in range(20)
-        ]
-        lines = [
-            {
-                "po_number": f"PO-{2000 + (i % 45)}",
-                "item_code": f"RM-{i:04d}",
-                "description": f"Raw ingredient lot specification line {i} " + ("detail " * 12),
-                "ordered_quantity": "100",
-                "unit_price": "12.50",
-                "unit_price_currency": "USD",
-                "line_total": "1250.00",
-                "line_total_currency": "USD",
-                "handle": f"api://public.app_purchase_order_line/ln-{i:03d}@v1",
-            }
-            for i in range(80)
-        ]
-        draft_pos = [
-            {
-                "po_number": r["po_number"],
-                "supplier_po_number": r.get("supplier_po_number"),
-                "order_date": r["order_date"],
-                "total": r["total"],
-                "total_currency": r["total_currency"],
-                "pilot": r["pilot"],
-                "handle": r["handle"],
-            }
-            for r in [*pos, *pilot_pos]
-            if r["status"] == "draft"
-        ]
-        raw = {
-            "ok": True,
-            "as_of": "2026-12-04",
-            "summary": {
-                "po_count": len(pos),
-                "pilot_po_count": len(pilot_pos),
-                "status_counts": {
-                    "open": 3 + 18, "draft": 4 + 2, "closed": 38, "unknown": 0,
-                    "pilot": 20, "non_pilot_total": 45, "total": 65,
-                },
-                "draft_purchase_orders": draft_pos,
-                "line_count": len(lines),
-                "po_totals_by_currency": {"USD": "63900.00"},
-                "pilot_totals_by_currency": {"CAD": "14750.00"},
-            },
-            "purchase_orders": pos,
-            "pilot_purchase_orders": pilot_pos,
-            "lines": lines,
-            "receipts": [],
-            "receipt_lines": [],
-            "supplier_invoices": [],
-            "freight_and_customs": {"freight_bills": [], "carrier_broker_ap_invoices": [], "linked_chain_records": []},
-            "po_events": [],
-            "emails": [],
-            "teams_messages": [],
-            "attachments": [],
-            "withheld_columns": [],
-            "partial": False,
-        }
-        # Confirm raw payload would have blown way past MAX_RESULT_BYTES before our fix
-        self.assertGreater(pkg._envelope_budget_bytes(raw, pkg.PO_PACKAGE), mcp_server.MAX_RESULT_BYTES)
-
-        # 12-04: the Ask's own bound holds it whole, every pilot order listed
-        import copy
-        from operating.tests import result_window
-        whole = pkg._finalize_package(copy.deepcopy(raw), pkg.PO_PACKAGE)
-        self.assertFalse(whole.get("truncated"))
-        self.assertEqual(len(whole["pilot_purchase_orders"]), len(pilot_pos))
-        self.assertLessEqual(pkg._envelope_budget_bytes(whole, pkg.PO_PACKAGE),
-                             pkg._PACKAGE_ENVELOPE_BUDGET_BYTES)
-        # past its budget (the small window) it is cut, said, and its summary kept
-        final = result_window.finalize_small(raw, pkg.PO_PACKAGE)
-        env_bytes = pkg._envelope_budget_bytes(final, pkg.PO_PACKAGE)
-        self.assertLessEqual(env_bytes, result_window.SMALL_PACKAGE_ENVELOPE_BYTES)
-        self.assertLessEqual(env_bytes + 4000, mcp_server.MAX_RESULT_BYTES)  # capture-label headroom!
-        self.assertTrue(final.get("truncated"))
-        # Exact top-level summary counts AND full draft PO list MUST survive trimming
-        self.assertEqual(final["summary"]["status_counts"]["draft"], 6)
-        self.assertEqual(final["summary"]["status_counts"]["pilot"], 20)
-        self.assertEqual(len(final["summary"]["draft_purchase_orders"]), 6)
-        self.assertEqual(
-            {d["po_number"] for d in final["summary"]["draft_purchase_orders"]},
-            {d["po_number"] for d in draft_pos},
-        )
-
-
 # --------------------------------------------------------------------------- Fix 5
 
 class SearchPagedDeadlineAndTrimTests(unittest.TestCase):
@@ -1000,7 +876,7 @@ class NeonReviewRegressionTests(unittest.TestCase):
         self.assertEqual(mc_rows[0].values["title"], "Approval g-7")
         self.assertNotIn("title", mc_rows[0].col_marks)
 
-    def test_nits_scan_sql_narrow_guard_search_trim_and_packages_pass1_budget(self) -> None:
+    def test_nits_scan_sql_narrow_guard_search_trim(self) -> None:
         # Nit 1: _trim_documents_in_memory keeps single-doc result untouched & _has_live_cursor removed
         self.assertFalse(hasattr(ots, "_has_live_cursor"))
         one_doc = {"documents": [{"citation": "graph-mail://x/1", "snippet": "a"}],
@@ -1040,21 +916,6 @@ class NeonReviewRegressionTests(unittest.TestCase):
         cte_head = scan_sql.split("FROM sales_invoice_lines", 1)[0].rsplit("SELECT ", 1)[-1]
         self.assertIn("record_class", cte_head)
         self.assertNotIn("is_test", cte_head)
-
-        # Nit 3: Pass 1 truncation_note cannot push payload over tight budget
-        payload = {
-            "customers": [{
-                "name": "Acme",
-                "balances": {"top_overdue_invoices": [{"id": "inv-1"}]},
-                "pad": "x" * 100,
-            }],
-        }
-        tight_chars = pkg._firewalled_len(
-            {"customers": [{"name": "Acme", "balances": {"top_overdue_invoices": []}, "pad": "x" * 100}]},
-            pkg.PARTY_BRIEF,
-        ) + 20
-        fitted = pkg._fit_budget(payload, pkg.PARTY_BRIEF, max_chars=tight_chars, max_envelope_bytes=None)
-        self.assertLessEqual(pkg._firewalled_len(fitted, pkg.PARTY_BRIEF), tight_chars)
 
 
 if __name__ == "__main__":

@@ -279,13 +279,6 @@ def _recurring_fires(d: Path) -> Path:
     return Path(fires.path)
 
 
-def _digest_reports(d: Path) -> Path:
-    from operating import digests
-    store = digests.ReportStore(d / "dr")
-    store._db().close()
-    return Path(store.path)
-
-
 OPENERS: dict[str, Callable[[Path], Path]] = {
     "capture_mail": _mail, "capture_sharepoint": _sharepoint, "capture_store": _capture_store,
     "sheet_readings": _sheet_readings, "cases": _cases, "playbook_reports": _playbook,
@@ -301,7 +294,6 @@ OPENERS: dict[str, Callable[[Path], Path]] = {
     "confirmation_forms": _confirmation_forms, "kind_confirmation": _kind_confirmation,
     "recurring_instructions": _recurring, "recurring_fires": _recurring_fires,
     "saved_tiles": _saved_tiles,
-    "digest_reports": _digest_reports,
 }
 
 
@@ -309,6 +301,7 @@ OPENERS: dict[str, Callable[[Path], Path]] = {
 # (module, name), read as the module's attribute (the same on both sides of the move).
 CONSTANTS: list[tuple[str, str]] = [
     ("integrations.source_mirror", "_DDL"), ("integrations.source_mirror", "_CHANGE_DDL"),
+    ("integrations.source_mirror", "_KEY_LOG_DDL"),
     ("operating.host", "_LEDGER_DDL"), ("operating.cases", "_DDL"),
     ("operating.cases", "_CURSOR_DDL"), ("operating.playbook_reports", "_DDL"),
     ("operating.ontology_tools_changes", "_INDEX_DDL"),

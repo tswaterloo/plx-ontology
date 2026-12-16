@@ -525,7 +525,8 @@ def run(out: Path, model: str, claude: str = "claude", home: Optional[Path] = No
     if home:   # the login the run uses (a Spark: the Workbench login's home), nothing else of it
         env["HOME"] = str(home)
     try:
-        done = subprocess.run(argv, cwd=out, capture_output=True, text=True, env=env, timeout=1800,
+        from operating.card_text import run_model   # the one masked model entry
+        done = run_model(argv, cwd=out, capture_output=True, text=True, env=env, timeout=1800,
                               stdin=subprocess.DEVNULL)
     finally:
         shutil.move(hidden, truth_path)

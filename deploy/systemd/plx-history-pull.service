@@ -1,0 +1,42 @@
+# PLX record History tab, the box's side of the resident builder (deploy/spark/history_resident.sh,
+# plx-history-resident@.service): fetch the files the builder wrote on the Spark and put each
+# record's History items in place in biz.page_items, kind history (operating/pg/record_history.py
+# pull: applied per record, never swapped whole). The same pattern as plx-plan-pull. Reads the
+# Spark's folder over the Spark runs' ssh login and writes only schema biz. Not enabled by the
+# build: started with the resident shards (deploy/ops/install_plan_resident.sh history-start).
+[Unit]
+Description=PLX record History: put the resident builder's items in place
+After=postgresql.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=30min
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=/etc/plx/ingest.env
+EnvironmentFile=@PLX_SECRETS@/plx.env
+# Reads no business system (SEC-S-05; tests/test_deploy_release.py).
+UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PGAPPNAME=%N
+Environment=PLX_ONTOLOGY_PG=only
+ExecStart=/data/venv/bin/python3 -m operating.pg.record_history pull --dir plx-run/files/data/plx-history/out --every 5
+# nothing stored for 300 s, or a shard's sweep marker unseen for 600 s, fails it: restarted, and
+# past the start limit the unit stays failed: the host's alarm (OnFailure of every plx- unit) says so
+Restart=on-failure
+RestartSec=20
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+CPUWeight=25
+IOWeight=25
+MemoryHigh=1536M
+MemoryMax=2G
+MemorySwapMax=256M
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

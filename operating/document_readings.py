@@ -56,10 +56,19 @@ stored one when the reading ``supersedes`` (``SUPERSEDES``: read ok at high conf
 12-08 hand check's line: 46 fixed, 1 harmed of 100 at high; 7 fixed, 4 harmed at medium);
 the stored type stays beside it with its origin, never replaced in the store (no objects,
 value or link row changes, no digest moves). Every row an apply replaces is kept in
-``ontology.document_reading_undo``; ``undo --run`` restores it. The old Sage record-line rule
-that hid PLX's own invoices and confirmations from every reader
-(``operating.pg.own_issued``, 39,934 objects on 12-08) is retired by migration 0126: its rows
-are kept in the undo table and the hide list can hold no row again.
+``ontology.document_reading_undo``; ``undo --run`` restores it.
+
+The list of supplier-typed objects PLX itself issued (``ontology.own_issued_documents``, read
+by every reader-facing path: ``own_issued.hidden_ids``, the comms views, search, the served
+records, the answer cache) is kept by the readings (``_sync_own_list``), not by the retired
+Sage record-line rule (``operating.pg.own_issued`` build, 39,934 objects on 12-08, its timer
+retired 12-09): an object a high-confidence reading says PLX issued is listed (evidence
+``{"rule": "reading", "run": ...}``); a rule row leaves only when a high-confidence reading
+says the object IS the supplier type it is held as (the rule was wrong for it); a reading
+row leaves when a later reading no longer says PLX issued it. Before 12-15 a read object
+left the list whatever the reading said, and no new one was listed, so PLX's own documents
+read since 12-10 (and ~30k read before) showed as supplier documents wherever a reader does
+not go through ``business_views`` (the one reader that retypes by the reading).
 
 The timer (``plx-document-readings.timer``, ``deploy/spark/document_readings.sh``) reads the
 documents no reading covers yet (``--unread``: keys absent from the standby's readings) on
@@ -100,8 +109,9 @@ Running it live (each check before the next step):
 5. Box: ``apply --share 0.1 --dry-run`` (rolled back, timed), then ``apply``
    (``undo --run <run>`` takes it back).
 6. Live checks: ``status`` (readings by route and type; object types held vs read);
-   ``SELECT count(*) FROM ontology.own_issued_documents`` is 0 and a PLX invoice the hand
-   check names opens for a staff reader with its reading (``document_reading_of``).
+   ``own_issued_listed`` / ``own_issued_retired`` in the apply output, and
+   ``SELECT count(*) FROM ontology.own_issued_documents`` at least the high-confidence own
+   readings of supplier-typed objects (``status``: ``own_read_unlisted`` is 0).
 7. Documents captured later: the timer (above) reads, loads and applies them.
 
 Evidence: isolated-fixture (``operating/tests/test_document_readings.py``) and the measured
@@ -459,10 +469,10 @@ def carrier_lines(doc: Doc) -> list[str]:
 
 
 def user_prompt(doc: Doc) -> str:
-    from operating.card_text import mask_served
-    text = mask_served(doc.text or "")
+    from operating.card_text import mask_model
+    text = mask_model(doc.text or "")
     carried = "\n".join(carrier_lines(doc)) or "(no carrier)"
-    return (f"WHAT CARRIED IT\n{mask_served(carried)}\n\nTHE DOCUMENT (whole, {len(text)} "
+    return (f"WHAT CARRIED IT\n{mask_model(carried)}\n\nTHE DOCUMENT (whole, {len(text)} "
             f"characters)\n<<<\n{text}\n>>>")
 
 
@@ -749,7 +759,8 @@ def claude_read(model: str, *, seconds: float = CLAUDE_SECONDS, session: Optiona
             env = dict(agent_environment(os.environ))
             env["HOME"] = home
             env["CLAUDE_CONFIG_DIR"] = os.path.join(home, ".claude")
-            done = run(argv, input=user, capture_output=True, text=True, timeout=seconds,
+            from operating.card_text import run_model   # the one masked model entry
+            done = run_model(argv, runner=run, input=user, capture_output=True, text=True, timeout=seconds,
                        env=env, cwd=humanize.neutral_dir(), start_new_session=True)
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
             model_ledger.record(FEATURE, prompt=user, ok=False,
@@ -956,13 +967,17 @@ def export(dsn: str, out_dir: Path, *, local: Optional[Read], local_model: str,
            keys: Optional[set[str]] = None,
            share: Optional[float] = None, shard: Optional[tuple[int, int]] = None,
            types: Optional[set[str]] = None, parallel: int = PARALLEL_LOCAL,
-           environ: Optional[Mapping[str, str]] = None, unread: bool = False
-           ) -> dict[str, Any]:
+           environ: Optional[Mapping[str, str]] = None, unread: bool = False,
+           seconds: Optional[float] = None,
+           clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
     """Read the documents of a read-only database (a Spark's standby) into
     ``out_dir/readings.jsonl``; a second export into the same folder skips what it holds
     (a failed reading is read again); ``unread``: also every document the database's own
     readings hold at this ``READ_VER``, read or failed for a reason other than ``RETRY``
-    (the timer's new documents). Nothing caps it; the counts say what was read."""
+    (the timer's new documents). ``seconds``: no new page is begun once this long has passed
+    (``stopped`` ``time_budget``, ``left`` the documents not begun): the run ends with what it
+    read in hand, so its runner loads it and the next run reads the rest. Without it nothing
+    caps the run; the counts say what was read and what is left."""
     import psycopg
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / "readings.jsonl"
@@ -972,7 +987,7 @@ def export(dsn: str, out_dir: Path, *, local: Optional[Read], local_model: str,
             row = json.loads(line)
             if row.get("status") == "ok":
                 done.add(row["doc_key"])
-    started = time.monotonic()
+    started = clock()
     with psycopg.connect(dsn, autocommit=True) as pg:
         covered = _covered(pg, environ)
         if covered is None:
@@ -1005,7 +1020,14 @@ def export(dsn: str, out_dir: Path, *, local: Optional[Read], local_model: str,
                 fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
                 fh.flush()
             for i in range(0, len(todo), PAGE):
-                progress(out_dir, total, done=i, todo=len(todo), started=started)
+                if seconds is not None and clock() - started >= seconds:
+                    total.update(stopped="time_budget", left=len(todo) - i)
+                    progress(out_dir, total, done=i, todo=len(todo), started=started,
+                             clock=clock)
+                    log.warning("document readings: %d of %d documents left for the next run "
+                                "(%.0f s budget spent)", len(todo) - i, len(todo), seconds)
+                    break
+                progress(out_dir, total, done=i, todo=len(todo), started=started, clock=clock)
                 page = todo[i:i + PAGE]
                 gather(pg, page, covered=covered, ours=ours)
                 got = read_documents(page, sink, ours=ours, local=local,
@@ -1022,28 +1044,30 @@ def export(dsn: str, out_dir: Path, *, local: Optional[Read], local_model: str,
                 if got.get("blocked"):
                     total.update(status="blocked", reason=got["blocked"])
                     done_count = total["read"] + sum(total["failed"].values()) + sum(total["withheld"].values())
-                    progress(out_dir, total, done=done_count, todo=len(todo), started=started)
+                    progress(out_dir, total, done=done_count, todo=len(todo), started=started,
+                             clock=clock)
                     log.error("document readings stopped: %s. Unfinished documents remain unread.",
                               got["blocked"])
                     break
             else:
-                progress(out_dir, total, done=len(todo), todo=len(todo), started=started)
+                progress(out_dir, total, done=len(todo), todo=len(todo), started=started,
+                         clock=clock)
     # A worker may exit without identifying a provider failure. With no
     # completed readings, surface retryable work instead of reporting success.
     if not total.get("status") and not total["read"] and any(
             total["failed"].get(reason) for reason in RETRY):
         total.update(status="failed", reason="No documents read, retryable failures remain")
-    total["seconds"] = round(time.monotonic() - started, 1)
+    total["seconds"] = round(clock() - started, 1)
     total.update(claude_usd=round(SPENT["claude_usd"], 4), claude_calls=SPENT["claude_calls"])
     return _receipt(out_dir, total)
 
 
 def progress(out_dir: Path, total: Mapping[str, Any], *, done: int, todo: int,
-             started: float) -> dict[str, Any]:
+             started: float, clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
     """Where the export stands (``out_dir/progress.json`` and one log line): documents
     gone through of those to read this run, the measured rate since it started, and the
     hours left at that rate (None before the first page: nothing measured yet)."""
-    secs = max(time.monotonic() - started, 1e-9)
+    secs = max(clock() - started, 1e-9)
     rate = done / secs if done else None
     now = {"done": done, "todo": todo, "documents": total["documents"],
            "skipped_done": total["skipped_done"], "types": total.get("types"),
@@ -1129,7 +1153,8 @@ def apply(dsn: str, *, share: Optional[float] = None, dry_run: bool = False,
     """Attach every ok reading to the live objects holding its document (module docstring:
     one ``document_object_types`` row each, the rows it changes kept for undo), in one
     transaction under the delta's lock; ``dry_run`` rolls it back (the counts are what a
-    run would change). Nothing is withheld, superseded or removed from the store."""
+    run would change). No object, version or link row of the store changes; the list of
+    PLX's own documents held as a supplier's follows the readings (``_sync_own_list``)."""
     import psycopg
     if share is not None and not 0 < share <= 1:
         raise Refused("share_out_of_range")
@@ -1169,9 +1194,9 @@ def apply(dsn: str, *, share: Optional[float] = None, dry_run: bool = False,
                         f"{TYPES_TABLE}.doc_key, {TYPES_TABLE}.confidence) IS DISTINCT FROM "
                         "(EXCLUDED.held_as, EXCLUDED.read_as, EXCLUDED.doc_key, "
                         "EXCLUDED.confidence)", {"run": run, "at": at}).rowcount
-                    # the retired rule's hide list lets an object go only now that the model
-                    # has read it (kept for undo): nothing it kept out is let in unread
-                    out["own_issued_retired"] = _retire_read(pg, run)
+                    # the list of PLX's own documents held as a supplier's follows the
+                    # readings (kept for undo): nothing it kept out is let in unread
+                    out.update(_sync_own_list(pg, run, at))
                     if dry_run:
                         raise _DryRun()
             except _DryRun:
@@ -1189,20 +1214,48 @@ class _DryRun(Exception):
     pass
 
 
-OWN_LIST = "ontology.own_issued_documents"   # the retired rule's hide list (0038)
+OWN_LIST = "ontology.own_issued_documents"   # supplier-typed objects PLX issued (0038)
+OWN_TYPES = ("SupplierInvoice", "SupplierConfirmation")   # the list's CHECK (0038)
+_HIGH_OK = "d.confidence = 'high'"
+# a high-confidence reading of the object's document says PLX issued it
+_OWN_READ = (f"EXISTS (SELECT 1 FROM {TABLE} r WHERE r.doc_key = d.doc_key AND r.status = "
+             "'ok' AND r.issuer->>'side' = 'own')")
+# every row's evidence is JSON (0038); a row naming no rule is the rule's, never NULL-skipped
+_BY_READING = "coalesce(o.evidence::jsonb->>'rule', '') = 'reading'"
+# the rows a sync lets go: a rule row the reading contradicts (it IS the supplier type it is
+# held as), a reading row whose reading no longer says PLX issued it
+_LEAVES = (f"o.object_id = d.object_id AND {_HIGH_OK} AND ((NOT ({_BY_READING}) AND "
+           f"d.read_as = d.held_as) OR ({_BY_READING} AND NOT {_OWN_READ}))")
 
 
-def _retire_read(pg: Any, run: str) -> int:
-    """Move the hide-list rows of the objects this apply read at high confidence (``dr_read``;
-    the ``SUPERSEDES`` line: a weaker reading leaves the row in place) to the undo table
-    (what = 'own_issued_retired'); the count. No list (a store without 0038): none."""
+def _sync_own_list(pg: Any, run: str, at: str) -> dict[str, int]:
+    """Keep ``OWN_LIST`` to the readings this apply attached (``dr_read``): list each
+    supplier-typed object a high-confidence reading says PLX issued; let a row go only on a
+    high-confidence reading that contradicts it (``_LEAVES``), kept for undo. Counts:
+    ``own_issued_listed``, ``own_issued_retired``, and ``own_issued_unkeyed`` (an own reading
+    whose document has no content digest: the list's key cannot hold it, so it is counted,
+    never silently left out). No list (a store without 0038): nothing."""
     if pg.execute("SELECT to_regclass(%s)", (OWN_LIST,)).fetchone()[0] is None:
-        return 0
+        return {"own_issued_listed": 0, "own_issued_retired": 0, "own_issued_unkeyed": 0}
     pg.execute(f"INSERT INTO {UNDO} (run_id, what, row_data) SELECT %(run)s, "
-               f"'own_issued_retired', to_jsonb(o) FROM {OWN_LIST} o JOIN dr_read d ON "
-               "d.object_id = o.object_id AND d.confidence = 'high'", {"run": run})
-    return pg.execute(f"DELETE FROM {OWN_LIST} o USING dr_read d WHERE d.object_id = "
-                      "o.object_id AND d.confidence = 'high'").rowcount
+               f"'own_issued_retired', to_jsonb(o) FROM {OWN_LIST} o, dr_read d WHERE "
+               f"{_LEAVES}", {"run": run})
+    retired = pg.execute(f"DELETE FROM {OWN_LIST} o USING dr_read d WHERE {_LEAVES}").rowcount
+    own = (f"FROM dr_read d WHERE {_HIGH_OK} AND d.held_as = ANY(%(types)s) AND {_OWN_READ}")
+    listed = pg.execute(
+        f"INSERT INTO {OWN_LIST} (object_id, object_type, content_sha256, evidence, "
+        "detected_at) SELECT d.object_id, d.held_as, substring(d.doc_key from 1 for 64), "
+        "jsonb_build_object('rule', 'reading', 'run', %(run)s::text, 'doc_key', "
+        f"d.doc_key)::text, %(at)s::text {own} AND d.doc_key ~ '^[0-9a-f]{{64}}' "
+        "ON CONFLICT (object_id) DO NOTHING",
+        {"run": run, "at": at, "types": list(OWN_TYPES)}).rowcount
+    unkeyed = pg.execute(f"SELECT count(*) {own} AND d.doc_key !~ '^[0-9a-f]{{64}}'",
+                         {"types": list(OWN_TYPES)}).fetchone()[0]
+    if unkeyed:
+        log.warning("document readings: %d objects read as PLX's own have no content digest "
+                    "and cannot be listed in %s", unkeyed, OWN_LIST)
+    return {"own_issued_listed": listed, "own_issued_retired": retired,
+            "own_issued_unkeyed": int(unkeyed)}
 
 
 def undo(dsn: str, run: str, *, lock_wait: float = LOCK_WAIT) -> dict[str, int]:
@@ -1221,6 +1274,12 @@ def undo(dsn: str, run: str, *, lock_wait: float = LOCK_WAIT) -> dict[str, int]:
                     f"{TYPES_TABLE}, u.row_data)).* FROM {UNDO} u WHERE u.run_id = %(run)s "
                     "AND u.what = 'object_type' ON CONFLICT (object_id) DO NOTHING",
                     {"run": run}).rowcount
+                # the rows this run listed go first, then the rows it let go come back
+                unlisted = pg.execute(
+                    f"DELETE FROM {OWN_LIST} o WHERE o.evidence::jsonb @> "
+                    "jsonb_build_object('rule', 'reading', 'run', %(run)s::text)",
+                    {"run": run}).rowcount \
+                    if pg.execute("SELECT to_regclass(%s)", (OWN_LIST,)).fetchone()[0] else 0
                 back = pg.execute(
                     f"INSERT INTO {OWN_LIST} SELECT (jsonb_populate_record(NULL::{OWN_LIST}, "
                     f"u.row_data)).* FROM {UNDO} u WHERE u.run_id = %(run)s AND u.what = "
@@ -1231,13 +1290,14 @@ def undo(dsn: str, run: str, *, lock_wait: float = LOCK_WAIT) -> dict[str, int]:
             pg.execute(_RELEASE)
     from operating.pg import own_issued
     own_issued.forget()
-    return {"removed": removed, "restored": restored, "own_issued_restored": back}
+    return {"removed": removed, "restored": restored, "own_issued_restored": back,
+            "own_issued_unlisted": unlisted}
 
 
 # The objects held as a supplier document type whose reading (ok, high confidence: the
 # ``SUPERSEDES`` line) says PLX itself issued the document: kept out of SUPPLIER facts (a
-# supplier's confirmation, invoice or promise) by ``own_issued.supplier_excluded_ids``. They
-# stay readable everywhere else (hide nothing).
+# supplier's confirmation, invoice or promise) by ``own_issued.supplier_excluded_ids``, and
+# listed in ``OWN_LIST`` by ``_sync_own_list`` for every reader-facing path.
 OWN_ISSUED_SQL = (f"SELECT t.object_id FROM {TYPES_TABLE} t JOIN {TABLE} r ON r.doc_key = "
                   "t.doc_key WHERE r.status = 'ok' AND t.confidence = 'high' AND "
                   "r.issuer->>'side' = 'own' AND t.held_as = ANY(%s)")
@@ -1277,16 +1337,22 @@ def retyped_ids(pg: Any) -> frozenset[str]:
 
 def status(pg: Any) -> dict[str, Any]:
     """The readings by status, reason, route and record type; the objects by the type
-    held and the type read (whether it supersedes); the retired hide list's rows (0)."""
+    held and the type read (whether it supersedes); the own-issued list's rows and the own
+    readings it does not hold."""
     rows = pg.execute(
         f"SELECT status, coalesce(reason, ''), route, coalesce(record_type, ''), count(*) "
         f"FROM {TABLE} GROUP BY 1, 2, 3, 4 ORDER BY 5 DESC").fetchall()
     types = pg.execute(
         f"SELECT held_as, read_as, confidence = 'high', count(*) FROM {TYPES_TABLE} "
         "GROUP BY 1, 2, 3 ORDER BY 4 DESC").fetchall()
-    hidden = pg.execute("SELECT count(*) FROM ontology.own_issued_documents").fetchone()[0]
+    hidden = pg.execute(f"SELECT count(*) FROM {OWN_LIST}").fetchone()[0]
+    # objects a high reading says PLX issued that the list does not hold (0 after an apply,
+    # but for documents without a content digest: ``own_issued_unkeyed``)
+    unlisted = pg.execute(
+        f"SELECT count(*) FROM ({OWN_ISSUED_SQL}) x WHERE NOT EXISTS (SELECT 1 FROM "
+        f"{OWN_LIST} o WHERE o.object_id = x.object_id)", (list(OWN_TYPES),)).fetchone()[0]
     return {"readings": [list(r) for r in rows], "object_types": [list(r) for r in types],
-            "hide_list_rows": int(hidden)}
+            "hide_list_rows": int(hidden), "own_read_unlisted": int(unlisted)}
 
 
 # --------------------------------------------------------------------------- the CLI
@@ -1332,6 +1398,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "these types (read them first; a later run reads the rest); 'records': "
                     "every record type of the profile file, 'files': the carriers' types")
     ex.add_argument("--parallel", type=int, default=PARALLEL_LOCAL)
+    ex.add_argument("--seconds", type=float, help="begin no new page after this many seconds: "
+                    "the rest is left for the next run (counted as left)")
     ex.add_argument("--unread", action="store_true", help=(
         "skip every document the database's own readings already hold (new documents)"))
     ld = sub.add_parser("load", help="put an export's readings in place (box)")
@@ -1350,6 +1418,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format="%(asctime)s %(levelname)s %(message)s")
     if args.cmd == "export":
+        if args.seconds is not None and not 0 < args.seconds < float("inf"):
+            raise SystemExit("--seconds needs a positive number of seconds")
         local = local_read(args.local_url, args.local_model) if args.local_url else None
         session = _ClaudeRun()
         escalate, emodel = _escalation(args.escalate, session)
@@ -1377,7 +1447,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         got = export(args.dsn, args.out, local=local, local_model=args.local_model,
                      escalate=escalate, escalate_model=emodel, mapper=mapper, keys=keys,
                      share=args.share, types=_types_arg(args.types),
-                     shard=shard, parallel=args.parallel, unread=args.unread)
+                     shard=shard, parallel=args.parallel, unread=args.unread,
+                     seconds=args.seconds)
         print(json.dumps(got, sort_keys=True))
         return 0 if got["status"] == "ok" else 2
     import psycopg

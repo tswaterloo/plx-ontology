@@ -103,6 +103,26 @@ class Finder(unittest.TestCase):
         self.assertEqual(params, {"w0": "%coa%", "w1": "%glycerin%"})
         self.assertEqual(file_finder._like("50%_x"), "%50\\%\\_x%")
 
+    def test_a_signature_picture_is_listed_only_when_its_extension_is_typed(self) -> None:
+        """12-15 trust watch: signature images (image003.png, one digest in 155,695 messages)
+        were listed as files. A mail attachment whose bytes are a picture of a mail's layout
+        (``mail_layout``, by digest) is not listed by a name search; typing its extension
+        reaches it, and the same name with other bytes (a pasted screenshot) stays listed."""
+        logo = "c" * 64
+        self.rows = [mail(1, logo, "image003.png", "2026-11-20T10:00:00+00:00"),
+                     mail(2, D1, "image003.png", "2026-11-21T10:00:00+00:00")]
+        self.allowed = {ALICE[1]: {r[1] for r in self.rows}}
+        asked: list[list[str]] = []
+        self.backend.file_layout = lambda digests: asked.append(list(digests)) or \
+            {d for d in digests if d == logo}
+        got = self.files(ALICE, q="image003")
+        self.assertEqual([i["handle"] for i in got["items"]], [self.rows[1][1]])
+        self.assertEqual(got["total"], 1)
+        self.assertEqual(asked[-1], sorted({logo, D1}))
+        typed = self.files(ALICE, q="image003 .png")
+        self.assertEqual(sorted(i["handle"] for i in typed["items"]),
+                         sorted(r[1] for r in self.rows))
+
     def test_a_name_holding_the_words_ranks_before_a_word_inside_another(self) -> None:
         self.rows = [mail(1, D1, "ETHYLHEXYLGLYCERIN------COA.pdf", "2026-11-25T10:00:00+00:00"),
                      sp(2, "spec.pdf", "2026-11-24T10:00:00+00:00"),

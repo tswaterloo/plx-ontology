@@ -422,33 +422,43 @@ def coa_mail_parties(
 ) -> dict[str, tuple[str, list[str], list[str], list[str]]]:
     """Read ``handle -> (email_object_id, suppliers[], customers[], rec_marks[])`` from
     ``biz.emails`` for the given parent email handles (explicitly non-excluded emails only).
-    Returns ``{}`` gracefully when ``biz.emails`` is not present yet."""
+
+    Read on the reader's live Postgres session (``PgCompatConnection._pg``, under its lock),
+    never its private held handle: the idle reaper (``pool.reap_idle``, 15 s) closes that
+    handle while a view's whole-type reads run on stream connections, and a read on it then
+    failed and was dropped as ``{}`` (12-15: every certificate lost its mail-party customer
+    and supplier on the builds whose worker reused a warm reader, ~7.5k rows flipping back and
+    forth between runs). A failed read raises (the view keeps its old table, recorded);
+    ``biz.emails`` not built yet is said on the log and gives ``{}``. A reader without a
+    Postgres session (SQLite fixtures) has no ``biz.emails``: ``{}``."""
     if not mail_handles:
         return {}
     from operating.pg import business_views as bv
 
-    pg = getattr(getattr(rd, "conn", None), "_conn", None)
-    if pg is None:
+    conn = getattr(rd, "conn", None)
+    lock = getattr(conn, "_lock", None)
+    if lock is None or not hasattr(type(conn), "_pg"):
         return {}
-    try:
-        reg = pg.execute("SELECT to_regclass(%s)", (f"{bv.SCHEMA}.emails",)).fetchone()
-    except Exception as exc:
-        _LOG.debug("coa_mail_parties: skipping biz.emails lookup (%s)", exc)
-        return {}
+    table = f"{bv.SCHEMA}.emails"
+    with lock:
+        reg = conn._pg.execute("SELECT to_regclass(%s)", (table,)).fetchone()
     if not reg or reg[0] is None:
+        _LOG.warning("coa_mail_parties: %s is not built yet: no certificate gets its parent "
+                     "email's customer or supplier in this build", table)
         return {}
     out: dict[str, tuple[str, list[str], list[str], list[str]]] = {}
     handles = sorted(mail_handles)
     for lo in range(0, len(handles), 5000):
         batch = handles[lo:lo + 5000]
-        rows = pg.execute(
-            f"SELECT handle, object_ids[1], coalesce(suppliers, '{{}}'), "
-            f"coalesce(customers, '{{}}'), coalesce(rec_marks, '{{}}') "
-            f"FROM {bv.SCHEMA}.emails "
-            "WHERE handle = ANY(%s) AND excluded IS FALSE "
-            "AND (cardinality(suppliers) > 0 OR cardinality(customers) > 0)",
-            (batch,),
-        ).fetchall()
+        with lock:
+            rows = conn._pg.execute(
+                f"SELECT handle, object_ids[1], coalesce(suppliers, '{{}}'), "
+                f"coalesce(customers, '{{}}'), coalesce(rec_marks, '{{}}') "
+                f"FROM {table} "
+                "WHERE handle = ANY(%s) AND excluded IS FALSE "
+                "AND (cardinality(suppliers) > 0 OR cardinality(customers) > 0)",
+                (batch,),
+            ).fetchall()
         for h, oid, sups, custs, rmarks in rows:
             if h and oid:
                 out[h] = (oid, list(sups or ()), list(custs or ()), list(rmarks or ()))

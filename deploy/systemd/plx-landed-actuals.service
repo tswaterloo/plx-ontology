@@ -1,0 +1,27 @@
+# Landed-cost recorded actuals (scripts/duty_actual_report.py): duty and inbound freight
+# charges from the Sage AP lines, linked to purchase orders, with the history estimates,
+# written to <state>/landed-actuals/landed_actuals.json, which the live landed cost reads
+# (operating.duty_actual.ActualsFile). Read from the host's source mirror file (read-only,
+# --mirror): the ingest keeps it current every cycle, so this job holds no key, makes no
+# request and reads no business system. About 500k rows of 14 relations. Nightly: AP
+# charges post during the business day.
+# Prints counts and codes only (read_from names the mirror's oldest refresh it used).
+[Unit]
+Description=PLX landed-cost recorded actuals (duty and freight from Sage AP)
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/data/venv/bin/python3 -m scripts.duty_actual_report /data/plx-state/landed-actuals/report --state-dir /data/plx-state --mirror /data/plx-state/case-runtime/source-mirror.sqlite
+Slice=plx-bg.slice
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=10
+IOWeight=10
+MemoryHigh=2G
+MemoryMax=3G
+TimeoutStartSec=30min
+UMask=0077

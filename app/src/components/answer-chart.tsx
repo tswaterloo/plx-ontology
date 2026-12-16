@@ -11,7 +11,7 @@ import { EmailDraftButton } from "@/components/email-draft-button";
 import { INK, full } from "@/components/charts/scale";
 import { ShowWork } from "@/components/query-work";
 import { proposeMeasureCandidate, readStatement, saveInsight } from "@/lib/api";
-import { plainError } from "@/lib/errors";
+import { plainError, statementError } from "@/lib/errors";
 import { formatDate } from "@/lib/format";
 import { useAuth } from "@/components/auth";
 import { pinChartSpec, type AskChart, type ChartSpec } from "@/components/ask-answer-helpers";
@@ -39,6 +39,7 @@ export function ChartSaves({
   const theme = useChartTheme();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState("");
+  const [making, setMaking] = useState("");   // the server's words while the model makes a file
   const [copied, setCopied] = useState(false);
   const [problem, setProblem] = useState("");
   const rootRef = useRef<HTMLDivElement>(null);
@@ -68,10 +69,11 @@ export function ChartSaves({
       setProblem(plainError(err));
     } finally {
       setBusy("");
+      setMaking("");
     }
   };
   const svgs = () => Array.from(figure.current?.querySelectorAll<SVGSVGElement>("svg[data-chart-svg]") ?? []);
-  // tables and KPI tiles are not drawings: Excel / PowerPoint / Word / PDF carry them
+  // tables and KPI tiles are not drawings: their rows go as Excel, CSV or a file the model makes
   const png = !["table", "kpi"].includes(chart.kind);
   const pick = (what: string, job: () => Promise<void>) => {
     setOpen(false);
@@ -108,7 +110,7 @@ export function ChartSaves({
               </button>
             )}
             {FILES.map((f) => (
-              <button key={f.format} type="button" role="menuitem" className={item} disabled={!!busy} onClick={() => pick(f.format, () => saveFile(chart, f.format))}>
+              <button key={f.format} type="button" role="menuitem" className={item} disabled={!!busy} onClick={() => pick(f.format, () => saveFile(chart, f.format, setMaking))}>
                 {f.label}
               </button>
             ))}
@@ -143,6 +145,7 @@ export function ChartSaves({
           </div>
         )}
       </div>
+      {making && <span className="ml-1" role="status" data-testid="chart-file-making">{making}</span>}
       {problem && <span className="ml-1" role="alert">{problem}</span>}
     </span>
   );
@@ -311,7 +314,7 @@ function ChartWork({ chart }: { chart: AskChart }) {
       setFirst(got);
       setNow(got);
     } catch (e) {
-      setProblem(plainError(e));
+      setProblem(statementError(e));
     } finally {
       setBusy(false);
     }

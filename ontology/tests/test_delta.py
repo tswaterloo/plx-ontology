@@ -11,6 +11,7 @@ builds run the production build steps (``operating.build_steps.post_project``).
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import timedelta
 import json
 import os
@@ -303,6 +304,41 @@ class DeltaEquivalenceTests(DeltaCase):
         self.assertEqual(set(folded), set(owned) | set(later))
         self.assertEqual(delta.compare(Path(fold["store"]), newer, folded)["differ"], 0)
 
+    def test_a_record_opened_without_a_mark_is_not_followed_again_on_a_restamp(self):
+        """A record a cycle opens with no discovery mark (a back-link here; the reproject
+        queue alike) is judged against the version served for it: a later restamp of it
+        projects nothing (12-14: every purchase order re-followed with its closure after
+        a migration's reproject, a 3 h cycle), and a real change is still followed."""
+        self.capture(T1)
+        base = self.full("gen1.sqlite")
+        self.fake.set("public.app_purchase_order_line", "l1", purchase_order_id="po-b")
+        self.capture(T2)
+        first = self.cycle(base)
+        po_b = next(o for o in self.owned(first["store"]) if '"po-b"' in o)
+        key = ["public.app_purchase_order", '{"id":"po-b"}']
+        state = delta.State(self.root / "delta" / "state.sqlite")
+        self.addCleanup(state.close)
+        self.assertIsNone(state.marks_for("portal_api", [tuple(key)])[tuple(key)])
+        self.fake.set("public.app_purchase_order", "po-b",
+                      custom_fields={"source": "portal", "etl_run": 3})
+        self.capture(T2 + timedelta(minutes=30))
+        again = self.cycle(base)
+        self.assertEqual(again["new_changes"]["portal_api"], 0, again)
+        self.assertEqual(again["layer"], "none: nothing new")
+        self.assertEqual(again["portal_unmarked"], {"judged": 1, "served": 1, "settled": 1})
+        self.assertIsNotNone(state.marks_for("portal_api", [tuple(key)])[tuple(key)])
+        self.fake.set("public.app_purchase_order", "po-b", status="CLOSED")
+        self.capture(T2 + timedelta(hours=1))
+        later = self.cycle(base)
+        self.assertIn(po_b, self.owned(later["store"]))
+        # a baseline only from this mirror file's handles: another file's capture ids
+        # never compare, so a record with none is followed (fail closed)
+        other = sqlite3.connect(":memory:")
+        other.execute("CREATE TABLE mirror_meta (name TEXT, value TEXT)")
+        other.execute("INSERT INTO mirror_meta VALUES ('generation', '0123456789abcdef')")
+        with closing(delta.Base(base)) as served:
+            self.assertEqual(delta.served_captures(served, other, [tuple(key)]), {})
+
     def test_a_record_restamped_after_its_layer_is_not_projected_again(self):
         """The Portal ETL rewrites rows it did not change: a record a layer holds whose
         newer version reads the same on every path the build reads is not projected
@@ -342,6 +378,52 @@ class DeltaEquivalenceTests(DeltaCase):
         newest = self.full("gen-changed.sqlite")
         self.assertEqual(delta.compare(Path(later["store"]), newest, [po_a, *r1])["differ"],
                          0)
+
+    def test_restamps_compared_by_worker_processes_decide_as_one_process_does(self):
+        # the same scenario with every comparison made by worker processes (a task a key)
+        from ontology import delta_restamp
+        with mock.patch.object(delta_restamp, "PARALLEL_JOBS", 1), \
+                mock.patch.object(delta_restamp, "PARALLEL_CHUNK", 1), \
+                mock.patch.object(delta, "memory_room", return_value=64 * GiB), \
+                mock.patch.dict(os.environ, {"PLX_BUILD_WORKERS": "3"}):
+            self.test_a_record_restamped_after_its_layer_is_not_projected_again()
+        state = delta.State(self.root / "delta" / "state.sqlite")
+        self.addCleanup(state.close)
+        self.assertGreater(state.get("portal_compared")["jobs"], 0)
+        self.assertGreater(state.get("portal_compared")["workers"], 1)
+
+    def test_the_restamp_comparisons_in_parts_equal_one_process_at_n_1_10_60(self):
+        from ontology import delta_restamp
+        keys = self._many_versions()
+        # and orders rewritten where no projection reads (restamps, as the Portal ETL does)
+        self.fake.set("public.app_purchase_order", "po-a",
+                      custom_fields={"source": "etl", "fmGeneratedPoId": 1, "etl_run": 3})
+        self.capture(T2 + timedelta(hours=2))
+        with closing(sqlite3.connect(self.mirror_path)) as conn:
+            keys = sorted(set(keys) | set(conn.execute(
+                "SELECT relation, key_json FROM row_current")))
+            first = dict(conn.execute("SELECT relation || key_json, min(capture_id) FROM "
+                                      "row_version GROUP BY 1"))
+            now = dict(conn.execute("SELECT relation || key_json, max(capture_id) FROM "
+                                    "row_current GROUP BY 1"))
+        jobs = [(k, first.get(k[0] + k[1], now[k[0] + k[1]]), now[k[0] + k[1]]) for k in keys]
+        plan = delta.Plan(self.schema)
+        for n in (1, 10, 60):
+            state = delta.State(self.root / f"restamps-{n}.sqlite")
+            self.addCleanup(state.close)
+            one = delta.Restamps(state, plan, True)
+            parts = delta.Restamps(state, plan, True)
+            with closing(delta._ro(self.mirror_path)) as conn:
+                serial = one.same_many(conn, self.mirror_path, jobs[:n], workers=1)
+                with mock.patch.object(delta_restamp, "PARALLEL_JOBS", 1), \
+                        mock.patch.object(delta_restamp, "PARALLEL_CHUNK", 4):
+                    parallel = parts.same_many(conn, self.mirror_path, jobs[:n], workers=3)
+            self.assertEqual(parallel, serial, n)
+            self.assertEqual(parts.checked, one.checked, n)
+            self.assertEqual(len(parallel), n)
+            self.assertEqual(parts.compared["workers"], min(3, -(-n // 4)) if n > 1 else 1)
+        self.assertIn(True, serial)
+        self.assertIn(False, serial)
 
     def served_by(self, object_id):
         """The store of the newest published layer owning ``object_id`` (None: served)."""
@@ -392,6 +474,149 @@ class DeltaEquivalenceTests(DeltaCase):
         self.assertEqual(delta.compare(Path(report["store"]), self.full("gen2.sqlite"),
                                        owned)["differ"], 0)
 
+    def test_a_failed_subset_build_fails_the_cycle_after_the_others_finish(self):
+        # the subsets are built at once: one failing still fails the cycle (nothing
+        # published, its change left open), and the builds beside it ran to their end
+        finished = []
+
+        def slow():
+            time.sleep(0.2)
+            finished.append("slow")
+
+        def broken():
+            raise RuntimeError("subset cut")
+        with self.assertRaisesRegex(RuntimeError, "subset cut"):
+            delta.build_subsets({"broken": broken, "slow": slow})
+        self.assertEqual(finished, ["slow"])
+        self.capture(T1)
+        base = self.full("gen1.sqlite")
+        self.fake.set("public.app_purchase_order", "po-a", status="RECEIVED")
+        self.capture(T2)
+        with mock.patch.object(delta, "mirror_subset", side_effect=RuntimeError("cut")):
+            with self.assertRaisesRegex(RuntimeError, "cut"):
+                self.cycle(base)
+        self.assertFalse((self.root / "delta" / delta.POINTER).exists())
+        report = self.cycle(base)
+        self.assertEqual(set(report["subsets"]), {"portal_api"})
+        self.assertIn("seconds", report["subsets"]["portal_api"])
+        # each source's scan and each discovery step says its seconds
+        self.assertLessEqual({"portal_api", "reproject", "awaited", "held"},
+                             set(report["discover_seconds"]))
+        owned = self.owned(report["store"])
+        self.assertTrue(any('"po-a"' in o for o in owned), owned)
+        self.assertEqual(delta.compare(Path(report["store"]), self.full("gen2.sqlite"),
+                                       owned)["differ"], 0)
+
+    def test_the_mirror_subset_leaves_out_the_key_log_and_keeps_every_row_read(self):
+        self.capture(T1)
+        self.fake.set("public.app_purchase_order", "po-a", status="RECEIVED")
+        self.capture(T2)
+        with sqlite3.connect(self.mirror_path) as live:
+            logged = live.execute("SELECT count(*) FROM key_log").fetchone()[0]
+            keys = live.execute("SELECT relation, key_json FROM row_current").fetchall()
+        self.assertGreater(logged, 0)   # the writer's triggers filled it
+        out = self.root / "subset.sqlite"
+        delta.mirror_subset(self.mirror_path, out, keys)
+        with sqlite3.connect(out) as sub, sqlite3.connect(self.mirror_path) as live:
+            self.assertEqual(sub.execute("SELECT count(*) FROM key_log").fetchone()[0], 0)
+            for table in ("row_current", "row_version", "row_removal", "capture",
+                          "capture_state", "relation_state", "mirror_meta"):
+                self.assertEqual(sorted(sub.execute(f"SELECT * FROM {table}").fetchall()),
+                                 sorted(live.execute(f"SELECT * FROM {table}").fetchall()),
+                                 table)
+
+    def _mirror_rows(self, path):
+        """Every row of every table a mirror subset holds, in its rowid order."""
+        with closing(sqlite3.connect(path)) as conn:
+            return {table: conn.execute(f"SELECT * FROM {table}" + (
+                        "" if "WITHOUT ROWID" in sql.upper() else " ORDER BY rowid")).fetchall()
+                    for table, sql in conn.execute(
+                        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT "
+                        "LIKE 'sqlite_%'")}
+
+    def _many_versions(self):
+        """A mirror with 60 more lines, each with three versions, and one removed."""
+        lines = self.fake.tables["public.app_purchase_order_line"]
+        for n in range(60):
+            lines.append({"id": f"m{n:02d}", "purchase_order_id": "po-a", "quantity": "1",
+                          "uom": "EA", "unit_cost": "1"})
+        self.capture(T1)
+        for step, at in enumerate((T2, T2 + timedelta(hours=1)), 2):
+            for n in range(0, 60, 2):
+                self.fake.set("public.app_purchase_order_line", f"m{n:02d}", quantity=str(step))
+            if step == 3:
+                lines[:] = [row for row in lines if row["id"] != "m05"]
+            self.capture(at)
+        with closing(sqlite3.connect(self.mirror_path)) as conn:
+            return sorted(conn.execute("SELECT DISTINCT relation, key_json FROM row_version "
+                                       "UNION SELECT relation, key_json FROM row_current"))
+
+    def test_a_mirror_subset_read_in_parts_holds_the_one_readers_rows_in_its_order(self):
+        from ontology import delta_subsets
+        keys = self._many_versions()
+        self.assertGreater(len(keys), 60)
+        for n in (1, 10, 60):
+            want = keys[:n]
+            with mock.patch.object(delta_subsets, "MIRROR_READERS", 1):
+                one = delta.mirror_subset(self.mirror_path, self.root / f"one-{n}.sqlite", want)
+            with mock.patch.object(delta_subsets, "MIRROR_READERS", 4), \
+                    mock.patch.object(delta_subsets, "MIRROR_PART_KEYS", 1), \
+                    mock.patch.object(delta_subsets, "MIRROR_BLOCK_KEYS", 3):
+                parts = delta.mirror_subset(self.mirror_path, self.root / f"parts-{n}.sqlite",
+                                            want)
+            self.assertEqual(one["serial"], "small")
+            self.assertEqual((parts["parts"], parts.get("serial")), (min(4, n), None)
+                             if n > 1 else (1, "small"))
+            rows = self._mirror_rows(self.root / f"parts-{n}.sqlite")
+            self.assertEqual(rows, self._mirror_rows(self.root / f"one-{n}.sqlite"), n)
+            # every version of each wanted key, none lost or doubled, no other key
+            held = {(r[0], r[1]) for t in ("row_current", "row_version") for r in rows[t]}
+            self.assertEqual(held, set(want))
+            self.assertEqual(rows["key_log"], [])
+            self.assertEqual(list(self.root.glob(f"parts-{n}.sqlite.part-*")), [])
+        # a caller with no change mark to check the readers by: the one transaction, said
+        with mock.patch.object(delta_subsets, "MIRROR_READERS", 4), \
+                mock.patch.object(delta_subsets, "MIRROR_PART_KEYS", 1):
+            plain = delta_subsets.mirror_subset(self.mirror_path, self.root / "plain.sqlite",
+                                                keys)
+        with mock.patch.object(delta_subsets, "MIRROR_READERS", 1):
+            delta.mirror_subset(self.mirror_path, self.root / "one.sqlite", keys)
+        self.assertEqual((plain["parts"], plain["serial"]), (1, "no_mark"))
+        self.assertEqual(self._mirror_rows(self.root / "plain.sqlite"),
+                         self._mirror_rows(self.root / "one.sqlite"))
+
+    def test_a_mirror_snapshot_moving_between_reader_opens_is_read_again_or_in_one(self):
+        # a capture committing while the readers open moves the mark: they all open
+        # again; still moving after every try, the rows are read in the one transaction
+        from ontology import delta_subsets
+        keys = self._many_versions()
+        real = delta._snapshot_mark
+        moves = {"left": 1}
+
+        def moving(conn, schema):
+            mark = real(conn, schema)
+            if conn.row_factory is not sqlite3.Row and moves["left"]:   # a reader
+                moves["left"] -= 1
+                return ("moved",)
+            return mark
+        with mock.patch.object(delta_subsets, "MIRROR_READERS", 3), \
+                mock.patch.object(delta_subsets, "MIRROR_PART_KEYS", 1), \
+                mock.patch.object(delta_subsets, "MIRROR_BLOCK_KEYS", 4):
+            with mock.patch.object(delta, "_snapshot_mark", side_effect=moving):
+                again = delta.mirror_subset(self.mirror_path, self.root / "again.sqlite", keys)
+            moves["left"] = 10 ** 6
+            with mock.patch.object(delta, "_snapshot_mark", side_effect=moving):
+                serial = delta.mirror_subset(self.mirror_path, self.root / "serial.sqlite",
+                                             keys)
+        with mock.patch.object(delta_subsets, "MIRROR_READERS", 1):
+            delta.mirror_subset(self.mirror_path, self.root / "one.sqlite", keys)
+        self.assertEqual((again["parts"], again["snapshot_tries"], again.get("serial")),
+                         (3, 1, None))
+        self.assertEqual((serial["parts"], serial["serial"]), (1, "snapshot_moved"))
+        one = self._mirror_rows(self.root / "one.sqlite")
+        self.assertEqual(self._mirror_rows(self.root / "again.sqlite"), one)
+        self.assertEqual(self._mirror_rows(self.root / "serial.sqlite"), one)
+
     def test_a_cycle_without_room_for_its_size_is_refused_and_its_changes_kept(self):
         """11-11: cycles failed "database or disk is full" and near the memory limit an
         hour in. A cycle short of disk (work and temp) or memory for the records it follows
@@ -406,7 +631,7 @@ class DeltaEquivalenceTests(DeltaCase):
         self.assertEqual(refused["status"], "preflight_refused", refused)
         self.assertGreaterEqual(refused["preflight"]["records"], 1)
         self.assertTrue(all(k.startswith("disk:") for k in refused["preflight"]["short"]))
-        with mock.patch.object(delta, "_memory_room", return_value=1 << 20):
+        with mock.patch.object(delta, "memory_room", return_value=1 << 20):
             refused = self.cycle(base)
         self.assertEqual(list(refused["preflight"]["short"]), ["memory"], refused)
         self.assertFalse((self.root / "delta" / delta.POINTER).exists())
@@ -1172,6 +1397,80 @@ class CandidateMarkTests(unittest.TestCase):
             self.state.conn.set_progress_handler(None, 0)
 
 
+class OutOfOrderCaptureTests(unittest.TestCase):
+    """Mirror captures end out of id order: a capture's id is taken when it starts and its
+    rows are written when it ends. A capture still running when a scan reads must never
+    leave the rows of a later, shorter capture behind the cursor (12-14: a 3.5 h
+    sage.ap_tcr capture wrote its rows after a 25 s sage.oe_invoice_detail one; that one's
+    rows were never discovered and 18 invoices were served without lines)."""
+
+    REL = "sage.oe_invoice_detail"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "mirror.sqlite"
+        with closing(sqlite3.connect(self.path)) as c:
+            c.executescript(
+                "CREATE TABLE row_current (relation TEXT, key_json TEXT, capture_id INTEGER);"
+                "CREATE TABLE capture (capture_id INTEGER PRIMARY KEY, reason TEXT);"
+                "CREATE TABLE capture_state (capture_id INTEGER PRIMARY KEY, state TEXT);"
+                "CREATE TABLE row_removal (relation TEXT, key_json TEXT, basis TEXT, "
+                "since TEXT, until TEXT);")
+        self.state = delta.State(Path(tmp.name) / "state.sqlite")
+        self.addCleanup(self.state.close)
+        self.base = mock.Mock(built_at="", freshness={})
+        self.base.mark.return_value = None
+        self.plan = mock.Mock()
+        self.plan.relations.return_value = {self.REL, "sage.ap_tcr"}
+        self.plan.by_relation = {}
+
+    def write(self, capture: int, rows: int, relation: str = REL, *, start: bool = True,
+              end: bool = True) -> None:
+        """A capture starting (its id, in progress) and/or ending (its rows written)."""
+        with closing(sqlite3.connect(self.path)) as c, c:
+            if start:
+                c.execute("INSERT INTO capture VALUES (?, 'r')", (capture,))
+                c.execute("INSERT INTO capture_state VALUES (?, 'in_progress')", (capture,))
+            if end:
+                c.executemany("INSERT INTO row_current VALUES (?, ?, ?)",
+                              [(relation, json.dumps({"k": f"{capture}-{i}"}), capture)
+                               for i in range(rows)])
+                c.execute("UPDATE capture_state SET state = 'complete' WHERE capture_id = ?",
+                          (capture,))
+
+    def scan(self) -> set[str]:
+        delta.portal_changes(self.path, self.base, self.state, self.plan)
+        return {json.loads(k)["k"] for rel, k in self.state.changed("portal_api")}
+
+    def test_a_long_capture_ending_late_never_hides_a_shorter_later_one(self):
+        self.write(1, 5)
+        self.assertEqual(len(self.scan()), 5)
+        self.write(2, 0, "sage.ap_tcr", end=False)   # starts, runs for hours
+        self.write(3, 4)                              # starts and ends meanwhile
+        self.assertEqual(len(self.scan()), 9)         # the scan sees 3 while 2 runs
+        self.write(4, 2)                              # a later short one ends
+        self.write(2, 40, "sage.ap_tcr", start=False)  # then the long one's rows land
+        self.write(5, 3)
+        found = self.scan()
+        self.assertEqual(found, {f"{c}-{i}" for c, n in ((1, 5), (2, 40), (3, 4), (4, 2),
+                                                          (5, 3)) for i in range(n)})
+        # nothing in progress: the cursor is the newest capture read
+        self.assertEqual(self.state.get("portal_capture"), 5)
+
+    def test_the_cursor_waits_below_a_capture_in_progress(self):
+        self.write(1, 2)
+        self.write(2, 0, "sage.ap_tcr", end=False)
+        self.write(3, 2)
+        self.scan()
+        self.assertEqual(self.state.get("portal_capture"), 1)
+        # an older mirror keeps no capture state: its captures are written whole
+        with closing(sqlite3.connect(self.path)) as c, c:
+            c.execute("DROP TABLE capture_state")
+        self.scan()
+        self.assertEqual(self.state.get("portal_capture"), 3)
+
+
 class HeldQueueTests(unittest.TestCase):
     """The held queue (``State.hold``/``take``): N held records come back a batch at a
     time, the longest queued first, none lost or taken twice, the open ones never more
@@ -1735,17 +2034,6 @@ class LayerReleaseTests(unittest.TestCase):
         delta.prune(self.dir, keep={self.small.resolve()}, grace=0)
         self.assertTrue(self.unapplied.exists())
 
-    def test_the_cycle_workers_fit_the_memory_bound(self):
-        """GA-F5: 14 workers peaked at 9.7 GB together; the count is cut to the bound."""
-        report = {}
-        self.assertEqual(delta.memory_workers(14, {}, report),
-                         delta.DELTA_MEMORY_BYTES // delta.WORKER_PEAK_BYTES)
-        self.assertEqual(report["workers_memory_bound"]["asked"], 14)
-        self.assertEqual(delta.memory_workers(2, {}, {}), 2)
-        self.assertEqual(delta.memory_workers(14, {"PLX_DELTA_MEMORY_BYTES": "1"}, {}), 1)
-        for off in ("0", "lots"):
-            self.assertEqual(delta.memory_workers(14, {"PLX_DELTA_MEMORY_BYTES": off}, {}), 14)
-
     def test_an_old_small_layer_leaves_by_age(self):
         self.every_reader_took([self.small, self.big])
         old = self.now - (delta.RELEASE_DAYS + 0.5) * 86400
@@ -1819,3 +2107,202 @@ class EtlCopyDeltaTests(DeltaCase):
         owned = [o.split(":", 2)[2] for o in self.owned(report["store"])
                  if o.startswith("SalesOrderLine:")]
         self.assertEqual(sorted(owned), ['{"id":"new"}', '{"id":"old"}'])
+
+
+GiB = 1 << 30
+
+
+class WorkerSizingTests(unittest.TestCase):
+    """12-15: the delta ran 14 workers under a 10G bound inside a 22G slice it shares; its
+    own pages were reclaimed and read again (memory.pressure full 32-83%) and cycles ran
+    16-56 min. Every pool's workers are sized from the memory left when it starts: the
+    least room of the system and of each cgroup level with a bound."""
+
+    def setUp(self):
+        # no stage peak of another test's cycle (``delta.PEAKS`` is the process's)
+        patcher = mock.patch.dict(delta.PEAKS.peaks, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.proc, self.cg = root / "proc", root / "cg"
+        (self.proc / "self").mkdir(parents=True)
+        (self.proc / "self" / "cgroup").write_text("0::/plx.slice/plx-bg.slice/plx-delta.service\n")
+        self.meminfo(40 * GiB)
+        self.level("plx.slice", high="max", mx="max", anon=30 * GiB)
+        self.level("plx.slice/plx-bg.slice", high=22 * GiB, mx=24 * GiB, anon=18 * GiB)
+        self.level("plx.slice/plx-bg.slice/plx-delta.service", high=13 * GiB, mx=14 * GiB,
+                   anon=5 * GiB)
+
+    def meminfo(self, available):
+        (self.proc / "meminfo").write_text(
+            f"MemTotal: {64 * GiB // 1024} kB\nMemAvailable: {available // 1024} kB\n")
+
+    def level(self, rel, *, high, mx, anon, shmem=0):
+        d = self.cg / rel
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "memory.high").write_text(f"{high}\n")
+        (d / "memory.max").write_text(f"{mx}\n")
+        (d / "memory.stat").write_text(f"anon {anon}\nfile {9 * GiB}\nshmem {shmem}\n")
+
+    def room(self, bound):
+        return delta.memory_room(bound, proc=self.proc, cgroup_root=self.cg)
+
+    def test_the_tightest_level_bounds_the_room(self):
+        # the slice is the tightest: 22G high less 18G anonymous (its file cache not held)
+        self.assertEqual(self.room("high"), 4 * GiB)
+        self.assertEqual(self.room("max"), 6 * GiB)   # the refusal bound: the kill bound
+        self.level("plx.slice/plx-bg.slice", high="max", mx="max", anon=18 * GiB)
+        self.assertEqual(self.room("high"), 8 * GiB)  # then the unit's own 13G less 5G
+        self.meminfo(3 * GiB)
+        self.assertEqual(self.room("high"), 3 * GiB)  # then the system's
+
+    def test_a_host_that_does_not_say_its_memory_has_no_room_figure(self):
+        (self.proc / "meminfo").write_text("MemTotal: 1 kB\n")
+        self.assertIsNone(self.room("high"))
+        self.meminfo(40 * GiB)
+        (self.proc / "self" / "cgroup").write_text("")   # no cgroup v2: the system's
+        self.assertEqual(self.room("high"), 40 * GiB)
+
+    def test_workers_fit_the_room_left_after_the_reserve_within_the_ceiling(self):
+        peak = delta.WORKER_PEAK_BYTES
+        for room, ceiling, want in ((delta.WORKER_RESERVE_BYTES + 5 * peak, 14, 5),
+                                    (delta.WORKER_RESERVE_BYTES + 5 * peak - 1, 14, 4),
+                                    (delta.WORKER_RESERVE_BYTES + 50 * peak, 12, 12),
+                                    (delta.WORKER_RESERVE_BYTES - GiB, 14, 1),
+                                    (-GiB, 14, 1)):
+            report = {}
+            self.assertEqual(delta.fit_workers(ceiling, report, "project", room=room), want)
+            self.assertEqual(report["workers_sized"]["project"],
+                             {"ceiling": ceiling, "room_bytes": room, "workers": want,
+                              "peak_bytes": peak, "peak_basis": "cycle"})
+
+    def test_an_unknown_room_runs_the_ceiling_and_says_so(self):
+        report = {}
+        self.assertEqual(delta.fit_workers(12, report, "project", room=None), 12)
+        self.assertIsNone(report["workers_sized"]["project"]["room_bytes"])
+
+    def test_the_peak_is_the_largest_the_last_cycles_measured(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = delta.State(Path(tmp) / "state.sqlite")
+            self.addCleanup(state.close)
+            self.assertEqual(delta.worker_peak(state),
+                             {"peak_bytes": delta.WORKER_PEAK_BYTES, "basis": "prior",
+                              "stage_peaks": {}})
+            # no pool ran workers: nothing measured, nothing kept
+            delta.note_worker_peak(state, {"workers_sized": {
+                "peak_bytes": 1, "project": {"workers": 1}}})
+            self.assertIsNone(state.get("worker_peaks"))
+            ran = {"workers_sized": {"peak_bytes": 1, "project": {"workers": 6}}}
+            usage = mock.Mock(ru_maxrss=900 * 1024)   # KiB
+            with mock.patch("resource.getrusage", return_value=usage):
+                delta.note_worker_peak(state, ran)
+            self.assertEqual(ran["worker_peak_measured"], 900 << 20)
+            self.assertEqual(delta.worker_peak(state),
+                             {"peak_bytes": 900 << 20, "basis": "measured_last_1",
+                              "stage_peaks": {}})
+            # only the last WORKER_PEAKS_KEPT count: an old large peak ages out
+            for kib in [300 * 1024] * delta.WORKER_PEAKS_KEPT:
+                with mock.patch("resource.getrusage", return_value=mock.Mock(ru_maxrss=kib)):
+                    delta.note_worker_peak(state, dict(ran))
+            self.assertEqual(delta.worker_peak(state)["peak_bytes"], 300 << 20)
+            self.assertEqual(len(state.get("worker_peaks")), delta.WORKER_PEAKS_KEPT)
+
+
+    def test_each_stage_is_sized_by_its_own_workers_not_another_stages(self):
+        # 12-15: a 3.78 GB child of one pool sized the projection (0.6 GB workers) to 2
+        mention, project = 3780 << 20, 600 << 20
+        with tempfile.TemporaryDirectory() as tmp:
+            state = delta.State(Path(tmp) / "state.sqlite")
+            self.addCleanup(state.close)
+            ran = {"workers_sized": {"project": {"workers": 12}}}
+            with mock.patch.dict(delta.PEAKS.peaks, {"mentions_graph_mail": mention,
+                                                    "project": project}, clear=True), \
+                    mock.patch("resource.getrusage",
+                               return_value=mock.Mock(ru_maxrss=mention // 1024)):
+                delta.note_worker_peak(state, ran)
+            self.assertEqual(ran["worker_stage_peaks_measured"],
+                             {"mentions_graph_mail": mention, "project": project})
+            peak = delta.worker_peak(state)
+            self.assertEqual(peak["stage_peaks"],
+                             {"mentions_graph_mail": mention, "project": project})
+            room = delta.WORKER_RESERVE_BYTES + 10 * project
+            report = {"workers_sized": {"peak_bytes": peak["peak_bytes"],
+                                        "stage_peaks": peak["stage_peaks"]}}
+            self.assertEqual(delta.fit_workers(12, report, "project", room=room), 10)
+            self.assertEqual(delta.fit_workers(12, report, "mentions_graph_mail", room=room), 1)
+            # a stage none measured yet is sized by the cycle's largest child, as before
+            self.assertEqual(delta.fit_workers(12, report, "mentions_sharepoint", room=room), 1)
+            self.assertEqual(report["workers_sized"]["project"]["peak_basis"], "stage")
+            self.assertEqual(report["workers_sized"]["mentions_sharepoint"]["peak_basis"],
+                             "cycle")
+            # a stage's own peaks age out like the cycle's: the last WORKER_PEAKS_KEPT
+            for _ in range(delta.WORKER_PEAKS_KEPT):
+                with mock.patch.dict(delta.PEAKS.peaks, {"project": 500 << 20}, clear=True), \
+                        mock.patch("resource.getrusage",
+                                   return_value=mock.Mock(ru_maxrss=500 << 10)):
+                    delta.note_worker_peak(state, dict(ran))
+            self.assertEqual(delta.worker_peak(state)["stage_peaks"],
+                             {"mentions_graph_mail": mention, "project": 500 << 20})
+
+    def test_a_stage_notes_its_childrens_resident_peaks_and_none_it_cannot_read(self):
+        from ontology import worker_peaks
+        me = os.getpid()
+        task = self.proc / str(me) / "task" / str(me)
+        task.mkdir(parents=True)
+        (task / "children").write_text("101 102 103\n")
+        for pid, kib in ((101, 600 * 1024), (102, 3780 * 1024)):
+            (self.proc / str(pid)).mkdir()
+            (self.proc / str(pid) / "status").write_text(
+                f"Name:\tpython3\nVmHWM:\t{kib} kB\nVmRSS:\t{kib // 2} kB\n")
+        watch = worker_peaks.Watch(sample_seconds=0.01, proc=self.proc)
+        with watch.stage("mentions_graph_mail"):
+            time.sleep(0.05)
+        (task / "children").write_text("101\n")
+        with watch.stage("project"):
+            pass
+        (task / "children").write_text("103\n")   # gone or unreadable: no peak
+        with watch.stage("mentions_sharepoint"):
+            pass
+        self.assertEqual(watch.peaks, {"mentions_graph_mail": 3780 << 20,
+                                       "project": 600 << 20})
+
+
+class CycleWorkerSizingTests(DeltaCase):
+
+    def test_a_parallel_cycle_names_its_longest_projection_tasks(self):
+        self.capture(T1)
+        base = self.full("gen1.sqlite")
+        self.fake.set("public.app_purchase_order", "po-a", status="RECEIVED")
+        self.capture(T2)
+        with mock.patch.object(delta, "memory_room", return_value=64 * GiB):
+            report = self.cycle(base, workers=2)
+        self.assertEqual(report["workers"], 2)
+        tasks = report["project_tasks"]
+        self.assertGreater(tasks["count"], 0)
+        self.assertTrue(tasks["longest"])
+        self.assertTrue(all(isinstance(v, (int, float)) for v in tasks["longest"].values()))
+        self.assertEqual(list(tasks["longest"].values()),
+                         sorted(tasks["longest"].values(), reverse=True))
+        # the cycle's stage peaks are kept in its state, not carried to the next cycle
+        self.assertEqual(delta.PEAKS.peaks, {})
+
+    def test_a_cycle_short_of_memory_projects_with_fewer_workers_and_equals_a_full_build(self):
+        """The ceiling (``--workers``) is cut to the room; the layer is the same."""
+        self.capture(T1)
+        base = self.full("gen1.sqlite")
+        self.fake.set("public.app_purchase_order", "po-a", status="RECEIVED")
+        self.capture(T2)
+        with mock.patch.object(delta, "memory_room", return_value=delta.WORKER_RESERVE_BYTES):
+            report = self.cycle(base, workers=4)
+        sized = report["workers_sized"]
+        self.assertEqual(sized["project"], {"ceiling": 4, "room_bytes":
+                                            delta.WORKER_RESERVE_BYTES, "workers": 1,
+                                            "peak_bytes": delta.WORKER_PEAK_BYTES,
+                                            "peak_basis": "cycle"})
+        self.assertEqual(report["workers"], 1)
+        self.assertEqual(sized["peak_basis"], "prior")
+        owned = self.owned(report["store"])
+        self.assertEqual(delta.compare(Path(report["store"]), self.full("gen2.sqlite"),
+                                       owned)["differ"], 0)

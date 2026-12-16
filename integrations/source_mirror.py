@@ -202,7 +202,7 @@ from .http import SourceUnavailable
 from .workbench_read_api import PagingDefect, RelationUnavailable, catalog_revision
 from .capture_store import bound_wal, checkpoint
 from . import drain, mirror_records
-from operating.declared_schema.source_mirror import _DDL, _CHANGE_DDL
+from operating.declared_schema.source_mirror import _DDL, _CHANGE_DDL, _KEY_LOG_DDL
 from .source_mirror_values import (
     attach_scoped, _BASE_CAVEATS, _candidate_identity, _canonical, CATALOG_OUTAGE_HOLD_SECONDS,
     DEFAULT_IDENTIFIERS, failure_class, _FINAL_DATABASE_CODES, _FINAL_PAGE_CODES, _GROW_PAGE_CODES,
@@ -240,6 +240,10 @@ _COLUMN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _IDENTIFIER_PATH = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$")
 _HANDLE = re.compile(r"^api://([a-z][a-z0-9_]*\.[a-z][a-z0-9_]*)/([^/@\s]+)"
                      r"@(?:([0-9a-f]{16})-)?([1-9][0-9]{0,17})$")
+# A record key: a citation without its version tail (``operating.record_handles.record_key``;
+# the handle a raw row's ``source_key`` and the ``Rel*`` records read from the raw rows carry,
+# ``operating.rel_rows``). It names the row as the mirror holds it now (``current_citations``).
+_KEY_HANDLE = re.compile(r"^api://([a-z][a-z0-9_]*\.[a-z][a-z0-9_]*)/([^/@\s]+)$")
 _GENERATION = re.compile(r"^[0-9a-f]{16}$")
 # A relation in a sync waits at most LOCK_WAIT_ALLOWANCE_SECONDS in all for another
 # connection's write lock, then fails as mirror_store_busy. That wait is not charged to
@@ -407,8 +411,26 @@ def _parse_handle(handle: Any) -> tuple[str, str, dict[str, Any], int, str | Non
     match = _HANDLE.fullmatch(handle)
     if match is None:
         raise ValueError("citation_handle_invalid")
+    key = _parse_key(match[2])
+    return match[1], _canonical(key), key, int(match[4]), match[3]
+
+
+def parse_record_key(handle: Any) -> tuple[str, str, dict[str, Any]] | None:
+    """(relation, canonical key JSON, key) of a record key (``_KEY_HANDLE``: a citation
+    without its version tail); None for anything else (a versioned citation included).
+    A record key whose key part is not a valid key raises ValueError, as a citation's does."""
+    if not isinstance(handle, str) or len(handle) > 4096:
+        return None
+    match = _KEY_HANDLE.fullmatch(handle)
+    if match is None:
+        return None
+    key = _parse_key(match[2])
+    return match[1], _canonical(key), key
+
+
+def _parse_key(text: str) -> dict[str, Any]:
     try:
-        key = json.loads(unquote(match[2], errors="strict"))
+        key = json.loads(unquote(text, errors="strict"))
     except (ValueError, UnicodeDecodeError):
         raise ValueError("citation_handle_invalid") from None
     if (not isinstance(key, dict) or not 1 <= len(key) <= 16 or
@@ -416,7 +438,7 @@ def _parse_handle(handle: Any) -> tuple[str, str, dict[str, Any], int, str | Non
                 for name in key) or
             any(isinstance(value, (dict, list, float)) for value in key.values())):
         raise ValueError("citation_handle_invalid")
-    return match[1], _canonical(key), key, int(match[4]), match[3]
+    return key
 
 
 # ---------------------------------------------------------------- helpers
@@ -891,6 +913,9 @@ class SourceMirror(AbsenceScans):
                 "WHERE state = 'in_progress';"
                 f"INSERT OR REPLACE INTO mirror_meta VALUES ('{CHANGE_EPOCH}', "
                 f"'{secrets.token_hex(8)}');COMMIT;")
+        # the key log (the raw copy's change cursor): its triggers, token and floor made in
+        # one transaction; never a new change epoch (it is apart from the counters)
+        self._db.executescript("BEGIN IMMEDIATE;" + _KEY_LOG_DDL + "COMMIT;")
         self._db.execute("INSERT OR IGNORE INTO mirror_meta VALUES ('schema', "
                          "'plx-source-mirror/v1')")
         with self._write():
@@ -4154,7 +4179,18 @@ class SourceMirror(AbsenceScans):
 
     def resolve_citation(self, handle: str, actor: Actor, *,
                          max_staleness: float | None = None) -> dict[str, Any]:
-        """The exact stored row a citation names, or a precise error."""
+        """The exact stored row a citation names, or a precise error. A record key (a
+        citation without its version tail) reads the row it names as held now: the
+        result is that current version's (its ``citation`` the versioned handle), with
+        ``record_key`` the handle as given; the relation is decided for ``actor`` first."""
+        if not _HANDLE.fullmatch(handle if isinstance(handle, str) else ""):
+            keyed = self._record_key_result(handle, actor)
+            if keyed is not None:
+                if keyed.get("ok") is False:
+                    return keyed
+                got = self.resolve_citation(keyed["citation"], actor,
+                                            max_staleness=max_staleness)
+                return {**got, "record_key": handle}
         try:
             relation, key_json, key, capture_id, generation = _parse_handle(handle)
         except ValueError:
@@ -4212,7 +4248,23 @@ class SourceMirror(AbsenceScans):
         results: list[dict[str, Any] | None] = [None] * len(handles)
         visible: dict[str, bool] = {}
         pending = []
+        # a record key reads as its row's current version (``resolve_citation``)
+        keyed: dict[int, str] = {}
         for index, handle in enumerate(handles):
+            if _HANDLE.fullmatch(handle if isinstance(handle, str) else ""):
+                continue
+            got = self._record_key_result(handle, actor, audience=audience,
+                                          binding_error=binding_error)
+            if got is None:
+                continue
+            if got.get("ok") is False:
+                results[index] = got
+            else:
+                keyed[index] = got["citation"]
+        for index, handle in enumerate(handles):
+            if results[index] is not None:
+                continue
+            handle = keyed.get(index, handle)
             try:
                 relation, key_json, key, capture_id, generation = _parse_handle(handle)
             except ValueError:
@@ -4240,10 +4292,49 @@ class SourceMirror(AbsenceScans):
                 enumerate(pending):
             results[index] = self._citation_result(handle, relation, key, capture_id, foreign,
                                                    lookup, position, None)
+            if index in keyed:
+                results[index] = {**results[index], "record_key": handles[index]}
         return {"schema": "plx-source-mirror-resolve-batch/v1", "count": len(results),
                 "ok_count": sum(1 for item in results if item and item.get("ok")),
                 "results": results, "atomic_upstream_snapshot": False,
                 "deletions_proven": False, **self._label(item[2] for item in pending)}
+
+    def _record_key_result(self, handle: Any, actor: Actor, *,
+                           audience: AudienceMap | None = None,
+                           binding_error: MirrorError | None = None
+                           ) -> dict[str, Any] | None:
+        """For a record key (``parse_record_key``): ``{"citation": <its row's current
+        versioned citation>}``, or the typed error a citation of it would get (the relation
+        not visible to ``actor``, decided first so a refusal is no existence oracle; the
+        mirror's binding; ``not_found``: no current row has that key). None for any other
+        handle (a versioned citation, or none: ``_parse_handle`` says what is wrong)."""
+        try:
+            parsed = parse_record_key(handle)
+        except ValueError:
+            return None
+        if parsed is None:
+            return None
+        relation, key_json, _key = parsed
+        audience = self._audience() if audience is None else audience
+        if not isinstance(actor, Actor) or not audience.allows(actor, relation):
+            return {"ok": False, "error": "not_visible", "citation": handle,
+                    "message": "the cited relation is not visible to this actor"}
+        if binding_error is None:
+            try:
+                self._check_binding(audience.tenant)
+            except MirrorError as exc:
+                binding_error = exc
+        if binding_error is not None:
+            return {"ok": False, "error": binding_error.code, "citation": handle,
+                    "message": str(binding_error)}
+        self._sync_rows(relation)
+        row = self._db.execute(
+            "SELECT capture_id FROM row_current WHERE relation = ? AND key_json = ? "
+            "ORDER BY run_index LIMIT 1", (relation, key_json)).fetchone()
+        if row is None:
+            return {"ok": False, "error": "not_found", "citation": handle,
+                    "message": "no mirrored row has this key now"}
+        return {"citation": make_citation(relation, _key, int(row[0]), self.generation)}
 
     def _citation_lookup(self, items: Sequence[tuple[str, str, int]]) -> dict[str, Any]:
         """Stored content for (relation, key JSON, capture id) items in five queries."""
@@ -4725,6 +4816,82 @@ def _protected_captures(conn: sqlite3.Connection) -> tuple[set[int], dict[str, s
                     if val is not None:
                         bucket.add(int(val))
     return global_protected, relation_protected
+
+
+# The key log (``key_log``: the raw copy's change cursor) keeps this many days of keys; a
+# reader whose cursor is older than what is kept copies its relations by a whole merge
+# again (``operating.pg.raw_sources``), which it says.
+DEFAULT_KEY_LOG_KEEP_DAYS = 14
+DEFAULT_KEY_LOG_BATCH = 20_000
+
+
+def prune_key_log(db_path: str | Path, *, keep_days: float = DEFAULT_KEY_LOG_KEEP_DAYS,
+                  batch_size: int = DEFAULT_KEY_LOG_BATCH,
+                  busy_timeout_ms: int = DEFAULT_PRUNE_BUSY_TIMEOUT_MS,
+                  max_seconds: float | None = None, dry_run: bool = False,
+                  now: datetime | None = None,
+                  monotonic: Callable[[], float] = time.monotonic) -> dict[str, Any]:
+    """Drop the oldest ``key_log`` entries written more than ``keep_days`` ago, oldest first
+    and only as an unbroken prefix of the log (an entry is never dropped while an older one
+    is kept; the newest entry is always kept), ``batch_size`` a short write transaction. ``pruned_through`` (``key_log_meta``)
+    moves in the same transaction as the rows it covers, so a reader's cursor below it is
+    known to have lost entries. A file without the log: nothing to do, said."""
+    if isinstance(keep_days, bool) or not isinstance(keep_days, (int, float)) or keep_days < 0:
+        raise ValueError("keep_days must be a non-negative number")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+        raise ValueError("batch_size must be a positive integer")
+    path = Path(db_path)
+    cutoff = int(((now or datetime.now(timezone.utc)).timestamp()) - keep_days * 86400)
+    uri = path.resolve().as_uri() + ("?mode=ro" if dry_run else "")
+    db = sqlite3.connect(uri, uri=True, isolation_level=None)
+    started = monotonic()
+    out: dict[str, Any] = {"db_path": str(path), "dry_run": bool(dry_run), "rows_deleted": 0,
+                           "keep_days": keep_days}
+    try:
+        db.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND "
+                      "name = 'key_log_meta'").fetchone() is None:
+            out["skipped"] = "no_key_log"
+            return out
+        while max_seconds is None or monotonic() - started < max_seconds:
+            # never the newest entry: a reader's cursor at the head is verified by it
+            # (``operating.pg.raw_sources.log_mark``)
+            got = db.execute("SELECT seq, at FROM key_log WHERE seq < (SELECT max(seq) FROM "
+                             "key_log) ORDER BY seq LIMIT ?", (batch_size,)).fetchall()
+            old = 0
+            for _seq, at in got:
+                if at >= cutoff:
+                    break
+                old += 1
+            if old == 0:
+                break
+            through = got[old - 1][0]
+            if dry_run:   # one batch said, nothing written
+                out["rows_deleted"] += old
+                out["pruned_through"] = through
+                break
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                deleted = db.execute("DELETE FROM key_log WHERE seq <= ?", (through,)).rowcount
+                db.execute("INSERT INTO key_log_meta (name, value) VALUES ('pruned_through', ?) "
+                           "ON CONFLICT(name) DO UPDATE SET value = excluded.value WHERE "
+                           "CAST(key_log_meta.value AS INTEGER) < CAST(excluded.value AS "
+                           "INTEGER)", (str(through),))
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+            out["rows_deleted"] += deleted
+            out["pruned_through"] = through
+            if old < len(got):
+                break
+        row = db.execute("SELECT value FROM key_log_meta WHERE name = 'pruned_through'"
+                         ).fetchone()
+        out["floor"] = int(row[0]) if row else None
+        out["seconds"] = round(monotonic() - started, 1)
+        return out
+    finally:
+        db.close()
 
 
 def enable_incremental_vacuum(db_path: str | Path, *,

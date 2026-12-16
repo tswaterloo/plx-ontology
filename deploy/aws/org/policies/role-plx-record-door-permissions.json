@@ -1,0 +1,55 @@
+{
+ "Version": "2012-10-17",
+ "Statement": [
+  {
+   "Sid": "State",
+   "Effect": "Allow",
+   "Action": [
+    "dynamodb:GetItem",
+    "dynamodb:PutItem",
+    "dynamodb:DeleteItem",
+    "dynamodb:UpdateItem",
+    "dynamodb:ConditionCheckItem",
+    "dynamodb:Scan"
+   ],
+   "Resource": "arn:aws:dynamodb:us-east-1:<CRYPTO_ACCOUNT_ID>:table/plx-door-state"
+  },
+  {
+   "Sid": "SigningKeysCopy",
+   "Effect": "Allow",
+   "Action": "s3:GetObject",
+   "Resource": "arn:aws:s3:::plx-door-jwks-<CRYPTO_ACCOUNT_ID>/entra-jwks.json"
+  },
+  {
+   "Sid": "RestrictedPerGrant",
+   "Effect": "Allow",
+   "Action": [
+    "sts:AssumeRole",
+    "sts:TagSession"
+   ],
+   "Resource": "arn:aws:iam::<CRYPTO_ACCOUNT_ID>:role/plx-door-restricted"
+  },
+  {
+   "Sid": "Logs",
+   "Effect": "Allow",
+   "Action": [
+    "logs:CreateLogGroup",
+    "logs:CreateLogStream",
+    "logs:PutLogEvents"
+   ],
+   "Resource": "arn:aws:logs:us-east-1:<CRYPTO_ACCOUNT_ID>:log-group:/aws/lambda/plx-record-door*"
+  },
+  {
+   "Sid": "VpcNetworking",
+   "Effect": "Allow",
+   "Action": [
+    "ec2:CreateNetworkInterface",
+    "ec2:DescribeNetworkInterfaces",
+    "ec2:DeleteNetworkInterface",
+    "ec2:AssignPrivateIpAddresses",
+    "ec2:UnassignPrivateIpAddresses"
+   ],
+   "Resource": "*"
+  }
+ ]
+}

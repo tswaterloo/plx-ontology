@@ -2,17 +2,18 @@
 
 An Ask request OCRs at most ``doc_read.REQUEST_OCR_PAGES`` scanned pages (the answer must
 come in seconds). When a PDF the person kept (``instruct_files.UploadDesk``: their own
-file, ``file:<id>``) has more, ``start`` reads the rest in a child process and writes the
-pages beside the file (``<file_id>.ocr.json`` in the store's ``files`` folder); the next
-``plx.read_document`` of that file gets them (``known``) and reads nothing twice.
+file, ``file:<id>``, kept in the one store of made things) has more, ``start`` puts its
+bytes in a private copy for a child process that reads the rest and writes the pages
+(``<file_id>.ocr.json`` in the desk's ``files`` folder; the copy is removed when the reading
+ends); the next ``plx.read_document`` of that file gets them (``known``, checked against the
+kept bytes' digest) and reads nothing twice.
 
 Bounds: one reading per file at a time across every API process (a lock file per file,
 held by the child for its life: a second ``start`` of the same file does nothing), at
 most ``MAX_CHILDREN`` children on the host (slot lock files; over that, ``start`` says
 "later" and the pages stay unread), ``SECONDS`` for the whole reading (then it is killed,
-and the file is not tried again for ``RETRY_SECONDS``), and the child is killed when the
-kept file disappears (deleted outside the app: the store has no delete of its own; its
-sidecar goes with it). A store without a folder (memory only) keeps nothing
+and the file is not tried again for ``RETRY_SECONDS``), and the child is killed when its
+copy of the file disappears (deleted outside the app; the pages read go with it). A store without a folder (memory only) keeps nothing
 to read into: no background reading. The child reads one local file and writes one file;
 it holds no credential and makes no network call.
 """
@@ -71,15 +72,15 @@ def known(desk: Any, file_id: str) -> Optional[dict[int, str]]:
     """The pages the background reading of this kept file wrote (text by page number);
     None when it has not finished (or none was started): then nothing is assumed."""
     paths = _paths(desk, file_id)
-    if paths is None or not paths[0].is_file():
+    if paths is None or not paths[1].is_file():
         return None
     try:
         if paths[1].stat().st_size > MAX_SIDECAR:
             return None
         with open(paths[1], "rb") as handle:
             raw = json.loads(handle.read(MAX_SIDECAR))
-        data = paths[0].read_bytes()
-        if raw.get("digest") != hashlib.sha256(data).hexdigest():
+        data = desk.kept_bytes(file_id)
+        if data is None or raw.get("digest") != hashlib.sha256(data).hexdigest():
             return None
         return {int(n): str(t) for n, t in dict(raw["pages"]).items()}
     except (OSError, ValueError, KeyError, TypeError):
@@ -97,9 +98,12 @@ def start(desk: Any, file_id: str, *, seconds: float = SECONDS) -> str:
     (one per file), "done" (its pages are there), "later" (tried lately and failed, or the host
     already runs ``MAX_CHILDREN``) or "none" (no folder to keep them in, or no such file)."""
     paths = _paths(desk, file_id)
-    if paths is None or not paths[0].is_file():
+    if paths is None:
         return "none"
     source, out = paths
+    data = desk.kept_bytes(file_id)
+    if data is None:
+        return "none"
     with _LOCK:
         proc = _RUNNING.get(file_id)
         if proc is not None and proc.poll() is None:
@@ -117,6 +121,17 @@ def start(desk: Any, file_id: str, *, seconds: float = SECONDS) -> str:
         if slot_fd is None:
             os.close(file_fd)
             return "later"             # the host's background OCR is busy: not read now
+        # the child reads a file: the kept PDF's bytes (the one store of made things) are
+        # put beside its pages for this reading (it holds the file's lock), removed at its end
+        try:
+            fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+        except OSError:
+            for fd in (file_fd, slot_fd):
+                os.close(fd)
+            _TRIED[file_id] = time.monotonic()
+            return "none"
         root = Path(__file__).resolve().parents[1]
         env = {"PATH": os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin", "PYTHONPATH": str(root),
                "OMP_THREAD_LIMIT": "2", "LANG": "C.UTF-8"}
@@ -183,6 +198,10 @@ def _watch(file_id: str, proc: subprocess.Popen, source: Path, out: Path,
             except OSError:
                 pass
     finally:
+        try:
+            source.unlink()     # the reading's copy of the kept bytes (``start``)
+        except OSError:
+            pass
         with _LOCK:
             _RUNNING.pop(file_id, None)
             if failed:

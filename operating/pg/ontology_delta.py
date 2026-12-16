@@ -308,8 +308,8 @@ def advance_freshness(held: Any, reads: Mapping[str, Any],
     ``partial`` while the source's newest read is not complete, and back to the
     generation's own (``judged``, ``relation_completeness``: complete only when every
     relation it judged is) once a later read is complete and in Postgres. Never moved
-    back; an entry served from a copy while the source was out (``served_from``) keeps its
-    own facts; a source without an entry gets none."""
+    back; an entry served from a whole copy while the source was out
+    (``persisted_capture``) keeps its own facts; a source without an entry gets none."""
     try:
         entries = json.loads(held) if isinstance(held, str) else None
     except ValueError:
@@ -326,13 +326,18 @@ def advance_freshness(held: Any, reads: Mapping[str, Any],
     for entry in entries:
         read = reads.get(entry.get("source")) if isinstance(entry, dict) else None
         through = _instant(read.get("captured_through")) if isinstance(read, Mapping) else None
-        if not isinstance(read, Mapping) or entry.get("served_from") not in (None, "none"):
-            out.append(entry)
+        if not isinstance(read, Mapping) or entry.get("served_from") not in (
+                None, "none", "cached_mirror"):
+            out.append(entry)   # a whole copy served while the source was out keeps its facts
             continue
         new = dict(entry)
         held_at = _instant(entry.get("captured_at"))
         if through is not None and (held_at is None or held_at < through):
             lag = max(0, int((now - through).total_seconds()))
+            # a held relation whose own refresh failed (``cached_mirror``) stays named in
+            # ``relations`` with its own time and label; the source's other relations were
+            # read live, so its time moves like any other (12-15: one relation's failure
+            # held the Portal at 12-05, "stale, lag 907,765 s")
             new.update(captured_at=read["captured_through"], lag_seconds=lag,
                        stale=lag > STALE_AFTER_SECONDS)
         overdue = read.get("refresh_overdue") is True
@@ -592,6 +597,9 @@ def apply_layer(layer: str | Path, dsn: str, *, newer: Sequence[str | Path] = ()
         raw_owned = [r[0] for r in conn.execute("SELECT object_id FROM delta_owned ORDER BY 1")
                      if r[0] not in above]
         report: dict[str, Any] = {"layer": layer.name, "owned": len(raw_owned)}
+        seconds: dict[str, float] = {}
+        report["seconds"] = seconds   # each part's wall seconds (``APPLY_STAGES``)
+        clock = time.monotonic()
         # 1. Fast read-only preflight (closes immediately — ZERO snapshot held while staging!)
         with psycopg.connect(dsn, **FOLLOW_LIMITS) as pg_pre:
             pg_pre.read_only = True
@@ -601,9 +609,11 @@ def apply_layer(layer: str | Path, dsn: str, *, newer: Sequence[str | Path] = ()
             pg_pre.rollback()
         if early is not None:
             return early
+        clock = _lap(seconds, "preflight", clock)
         # 2. Pre-read & hash SQLite layer inputs with ZERO Postgres transaction open so
         #    REINDEX CONCURRENTLY and autovacuum are never blocked by a long apply snapshot.
         staged = _prestage_layer(conn, str(layer), preflight_owned)
+        clock = _lap(seconds, "prestage", clock)
         # 3. Short atomic Postgres write transaction using the pre-staged rows.
         with psycopg.connect(dsn, **FOLLOW_LIMITS) as pg, pg.cursor() as cur:
             comms.attach(pg)   # comms switch not off: this session opens sealed text
@@ -611,6 +621,8 @@ def apply_layer(layer: str | Path, dsn: str, *, newer: Sequence[str | Path] = ()
             # generation is read under the lock: a load emptying the tables waits for
             # this transaction, and a load in progress refuses the layer
             cur.execute("SELECT pg_advisory_xact_lock(hashtext('ontology_delta'))")
+            clock = _lap(seconds, "lock_wait", clock)
+            beside = set(_beside(cur))   # who the apply shares the database with, start and end
             early, owned, held_out = _preflight_layer(
                 cur, conn, layer, digest, raw_owned, report)
             if early is not None:
@@ -628,9 +640,24 @@ def apply_layer(layer: str | Path, dsn: str, *, newer: Sequence[str | Path] = ()
                 for oid in owned:
                     copy.write_row((oid,))
             cur.execute("ANALYZE owned")
+            # the owned objects whose content did not change keep their served links to
+            # objects the layer does not own (``ontology.delta_kept``); one whose projected
+            # access or markings differ from the served keeps them this cycle and is queued
+            # to be projected again whole
+            from ontology import delta_kept
+            kept = sorted(delta_kept.kept_of(conn) & set(owned))
+            unsettled = _kept_differs(conn, cur, kept) if kept else []
+            cur.execute("CREATE TEMP TABLE kept (object_id text PRIMARY KEY) ON COMMIT DROP")
+            if kept:
+                with cur.copy("COPY kept (object_id) FROM STDIN") as copy:
+                    for oid in kept:
+                        copy.write_row((oid,))
+                cur.execute("ANALYZE kept")
+            report["kept"] = {"objects": len(kept), "access_or_markings_moved": len(unsettled)}
             cur.execute("SET LOCAL jit = off")   # many short statements: no JIT
             # no statement of the apply spills past the budget (a disk-full guard: it fails)
             cur.execute(f"SET LOCAL temp_file_limit = '{_APPLY_TEMP_LIMIT}'")
+            clock = _lap(seconds, "preflight", clock)
             # the change feed (migration 0026; ``operating.pg.change_feed``): the owned
             # records' signatures before the apply, and after it, in this transaction,
             # the ones it really changed (a layer re-owning a record unchanged adds none)
@@ -640,8 +667,17 @@ def apply_layer(layer: str | Path, dsn: str, *, newer: Sequence[str | Path] = ()
             # a build under way beside the layers counts this one in (its catch-up)
             marks_start = link_marks.layer_start(cur)
             feed = change_feed.snapshot(cur)
+            clock = _lap(seconds, "feed", clock)
             active_staged = staged if tuple(owned) == staged.owned else None
-            report.update(_replace(conn, str(layer), cur, ids, dsn, staged=active_staged))
+            replaced = _replace(conn, str(layer), cur, ids, dsn, staged=active_staged,
+                                kept=frozenset(kept))
+            for stage, spent in replaced.pop("seconds").items():
+                seconds[stage] = round(seconds.get(stage, 0.0) + spent, 3)
+            report.update(replaced)
+            # the rows the diff compared: every row of the owned objects the layer brought
+            report["rows"] = sum(v for k, v in replaced.items()
+                                 if k.startswith("copied.") and isinstance(v, int))
+            clock = time.monotonic()
             if feed:
                 report["feed"] = change_feed.record_delta(
                     cur, f"delta:{layer.name}", digest,
@@ -650,9 +686,12 @@ def apply_layer(layer: str | Path, dsn: str, *, newer: Sequence[str | Path] = ()
             # them to it (``operating.pg.people_scope``)
             from operating.pg import people_scope
             people_scope.start_mark(cur)
+            clock = _lap(seconds, "feed", clock)
             ontology_migrate.log_owned(cur, layer.name, owned)
             if not held_out:   # under the served schema: no longer to be projected again
                 ontology_migrate.done(cur)
+            if unsettled:   # after ``done``: projected again whole, its partners with it
+                ontology_migrate.reproject(cur, unsettled, f"delta-kept:{layer.name}")
             report["meta"] = _freshness(conn, cur)
             report["reads"] = _note_reads(cur, _layer_reads(conn), settled)
             cur.execute("INSERT INTO ontology.load_state (name, value) VALUES (%s, %s)",
@@ -662,7 +701,12 @@ def apply_layer(layer: str | Path, dsn: str, *, newer: Sequence[str | Path] = ()
                         "('delta_layers', %s) ON CONFLICT (name) DO UPDATE SET value = "
                         "ontology.load_state.value || excluded.value, updated_at = now()",
                         (json.dumps([layer.name]),))
+            clock = _lap(seconds, "meta", clock)
             report["link_marks_folded"] = link_marks.fold_layer(cur, marks_start)
+            beside.update(_beside(cur))
+            report["beside"] = sorted(beside)
+            clock = _lap(seconds, "marks", clock)
+        clock = _lap(seconds, "commit", clock)
         if not marks_start["current"] and not marks_start["build"]:
             # committed: the kept link slice was not current before this layer (a train, a
             # purge) and no build counts it in: one rebuild started in a process of its own
@@ -673,11 +717,13 @@ def apply_layer(layer: str | Path, dsn: str, *, newer: Sequence[str | Path] = ()
                 report["link_marks_rebuild"] = f"failed: {type(error).__name__}"
         # committed: the mention repeats of the pairs it touched marked again
         report["mention_repeats"] = refresh_repeats(dsn, owned)
+        clock = _lap(seconds, "repeats", clock)
         # committed: the traverse facts of the version it made, folded from the layer
         # (``fold_layer_facts``), so no host reads them in full on a request
         from operating import ontology_tools_traverse
         report["facts_kept"] = ontology_tools_traverse.fold_layer_facts(
             dsn, layer, owned, before, (f"delta:{layer.name}", "delta_layers"))
+        _lap(seconds, "facts", clock)
         return {**report, "applied": True}
     finally:
         if staged is not None:
@@ -1228,10 +1274,6 @@ def _diff_versions(conn: sqlite3.Connection, path: str, cur: Any, ids: str,
                 "count(DISTINCT src))")
     cur.execute("DELETE FROM diff_smatch x WHERE NOT EXISTS (SELECT 1 FROM diff_vmatch m "
                 "WHERE m.lver = x.lver)")
-    # the item gate's recorded decisions (migration 0027) of every object whose versions
-    # change here: decided by the gate again (``item_audiences.invalidate_staged``)
-    from .item_audiences import invalidate_staged
-    report["invalidated.item_acl_state"] = invalidate_staged(cur)
     cur.execute("UPDATE ontology.object_versions v SET superseded_at = m.superseded_at FROM "
                 "diff_vmatch m WHERE v.ver = m.ver AND v.superseded_at IS DISTINCT FROM "
                 "m.superseded_at")
@@ -1384,6 +1426,36 @@ def _diff_text(conn: sqlite3.Connection, cur: Any, ids: str, dsn: str | None = N
                 "diff_tmatch GROUP BY field_id HAVING count(*) > 1)")
     cur.execute("SELECT count(*) FROM diff_tmatch")
     report["kept.text_fields"] = cur.fetchone()[0]
+    # a field whose text is the served one but whose version handle and citation moved (the
+    # object's newer capture says the same: a restamp) keeps its chunks and words and takes
+    # the new handle and citation in place; deleted and written again it rewrote its
+    # chunk_words rows and their GIN index (12-15: ~117 of a 143 s text step). Sealed chunk
+    # bodies are bound to their object's audience, so while the switch seals them every
+    # such field is written again, as before.
+    moved_handles: list[str] = []
+    report["moved.text_fields"] = 0
+    if comms.sealing("ontology.text_chunks", "body"):
+        report["text_in_place"] = "off_while_sealing"
+    else:
+        same = [c for c in columns if c not in ("version_handle", "citation")]
+        cur.execute(
+            "CREATE TEMP TABLE diff_tmove ON COMMIT DROP AS SELECT l.lfield, p.field_id, "
+            "l.version_handle, l.citation, p.version_handle AS was FROM diff_lt l JOIN "
+            "diff_pt p ON " + " AND ".join(f"p.{c} = l.{c}" for c in same)
+            + " AND p.sig = l.sig WHERE NOT EXISTS (SELECT 1 FROM diff_tmatch m WHERE "
+            "m.lfield = l.lfield) AND NOT EXISTS (SELECT 1 FROM diff_tmatch m WHERE "
+            "m.field_id = p.field_id)")
+        cur.execute("DELETE FROM diff_tmove WHERE lfield IN (SELECT lfield FROM diff_tmove "
+                    "GROUP BY lfield HAVING count(*) > 1) OR field_id IN (SELECT field_id FROM "
+                    "diff_tmove GROUP BY field_id HAVING count(*) > 1)")
+        cur.execute("UPDATE ontology.text_fields f SET version_handle = m.version_handle, "
+                    "citation = m.citation FROM diff_tmove m WHERE f.field_id = m.field_id "
+                    "RETURNING m.was, m.version_handle")
+        for was, now in cur.fetchall():
+            moved_handles += [was, now]
+            report["moved.text_fields"] += 1
+        cur.execute("INSERT INTO diff_tmatch (lfield, field_id) SELECT lfield, field_id FROM "
+                    "diff_tmove")
     gone = (f"(SELECT field_id FROM ontology.text_fields p WHERE p.object_id IN {_OWNED_PG} "
             "AND NOT EXISTS (SELECT 1 FROM diff_tmatch m WHERE m.field_id = p.field_id))")
     cur.execute(f"SELECT version_handle FROM ontology.text_fields WHERE field_id IN {gone}")
@@ -1418,18 +1490,23 @@ def _diff_text(conn: sqlite3.Connection, cur: Any, ids: str, dsn: str | None = N
     # a Teams message whose text field was removed, or came back with other markings or text,
     # is read again from the fields as they are now (same transaction): no stale ``said``
     from operating.pg import teams_text
-    teams_text.apply_handles(cur, touched + [t[2] for t in new])
-    report["said_reread"] = len(touched) + len(new)
+    teams_text.apply_handles(cur, touched + [t[2] for t in new] + moved_handles)
+    report["said_reread"] = len(touched) + len(new) + len(moved_handles) // 2
     return report
 
 
 def _replace(conn: sqlite3.Connection, path: str, cur: Any, ids: str,
              dsn: str | None = None,
-             staged: _PreStagedLayer | None = None) -> dict[str, int]:
+             staged: _PreStagedLayer | None = None,
+             kept: frozenset[str] = frozenset()) -> dict[str, int]:
     """The owned objects' rows brought to the layer's by a diff (see above): every table
-    ``_DELETE`` empties and ``_insert`` fills, in their order."""
-    report: dict[str, int] = {}
+    ``_DELETE`` empties and ``_insert`` fills, in their order. ``report["seconds"]``: each
+    part's wall seconds (``APPLY_STAGES``: the keyed tables, the versions and values, the
+    links, the document text)."""
+    report: dict[str, Any] = {}
+    seconds: dict[str, float] = {}
     keys: dict[str, list[str]] = {}
+    began = time.monotonic()
     for table in ("objects", "object_removals", "identifiers", "events", "event_objects"):
         spec = TABLES[table]
         numbered = spec.columns[0] == "row_no"
@@ -1440,10 +1517,50 @@ def _replace(conn: sqlite3.Connection, path: str, cur: Any, ids: str,
                 else spec.select
             rows = conn.execute(f"SELECT * FROM ({select}) WHERE {_PLAIN[table]}", {"ids": ids})
         report.update(_diff_keyed(cur, table, spec.columns[numbered:], rows, keys))
+    began = _lap(seconds, "keyed", began)
     report.update(_diff_versions(conn, path, cur, ids, dsn, staged=staged))
-    report.update(_links_staged(conn, cur, ids, Path(path).name))
+    began = _lap(seconds, "values", began)
+    report.update(_links_staged(conn, cur, ids, Path(path).name, kept=kept))
+    began = _lap(seconds, "links", began)
     report.update(_diff_text(conn, cur, ids, dsn, staged=staged))
+    _lap(seconds, "text", began)
+    report["seconds"] = seconds
     return report
+
+
+# The parts of one layer's apply, timed (``apply_layer``'s ``seconds``; their sums per cycle
+# are ``apply_listed``'s ``apply``, which the ``delta_apply_cost`` alarm reads):
+# ``lock_wait`` waits for another applier (the follower, a fold), never work; ``prestage``
+# reads and hashes the owned objects' rows out of the layer (the same tables the diff
+# compares, all but the links, which ``links`` reads itself), and ``keyed``, ``values``,
+# ``links`` and ``text`` compare and write them (``ROW_STAGES``, the work that grows with the
+# rows the layer brings, ``rows``); the rest is per layer (preflight, the change feed, the
+# kept link slice, freshness and reads, the commit, the mention repeats, the traverse facts).
+ROW_STAGES = ("prestage", "keyed", "values", "links", "text")
+APPLY_STAGES = ("preflight", "prestage", "lock_wait", *ROW_STAGES, "feed", "marks", "meta",
+                "commit", "repeats", "facts")
+
+
+def _lap(seconds: dict[str, float], stage: str, began: float) -> float:
+    """Add the wall seconds since ``began`` to ``seconds[stage]``; the time now."""
+    now = time.monotonic()
+    seconds[stage] = round(seconds.get(stage, 0.0) + now - began, 3)
+    return now
+
+
+def _beside(cur: Any) -> list[str]:
+    """The other Postgres sessions running a statement now, by application name (each unit
+    names its sessions, ``PGAPPNAME``): what an apply shares the database with. Never
+    raises: a session list that cannot be read is said as ``unreadable``."""
+    try:
+        with cur.connection.transaction():   # a savepoint: a failed read leaves the apply
+            cur.execute("SELECT DISTINCT coalesce(nullif(application_name, ''), 'unnamed') "
+                        "FROM pg_stat_activity WHERE state = 'active' "
+                        "AND pid <> pg_backend_pid() AND backend_type = 'client backend' "
+                        "ORDER BY 1")
+            return [r[0] for r in cur.fetchall()]
+    except Exception as error:  # noqa: BLE001 - said in the report, the apply goes on
+        return [f"unreadable: {type(error).__name__}"]
 
 
 # --------------------------------------------------------------------------- links
@@ -1476,6 +1593,12 @@ _NOT_OWNED_FROM = "NOT EXISTS (SELECT 1 FROM owned w WHERE w.object_id = l.from_
 _PER_OWNED = ("unnest(%s::text[]) AS o(owned_id) CROSS JOIN LATERAL (SELECT * FROM "
               "ontology.link_rows l WHERE l.{end} = o.owned_id OFFSET 0) l")
 _BITS = ("undo_deleted", "undo_inserted", "staged", "applied", "links", "gone")
+# a served link between a kept object (temp ``kept``) and an object the layer does not own
+# (temp ``owned``): left as served (``ontology.delta_kept``)
+_KEPT_OUT = ("NOT ((EXISTS (SELECT 1 FROM kept k WHERE k.object_id = l.from_object) AND NOT "
+             "EXISTS (SELECT 1 FROM owned w WHERE w.object_id = l.to_object)) OR (EXISTS "
+             "(SELECT 1 FROM kept k WHERE k.object_id = l.to_object) AND NOT EXISTS (SELECT 1 "
+             "FROM owned w WHERE w.object_id = l.from_object)))")
 
 
 def _stage_schema() -> str:
@@ -1513,10 +1636,39 @@ def _ensure_stage(cur: Any, s: str) -> None:
                 "ON CONFLICT (key) DO NOTHING", (columns,))
 
 
-def _links_staged(conn: sqlite3.Connection, cur: Any, ids: str, name: str
-                  ) -> dict[str, int]:
+def _kept_differs(conn: sqlite3.Connection, cur: Any, kept: Sequence[str]) -> list[str]:
+    """The ``kept`` objects whose projected access (audience) or current markings and
+    lineage are not the served ones, read before the apply replaces them: a link of theirs
+    may read either, so they are projected again whole (``ontology.delta_kept``)."""
+    def layer(oid: str) -> tuple[Any, ...]:
+        audience = conn.execute("SELECT audience_key FROM objects WHERE object_id = ?",
+                                (oid,)).fetchone()
+        marks = sorted(tuple(r) for r in conn.execute(
+            "SELECT markings, lineage FROM object_versions WHERE object_id = ? AND "
+            "superseded_at IS NULL", (oid,)))
+        return (audience[0] if audience else None, marks)
+    served: dict[str, tuple[Any, ...]] = {}
+    for part in range(0, len(kept), 5_000):
+        chunk = list(kept[part:part + 5_000])
+        cur.execute("SELECT object_id, audience_key FROM ontology.objects WHERE "
+                    "object_id = ANY(%s)", (chunk,))
+        audience = dict(cur.fetchall())
+        cur.execute("SELECT object_id, markings, lineage FROM ontology.object_versions WHERE "
+                    "object_id = ANY(%s) AND superseded_at IS NULL", (chunk,))
+        marks: dict[str, list[tuple[Any, ...]]] = {}
+        for oid, markings, lineage in cur.fetchall():
+            marks.setdefault(oid, []).append((markings, lineage))
+        for oid in chunk:
+            served[oid] = (audience.get(oid), sorted(marks.get(oid, [])))
+    return [oid for oid in kept if layer(oid) != served[oid]]
+
+
+def _links_staged(conn: sqlite3.Connection, cur: Any, ids: str, name: str, *,
+                  kept: frozenset[str] = frozenset()) -> dict[str, int]:
     """The owned objects' links (an end at one; a whole-store step's are not the
-    layer's) brought to the layer's through the staged apply (see above)."""
+    layer's) brought to the layer's through the staged apply (see above). A link between
+    a ``kept`` object (temp table ``kept``) and an object the layer does not own is left
+    as served: neither compared nor written (``ontology.delta_kept``)."""
     from operating.pg import step_staging
     s = _stage_schema()
     step = _link_step(_meta(conn, "content_digest"), name)
@@ -1534,6 +1686,13 @@ def _links_staged(conn: sqlite3.Connection, cur: Any, ids: str, name: str
                           "kept.link_rows", "copied.link_rows", "undo.link_rows")}
     owned_set = set(owned)
     at_from = store_ddl.LINK_COLUMNS.index("from_object")
+    at_to = store_ddl.LINK_COLUMNS.index("to_object")
+    keep_out = f" AND {_KEPT_OUT}" if kept else ""
+    out["kept.layer_rows_left_out"] = 0
+
+    def kept_link(row: Sequence[Any]) -> bool:
+        return ((row[at_from] in kept and row[at_to] not in owned_set)
+                or (row[at_to] in kept and row[at_from] not in owned_set))
     for part, k in enumerate(range(0, len(owned), _LINK_BATCH)):
         batch = owned[k:k + _LINK_BATCH]
         b = json.dumps(batch)
@@ -1545,18 +1704,22 @@ def _links_staged(conn: sqlite3.Connection, cur: Any, ids: str, name: str
         rows += [tuple(_clean(v) for v in row) for row in conn.execute(
             f"SELECT {cols} FROM links WHERE to_object IN (SELECT value FROM json_each(:b)) "
             f"AND {_whole_steps.sqlite_excluded()}", {"b": b}) if row[at_from] not in owned_set]
+        if kept:
+            before = len(rows)
+            rows = [row for row in rows if not kept_link(row)]
+            out["kept.layer_rows_left_out"] += before - len(rows)
         # the served ones read per owned record on its end's index (11-15 live: the
         # ``= ANY(batch)`` forms were planned as bitmap and sequential scans of whole
         # partitions, the owned test hashed again for each of the 13)
-        held = step_staging.served_rows(cur, excluded, [batch], source=_PER_OWNED.format(
-            end="from_object"))
-        step_staging.served_rows(cur, f"{_NOT_OWNED_FROM} AND {excluded}",
+        held = step_staging.served_rows(cur, excluded + keep_out, [batch],
+                                        source=_PER_OWNED.format(end="from_object"))
+        step_staging.served_rows(cur, f"{_NOT_OWNED_FROM} AND {excluded}{keep_out}",
                                  [batch], held=held,
                                  source=_PER_OWNED.format(end="to_object"))
         # a served link of a layer link's id with no owned end (its ends moved): replaced
         elsewhere = [r[0] for r in rows if r[0] not in held]
         for m in range(0, len(elsewhere), 20_000):
-            step_staging.served_rows(cur, "l.link_id = ANY(%s::text[])",
+            step_staging.served_rows(cur, "l.link_id = ANY(%s::text[])" + keep_out,
                                      [elsewhere[m:m + 20_000]], held=held)
         rep, digest, replaced = step_staging.stage_rows(cur, s, step, part, rows, held)
         removed = sorted(held)   # served with an owned end in the batch, not in the layer
@@ -1577,10 +1740,15 @@ def _links_staged(conn: sqlite3.Connection, cur: Any, ids: str, name: str
         out["copied.link_rows"] += rep["rows"]
         out["undo.link_rows"] += bit["deleted"]
         del rows, held, elsewhere, removed
-    # the transaction that wrote them: an undo refuses once another one rewrote any
-    cur.execute(f"SELECT DISTINCT l.xmin::text FROM ontology.link_rows l JOIN "
-                f"{s}.undo_inserted u ON u.link_id = l.link_id WHERE u.step = %s", (step,))
-    xmins = {r[0] for r in cur.fetchall()}
+    # the transaction that wrote them: an undo refuses once another one rewrote any. Every
+    # link this step inserted was inserted by this transaction (``apply_in``, no savepoint),
+    # so that is its own id: one read, where a DISTINCT xmin over every inserted row read each
+    # back from link_rows (12-15: ~27 s a cycle)
+    cur.execute(f"SELECT EXISTS (SELECT 1 FROM {s}.undo_inserted WHERE step = %s)", (step,))
+    xmins = set()
+    if cur.fetchone()[0]:
+        cur.execute("SELECT pg_current_xact_id()::xid::text")
+        xmins = {cur.fetchone()[0]}
     cur.execute(f"INSERT INTO {s}.meta (key, value) VALUES (%s, %s)",
                 (f"xmin:{step}", json.dumps(sorted(xmins))))
     _prune_undo(cur, s)
@@ -1664,11 +1832,12 @@ def _reclaim_memory() -> None:
 
 
 def _keep_facts(dsn: str, report: dict[str, Any], text_store: Path | None = None,
-                log: Any = None, *, layers: Path | None = None) -> bool:
-    """The traverse facts of the version Postgres holds now kept (read in full here when no
-    layer's fold kept them: after a load, a migration), never on a host's request. When
-    none could be kept the reason is in ``report["facts_error"]`` and on ``log``: a
-    host then reads them on its first request, minutes, so it is never silent."""
+                log: Any = None, *, layers: Path | None = None, whole: bool = True) -> bool:
+    """The traverse facts of the version Postgres holds now kept (read in full when no
+    fold can: a load, a migration; ``whole`` False, the delta cycle: left to this
+    follower), never on a host's request. Why a fold was refused is in
+    ``report["facts_catch_up"]``; a failure in ``report["facts_error"]`` and on ``log``."""
+    why: dict[str, Any] = {}
     try:
         from operating import ontology_tools_traverse
         from operating.pg import ontology_reader
@@ -1678,14 +1847,23 @@ def _keep_facts(dsn: str, report: dict[str, Any], text_store: Path | None = None
         if ontology_reader.pg_only() or not (text_store and text_store.is_file()):
             text_store = None
         kept = ontology_tools_traverse.prime_pg_facts(
-            dsn, text_store=text_store, log=log, layers=layers)
+            dsn, text_store=text_store, log=log, layers=layers, whole=whole, why=why)
         report.pop("facts_error", None)
+        if why:
+            report["facts_catch_up"] = why["catch_up"]
+        if not kept:   # whole False: left to the follower's read, said
+            report["facts_left_to"] = "follower"
     except Exception as exc:  # noqa: BLE001 - reported: the cycle itself is done
         kept = False
         report["facts_error"] = f"{type(exc).__name__}: {str(exc)[:400]}"
         print(f"delta follower: traverse facts not kept: {report['facts_error']}",
               file=log or sys.stderr, flush=True)
     report["facts_kept"] = kept
+    try:   # for the ops check (``ops_health.pg_facts_check``): absent facts alarm
+        from operating.pg import facts_status
+        facts_status.record(report, whole=whole)
+    except OSError as exc:
+        report["facts_status_error"] = type(exc).__name__
     return kept
 
 
@@ -1745,7 +1923,8 @@ def apply_listed(stores: Sequence[str | Path], dsn: str, *, log: Any = None,
                                               if not r.get("applied") and r.get("reason")
                                               != "already_applied"} - {None}),
                            "bare_since": bare_since,
-                           "applied_layers": sorted({str(r.get("layer")) for r in newly})}
+                           "applied_layers": sorted({str(r.get("layer")) for r in newly}),
+                           "apply": apply_measure(newly)}
     if yielded:
         out["yielded"] = yielded
     out["whole_steps"] = recompute_whole_steps(dsn, log=log)
@@ -1767,6 +1946,44 @@ def apply_listed(stores: Sequence[str | Path], dsn: str, *, log: Any = None,
         print(f"ONTOLOGY DELTA STALLED: {json.dumps(out['stalled'], sort_keys=True)}",
               file=sys.stderr, flush=True)
     return out
+
+
+def apply_measure(applied: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """What the newly applied layers cost, summed (``APPLY_STAGES``): ``rows`` the diff
+    compared, ``seconds`` per part, ``row_seconds`` (the parts that grow with the rows,
+    ``ROW_STAGES``), ``lock_wait`` and ``beside`` (the other sessions running a statement at
+    a layer's start or end). ``measured``: False when a layer said no rows or no seconds (an
+    older code's result): its cost is not comparable and the alarm reads none."""
+    seconds: dict[str, float] = {}
+    rows = 0
+    beside: set[str] = set()
+    # each table's rows the diff kept, deleted, copied and wrote (``deleted.text_chunks``,
+    # ``kept.text_fields``, ...): where an apply's rows went
+    tables: dict[str, int] = {}
+    kept: dict[str, int] = {}   # the owned objects that kept their links (``delta_kept``)
+    measured = bool(applied)
+    for r in applied:
+        for name, value in (r.get("kept") or {}).items():
+            if isinstance(value, int):
+                kept[name] = kept.get(name, 0) + value
+        for name, value in r.items():
+            if (isinstance(value, int) and not isinstance(value, bool) and
+                    name.split(".", 1)[0] in ("kept", "deleted", "copied", "written",
+                                              "replaced", "undo")):
+                tables[name] = tables.get(name, 0) + value
+        spent, n = r.get("seconds"), r.get("rows")
+        if not isinstance(spent, Mapping) or not isinstance(n, int):
+            measured = False
+            continue
+        rows += n
+        for stage, value in spent.items():
+            if isinstance(value, (int, float)):
+                seconds[stage] = round(seconds.get(stage, 0.0) + float(value), 3)
+        beside.update(str(b) for b in r.get("beside") or ())
+    return {"measured": measured, "rows": rows, "seconds": seconds,
+            "row_seconds": round(sum(seconds.get(s, 0.0) for s in ROW_STAGES), 3),
+            "lock_wait": seconds.get("lock_wait", 0.0), "beside": sorted(beside),
+            "tables": dict(sorted(tables.items())), "kept": kept}
 
 
 def refresh_repeats(dsn: str, objects: Sequence[str]) -> dict[str, Any]:

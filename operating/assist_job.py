@@ -160,7 +160,7 @@ def append(pg: Any, job_id: str, person: str, what: str, detail: Optional[Mappin
 
 def request(pg: Any, person: str, text: str, *, origin: str) -> str:
     """Log a person's job; returns its id. The text is masked (card numbers) and kept whole."""
-    from operating.card_text import mask_served
+    from operating.card_text import mask_served, mask_model
     text = " ".join(str(text or "").split())
     if not text:
         raise ValueError("a job needs words")
@@ -1024,7 +1024,7 @@ class Sessions:
     def plan(self, text: str) -> tuple[str, Optional[dict[str, Any]], dict[str, Any]]:
         from operating import autopilot_jobs as aj
         from operating import session_trace
-        from operating.card_text import mask_served
+        from operating.card_text import mask_served, mask_model
         from operating.ontology_tools_policy import current_snapshot, opened_in, snapshot_reads
         if self.assistant is None or getattr(self.assistant, "lookup", None) is None:
             return "no_session", None, {}
@@ -1038,7 +1038,7 @@ class Sessions:
         if self.notes_of is not None:
             from operating import assist_prepared as prep
             notes = prep.notes_text(self.person, self.notes_of(self.person))
-        prompt = mask_served(PLAN_TASK.format(person=self.person, when=self.when(), job=text) + notes)
+        prompt = mask_model(PLAN_TASK.format(person=self.person, when=self.when(), job=text) + notes)
         from operating.autopilot_drafter import thread_screen
         punt_warnings: list[str] = []
         session_trace.begin()
@@ -1118,7 +1118,7 @@ class Sessions:
         UploadDesk under the job owner's key, attachable to email via ``attachments: [file_id]``)."""
         from operating import instruct_files as files
         from operating.agent_session import LocalTool
-        from operating.card_text import mask_served
+        from operating.card_text import mask_served, mask_model
 
         spec = {
             "name": "plx.make_document",
@@ -1188,7 +1188,7 @@ class Sessions:
         "payroll"/"salary" or external author emails are never falsely withheld."""
         from operating import web_link_reader
         from operating.agent_session import LocalTool
-        from operating.card_text import mask_served
+        from operating.card_text import mask_served, mask_model
 
         spec = {
             "name": web_link_reader.NAME,
@@ -1218,9 +1218,10 @@ class Sessions:
             res = web_link_reader.fetch_web_link(url, max_chars=max_chars)
             if not res.get("ok"):
                 return res
-            res["text"] = mask_served(res.get("text", ""))
+            from operating.card_text import mask_model   # a tool result: the model reads it
+            res["text"] = mask_model(res.get("text", ""))
             if res.get("title"):
-                res["title"] = mask_served(str(res["title"]))
+                res["title"] = mask_model(str(res["title"]))
             if recorded is not None:
                 recorded.append(dict(res))
             return res
@@ -1232,7 +1233,7 @@ class Sessions:
         from operating import autopilot_agent_io as io
         from operating import autopilot_jobs as aj
         from operating import session_trace
-        from operating.card_text import mask_served
+        from operating.card_text import mask_served, mask_model
         from operating.ontology_tools_policy import current_snapshot, opened_in, snapshot_reads
         from operating import assist_prepared as prep
         if self.assistant is None:
@@ -1254,7 +1255,7 @@ class Sessions:
         session_trace.begin()
         try:
             with snapshot_reads(None):
-                got, why = self.assistant.run(event, self.person, mask_served(text), self.address(), self.people,
+                got, why = self.assistant.run(event, self.person, mask_model(text), self.address(), self.people,
                                               reads=True, extra=extra,
                                               prepared=aj.Prepared(lead=lead, tools=[tool, doc_tool, web_tool]))
                 opened = opened_in(current_snapshot())
@@ -1264,7 +1265,7 @@ class Sessions:
                     retry_text = text + _ANTI_PUNT_RETRY_NOTE.format(punts="; ".join(piece_punts[:3]))
                     with snapshot_reads(None):
                         retry_got, retry_why = self.assistant.run(
-                            event, self.person, mask_served(retry_text), self.address(), self.people,
+                            event, self.person, mask_model(retry_text), self.address(), self.people,
                             reads=True, extra=extra,
                             prepared=aj.Prepared(lead=lead, tools=[tool, doc_tool, web_tool]),
                         )

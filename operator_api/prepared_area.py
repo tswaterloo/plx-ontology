@@ -371,6 +371,20 @@ class DocumentEditMixin:
             if close is not None:
                 close()
 
+    def _pw_teams_picture(self, reader: Reader, citation: str) -> tuple[str, bytes]:
+        """(name, bytes) of a picture pasted into a Teams message (``<message handle>
+        #image=<n>``, ``integrations.teams_hosted``) when the reader's host opens that
+        message now: exactly who may see the message. ``teams_hosted.NotOpen`` with why
+        otherwise (no state directory here included)."""
+        from integrations import teams_hosted as th
+        state = next((Path(raw).expanduser() for raw in (
+            getattr(self, "state_dir", None),
+            getattr(getattr(self, "agent_ask", None), "state_dir", None)) if raw), None)
+        if state is None:
+            raise th.NotOpen("no_state_dir")
+        return th.read(state, citation, lambda handle: self._host_opens(  # type: ignore[attr-defined]
+            reader, handle))
+
     def _pw_doc_tool(self, reader: Reader, desk: pw.Desk, person: pw.Person) -> Any:
         import base64
         from operating import doc_edit
@@ -811,9 +825,7 @@ class PreparedWritesMixin(DocumentEditMixin, TeamsConnectMixin):
         named = next((r["people"] for r in rows if r.get("people")), ())
         digest = hashlib.sha256(data).hexdigest()
         return {"file_id": file_id, "name": rows[-1]["name"],
-                "content_type": files.MEDIA.get(rows[-1]["kind"]) or {
-                    "xls": "application/vnd.ms-excel", "doc": "application/msword"
-                }[rows[-1]["kind"]], "size": len(data),
+                "content_type": files.content_type(rows[-1]["kind"]), "size": len(data),
                 "sha256": digest, "content_b64": base64.b64encode(data).decode("ascii"),
                 "people": sorted({str(a).lower() for a in named})}
 

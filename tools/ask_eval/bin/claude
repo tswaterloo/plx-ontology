@@ -1,0 +1,24 @@
+#!/bin/bash
+# Ask eval bench (tools/ask_eval): the Workbench's own CLI and login, /usr/local/bin/claude as
+# plx-workbench with HOME=/var/lib/plx-workbench (never ~/.claude), as the live API runs it. The session's
+# work dir (FIFOs, mcp.json, session cwd) is opened to the plx-state group only.
+work=$(dirname "$PWD")
+case "$work" in
+  /tmp/plx-eval-*)
+    chgrp plx-state "$work" "$PWD" "$work"/* 2>/dev/null
+    chmod g+rwx "$work" "$PWD"; chmod g+rw "$work"/* 2>/dev/null ;;
+esac
+# what one tool result may show the model, as the live API sets it (agent_session: its client's
+# own 25,000 otherwise cut 12-15 bench looks whole, the model saw none of them)
+# usage metering (lane7 11-19): the exporter settings pass through env -i (never content switches)
+otel=()
+for v in $(compgen -e); do
+  case $v in
+    OTEL_LOG_USER_PROMPTS|OTEL_LOG_TOOL_*|OTEL_LOG_ASSISTANT_RESPONSES|OTEL_LOG_RAW_API_BODIES|*HEADERS*) ;;
+    OTEL_*|CLAUDE_CODE_ENABLE_TELEMETRY) otel+=("$v=${!v}") ;;
+  esac
+done
+exec sudo -n -u plx-workbench -g plx-workbench env -i HOME=/var/lib/plx-workbench \
+  PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 DISABLE_AUTOUPDATER=1 "${otel[@]}" \
+  ${MCP_TIMEOUT:+MCP_TIMEOUT=$MCP_TIMEOUT} \
+  ${MAX_MCP_OUTPUT_TOKENS:+MAX_MCP_OUTPUT_TOKENS=$MAX_MCP_OUTPUT_TOKENS} /usr/local/bin/claude "$@"

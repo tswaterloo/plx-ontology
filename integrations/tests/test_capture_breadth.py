@@ -644,15 +644,40 @@ class SharePointFeedTests(BreadthCase):
             store.close()
         self.assertTrue(all(m == "GET" for m, _u in self.drive.calls))
 
-    def test_a_change_the_feed_cannot_settle_turns_the_run_into_a_full_walk(self):
+    def test_a_deleted_file_is_settled_by_the_feed_and_the_rest_of_it_applies(self):
+        # Live 12-01..16: one deleted file made a library's follow hand the whole feed to a
+        # full walk, so its new files waited 10-15 days with it. The deletion is now gone
+        # from where it was by the feed itself (as a walk's reconcile says, hidden from
+        # every reader) and the new file beside it is captured in the same follow.
         self.cycle(sharepoint_scope=sp_scope())
+        handle = ts.version_handle(ts.DRIVE, "01FILEA", '"{01FILEA},1"')
         self.drive.delete("01FILEA")
+        self.drive.file("01FILEN", "new packet.pdf", "01AOS", b"%PDF-1.7 new")
+        mark = len(self.drive.calls)
         run = self.cycle(sharepoint_scope=sp_scope())
         root = run["sharepoint"]["targets"][0]["roots"][0]
-        self.assertEqual((root["round"], root["full_walk_reason"], root["complete"]),
-                         ("full", "structural_change", True))
-        self.assertEqual(root["counts"]["absent_after_resync"], 1)
-        # A walked folder renamed: also a full walk, which re-keys its files.
+        self.assertEqual((root["round"], root["full_walk_reason"], root["complete"],
+                          root["cursor"]), ("incremental", None, True, "drive_delta"))
+        self.assertEqual((root["counts"]["absent_after_resync"], root["counts"]["feed_changes"]),
+                         (1, 1))
+        calls = [unquote(u) for _m, u in self.drive.calls[mark:]]
+        self.assertFalse([u for u in calls if u.endswith("/children") or "/children?" in u])
+        store = SharePointCaptureStore(self.state)
+        try:
+            self.assertIsNone(store.current(ts.DRIVE, "01FILEA"))
+            self.assertIsNotNone(store.current(ts.DRIVE, "01FILEN"))
+            for actor, aud in ((CAPTURE, audience()),):
+                self.assertIsNone(store.resolve(handle, actor, aud))
+        finally:
+            store.close()
+        # The next follow reads the same deletion again: nothing more is removed.
+        root = self.cycle(sharepoint_scope=sp_scope())["sharepoint"]["targets"][0]["roots"][0]
+        self.assertEqual((root["round"], root["counts"]["absent_after_resync"]),
+                         ("incremental", 0))
+
+    def test_a_change_the_feed_cannot_settle_turns_the_run_into_a_full_walk(self):
+        self.cycle(sharepoint_scope=sp_scope())
+        # A walked folder renamed: a full walk, which re-keys its files.
         self.drive.items[f"{ts.DRIVE}:01LOTS"]["name"] = "Lots 2026"
         self.drive._logged(ts.DRIVE, "01LOTS")
         root = self.cycle(sharepoint_scope=sp_scope())["sharepoint"]["targets"][0]["roots"][0]
@@ -768,8 +793,10 @@ class SharePointFeedTests(BreadthCase):
                 grown = [0] + bound
                 self.assertEqual([i for i in range(len(grown) - 4)
                                   if grown[i + 4] <= grown[i]], [], bound)
-                if small > 1:
-                    self.assertGreater(stale, 0)
+                # A complete root follows its feed in the follow pass, before any walk
+                # spends the budget:
+                # none is ever deferred behind the walks.
+                self.assertEqual(stale, 0, bound)
                 self.assertEqual(self.drive.downloads(), 9 + small)   # each file read once
                 store = SharePointCaptureStore(self.state)
                 try:
@@ -808,9 +835,17 @@ class SharePointFeedTests(BreadthCase):
         self.assertEqual([(f["complete"], f["deferred"]) for f in self.roots(first)],
                          [(True, False), (False, False)])
         self.drive.change("01FILEA", b"%PDF-1.7 revised")
-        second = cycle(3)   # the feed is read, then the Big walk spends the budget
+        # The feed is read and applied first, in its own slice, then the Big walk spends
+        # the budget,
+        # so the change is captured this run.
+        second = cycle(3)
         self.assertEqual([(f["complete"], f["deferred"]) for f in self.roots(second)],
-                         [(True, True), (False, False)])
+                         [(True, False), (False, False)])
+        store = SharePointCaptureStore(self.state)
+        try:
+            self.assertEqual(store.current(ts.DRIVE, "01FILEA")["etag"], '"{01FILEA},2"')
+        finally:
+            store.close()
         third = cycle()
         self.assertTrue(third["complete"])
         self.assertEqual([f["round"] for f in self.roots(third)], ["incremental", "full"])

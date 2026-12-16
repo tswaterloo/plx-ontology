@@ -1,0 +1,3 @@
+#!/bin/sh
+# plx-file inside the Ask workspace: copy a file the person may read into /work (operating/ask_shell.py)
+exec python3 /opt/plx/lib/plx_file.py "$@"

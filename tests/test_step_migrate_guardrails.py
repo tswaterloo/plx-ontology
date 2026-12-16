@@ -348,6 +348,96 @@ class EarlyCutoffPlanTests(unittest.TestCase):
         self.assertEqual(plan["types"]["PurchaseOrderLine"],
                          {"ignore": [], "read_added": ["evidence"]})
 
+    def _reranked(self, also=None):
+        """order_date's two sources ranked the other way round (an authority-only change)."""
+        def edit(types):
+            prop = next(p for p in types["PurchaseOrder"]["properties"] if p["name"] == "order_date")
+            import copy
+            prop["authority"] = copy.deepcopy(prop["authority"])   # the fixture shares it
+            prop["authority"]["precedence"].reverse()
+            if also:
+                also(prop)
+        return self._diff(edit)
+
+    def test_an_authority_only_change_is_a_candidate_unless_a_step_reads_it(self):
+        """12-15: ranking two PO money properties re-ran 13 steps none of which reads them.
+        The projected value (and its cells' ranks) may change, nothing else of the
+        property; whether a step reads it comes from the steps' declared reads."""
+        from ontology import step_migrate
+        from ontology.schema_migrate import cutoff_plan, step_read_properties
+        record, new = self._reranked()
+        self.assertEqual(record["changes"]["types"]["PurchaseOrder"],
+                         {"properties": {"order_date": "authority"}})
+        self.assertIn("supply_pegging", record["steps_required"])
+        inputs = lambda schema: {"PurchaseOrder"}   # noqa: E731
+        cases = {
+            # a step reading the order's other properties by name only
+            "unread": (step_migrate.Spec((), (), inputs=inputs, properties=lambda: ["po_number"]),
+                       {"types": {"PurchaseOrder": {"ignore": ["order_date"], "read_added": []}}}),
+            # a step naming it: the value it read may differ
+            "named": (step_migrate.Spec((), (), inputs=inputs, properties=lambda: ["order_date"]),
+                      {"not_candidates": {"PurchaseOrder": "authority_changed_read:order_date"}}),
+            # a step reading the order's values whole, naming none of them
+            "whole": (step_migrate.Spec((), (), inputs=inputs, whole_values=inputs),
+                      {"not_candidates": {"PurchaseOrder": "authority_changed_read:order_date"}}),
+            "every type whole": (step_migrate.Spec((), (), inputs=inputs,
+                                                   whole_values=lambda schema: None),
+                                 {"not_candidates": {"PurchaseOrder": "authority_changed_read:order_date"}}),
+        }
+        for name, (spec, want) in cases.items():
+            with self.subTest(name):
+                plan = cutoff_plan(record, new, specs={"s": spec})
+                self.assertEqual(plan["refused"], [])
+                for key, value in want.items():
+                    self.assertEqual(plan[key], value)
+                if "types" not in want:
+                    self.assertNotIn("PurchaseOrder", plan["types"])
+        # the shipped steps decide by what they read, never a fixed answer
+        plan = cutoff_plan(record, new)
+        read = "order_date" in step_read_properties(new)
+        self.assertEqual("PurchaseOrder" in plan["not_candidates"], read, plan)
+
+    def test_a_ranking_change_with_another_source_change_is_not_authority_only(self):
+        from ontology.schema_migrate import cutoff_plan
+        def retype(prop):
+            prop["description"] = prop.get("description", "") + " (re-described)"
+            prop["sources"][0]["path"] = prop["sources"][0]["path"] + "_x"
+        record, new = self._reranked(retype)
+        self.assertEqual(record["changes"]["types"]["PurchaseOrder"]["properties"]["order_date"],
+                         "changed")
+        plan = cutoff_plan(record, new)
+        self.assertNotIn("PurchaseOrder", plan["types"])
+
+    def test_a_step_reading_values_naming_no_property_declares_what_it_reads_whole(self):
+        """The cutoff's read set is the steps' declared reads: a value query in a step's code
+        that names no property (a version's values read whole) must come with the types it
+        may read that way (``Spec.whole_values``), or an ignored cell could reach it."""
+        import ast
+        import re
+        from ontology import step_migrate
+        from ontology.schema import load_schema
+        schema = load_schema()
+        root = Path(step_migrate.ROOT)
+        undeclared = []
+        for name, spec in step_migrate.STEPS.items():
+            for rel in spec.code:
+                if not rel.endswith(".py"):
+                    continue
+                for node in ast.walk(ast.parse((root / rel).read_text(encoding="utf-8"))):
+                    if isinstance(node, ast.JoinedStr):
+                        text = "".join(v.value for v in node.values if isinstance(v, ast.Constant))
+                    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                        text = node.value
+                    else:
+                        continue
+                    if re.search(r"\bselect\b", text, re.I) and re.search(
+                            r"\b(object_values|value_cells)\b", text) and not re.search(
+                            r"\b(property|field_path)\b", text):
+                        whole = spec.whole_values(schema)
+                        if whole is not None and not whole:
+                            undeclared.append((name, rel, node.lineno))
+        self.assertEqual(undeclared, [])
+
     def test_a_dropped_unit_or_reparse_refuses_the_cutoff(self):
         from ontology.schema_migrate import cutoff_plan
         record, new = self._diff(lambda types: types["PurchaseOrderLine"]["properties"].append(

@@ -1,0 +1,11 @@
+{
+ "note": "The record door on the box (operating/record_door/local.py), interim key, nothing switched on. Paths as local.STATE_DIR / KEY_TABLE / CREDENTIALS_DIR (backed up: deploy/backup/plx_backup.py).",
+ "policy": "/etc/plx/record-door/policy.json",
+ "budgets": "/etc/plx/record-door/budgets.json",
+ "state_dir": "/data/plx-state/record-door",
+ "key_table": "/data/plx-state/record-door/keys.sqlite",
+ "credentials_dir": "/etc/plx/record-door/credentials",
+ "caller": "local:api",
+ "trust_sessions": true,
+ "capture_public_key": "<hex of the door's X25519 public key: python3 -c 'from operating.crypto_service.providers import InterimKekProvider as P; print(P(<dir>).capture_public_key().hex())'>"
+}

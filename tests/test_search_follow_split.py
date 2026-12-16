@@ -413,13 +413,19 @@ class SearchFollowSplitTests(unittest.TestCase):
         code, prep = self._run_cli(common + ["--prepare-dir", str(ship)], env)
         self.assertEqual(code, 0, prep)
         compute = common + ["--context-dir", str(ship), "--export-dir", str(back)]
+        # a replay cancel that outlasts the layer's retry is the pass's "not run" (exit 75,
+        # said: deploy/spark/search_follow.sh passes again, 12-16); any other error raises
         for error, calls in ((SerializationFailure, 2), (psycopg.OperationalError, 1)):
             with self.subTest(error=error), \
                     mock.patch("operating.pg.ontology_reader.pg_only", return_value=True), \
                     mock.patch.object(transport, "PgProjection"), \
                     mock.patch.object(transport, "_compute_layer", side_effect=error) as failed:
-                with self.assertRaises(error):
-                    self._run_cli(compute, env)
+                if error is SerializationFailure:
+                    code, said = self._run_cli(compute, env)
+                    self.assertEqual((code, said.get("not_run")), (75, "standby_conflict"))
+                else:
+                    with self.assertRaises(error):
+                        self._run_cli(compute, env)
                 self.assertEqual(failed.call_count, calls)
                 self.assertFalse((back / "export.json").exists())
                 self.assertFalse((self.state / "search" / "follow.json").exists())
@@ -498,49 +504,86 @@ class SearchFollowSplitTests(unittest.TestCase):
         self.assertEqual(json.loads((back / "export.json").read_text())["new_partial"], partial)
         shard.assert_not_called()
 
-    def test_standby_conflict_retries_pending_read_without_rechunking(self):
-        from operating.embed import follow_transport as transport
-        from psycopg.errors import QueryCanceled, SerializationFailure
+    def _flaky_slices(self, fail_reads: int):
+        """``st.connect`` whose first ``fail_reads`` slice reads raise a recovery conflict
+        (SQLSTATE 40001 from the server, so the session really is aborted)."""
+        from operating.embed import pending_scan
+        real = pending_scan.st.connect
+        left = [fail_reads]
 
+        class Conn:
+            def __init__(self, dsn):
+                self._c = real(dsn)
+
+            def __getattr__(self, name):
+                return getattr(self._c, name)
+
+            def __setattr__(self, name, value):
+                if name == "_c":
+                    object.__setattr__(self, name, value)
+                else:
+                    setattr(self._c, name, value)
+
+            def execute(self, sql, *a, **k):
+                if "ctid >=" in str(sql) and left[0] > 0:
+                    left[0] -= 1
+                    self._c.execute("DO $$ BEGIN RAISE SQLSTATE '40001'; END $$")
+                return self._c.execute(sql, *a, **k)
+
+        return mock.patch.object(pending_scan.st, "connect", side_effect=Conn), left
+
+    def test_a_standby_conflict_reads_the_slice_again_and_a_lasting_one_fails_typed(self):
+        """12-14/15: the one long pending read on the standby was cancelled by the replay
+        (20 failed runs in 24 h). A cancelled slice is read again; a slice that keeps
+        failing fails the pass with its reason, the layers chunked in the run are still
+        applied, the gate is recorded unknown and the run exits 1."""
+        from operating.embed import follow as fl, follow_transport as transport
         self._write_pointer([self._seed_layer("delta-20261124T120000000000.sqlite")])
-        ship, back = self.tmp / "ship", self.tmp / "back"
+        self._pending_mail(5)
         env = self._base_env()
         common = ["--state", str(self.state), "--mode", "layers", "--embed-seconds", "30"]
+        ship, back = self.tmp / "ship", self.tmp / "back"
         code, prep = self._run_cli(common + ["--prepare-dir", str(ship)], env)
         self.assertEqual(code, 0, prep)
         compute = common + ["--context-dir", str(ship), "--export-dir", str(back)]
-        cursor = self.state / "search" / "follow.json"
-        for error, calls in [(SerializationFailure, 2), (QueryCanceled, 1)]:
-            with self.subTest(error=error), mock.patch.object(
-                    self.st, "pending", side_effect=error) as pending:
-                with self.assertRaises(error):
-                    self._run_cli(compute, env)
-                self.assertEqual(pending.call_count, calls)
-                self.assertFalse((back / "export.json").exists())
-                self.assertFalse(cursor.exists())
 
-        real_pending = self.st.pending
-
-        def conflict_once(conn, *args):
-            self.assertTrue(conn.read_only)
-            if pending.call_count == 1:
-                # A real aborted transaction makes a missing rollback fail this test.
-                conn.execute("DO $$ BEGIN RAISE SQLSTATE '40001'; END $$")
-            return real_pending(conn, *args)
-
-        with mock.patch.object(self.st, "pending", side_effect=conflict_once) as pending, \
-                mock.patch.object(transport, "_compute_layer", wraps=transport._compute_layer) as layer:
+        lasting, _ = self._flaky_slices(10_000)
+        with lasting, mock.patch("operating.embed.pending_scan.time.sleep"):
             code, report = self._run_cli(compute, env)
-        self.assertEqual(code, 0, report)
-        self.assertEqual(report["pending_read_retries"], 1)
-        self.assertEqual(pending.call_count, 2)
-        self.assertEqual(layer.call_count, 1)
+        self.assertEqual(code, 1, report)
+        self.assertIn("SerializationFailure", report["pending_scan_failed"])
+        self.assertEqual(report["embed"], {"skipped": "pending_scan_failed"})
         self.assertTrue((back / "export.json").is_file())
-        self.assertFalse(cursor.exists())
         code, applied = self._run_cli(common + ["--apply-dir", str(back)], env)
         self.assertEqual(code, 0, applied)
-        self.assertGreater(applied["write"]["inserted"], 0)
-        self.assertTrue(cursor.exists())
+        self.assertGreater(applied["write"]["inserted"], 0)      # the layer is not lost
+        gate = fl.read_gate_state(self.state)
+        self.assertEqual(gate["status"], "unknown")
+        self.assertIn("pending_scan_failed", gate["error"])
+        cursor = json.loads((self.state / "search" / "follow.json").read_text())
+        self.assertNotEqual(cursor.get("pending_after"), 0)      # never read as caught up
+
+        code, prep = self._run_cli(common + ["--prepare-dir", str(ship)], env)
+        self.assertEqual(code, 0, prep)
+        self.assertTrue(prep["gate_due"])                       # an unknown gate is due
+        before = self._true_pending()
+        self.assertGreaterEqual(before, 5)
+        once, left = self._flaky_slices(1)
+        with once, mock.patch("operating.embed.pending_scan.time.sleep"), \
+                mock.patch.object(transport, "_compute_layer",
+                                  wraps=transport._compute_layer) as layer:
+            code, report = self._run_cli(compute, env)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(left, [0])
+        self.assertEqual(report["pending_scan"]["slices_read_again"], 1)
+        self.assertEqual(layer.call_count, 0)                    # layers already indexed
+        self.assertEqual(report["embed"]["texts_encoded"], before)
+        code, applied = self._run_cli(common + ["--apply-dir", str(back)], env)
+        self.assertEqual(code, 0, applied)
+        self.assertEqual((applied["embed"]["pending_after"], self._true_pending()), (0, 0))
+        gate = fl.read_gate_state(self.state)
+        self.assertEqual((gate["basis"], gate["pending_hashes"]),
+                         ("standby_block_slices", before))
 
     def test_pg_standby_mode_respects_load_state_and_scopes_to_owned_objects(self):
         l1 = self._seed_layer("delta-20261124T120000000000.sqlite")
@@ -825,7 +868,7 @@ class SearchFollowSplitTests(unittest.TestCase):
         cur1 = json.loads((self.state / "search" / "follow.json").read_text())
         self.assertEqual(cur1["pending_after"], 0)
 
-        # Layer 2 arrives; prepare & compute run while delta is idle, then delta starts before apply
+        # Layer 2 arrives; prepare & compute run, then a backfill starts before apply
         l2 = self.state / "projection" / "delta" / "delta-20261124T180000000000.sqlite"
         fx2 = _Fixture(l2)
         fx2.obj("MCTask:T-2", "MCTask", "mc:live/tasks/PRJ-X", kind="mc_task",
@@ -839,13 +882,13 @@ class SearchFollowSplitTests(unittest.TestCase):
                        "--prepare-dir", str(ship2)], env)
         self._run_cli(["--state", str(self.state), "--mode", "layers", "--embed-seconds", "30",
                        "--context-dir", str(ship2), "--export-dir", str(back2)], env)
-        with mock.patch.object(fl, "delta_running", return_value=True):
+        with mock.patch("operating.embed.backfill.running", return_value=True):
             code, applied2 = self._run_cli([
                 "--state", str(self.state), "--mode", "layers", "--embed-seconds", "30",
                 "--apply-dir", str(back2)], env)
         self.assertEqual(code, 0, applied2)
         self.assertGreaterEqual(applied2["write"]["inserted"], 1)
-        self.assertEqual(applied2["embed"]["skipped"], "delta_running")
+        self.assertEqual(applied2["embed"]["skipped"], "backfill_running")
         cur2 = json.loads((self.state / "search" / "follow.json").read_text())
         self.assertIsNone(cur2.get("pending_after"))
 
@@ -864,6 +907,294 @@ class SearchFollowSplitTests(unittest.TestCase):
         self.assertGreaterEqual(applied3["embed"]["texts_embedded"], 1)
         cur3 = json.loads((self.state / "search" / "follow.json").read_text())
         self.assertEqual(cur3["pending_after"], 0)
+
+    # --- embedding throughput (12-15: the backlog grew while the follower embedded ~1.3k
+    # hashes/h against ~5-7k/h arriving) -------------------------------------------------
+
+    def _pending_mail(self, n: int, *, tag: str = "p") -> None:
+        chunks = [make_chunk(kind="mail", parts=(f"mail:{STAFF_BOX}", f"{tag}{i}", "0"),
+                             source_handle=f"fx://{tag}{i}", object_id=f"O{tag}{i}",
+                             title=f"T{i}", author_role=None,
+                             occurred_at="2026-10-01T00:00:00Z", header="Source: x",
+                             body=f"Distinct body {tag} {i} about carton lot {i}.",
+                             linked_ids=[], audience_key=f"mail:{STAFF_BOX}", markings=())
+                  for i in range(n)]
+        self.st.ChunkWriter(self.conn).write(chunks)
+
+    def _cycle(self, env: dict, name: str, *extra: str, during=None) -> tuple[dict, dict, dict]:
+        ship, back = self.tmp / f"ship-{name}", self.tmp / f"back-{name}"
+        base = ["--state", str(self.state), "--mode", "layers", *extra]
+        with (during or contextlib.nullcontext)():
+            _, prep = self._run_cli([*base, "--prepare-dir", str(ship)], env)
+            if not (ship / "manifest.json").is_file():
+                return prep, {}, {}
+            code, comp = self._run_cli([*base, "--context-dir", str(ship),
+                                        "--export-dir", str(back)], env)
+            self.assertEqual(code, 0, comp)
+            code, applied = self._run_cli([*base, "--apply-dir", str(back)], env)
+            self.assertEqual(code, 0, applied)
+        return prep, comp, applied
+
+    def _true_pending(self) -> int:
+        from operating.embed import remote
+        return remote.count_pending(self.conn, "BAAI/bge-m3")
+
+    def _mixed(self, n: int, tag: str) -> None:
+        """n chunks over several kinds, some undated, some sharing one text across kinds,
+        some already embedded: the shapes the follower's order has to keep."""
+        kinds = ("mail", "sharepoint", "meeting", "attachment", "record_words", "sheet_row")
+        chunks = []
+        for i in range(n):
+            kind = kinds[i % len(kinds)]
+            body = (f"Shared text {tag} {i // 3} about lot {i // 3}." if i % 4 == 0
+                    else f"Own text {tag} {i} about carton lot {i}.")
+            day = None if i % 5 == 0 else f"2026-1{i % 3}-{(i % 27) + 1:02d}T08:00:00Z"
+            chunks.append(make_chunk(kind=kind, parts=(f"mail:{STAFF_BOX}", f"{tag}{i}", "0"),
+                                     source_handle=f"fx://{tag}{i}", object_id=f"O{tag}{i}",
+                                     title=f"T{i}", author_role=None, occurred_at=day,
+                                     header="Source: x", body=body, linked_ids=[],
+                                     audience_key=f"mail:{STAFF_BOX}", markings=()))
+        self.st.ChunkWriter(self.conn).write(chunks)
+        done = sorted({c.content_sha for c in chunks if c.kind != "record_words"})[: n // 4]
+        if done:
+            vecs = np.ones((len(done), 1024), dtype=np.float32) / 32.0
+            self.st.store_embeddings(self.conn, "BAAI/bge-m3", self.st.column_dim(self.conn),
+                                     done, vecs)
+
+    def test_the_sliced_scan_is_the_one_pending_definition_at_1_10_60(self):
+        """The standby scan gives the same hashes in the same order as ``store.pending``
+        (recent), the same number as ``remote.count_pending`` and the same per-kind counts
+        as the gate's statement, read in many slices (no row lost or counted twice)."""
+        from operating.embed import follow as fl, pending_scan
+        for n in (1, 10, 60):
+            with self.subTest(n=n):
+                self._truncate()
+                self._mixed(n, f"m{n}-")
+                model = "BAAI/bge-m3"
+                want = self.st.pending(self.conn, model, None, None, "recent")
+                self.conn.commit()
+                got = pending_scan.scan(self.dsn, model, slice_blocks=1, workers=3)
+                self.assertGreaterEqual(got.slices, 1)
+                self.assertEqual(got.pending, want)
+                self.assertEqual(len(got.pending), self._true_pending())
+                self.assertEqual(len(set(got.pending)), len(got.pending))
+                one = fl.embedded_gate(self.conn)
+                self.conn.commit()
+                two = fl.gate_from_counts(pending_scan.counts_rows(got.counts))
+                for key in ("status", "failing", "overall_share", "pending_chunks"):
+                    self.assertEqual(one[key], two[key], key)
+                self.assertEqual({k: v["chunks"] for k, v in one["by_kind"].items()},
+                                 {k: v["chunks"] for k, v in two["by_kind"].items()})
+
+    def test_a_backlog_ordered_by_the_operator_takes_its_kinds_first_newest_first(self):
+        """``--embed-first mail,meeting``: every pending hash a mail or meeting chunk
+        holds goes before any other, newest first; none is lost or repeated. A kind that
+        does not exist is refused, never read as 'nothing first'."""
+        from operating.embed import pending_scan
+        self._mixed(60, "o-")
+        got = pending_scan.scan(self.dsn, "BAAI/bge-m3", slice_blocks=1,
+                                first=["mail", "meeting"])
+        rows = self.conn.execute(
+            "SELECT content_sha, bool_or(kind IN ('mail','meeting')), max(occurred_at) "
+            "FROM search.chunks WHERE content_sha = ANY(%s) GROUP BY content_sha",
+            (got.pending,)).fetchall()
+        self.conn.commit()
+        info = {sha: (first, at) for sha, first, at in rows}
+        self.assertEqual(sorted(got.pending), sorted(set(self.st.pending(
+            self.conn, "BAAI/bge-m3", None, None, "recent"))))
+        self.conn.commit()
+        flags = [info[sha][0] for sha in got.pending]
+        self.assertTrue(any(flags) and not all(flags))
+        self.assertEqual(flags, sorted(flags, reverse=True))     # chosen kinds first
+        for part in (True, False):
+            dated = [info[s][1] for s in got.pending if info[s][0] is part and info[s][1]]
+            self.assertEqual(dated, sorted(dated, reverse=True))  # newest first
+        with self.assertRaises(SystemExit) as refused, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self._run_cli(["--state", str(self.state), "--mode", "layers",
+                           "--embed-first", "mail,meetings", "--prepare-dir",
+                           str(self.tmp / "s")], self._base_env())
+        self.assertEqual(refused.exception.code, 2)
+
+    def test_the_budget_is_charged_the_embeddings_own_wal_never_a_concurrent_writer(self):
+        """12-15: the position diff around a batch charged a delta cycle's writes to the
+        embedding (12 of 217 batches carried 42% of the hour). Another session writing
+        ~4 MB of WAL during every batch is reported, never charged."""
+        from operating.embed import write_budget as wbm
+        self._pending_mail(6)
+        env = self._base_env()
+        other = self.st.connect(self.dsn)
+        self.addCleanup(other.close)
+        # values under the TOAST threshold: stored inline and uncompressed (~2.6 MB a batch)
+        other.execute("CREATE TABLE IF NOT EXISTS public.wal_noise (t text)")
+        other.commit()
+        real = self.st.store_embeddings
+
+        def with_noise(*a, **k):
+            other.execute("INSERT INTO public.wal_noise SELECT repeat(md5(g::text), 40) "
+                          "FROM generate_series(1, 2000) g")
+            other.commit()
+            return real(*a, **k)
+
+        with mock.patch.object(self.st, "store_embeddings", side_effect=with_noise):
+            _, comp, applied = self._cycle(env, "own", "--embed-seconds", "30",
+                                           "--embed-batch", "2",
+                                           "--embed-write-mb-per-hour", "1024")
+        emb = applied["embed"]
+        self.assertEqual((emb["texts_embedded"], emb["wal_basis"]), (6, "own_statements"))
+        self.assertGreater(emb["wal_bytes"], 0)
+        self.assertGreater(emb["cluster_wal_bytes"], emb["wal_bytes"] + 3 * 2_000_000)
+        held = wbm.RollingWriteBudget(self.state / "search" / "embed-write-budget.json", 1.0)
+        self.assertEqual(held.status()["bytes_spent"], emb["wal_bytes"])
+
+    def test_a_spark_without_memory_for_the_model_fails_typed_and_keeps_the_layers(self):
+        from operating.embed import follow_transport as transport, models as md
+        self._write_pointer([self._seed_layer("delta-20261124T120000000000.sqlite")])
+        home = self.tmp / "home"
+        (home / "plx-embed" / "venv" / "bin").mkdir(parents=True)
+        (home / "plx-embed" / "venv" / "bin" / "python").write_text("")
+        (home / "plx-embed" / "hf").mkdir()
+        env = self._base_env()
+        env.pop("PLX_SEARCH_FOLLOW_EMBED_CMD")
+        self.assertIn("BAAI/bge-m3", md.LOCAL_MODELS)
+        common = ["--state", str(self.state), "--mode", "layers", "--embed-seconds", "30"]
+        ship, back = self.tmp / "ship", self.tmp / "back"
+        with mock.patch.dict(os.environ, {"PLX_SEARCH_FOLLOW_EMBED_CMD": ""}):
+            self._run_cli(common + ["--prepare-dir", str(ship)], env)
+            with mock.patch.object(transport.Path, "home", return_value=home), \
+                    mock.patch.object(transport, "_available_gb", return_value=2.5), \
+                    mock.patch.object(transport, "_LocalWorkerHost",
+                                      side_effect=AssertionError("worker started")):
+                code, comp = self._run_cli(common + ["--context-dir", str(ship),
+                                                     "--export-dir", str(back)], env)
+        self.assertEqual(code, 1, comp)
+        self.assertIn("memory_low:2.5GB_available_under_8GB", comp["embed_failed"])
+        code, applied = self._run_cli(common + ["--apply-dir", str(back)], env)
+        self.assertEqual(code, 0, applied)
+        self.assertGreater(applied["write"]["inserted"], 0)
+        self.assertGreater(self._true_pending(), 0)              # still pending, not lost
+
+    def test_a_running_delta_cycle_does_not_hold_back_the_spark_embedding(self):
+        from operating.embed import follow as fl
+        self._pending_mail(5)
+        env = self._base_env()
+        prep, comp, applied = self._cycle(
+            env, "delta", "--embed-seconds", "30", "--embed-batch", "2",
+            during=lambda: mock.patch.object(fl, "delta_running", return_value=True))
+        self.assertIsNone(prep.get("embed_skip"), prep)
+        self.assertEqual(comp["embed"]["texts_encoded"], 5)
+        self.assertEqual(applied["embed"]["texts_embedded"], 5)
+        self.assertEqual(self._true_pending(), 0)
+        self.assertEqual(applied["embed"]["pending_after"], 0)
+
+    def test_the_run_is_sized_by_measured_cost_and_a_stopped_apply_says_what_it_left(self):
+        """The batch a run encodes is the WAL left divided by what a hash measured; the
+        apply that the budget stops says how many vectors it left and why, and the pending
+        count it records equals the database's."""
+        from operating.embed import write_budget as wbm
+        self._pending_mail(10)
+        (self.state / "search").mkdir(parents=True, exist_ok=True)
+        budget = self.state / "search" / "embed-write-budget.json"
+        import time as _t
+        budget.write_text(json.dumps({"version": 1, "events": [],
+                                      "applies": [[_t.time(), 100, 100000.0, 0.1]]}))
+        env = self._base_env()
+        mb = str(4000 / (1024 * 1024))   # 4,000 bytes left, 1,000 measured per hash -> 4
+        prep, comp, applied = self._cycle(
+            env, "cap", "--embed-seconds", "30", "--embed-batch", "2", "--embed-rows", "100",
+            "--embed-write-mb-per-hour", mb)
+        self.assertEqual(comp["embed_cap"]["basis"], "measured")
+        self.assertEqual(comp["embed_cap"]["by_budget"], 4)
+        self.assertEqual(comp["embed"]["texts_encoded"], 4)
+        self.assertEqual(comp["pending_after_basis"], "standby_block_slices")
+        # the first committed batch of 2 spends more than 4,000 bytes: the apply stops
+        self.assertEqual(applied["embed"]["texts_embedded"], 2)
+        self.assertEqual(applied["embed"]["unapplied"], 2)
+        self.assertEqual(applied["embed"]["stopped"], "write_budget_exhausted")
+        self.assertEqual(applied["embed"]["pending_after"], self._true_pending())
+        self.assertEqual(self._true_pending(), 8)
+        held = wbm.RollingWriteBudget(budget, 1.0)
+        self.assertEqual(held.applies[-1][1], 2)
+        self.assertGreater(held.measured()["bytes_per_hash"], 0)
+
+    def test_an_unreadable_measurement_holds_embedding_back_and_says_so(self):
+        self._pending_mail(3)
+        (self.state / "search").mkdir(parents=True, exist_ok=True)
+        (self.state / "search" / "embed-write-budget.json").write_text(
+            json.dumps({"version": 1, "events": [], "applies": [["x", "y"]]}))
+        (self.state / "search" / "follow.json").write_text(json.dumps({"pending_after": 3}))
+        prep, comp, applied = self._cycle(self._base_env(), "bad", "--embed-seconds", "30",
+                                          "--embed-write-mb-per-hour", "64")
+        # the run still goes to the Spark when the gate is due (it measures the gate there),
+        # but no hash is encoded or stored, and the report says why
+        self.assertEqual(prep.get("embed_skip"), "write_budget_unreadable:apply")
+        self.assertEqual(comp["embed"], {"skipped": "write_budget_unreadable:apply"})
+        self.assertEqual(applied["embed"], {"skipped": "write_budget_unreadable:apply"})
+        self.assertEqual(self._true_pending(), 3)
+        # with the gate measured within the hour, an unreadable budget skips the run at once
+        _, prep = self._run_cli(["--state", str(self.state), "--mode", "layers",
+                                 "--embed-seconds", "30", "--embed-write-mb-per-hour", "64",
+                                 "--prepare-dir", str(self.tmp / "ship-bad2")],
+                                self._base_env())
+        self.assertEqual(prep.get("skipped"), "write_budget_unreadable:apply")
+
+    def test_no_hash_is_lost_or_stored_twice_and_the_box_never_scans_for_pending(self):
+        from operating.embed import store as st
+        for n in (1, 10, 60):
+            with self.subTest(n=n):
+                self._truncate()
+                for name in ("follow.json", "embed-write-budget.json"):
+                    (self.state / "search" / name).unlink(missing_ok=True)
+                self._pending_mail(n, tag=f"n{n}-")
+                # one text in two chunks: one vector serves both
+                twin = make_chunk(kind="mail", parts=(f"mail:{STAFF_BOX}", f"twin{n}", "0"),
+                                  source_handle=f"fx://twin{n}", object_id=f"Otwin{n}",
+                                  title="T0", author_role=None,
+                                  occurred_at="2026-10-01T00:00:00Z", header="Source: x",
+                                  body=f"Distinct body n{n}- 0 about carton lot 0.",
+                                  linked_ids=[], audience_key=f"mail:{STAFF_BOX}",
+                                  markings=())
+                self.st.ChunkWriter(self.conn).write([twin])
+                env = self._base_env()
+                ship, back = self.tmp / f"s{n}", self.tmp / f"b{n}"
+                base = ["--state", str(self.state), "--mode", "layers",
+                        "--embed-seconds", "60", "--embed-batch", "7",
+                        "--embed-write-mb-per-hour", "1024"]
+                self._run_cli([*base, "--prepare-dir", str(ship)], env)
+                _, comp = self._run_cli([*base, "--context-dir", str(ship),
+                                         "--export-dir", str(back)], env)
+                with mock.patch.object(st, "pending",
+                                       side_effect=AssertionError("box scanned pending")):
+                    code, applied = self._run_cli([*base, "--apply-dir", str(back)], env)
+                self.assertEqual(code, 0, applied)
+                self.assertEqual(comp["embed"]["texts_encoded"], n)
+                self.assertEqual(applied["embed"]["texts_embedded"], n)
+                self.assertNotIn("unapplied", applied["embed"])
+                self.assertEqual(applied["embed"]["pending_after"], 0)
+                self.assertEqual(self._true_pending(), 0)
+                self.assertEqual(self.conn.execute(
+                    "SELECT count(*), count(embedding) FROM search.chunks").fetchone(),
+                    (n + 1, n + 1))
+                self.conn.commit()
+
+    def test_compute_says_when_its_standby_has_not_replayed_the_last_apply(self):
+        self._pending_mail(2, tag="a")
+        env = self._base_env()
+        _, _, first = self._cycle(env, "one", "--embed-seconds", "30")
+        cur_path = self.state / "search" / "follow.json"
+        cur = json.loads(cur_path.read_text())
+        self.assertIn("embed_applied_lsn", cur)
+        self._pending_mail(2, tag="b")
+        cur["embed_applied_lsn"] = "FFFF/FFFFFFF0"   # far past anything this database wrote
+        cur.pop("pending_after", None)
+        cur_path.write_text(json.dumps(cur))
+        _, comp, applied = self._cycle(env, "two", "--embed-seconds", "30",
+                                       "--wait-seconds", "0")
+        self.assertEqual(comp["standby_vs_last_apply"]["status"], "behind_last_apply")
+        self.assertGreater(comp["standby_vs_last_apply"]["bytes_behind"], 0)
+        # said, and the run goes on: the new hashes are embedded
+        self.assertEqual(applied["embed"]["texts_embedded"], 2)
+        self.assertEqual(self._true_pending(), 0)
 
     def test_a_newly_excluded_person_stays_an_entity_and_one_with_no_identity_never_is(self):
         from operating.embed import follow as fl

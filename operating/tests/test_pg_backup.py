@@ -272,6 +272,46 @@ class BackupRestoreTest(unittest.TestCase):
             self.assertEqual(code, 1, (env, out))
             self.assertEqual(list(Path(target).rglob("*-*.*")), [], env)
 
+    def test_made_stores_are_kept_whole_and_come_back_from_a_restore(self) -> None:
+        # what people and Ask make (12-15: none was in the set): every file of each store,
+        # the shared-items SQLite store online while held open, and a restore returns each
+        # store with the same count; a store this run cannot read is said, never skipped
+        (self.state / "instruct" / "files").mkdir(parents=True)
+        (self.state / "instruct" / "files" / "f_1").write_bytes(b"made")
+        (self.state / "instruct" / "uploads.jsonl").write_text('{"file_id": "f_1"}\n')
+        (self.state / "assist-docs" / "doc_1").mkdir(parents=True)
+        (self.state / "assist-docs" / "doc_1" / "Batch card.docx").write_bytes(b"PK")
+        (self.state / "shared-items").mkdir()
+        shared = sqlite3.connect(self.state / "shared-items" / "shared.sqlite")
+        shared.execute("PRAGMA journal_mode=WAL")
+        shared.execute("CREATE TABLE items (id TEXT)")
+        shared.execute("INSERT INTO items VALUES ('i1')")
+        shared.commit()
+        self.addCleanup(shared.close)
+        code, out = self.run_script("backup.sh")
+        self.assertEqual((code, out["state_problems"]), (0, []), out)
+        self.assertEqual(out["made_stores"],
+                         {"instruct": 2, "assist-docs": 1, "shared-items": 1})
+        code, out = self.run_script("restore_test.sh")
+        self.assertEqual((code, out["problems"]), (0, []), out)
+        self.assertEqual(out["made_stores"],
+                         {"instruct": 2, "assist-docs": 1, "shared-items": 1})
+        # a restore that brings back fewer files than the backup read fails
+        daily = self.tmp / "backups" / "daily"
+        path = next(daily.glob("manifest-*.json"))
+        body = json.loads(path.read_text())
+        body["made_stores"]["assist-docs"]["files"] = 2
+        path.write_text(json.dumps(body))
+        code, out = self.run_script("restore_test.sh")
+        self.assertEqual(code, 1)
+        self.assertIn("made_store_count:assist-docs:2!=1", out["problems"])
+        if os.geteuid() != 0:   # root reads any file
+            (self.state / "instruct" / "files").chmod(0o300)
+            self.addCleanup((self.state / "instruct" / "files").chmod, 0o700)
+            code, out = self.run_script("backup.sh")
+            self.assertEqual(code, 3)
+            self.assertEqual(out["state_problems"], ["state_unreadable:instruct:PermissionError"])
+
     def test_missing_or_large_store_and_failing_hook_are_reported(self) -> None:
         code, out = self.run_script(
             "backup.sh", PLX_BACKUP_STATE_FILES="case-runtime/cases.sqlite,gone.sqlite,../x")

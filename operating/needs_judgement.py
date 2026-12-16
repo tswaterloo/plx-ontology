@@ -44,6 +44,13 @@ WHEN: tuple[tuple[str, str], ...] = (
 WHEN_WORDS = tuple(w for w, _ in WHEN)
 UNSTATED = "unstated"       # a reply without a known ``when``: shown, after the stated ones
 
+# How long a kept judgement stands before the model is asked about it again, with what came
+# after the event (``autopilot.moved_pairs``): the span the model's own ``when`` names
+# ("before the day ends", "in the next days" ...). Scheduling only: the model decides again
+# whether it still needs the person; nothing is closed or hidden by this.
+ASK_AGAIN_AFTER_HOURS: dict[str, int] = {"now": 24, "today": 24, "soon": 96, "later": 336,
+                                          UNSTATED: 168}
+
 WHEN_PROMPT = ("\"when\": how soon it needs them, one of " + "; ".join(
     f"\"{w}\" ({what})" for w, what in WHEN) + ".")
 
@@ -80,6 +87,7 @@ class Need:
     keys: tuple[str, ...] = ()       # every source key merged into it (dismissing one is all)
     owner: str = ""                  # the directory id it was judged for (an event)
     unfound: tuple[str, ...] = ()    # quoted words not found in the event (reported)
+    activity: str = ""               # the RACI activity the model matched it to (``org_raci``)
 
     def as_json(self) -> dict[str, Any]:
         return {k: (list(v) if isinstance(v, tuple) else v)
@@ -105,6 +113,14 @@ def keep(conn: Any, owner: str, event: Mapping[str, Any], decision: Mapping[str,
          str(event.get("at") or "") or None,
          json.dumps({"decision": dict(decision), "event": facts}, sort_keys=True,
                     default=str, ensure_ascii=False)))
+
+
+def forget(conn: Any, owner: str, event_id: str) -> int:
+    """The person's need for an event dropped because the model, asked again, chose no work
+    for it (``autopilot.rejudge_requested``): its later judgement, never a rule's. Returns the
+    rows removed (the caller's transaction)."""
+    return conn.execute("DELETE FROM needs WHERE owner = ? AND event_id = ?",
+                        (str(owner), str(event_id))).rowcount
 
 
 def _handles(raw: Any) -> tuple[str, ...]:
@@ -149,7 +165,8 @@ def read_events(conn: Any, owners: Iterable[str]) -> tuple[list[Need], int]:
             object_type=str(e.get("object_type") or ""), object_id=str(e.get("object_id") or ""),
             records=_handles(e.get("records")), event_id=str(event_id),
             conversation=str(e.get("conversation_id") or ""), keys=(key,), owner=str(owner),
-            unfound=tuple(str(x) for x in d.get("evidence_not_in_event") or ())))
+            unfound=tuple(str(x) for x in d.get("evidence_not_in_event") or ()),
+            activity=str(d.get("activity") or (d.get("open") or {}).get("activity") or "")))
     return out, bad
 
 
@@ -172,7 +189,7 @@ def from_alert(row: Mapping[str, Any]) -> Need:
         object_type=str(cited[0].get("type") or "") if cited else "",
         object_id="", records=tuple(dict.fromkeys(
             [handle, *(str(c.get("handle")) for c in cited if c.get("handle"))])),
-        cited=cited, keys=(key,))
+        cited=cited, keys=(key,), activity=str(judged.get("activity") or ""))
 
 
 # --------------------------------------------------------------------------- one list
@@ -221,7 +238,8 @@ def merge(needs: Sequence[Need]) -> list[Need]:
                                                 if m.capability), ""),
             event_id=lead.event_id or next((m.event_id for m in members if m.event_id), ""),
             conversation=lead.conversation or next((m.conversation for m in members
-                                                    if m.conversation), "")))
+                                                    if m.conversation), ""),
+            activity=lead.activity or next((m.activity for m in members if m.activity), "")))
     return out
 
 

@@ -342,97 +342,19 @@ describe("Ask's chats list", () => {
     expect(screen.getByTestId("chat-running-indicator")).toBeInTheDocument();
   });
 
-  it("updates the Files tab immediately when SESSION_FILES resolves a deliverable chat and ignores stale/unmounted getWorkThread completions", async () => {
-    const deliverableList: AskChats = {
+  it("never lists a chat as a file because of its title's words (12-14: the Library lists real files)", async () => {
+    api.getAskChats.mockResolvedValue({
       available: true,
       chats: [
-        {
-          conversation_id: "c_doc_1",
-          title: "Build Robertet AP reconciliation spreadsheet",
-          named: false,
-          pinned: false,
-          questions: 1,
-          last_at: hoursAgo(1),
-          running: false,
-        },
-        {
-          conversation_id: "c_doc_2",
-          title: "Create Stork freight report",
-          named: false,
-          pinned: false,
-          questions: 1,
-          last_at: hoursAgo(2),
-          running: false,
-        },
+        { conversation_id: "c_doc_1", title: "Build Robertet AP reconciliation spreadsheet", named: false,
+          pinned: false, questions: 1, last_at: hoursAgo(1), running: false },
       ],
-    };
-    api.getAskChats.mockResolvedValue(deliverableList);
-    api.getWorkThread.mockResolvedValueOnce({
-      resume: {
-        turns: [
-          {
-            answer: {
-              documents: [
-                {
-                  name: "Robertet_AP_2026.xlsx",
-                  kind: "xlsx",
-                  size: 8192,
-                  download_url: "/api/instruct/files/f_aaaaaaaaaaaaaaaaaaaaaaaa",
-                },
-              ],
-            },
-          },
-        ],
-      },
-    });
-
-    const onOpenFile = vi.fn();
-    const onOpenChat = vi.fn();
-    const { unmount } = render(
-      <AskChatList onNew={() => undefined} onOpenFile={onOpenFile} onOpenChat={onOpenChat} />,
-    );
+    } as AskChats);
+    render(<AskChatList onNew={() => undefined} />);
     await screen.findByText(/Robertet AP reconciliation/i);
-
     await userEvent.click(screen.getByTestId("ask-drawer-tab-files"));
-    const firstRow = await screen.findByTestId("ask-file-row-chat:c_doc_1");
-    await userEvent.click(firstRow);
-
-    // Files tab immediately re-renders with the resolved real filename from SESSION_FILES
-    expect(await screen.findByText("Robertet_AP_2026.xlsx")).toBeInTheDocument();
-    expect(onOpenFile).toHaveBeenCalledWith(
-      expect.objectContaining({ title: "Robertet_AP_2026.xlsx" }),
-    );
-
-    // Unmounting while a second getWorkThread is in-flight safely ignores the late resolution
-    let resolveLate!: (v: unknown) => void;
-    api.getWorkThread.mockImplementationOnce(
-      () => new Promise((r) => { resolveLate = r; }),
-    );
-    await userEvent.click(screen.getByTestId("ask-file-row-chat:c_doc_2"));
-    unmount();
-
-    await act(async () => {
-      resolveLate({
-        resume: {
-          turns: [
-            {
-              answer: {
-                documents: [
-                  {
-                    name: "Stork_Freight_Late.xlsx",
-                    kind: "xlsx",
-                    size: 4096,
-                    download_url: "/api/instruct/files/f_bbbbbbbbbbbbbbbbbbbbbbbb",
-                  },
-                ],
-              },
-            },
-          ],
-        },
-      });
-    });
-    expect(onOpenFile).toHaveBeenCalledTimes(1);
-    expect(onOpenChat).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("ask-file-row-chat:c_doc_1")).toBeNull();
+    expect(api.getWorkThread).not.toHaveBeenCalled();
   });
 
   it("preserves standalone pronoun 'I', keeps durations like '30d' lowercase, and preserves acronyms and SharePoint in sentence-case titles", () => {

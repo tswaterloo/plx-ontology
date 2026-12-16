@@ -29,6 +29,15 @@ absent) that the binding's ``where`` keeps, named by the object id the projector
   ``api://...@<generation>-<capture>``), so a fresh row is never called a gap,
 * ``gap`` otherwise: captured, due, not served.
 
+A served record is ``stale`` when the version it is served from (its handles' newest capture,
+of this mirror's generation) is older than its current captured row, that row is within the
+delta's reach, and some version since differs on a field the ontology reads (the delta's own
+restamp comparison, ``ontology.delta_restamp``). 12-15 live: the delta's cursor passed
+captures written behind a long one (fixed in ``ontology.delta``), and a later restamp of the
+same rows was judged against the version never projected: order 7833744 stayed served at
+its 10-29 total 50,790 while Sage has said 31,525.54 since 12-02. Without a mirror
+generation stale is not judged and each binding says so (``stale_not_checked``).
+
 Counted beside them, never gaps: ``filtered`` (the binding's ``where`` leaves the row out),
 ``no_key`` (a key column absent or blank), ``unreadable`` (no captured row of the key
 parses), and per binding ``not_checked`` with its reason: a ``where`` over a link (not a
@@ -55,16 +64,19 @@ notices, people) are ``not_checked`` ``derived_relation``: re-deriving them is t
 document work, not a read. The brain knowledge family is listed as not checked.
 
 ``audit`` reads only (``--family F``: those capture families instead of the mirror).
-``queue LABEL --max N`` (the mirror's gaps only) queues the first ``N`` gaps (by binding and id)
-into ``ontology.reproject`` (``link_gaps.queue``: refused while ``LABEL`` still has entries);
-the delta opens each by its capture key (``ontology.delta_reproject``) and projects it.
+``queue LABEL --max N`` (the mirror's gaps and stale records only) queues the first ``N`` (by
+binding and id) into ``ontology.reproject`` (``link_gaps.queue``: refused while ``LABEL`` still
+has entries); the delta opens each by its capture key (``ontology.delta_reproject``) and
+projects it.
 
     python3 -m operating.pg.record_gaps audit [--state DIR] [--json] [--family F ...]
     python3 -m operating.pg.record_gaps queue LABEL --max 5000 [--state DIR]
+    (either, the mirror's: ``--binding ID`` repeatable: only those bindings, said in the
+    report's ``scope``; an id the schema does not read from the mirror exits 2)
 
-Exit 0: no gap; 1: gaps (listed); 2: the check could not run, or some binding was not
-read. Reads the served ontology and the source mirror; writes only ``ontology.reproject`` (in
-no content digest). Stdlib and psycopg.
+Exit 0: no gap; 1: gaps or stale records (listed); 2: the check could not run, or some binding
+was not read. Reads the served ontology and the source mirror; writes only
+``ontology.reproject`` (in no content digest). Stdlib and psycopg.
 """
 
 from __future__ import annotations
@@ -83,6 +95,7 @@ SOURCE = "portal_api"
 SAMPLE = 20            # gap ids kept per binding in the report (ids only, never values)
 TRIES = 3              # reads of one binding before it is said read_failed
 _CAPTURE = re.compile(r"-([0-9]+)$")
+_GENERATION = re.compile(r"@([^@/]*)-[0-9]+$")   # the mirror generation a handle was minted by
 
 # the objects the store holds of a binding, each with whether it is missing from the source
 HELD_OF = """
@@ -97,14 +110,15 @@ WHERE until IS NULL AND split_part(object_id, ':', 2) = ANY(%s) GROUP BY 1
 """
 EXCLUDED = ("SELECT DISTINCT object_id FROM ontology.people_excluded_objects "
             "WHERE split_part(object_id, ':', 2) = ANY(%s)")
-# the served versions' handles of a binding: the newest capture among them is the delta's reach
+# the served versions' handles of a binding, with their objects: the newest capture among them
+# is the delta's reach, and each object's newest is the version it is served from
 HANDLES_OF = """
-SELECT v.l1_handle FROM ontology.objects o
+SELECT v.object_id, v.l1_handle FROM ontology.objects o
 JOIN ontology.object_versions v ON v.object_id = o.object_id AND v.superseded_at IS NULL
 WHERE o.binding_id = %s
 """
 # the current captured rows of a relation the source still holds
-CAPTURED = ("SELECT key_json, first_seen_capture, row_json FROM row_current "
+CAPTURED = ("SELECT key_json, first_seen_capture, row_json, capture_id FROM row_current "
             "WHERE relation = ? AND missing_from_source_since IS NULL "
             "AND deleted_in_source IS NULL AND absent_since_capture IS NULL "
             "ORDER BY key_json, run_index")
@@ -159,10 +173,16 @@ def _expected(tid: str, binding: Mapping[str, Any], rows: Sequence[Mapping[str, 
 
 
 def audit_binding(pg: Any, mirror: Any, tid: str, binding: Mapping[str, Any],
-                  held_out: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """The counts of one binding (module doc) and its gap ids (all of them, sorted).
-    ``held_out``: object id -> why the store keeps it out (``removed:<basis>`` or
-    ``excluded``), of any binding (``held_out_of``)."""
+                  held_out: Mapping[str, str] | None = None,
+                  same: Callable[[tuple[str, str], int, int], bool] | None = None,
+                  generation: str | None = None) -> dict[str, Any]:
+    """The counts of one binding (module doc) and its gap and stale ids (all of them,
+    sorted). ``held_out``: object id -> why the store keeps it out (``removed:<basis>`` or
+    ``excluded``), of any binding (``held_out_of``). ``same(key, served, current)``: whether
+    every version of the mirror row from capture ``served`` to ``current`` says the same on
+    every field the ontology reads (``stale_judge``); with it and the mirror's
+    ``generation``, a served record whose served version is older than a change the delta
+    has passed is ``stale``; without them stale is not judged (``stale_not_checked``)."""
     out: dict[str, Any] = {"type": tid, "relation": binding["relation"]}
     reason = _not_checked(binding)
     if reason is not None:
@@ -170,15 +190,24 @@ def audit_binding(pg: Any, mirror: Any, tid: str, binding: Mapping[str, Any],
         return out
     held = {r[0]: bool(r[1]) for r in pg.execute(HELD_OF, (binding["id"],))}
     held_out = held_out or {}
-    reach = max((c for c in (capture_of(r[0]) for r in pg.execute(HANDLES_OF, (binding["id"],)))
-                 if c is not None), default=None)
+    reach: int | None = None
+    served_at: dict[str, int] = {}   # object id -> the newest capture it is served from
+    for oid, handle in pg.execute(HANDLES_OF, (binding["id"],)):
+        capture = capture_of(handle)
+        if capture is None:
+            continue
+        reach = capture if reach is None else max(reach, capture)
+        minted = _GENERATION.search(handle)
+        if generation is not None and minted is not None and minted.group(1) == generation:
+            served_at[oid] = max(served_at.get(oid, capture), capture)
     counts = dict.fromkeys(("captured", "unreadable", "filtered", "no_key", "served",
-                            "removed", "missing", "excluded", "in_flight", "gap"), 0)
+                            "stale", "removed", "missing", "excluded", "in_flight", "gap"), 0)
     removed_by: dict[str, int] = {}
     gaps: list[str] = []
+    stale: list[str] = []
     seen: set[str] = set()
 
-    def judge(key_json: str, first: int, rows: list[dict[str, Any]]) -> None:
+    def judge(key_json: str, first: int, newest: int, rows: list[dict[str, Any]]) -> None:
         counts["captured"] += 1
         state, oid = _expected(tid, binding, rows)
         if state != "kept" or oid is None:
@@ -197,7 +226,17 @@ def audit_binding(pg: Any, mirror: Any, tid: str, binding: Mapping[str, Any],
         elif oid in held and held[oid]:
             counts["missing"] += 1
         elif oid in held:
-            counts["served"] += 1
+            was = served_at.get(oid)
+            # served from an older version than one the delta has passed (12-15: an order
+            # served at 50,790 that Sage has said 31,525.54 since 12-02): stale unless every
+            # version since says the same on every field the ontology reads
+            if (same is not None and was is not None and reach is not None
+                    and was < newest <= reach
+                    and not same((binding["relation"], key_json), was, newest)):
+                counts["stale"] += 1
+                stale.append(oid)
+            else:
+                counts["served"] += 1
         elif reach is None or first > reach:
             counts["in_flight"] += 1
         else:
@@ -205,14 +244,16 @@ def audit_binding(pg: Any, mirror: Any, tid: str, binding: Mapping[str, Any],
             gaps.append(oid)
 
     current: str | None = None
-    first = 0
+    first = newest = 0
     rows: list[dict[str, Any]] = []
-    for key_json, first_seen, row_json in mirror.execute(CAPTURED, (binding["relation"],)):
+    for key_json, first_seen, row_json, capture in mirror.execute(
+            CAPTURED, (binding["relation"],)):
         if key_json != current:
             if current is not None:
-                judge(current, first, rows)
-            current, first, rows = key_json, int(first_seen), []
+                judge(current, first, newest, rows)
+            current, first, newest, rows = key_json, int(first_seen), int(capture), []
         first = min(first, int(first_seen))
+        newest = max(newest, int(capture))
         try:
             row = json.loads(row_json)
         except ValueError:
@@ -220,17 +261,47 @@ def audit_binding(pg: Any, mirror: Any, tid: str, binding: Mapping[str, Any],
         if isinstance(row, dict):
             rows.append(row)
     if current is not None:
-        judge(current, first, rows)
+        judge(current, first, newest, rows)
     if reach is None and counts["captured"] and not held:
         # the served store holds no version of this binding: nothing measures the delta's
         # reach, and a binding the projector does not project is no gap of the delta
         out["not_checked"] = "no_served_version"
         out["captured"] = counts["captured"]
         return out
-    out.update(counts, reach=reach, gaps=sorted(gaps))
+    out.update(counts, reach=reach, gaps=sorted(gaps), stale_ids=sorted(stale))
+    if same is None or generation is None:
+        out["stale_not_checked"] = ("no mirror generation to compare captures by"
+                                    if generation is None else "no version comparison given")
     if removed_by:
         out["removed_by"] = removed_by
     return out
+
+
+def stale_judge(mirror: Any, schema: Any) -> Callable[[tuple[str, str], int, int], bool]:
+    """``same(key, served, current)`` over the source mirror: the delta's own restamp
+    comparison (``ontology.delta_restamp``), every version from the served capture on
+    against it, on the fields the ontology reads. A served version the mirror no longer
+    holds compares as changed (re-projecting an unchanged record changes nothing)."""
+    from ontology.delta import Plan
+    from ontology.delta_restamp import _restamped
+    plan = Plan(schema)
+    has_reason = any(r[1] == "reason" for r in mirror.execute("PRAGMA table_info(capture)"))
+
+    def same(key: tuple[str, str], served: int, current: int) -> bool:
+        return _restamped(mirror, plan, key, served, has_reason, capture=current)
+    return same
+
+
+def mirror_generation(mirror: Any) -> str | None:
+    """The generation the mirror file mints its handles under (capture ids of another
+    generation do not compare); None when the mirror states none (said per binding)."""
+    try:
+        row = mirror.execute("SELECT value FROM mirror_meta WHERE name = 'generation'"
+                             ).fetchone()
+    except Exception as exc:  # noqa: BLE001 - no table: stale is not judged, said
+        log.warning("record_gaps: mirror generation not read: %s", type(exc).__name__)
+        return None
+    return str(row[0]) if row and row[0] else None
 
 
 def held_out_of(pg: Any, bindings: Sequence[str]) -> dict[str, str]:
@@ -242,13 +313,37 @@ def held_out_of(pg: Any, bindings: Sequence[str]) -> dict[str, str]:
     return out
 
 
+def scoped(schema: Any, only: Sequence[str] | None
+           ) -> list[tuple[str, Mapping[str, Any]]]:
+    """The mirror bindings an audit reads: every one, or exactly the ``only`` ids. An id
+    that names no mirror binding is refused (``ValueError``), never read as "no gap"."""
+    every = list(mirror_bindings(schema))
+    if not only:
+        return every
+    known = {b["id"] for _t, b in every}
+    unknown = sorted(set(only) - known)
+    if unknown:
+        raise ValueError(f"not a binding the schema reads from the source mirror: {unknown}")
+    wanted = set(only)
+    return [(tid, b) for tid, b in every if b["id"] in wanted]
+
+
 def audit(connect: Callable[[], Any], mirror: Any, schema: Any,
-          tries: int = TRIES) -> dict[str, Any]:
-    """Every mirror binding's counts; ``gap`` the total; gap ids per binding. Each binding
+          tries: int = TRIES, only: Sequence[str] | None = None,
+          same: Callable[[tuple[str, str], int, int], bool] | None = None) -> dict[str, Any]:
+    """Every mirror binding's counts (``only``: just those binding ids, named in the
+    report's ``scope``: a whole audit reads every relation of the mirror, a repair of one
+    relation needs only its own); ``gap`` and ``stale`` the totals; their ids per binding
+    (``same``: the version comparison, ``stale_judge`` over this mirror unless given). Each binding
     is read on its own connection (``connect()``, short statements: a hot standby cancels a
     long snapshot); a read that fails ``tries`` times is said (``not_checked``
     ``read_failed: <error>``, counted in ``failed``), never taken as no gap."""
     from ontology.delta import SOURCES
+    bindings = scoped(schema, only)
+    scope = sorted(b["id"] for _t, b in bindings) if only else "all"
+    generation = mirror_generation(mirror)
+    if same is None and generation is not None:
+        same = stale_judge(mirror, schema)
     by: dict[str, Any] = {}
     held_out: dict[str, str] | None = None
     error = None
@@ -256,7 +351,7 @@ def audit(connect: Callable[[], Any], mirror: Any, schema: Any,
         try:
             pg = connect()
             try:
-                held_out = held_out_of(pg, [b["id"] for _t, b in mirror_bindings(schema)])
+                held_out = held_out_of(pg, [b["id"] for _t, b in bindings])
             finally:
                 close = getattr(pg, "close", None)
                 if close is not None:
@@ -271,16 +366,18 @@ def audit(connect: Callable[[], Any], mirror: Any, schema: Any,
         log.warning("record_gaps: removals/exclusion not read: %s", error)
         by = {b["id"]: {"type": tid, "relation": b["relation"],
                         "not_checked": f"read_failed: {error}"}
-              for tid, b in mirror_bindings(schema)}
-        return {"source": SOURCE, "bindings": by, "gap": 0, "failed": len(by),
+              for tid, b in bindings}
+        return {"source": SOURCE, "scope": scope, "bindings": by, "gap": 0, "stale": 0,
+                "failed": len(by),
                 "families_not_checked": sorted(s for s in SOURCES if s != SOURCE)}
-    for tid, binding in mirror_bindings(schema):
+    for tid, binding in bindings:
         error = None
         for _ in range(tries):
             try:
                 pg = connect()
                 try:
-                    by[binding["id"]] = audit_binding(pg, mirror, tid, binding, held_out)
+                    by[binding["id"]] = audit_binding(pg, mirror, tid, binding, held_out,
+                                                      same, generation)
                 finally:
                     close = getattr(pg, "close", None)
                     if close is not None:
@@ -293,8 +390,9 @@ def audit(connect: Callable[[], Any], mirror: Any, schema: Any,
             log.warning("record_gaps: %s not read: %s", binding["id"], error)
             by[binding["id"]] = {"type": tid, "relation": binding["relation"],
                                  "not_checked": f"read_failed: {error}"}
-    return {"source": SOURCE, "bindings": by,
+    return {"source": SOURCE, "scope": scope, "bindings": by,
             "gap": sum(b.get("gap", 0) for b in by.values()),
+            "stale": sum(b.get("stale", 0) for b in by.values()),
             "failed": sum(1 for b in by.values()
                           if str(b.get("not_checked", "")).startswith("read_failed")),
             "families_not_checked": sorted(s for s in SOURCES if s != SOURCE)}
@@ -552,11 +650,13 @@ def audit_families(connect: Callable[[], Any], state_dir: Path, schema: Any,
 
 
 def to_queue(report: Mapping[str, Any], limit: int) -> list[str]:
-    """The first ``limit`` gap records, by binding then id, each once."""
+    """The first ``limit`` gap and stale records, by binding then gaps before stale, each
+    once."""
     out: list[str] = []
     seen: set[str] = set()
     for bid in sorted(report["bindings"]):
-        for oid in report["bindings"][bid].get("gaps") or ():
+        b = report["bindings"][bid]
+        for oid in [*(b.get("gaps") or ()), *(b.get("stale_ids") or ())]:
             if oid not in seen and len(out) < limit:
                 seen.add(oid)
                 out.append(oid)
@@ -566,9 +666,11 @@ def to_queue(report: Mapping[str, Any], limit: int) -> list[str]:
 def summary(report: Mapping[str, Any]) -> dict[str, Any]:
     """The report with each binding's gap ids cut to a sample (the count stays whole)."""
     out = dict(report)
-    out["bindings"] = {bid: {**{k: v for k, v in b.items() if k != "gaps"},
+    out["bindings"] = {bid: {**{k: v for k, v in b.items() if k not in ("gaps", "stale_ids")},
                              **({"gap_sample": list(b["gaps"][:SAMPLE])} if b.get("gaps")
-                                else {})}
+                                else {}),
+                             **({"stale_sample": list(b["stale_ids"][:SAMPLE])}
+                                if b.get("stale_ids") else {})}
                        for bid, b in report["bindings"].items()}
     return out
 
@@ -584,6 +686,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.add_argument("--state", default="/data/plx-state")
         p.add_argument("--dsn", default=None)
         p.add_argument("--json", action="store_true", help="every gap id, not a sample")
+        p.add_argument("--binding", action="append", default=None,
+                       help="only this mirror binding id (repeatable; default every one)")
     sub.choices["audit"].add_argument(
         "--family", action="append", choices=FAMILIES,
         help="audit this capture family instead of the Portal mirror (repeatable)")
@@ -592,6 +696,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     import psycopg
     from ontology.schema import load_schema
     from operating.pg import config, link_gaps
+    if getattr(args, "family", None) and args.binding:
+        print(json.dumps({"error": "--binding names mirror bindings; not with --family"}))
+        return 2
     if getattr(args, "family", None):
         dsn = args.dsn or config.dsn()
 
@@ -619,7 +726,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         pg.execute("SET statement_timeout = '600s'")
         return pg
     try:
-        report = audit(connect, mirror, load_schema())
+        try:
+            report = audit(connect, mirror, load_schema(), only=args.binding)
+        except ValueError as exc:   # a binding id the schema does not read from the mirror
+            print(json.dumps({"error": str(exc)}))
+            return 2
         if args.command == "queue":
             if report["failed"]:
                 report["queue"] = {"queued": 0, "refused": f"{report['failed']} bindings "
@@ -632,7 +743,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         mirror.close()
     print(json.dumps(report if args.json else summary(report), indent=1, sort_keys=True,
                      default=str))
-    return 2 if report["failed"] else 1 if report["gap"] else 0
+    return 2 if report["failed"] else 1 if report["gap"] or report.get("stale") else 0
 
 
 if __name__ == "__main__":

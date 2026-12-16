@@ -51,6 +51,7 @@ import { STATUS_INK, StatusBadge, StatusWord } from "./ui/status-badge";
 import { fastLazy } from "@/lib/fast-lazy";
 import { ShowAll } from "@/components/show-all";
 import { SafeBoundary } from "@/components/ui/safe-boundary";
+import { Cell } from "@/components/biz-cell";
 
 const PartyPulse = fastLazy(() => import("./record/party-pulse").then((m) => m.PartyPulse));
 const DocumentsSection = fastLazy(() => import("@/components/record/documents").then((m) => m.DocumentsSection));
@@ -575,10 +576,9 @@ export function describeLinkedMessage(item: LinkedItem): LinkedMessageMeta {
     const d = new Date(timestamp);
     if (!Number.isNaN(d.getTime()) && /T\d{2}:\d{2}/.test(timestamp)) {
       const datePart = formatDate(timestamp, { short: true }).replace(/ \d{4}$/, "");
-      const timePart = d.toLocaleTimeString("en-CA", {
-        hour: "2-digit",
+      const timePart = d.toLocaleTimeString("en-US", {
+        hour: "numeric",
         minute: "2-digit",
-        hour12: false,
         timeZone: "America/Toronto",
       });
       formattedTime = `${datePart}, ${timePart}`;
@@ -2471,7 +2471,6 @@ export function ObjectView({
                 objectId: id,
                 label: doorAskLabel,
                 backHref: objectHref(type, id),
-                suggestedPrompts: [`What's the latest on ${doorAskLabel}?`],
               }),
             )
           }
@@ -2559,12 +2558,34 @@ export function ObjectView({
               metadata={doorMeta}
             />
           ) : (
-            <section className="space-y-1.5">
-              <SectionTitle>Linked activity</SectionTitle>
-              <p className="text-[12.5px] text-muted">
-                {error ? "Additional linked messages and activity could not be loaded right now." : "Loading linked records, people, and activity..."}
-              </p>
-            </section>
+            <div className="space-y-5" data-testid="door-inspector">
+              {/* progressive (12-15 walk: this panel sat on one loading line for over 10 s): what the
+                  business row already holds shows at once; only the linked mail, people and
+                  activity wait for the record's read */}
+              {(() => {
+                const shown = door.facts.filter((f) => /^(Status|Supplier|Customer)$/.test(f.label) && !f.value.hidden && (f.value.text || f.value.money));
+                return shown.length > 0 ? (
+                  <section className="space-y-1.5">
+                    <SectionTitle>Details</SectionTitle>
+                    <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1 text-[13px]">
+                      {shown.map((f) => (
+                        <div key={f.label} className="contents">
+                          <dt className="text-muted">{f.label}</dt>
+                          <dd className="min-w-0 break-words"><Cell c={f.value} /></dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </section>
+                ) : null;
+              })()}
+              <section className="space-y-1.5">
+                <SectionTitle>Linked activity</SectionTitle>
+                <p className="text-[12.5px] text-muted" role="status">
+                  {error ? "Linked messages and activity could not be loaded right now." : "Reading linked mail, people and activity..."}
+                </p>
+              </section>
+              {door.sources && <p className="text-[12px] text-muted">{door.sources}</p>}
+            </div>
           )
         }
       />
@@ -2725,7 +2746,6 @@ export function ObjectView({
     (!customerAccountTag || rawSubline.trim().toLowerCase() !== customerAccountTag.trim().toLowerCase())
       ? rawSubline
       : null;
-  const askQ = isAo ? `Why did ${head.askLabel} fall short?` : `What's the latest on ${head.askLabel}?`;
   const recordPortMeta = facts.slice(0, 8).map((k) => ({ label: k.label, value: k.value }));
   const recordPortSummary = [
     head.lead ? head.lead : null,
@@ -2762,7 +2782,7 @@ export function ObjectView({
       <FollowButton objectId={obj.object_id} />
       <Link prefetch={false}
         href="/ask?port=1"
-        onClick={() => portToAsk(buildRecordPort({ suggestedPrompts: isAo ? [askQ] : undefined }))}
+        onClick={() => portToAsk(buildRecordPort())}
         data-testid="record-open-in-ask"
         className="liquid-glass-surface ml-1 inline-flex h-8 items-center gap-1 rounded-md border border-border/80 px-2.5 text-[12.5px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:border-border-strong hover:bg-hover active:scale-[0.98] [&_svg]:size-[13px]"
         title={`Open ${head.askLabel} in Ask`}

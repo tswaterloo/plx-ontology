@@ -181,7 +181,7 @@ def _format_as_of(as_of: Optional[str]) -> Optional[str]:
         moment = moment.replace(tzinfo=timezone.utc)
     local = moment.astimezone(_TZ)
     hour = local.hour % 12 or 12
-    ampm = "a.m." if local.hour < 12 else "p.m."
+    ampm = "AM" if local.hour < 12 else "PM"
     return f"{local.day} {local:%b %Y}, {hour}:{local:%M} {ampm} ET"
 
 

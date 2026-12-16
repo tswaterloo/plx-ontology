@@ -348,6 +348,8 @@ class MessagesPlanner:
 
     def __call__(self, request: Mapping[str, Any]) -> tuple[Any, int | None]:
         body, names = self.body(request)
+        from operating.card_text import mask_model_in
+        body = mask_model_in(body)   # the one masked model entry: nothing unmasked to the API
         headers = {"x-api-key": self._key, "anthropic-version": API_VERSION,
                    "content-type": "application/json", "accept": "text/event-stream"}
         start = self.clock()

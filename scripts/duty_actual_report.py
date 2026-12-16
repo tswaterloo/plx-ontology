@@ -1,9 +1,13 @@
 """Actual duty and inbound freight from recorded Sage AP charges, and HS proposals, built from
 live read-only relations.
 
-    python3 -m scripts.duty_actual_report OUT_DIR [--state-dir STATE_DIR]
+    python3 -m scripts.duty_actual_report OUT_DIR [--state-dir STATE_DIR] [--mirror PATH]
 
-Key and URL come from PLX_WORKBENCH_API_KEY / PLX_WORKBENCH_API_URL and are never printed.
+With ``--mirror`` (the host's timer, ``plx-landed-actuals.timer``) the relations are read
+from the host's source mirror (``<state>/case-runtime/source-mirror.sqlite``, read-only:
+the Portal reporting API's rows as the ingest keeps them, every row the source still holds),
+so the job needs no key and makes no request. Without it, key and URL come from
+PLX_WORKBENCH_API_KEY / PLX_WORKBENCH_API_URL and are never printed.
 Writes ``duty_actual.json``, ``freight_actual.json``, ``hs_proposals.json`` and
 ``landed_actuals.json`` into OUT_DIR (a capture store, never Git); with ``--state-dir`` it also
 puts ``landed_actuals.json`` where that host's landed cost reads it
@@ -51,7 +55,41 @@ COLUMNS = {
 }
 
 
-def read_all(client: WorkbenchReadApiClient) -> dict[str, list[dict[str, Any]]]:
+class MirrorRelations:
+    """The two reads ``read_all`` makes, over the host's source mirror file (read-only):
+    ``relations`` (each held relation's columns) and ``read_relation`` (every row the
+    source still holds: a row the mirror marked missing from the source is left out, as
+    the live API would no longer serve it). ``refreshed`` names each relation read and
+    when the mirror last refreshed it."""
+
+    def __init__(self, path: Path) -> None:
+        from operating.pg.raw_sources import _connect_mirror
+        self._conn = _connect_mirror(Path(path))
+        self.refreshed: dict[str, str] = {}
+
+    def relations(self) -> dict[str, dict[str, Any]]:
+        return {r["relation"]: {"columns": json.loads(r["columns_json"])}
+                for r in self._conn.execute("SELECT relation, columns_json FROM relation_state")}
+
+    def read_relation(self, name: str, *, columns: list[str], **_bounds: Any
+                      ) -> dict[str, Any]:
+        from operating.pg.raw_sources import mirror_rows
+        got = self._conn.execute("SELECT last_refresh_at FROM relation_state WHERE "
+                                 "relation = ?", (name,)).fetchone()
+        self.refreshed[name] = got[0] if got else None
+        rows = []
+        for row in mirror_rows(self._conn, name):
+            if row["missing_from_source_since"] is not None:
+                continue
+            record = json.loads(row["row_json"])
+            rows.append({c: record.get(c) for c in columns})
+        return {"rows": rows}
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def read_all(client: Any) -> dict[str, list[dict[str, Any]]]:
     served = client.relations()
     rows: dict[str, list[dict[str, Any]]] = {}
     for name, wanted in COLUMNS.items():
@@ -184,12 +222,29 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="duty_actual_report")
     parser.add_argument("out")
     parser.add_argument("--state-dir")
+    parser.add_argument("--mirror", help="read the host's source mirror file, not the API")
     args = parser.parse_args(argv[1:])
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    client = WorkbenchReadApiClient(os.environ["PLX_WORKBENCH_API_URL"],
-                                    os.environ["PLX_WORKBENCH_API_KEY"])
-    rows = read_all(client)
+    read_from: dict[str, Any]
+    if args.mirror:
+        client: Any = MirrorRelations(Path(args.mirror))
+        try:
+            served_names = set(client.relations())
+            rows = read_all(client)
+        finally:
+            client.close()
+        # the oldest refresh among the relations read: the artifact is as current as that
+        known = [v for v in client.refreshed.values() if v]
+        read_from = {"source": "mirror", "relations": len(client.refreshed),
+                     "relations_never_refreshed": len(client.refreshed) - len(known),
+                     "oldest_refresh_at": min(known) if known else None}
+    else:
+        client = WorkbenchReadApiClient(os.environ["PLX_WORKBENCH_API_URL"],
+                                        os.environ["PLX_WORKBENCH_API_KEY"])
+        served_names = set(client.relations())
+        rows = read_all(client)
+        read_from = {"source": "api"}
     duty, props = duty_report(rows), proposal_report(rows)
     freight = duty_report(rows, "freight")
     for name, got in (("duty_actual.json", duty), ("freight_actual.json", freight)):
@@ -203,7 +258,10 @@ def main(argv: list[str]) -> int:
     write_artifact(doc, out)
     if args.state_dir:
         write_artifact(doc, Path(args.state_dir) / da.ARTIFACT_DIR)
-    print(json.dumps({"duty": duty["summary"], "freight": freight["summary"],
+    # a relation the source does not serve reads as no rows: named, never a silent empty
+    read_from["not_served"] = sorted(n for n in COLUMNS if n not in served_names)
+    print(json.dumps({"read_from": read_from,
+                      "duty": duty["summary"], "freight": freight["summary"],
                       "landed_actuals": artifact_summary(doc),
                       "history": history_summary(hist),
                       "hs_proposals": props["coverage"]}, default=str))

@@ -2296,8 +2296,8 @@ def _serve_lines(server: MCPServer, reader: BinaryIO, writer: BinaryIO) -> None:
                 and "content" in response["result"]:
             # a tool result leaving for a client (an agent, a model, a connector) holds no
             # card number or credential (``operating.card_text``)
-            from operating.card_text import mask_served_in
-            response = {**response, "result": mask_served_in(response["result"])}
+            from operating.card_text import mask_model_in
+            response = {**response, "result": mask_model_in(response["result"])}
         for message in outbound + ([response] if response is not None else []):
             writer.write(json.dumps(message, ensure_ascii=False,
                                     separators=(",", ":")).encode("utf-8") + b"\n")

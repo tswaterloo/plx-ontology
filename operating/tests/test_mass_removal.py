@@ -109,6 +109,9 @@ class DeltaLeavesKeyScansTests(MirrorFixture):
                 found.update(keys)
                 return len(keys)
 
+            def settle_marks(self, source, settled):   # the delta settles marks it followed
+                pass
+
         base = mock.Mock(built_at=None, freshness={})
         base.mark.return_value = None
         plan = mock.Mock()
@@ -340,6 +343,67 @@ class ReinsertedCopyTests(PgCase):
         with self.pg() as c:
             queued = {r[0] for r in c.execute("SELECT object_id FROM ontology.reproject")}
         self.assertEqual(queued, {self.oid(0), self.oid(10)})
+
+
+class AutoTests(PgCase):
+    """12-16: the normal path applies a scan's removals (plan, verify, apply) when it removes
+    at most ``AUTO_MAX_SHARE`` of its served objects; anything else is held with why, the
+    alarm names it, and nothing is removed."""
+
+    def test_a_small_scan_is_applied_and_a_wide_one_held_without_replanning(self):
+        from operating import ops_alarms_portal as alarms
+        path = mr.mirror_path(self.state)
+        self.delete([7])                                  # 1 of 100 served: 1%
+        small = self.scan()
+        out = mr.auto(self.state, self.dsn, self.client)
+        self.assertEqual([e.get("held") for e in out["scans"]], [None])
+        self.assertEqual(out["scans"][0]["applied"]["objects_removed"], 1)
+        self.assertEqual(set(self.removed()["marks"]), {self.oid(7)})
+        self.assertEqual(mr.status(self.state, self.dsn), {"unapplied": []})
+        self.assertEqual(alarms.removals_check(path, self.dsn,
+                                               auto=mr.read_auto(self.state))["state"], "ok")
+        self.delete(range(20, 60))                        # 40 of 99: a fault or a purge
+        wide = self.scan()
+        out = mr.auto(self.state, self.dsn, self.client)
+        self.assertEqual([(e["scan_id"], e["held"]) for e in out["scans"]],
+                         [(wide["scan_id"], "share_above_automatic_bound")])
+        self.assertEqual(set(self.removed()["marks"]), {self.oid(7)})   # nothing more
+        with mock.patch.object(mr, "plan", side_effect=AssertionError("planned again")):
+            again = mr.auto(self.state, self.dsn, self.client)
+        self.assertEqual(again["scans"][0]["held"], "share_above_automatic_bound")
+        self.assertTrue(again["scans"][0]["held_since"])
+        line = alarms.removals_check(path, self.dsn, auto=mr.read_auto(self.state))
+        self.assertEqual(line["state"], "breach")
+        self.assertIn(f"scan {wide['scan_id']} held: share_above_automatic_bound "
+                      "(removes 40.40% of served, over 2%)", line["detail"])
+        self.assertIn("a person reads the plan", line["detail"])
+        self.assertNotEqual(small["scan_id"], wide["scan_id"])
+
+    def test_a_verify_that_fails_or_no_portal_client_holds_and_removes_nothing(self):
+        self.delete([3])
+        self.scan()
+        self.fake.tables[REL].append(line(3))           # the scan was wrong about k0003
+        out = mr.auto(self.state, self.dsn, self.client)
+        self.assertEqual(out["scans"][0]["held"], "verify_failed")
+        self.assertEqual(self.removed()["marks"], {})
+        self.delete([3])
+        out = mr.auto(self.state, self.dsn, None)
+        self.assertEqual(out["scans"][0]["held"], "source_unavailable")
+        self.assertEqual(self.removed()["marks"], {})
+        # never run: the alarm says how to apply by hand
+        from operating import ops_alarms_portal as alarms
+        detail = alarms.removals_check(mr.mirror_path(self.state), self.dsn)["detail"]
+        self.assertIn("has not run", detail)
+
+    def test_one_run_at_a_time(self):
+        import fcntl
+        lock = mr.auto_path(self.state).with_suffix(".lock")
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock, "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with self.assertRaises(mr.Refused) as refused:
+                mr.auto(self.state, self.dsn, self.client)
+        self.assertEqual(refused.exception.code, "auto_running")
 
 
 class AlarmTests(PgCase):

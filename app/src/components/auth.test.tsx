@@ -13,6 +13,7 @@ vi.mock("@/lib/api", async (original) => ({ ...(await original<object>()), ...ap
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: vi.fn(), push: vi.fn() }), usePathname: () => "/", useSearchParams: () => new URLSearchParams() }));
 
 import { AuthProvider, useAuth } from "./auth";
+import { ApiError } from "@/lib/errors";
 import { loadHome } from "./shell";
 
 /** Today's /api/home as the page shows it: read once through the shared cache. */
@@ -99,11 +100,13 @@ describe("sign-out that the server did not complete (WEB-014)", () => {
 });
 
 describe("Entra silent token failure never hangs signed-in loading", () => {
-  it("transitions cleanly to signed-out and clears active account when entraToken returns null", async () => {
+  it("transitions cleanly to signed-out and clears active account when Microsoft needs the person and cannot sign in silently", async () => {
     const clearEntraActiveAccount = vi.fn();
     vi.doMock("@/lib/msal", () => ({
       startEntra: vi.fn().mockResolvedValue({ account: { homeAccountId: "a" }, next: null }),
       entraToken: vi.fn().mockResolvedValue(null),
+      entraTokenOutcome: vi.fn().mockResolvedValue({ need: "sign_in", code: "invalid_grant" }),
+      entraSilentSignIn: vi.fn().mockResolvedValue(false),
       isEntraRedirecting: vi.fn().mockReturnValue(false),
       clearEntraActiveAccount,
       entraSignIn: vi.fn(),
@@ -132,11 +135,13 @@ describe("Entra silent token failure never hangs signed-in loading", () => {
     vi.doUnmock("@/lib/msal");
   });
 
-  it("never deadlocks when entraToken returns null even if isEntraRedirecting reports true", async () => {
+  it("never deadlocks when Microsoft needs the person even if isEntraRedirecting reports true", async () => {
     const clearEntraActiveAccount = vi.fn();
     vi.doMock("@/lib/msal", () => ({
       startEntra: vi.fn().mockResolvedValue({ account: { homeAccountId: "a" }, next: null }),
       entraToken: vi.fn().mockResolvedValue(null),
+      entraTokenOutcome: vi.fn().mockResolvedValue({ need: "sign_in", code: "login_required" }),
+      entraSilentSignIn: vi.fn().mockResolvedValue(false),
       isEntraRedirecting: vi.fn().mockReturnValue(true),
       clearEntraActiveAccount,
       entraSignIn: vi.fn(),
@@ -185,6 +190,105 @@ describe("a slow server is not a failed session (pagespeed 12-01)", () => {
       await waitFor(() => expect(screen.getByTestId("st").textContent).toBe("signed-in"));
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+// 12-15 owner: "requires sign in again way too often". What Microsoft or the access check could
+// not answer for a moment keeps the person signed in; only Microsoft needing the person ends it.
+describe("staying signed in (12-15)", () => {
+  const entraConfig = {
+    mode: "entra",
+    dev_login: false,
+    entra: {
+      tenant_id: "3f1c2b4a-1111-2222-3333-444455556666",
+      client_id: "00000000-aaaa-bbbb-cccc-000000000000",
+      authority: "https://login.microsoftonline.com/3f1c2b4a-1111-2222-3333-444455556666/v2.0",
+      scopes: ["api://plx-workbench/access"],
+      redirect_uri: null,
+    },
+  };
+  function Probe() {
+    const { state } = useAuth();
+    return (
+      <span data-testid="st">
+        {state.status}
+        {state.status === "error" && state.retrying ? ":retrying" : ""}
+      </span>
+    );
+  }
+  function msalMock(over: Record<string, unknown>) {
+    const m = {
+      startEntra: vi.fn().mockResolvedValue({ account: { homeAccountId: "a", username: "ana@plx.test" }, next: null }),
+      entraToken: vi.fn().mockResolvedValue("tok"),
+      entraTokenOutcome: vi.fn().mockResolvedValue({ token: "tok" }),
+      entraSilentSignIn: vi.fn().mockResolvedValue(false),
+      isEntraRedirecting: vi.fn().mockReturnValue(false),
+      clearEntraActiveAccount: vi.fn(),
+      entraSignIn: vi.fn(),
+      entraSignOut: vi.fn(),
+      ...over,
+    };
+    vi.doMock("@/lib/msal", () => m);
+    return m;
+  }
+
+  it("Microsoft unreachable at start-up: not signed out, the account kept, and the check runs again on its own", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const m = msalMock({
+        entraTokenOutcome: vi.fn()
+          .mockResolvedValueOnce({ need: "retry", code: "silent_token_timeout" })
+          .mockResolvedValue({ token: "tok" }),
+      });
+      api.getAuthConfig.mockResolvedValue(entraConfig);
+      api.getMe.mockReset().mockResolvedValue(me("ana"));
+      render(<AuthProvider><Probe /></AuthProvider>);
+      await waitFor(() => expect(screen.getByTestId("st").textContent).toBe("error:retrying"));
+      expect(m.clearEntraActiveAccount).not.toHaveBeenCalled();
+      await act(async () => {
+        vi.advanceTimersByTime(2500);
+      });
+      await waitFor(() => expect(screen.getByTestId("st").textContent).toBe("signed-in"));
+      expect(m.clearEntraActiveAccount).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      vi.doUnmock("@/lib/msal");
+    }
+  });
+
+  it("Microsoft needs the person: a silent sign-in first, never the sign-in page while it runs", async () => {
+    const m = msalMock({
+      entraTokenOutcome: vi.fn().mockResolvedValue({ need: "sign_in", code: "invalid_grant" }),
+      entraSilentSignIn: vi.fn().mockResolvedValue(true),
+    });
+    api.getAuthConfig.mockResolvedValue(entraConfig);
+    api.getMe.mockReset();
+    render(<AuthProvider><Probe /></AuthProvider>);
+    await waitFor(() => expect(m.entraSilentSignIn).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId("st").textContent).toBe("loading");
+    expect(m.clearEntraActiveAccount).not.toHaveBeenCalled();
+    vi.doUnmock("@/lib/msal");
+  });
+
+  it("the access check unavailable at sign-in (503) is try-again, not 'no access'", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const m = msalMock({});
+      api.getAuthConfig.mockResolvedValue(entraConfig);
+      api.getMe.mockReset()
+        .mockRejectedValueOnce(new ApiError(503, "access_check_unavailable"))
+        .mockResolvedValue(me("ana"));
+      render(<AuthProvider><Probe /></AuthProvider>);
+      await waitFor(() => expect(screen.getByTestId("st").textContent).toBe("error:retrying"));
+      await act(async () => {
+        vi.advanceTimersByTime(2500);
+      });
+      await waitFor(() => expect(screen.getByTestId("st").textContent).toBe("signed-in"));
+      expect(m.clearEntraActiveAccount).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      vi.doUnmock("@/lib/msal");
     }
   });
 });

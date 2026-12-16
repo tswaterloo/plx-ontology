@@ -88,6 +88,8 @@ const config: NextConfig = {
       // with search open: src/proxy.ts (it keeps only the search text; a redirect here would pass
       // the whole query on, and Ask runs a ?q= as a question).
       { source: "/qc", destination: "/quality", permanent: false },
+      // quotes are made in Ask like any document (12-15): the Quotes page and its fixed pricing are gone
+      { source: "/quotes", destination: "/ask", permanent: false },
       // the sidebar's Admin is /ops; /admin was its working name and is still in notes and docs
       { source: "/admin", destination: "/ops", permanent: false },
       { source: "/autopilot", has: [{ type: "query", key: "item" }], destination: "/assist", permanent: false },

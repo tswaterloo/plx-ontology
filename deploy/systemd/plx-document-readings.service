@@ -31,5 +31,11 @@ IOWeight=20
 IOSchedulingClass=idle
 MemoryHigh=6G
 MemoryMax=8G
+# Each Spark stops beginning pages after 2.5 h and hands back what it read, so a run ends inside
+# its 3-hour timer slot and is loaded; the next run reads the rest. A 48k-document backlog
+# on sb4ec at 0.92 documents/s (14.6 h) ran into the 8 h limit twice: 20k and 16k readings
+# (~$27 and ~$22 of model calls) stayed on the Spark, never loaded, and were read again. One
+# page of 1,000 documents measured ~18 min, load + apply <= 245 s: 2.5 h + 18 min + 4 min < 3 h.
+Environment=DOC_READINGS_SECONDS=9000
 TimeoutStartSec=8h
 UMask=0077

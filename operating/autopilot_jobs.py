@@ -687,7 +687,8 @@ class Jobber:
             env = dict(agent_environment(os.environ))
             env["HOME"] = self.home
             env["CLAUDE_CONFIG_DIR"] = os.path.join(self.home, ".claude")
-            done = self.call(argv, input=prompt, capture_output=True, text=True,
+            from operating.card_text import run_model   # the one masked model entry
+            done = run_model(argv, runner=self.call, input=prompt, capture_output=True, text=True,
                              timeout=TRIAGE_SECONDS, env=env, start_new_session=True)
             reply = json.loads(done.stdout or "{}")
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
@@ -746,9 +747,9 @@ class Jobber:
             except Exception:  # noqa: BLE001 - a failed session is tried again
                 return None, "job_failed"
             return self._finish(got, why, looked, people, event, person)
-        from .card_text import mask_served
+        from .card_text import mask_model
         from . import chat_ask_model as cm
-        prompt = mask_served(job_prompt(event_text, person))
+        prompt = mask_model(job_prompt(event_text, person))
         why = screen(event, people, owner, prompt, event_text)
         if why:
             return None, why

@@ -36,8 +36,8 @@ WorkingDirectory=@PLX_CURRENT@
 EnvironmentFile=/etc/plx/workbench-api.env
 # the measured system-of-record precedence (plx-precedence-measure.service writes it)
 Environment=PLX_PRECEDENCE_TABLE=/data/plx-state/precedence/measured.json
-# the headless browser plx.build_file shows an interactive page or a drawing with (and
-# designed pages print with when WeasyPrint is missing): read-only, world-readable
+# the headless browser plx.build_file shows an interactive page or a drawing with:
+# read-only, world-readable
 Environment=PLX_REPORT_CHROMIUM=/data/tools/pw-browsers/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell
 # every model call counted (operating/model_ledger.py: no prompt or answer text)
 Environment=PLX_MODEL_LEDGER=/var/lib/plx-workbench/model-calls.jsonl
@@ -52,8 +52,11 @@ Restart=always
 RestartSteps=6
 RestartMaxDelaySec=2min
 RestartSec=3
-# SIGTERM: the requests under way end (180 s at most), then the workers (20 s) (ARCH-T6)
-TimeoutStopSec=210
+# SIGTERM: the requests and Ask answers under way run to their end, at most
+# PLX_API_DRAIN_SECONDS (operator_api/server.py drain_seconds), then the workers (20 s); the
+# stop limit is the drain + 30 s. A warm switch waits on this only while answers still run.
+Environment=PLX_API_DRAIN_SECONDS=1800
+TimeoutStopSec=1830
 # SIGTERM to the API alone: its Ask helpers (claude) and worker processes keep serving the
 # answers under way until it exits; what is left then gets SIGKILL
 KillMode=mixed

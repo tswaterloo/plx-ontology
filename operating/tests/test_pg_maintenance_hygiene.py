@@ -245,32 +245,32 @@ class ScheduleAndDiskGuardrailTests(unittest.TestCase):
                     self.assertEqual(done.returncode, want_rc, done.stderr)
                     self.assertEqual(ran.read_text().split(), want_ran)
 
-    def test_ops_health_disk_usage_tiers_cover_root_data_and_data2(self) -> None:
+    def test_box_disk_percentage_never_alarms_above_its_floor(self) -> None:
+        """Owner 12-15: the box's disk alarm is the days left at the last 3 days' rate
+        (disk_forecast); a percentage used above the mount's floor is said, never alarmed
+        (12-15 live: /data at 82% warned while it lost ~20 GB a day; no percentage says
+        that). Covers /, /data and /data2."""
         t = ops_health.targets({})
-        self.assertEqual(t["host_disk_warn_pct"], 75)
-        self.assertEqual(t["host_disk_used_pct"], 85)
+        self.assertNotIn("host_disk_warn_pct", t)
+        self.assertEqual(t["disk_forecast_days"], 10)
         self.assertEqual(ops_health.DISK_MOUNTS, ("/", "/data", "/data2"))
 
         fake_du = {
-            "/": _DU(100 * GB, 50 * GB, 50 * GB),        # 50% -> ok
-            "/data": _DU(1000 * GB, 780 * GB, 220 * GB), # 78% -> breach (warning)
-            "/data2": _DU(1000 * GB, 850 * GB, 150 * GB), # 85.0%, far above its floor: warning
+            "/": _DU(100 * GB, 50 * GB, 50 * GB),
+            "/data": _DU(1000 * GB, 780 * GB, 220 * GB),
+            "/data2": _DU(1000 * GB, 990 * GB, 11 * GB),   # 99% used, 1 GiB above its floor
         }
         checks = {
             c["name"]: c for c in ops_health.disk_usage_checks(
                 t, usage=lambda m: fake_du[m], exists=lambda m: m in fake_du)
         }
         self.assertEqual(set(checks), {"disk_used:/", "disk_used:/data", "disk_used:/data2"})
-        self.assertEqual((checks["disk_used:/"]["state"], checks["disk_used:/"]["tier"]),
-                         ("ok", "ok"))
-        self.assertNotIn("level", checks["disk_used:/"])
-        self.assertEqual((checks["disk_used:/data"]["state"], checks["disk_used:/data"]["tier"]),
-                         ("breach", "warn"))
-        self.assertEqual(checks["disk_used:/data"]["level"], "warning")
-        self.assertEqual((checks["disk_used:/data2"]["state"], checks["disk_used:/data2"]["tier"]),
-                         ("breach", "warn"))
-        self.assertEqual(checks["disk_used:/data2"]["level"], "warning")
-        self.assertIn("140 GiB above its 10 GiB floor", checks["disk_used:/data2"]["detail"])
+        for name, c in checks.items():
+            with self.subTest(name):
+                self.assertEqual((c["state"], c["tier"]), ("ok", "ok"), c)
+                self.assertNotIn("level", c)
+                self.assertIn("days left: disk_forecast", c["detail"])
+        self.assertIn("1 GiB above its 10 GiB floor", checks["disk_used:/data2"]["detail"])
 
     def test_box_disk_is_critical_only_at_its_floor(self) -> None:
         """12-13: /data 90.7% used with 86e9 bytes free paged critical; its floor (the line job
@@ -278,8 +278,8 @@ class ScheduleAndDiskGuardrailTests(unittest.TestCase):
         below the floor, whatever the percentage; the floor comes from the one table."""
         t = ops_health.targets({})
         floor = ops_health.mount_floor_bytes("/data")
-        cases = [("live 12-13", 90.7, int(86e9), "warning", "80.1 GiB free, 20.1 GiB above its 60 GiB floor"),
-                 ("one byte above", 99.0, floor + 1, "warning", "above its 60 GiB floor"),
+        cases = [("live 12-13", 90.7, int(86e9), None, "80.1 GiB free, 20.1 GiB above its 60 GiB floor"),
+                 ("one byte above", 99.0, floor + 1, None, "above its 60 GiB floor"),
                  ("at the floor", 93.6, floor, "critical", "at or below its 60 GiB floor"),
                  ("below, low percentage", 40.0, floor - GB, "critical", "refused"),
                  ("roomy", 50.0, 400 * GB, None, "340 GiB above")]
@@ -341,13 +341,18 @@ class ScheduleAndDiskGuardrailTests(unittest.TestCase):
         self.assertEqual((checks["disk_used:box:/"]["state"], checks["disk_used:box:/"]["tier"]),
                          ("ok", "ok"))
         self.assertNotIn("level", checks["disk_used:box:/"])
-        self.assertEqual(
-            (checks["disk_used:box:/data"]["state"], checks["disk_used:box:/data"]["level"]),
-            ("breach", "warning"))
-        self.assertEqual(
-            (checks["disk_used:box:/data2"]["state"], checks["disk_used:box:/data2"]["level"]),
-            ("breach", "warning"))
+        # 78% and 85% used, far above their floors: said, never alarmed (the days left are
+        # disk_forecast's)
+        for mount in ("/data", "/data2"):
+            c = checks[f"disk_used:box:{mount}"]
+            self.assertEqual((c["state"], c["tier"]), ("ok", "ok"), c)
+            self.assertNotIn("level", c)
         self.assertTrue(checks["disk_used:box:/data2"]["detail"].startswith("box /data2 85% used"))
+        # a box reading without its free bytes is not judged by its percentage: unknown
+        bare = ops_alarms_backup._disks({"disks": {"box": {
+            "at": (now - timedelta(minutes=10)).isoformat(),
+            "mounts": [{"mount": "/data", "used_pct": 99.0}]}}}, now, t)
+        self.assertEqual((bare[0]["state"], bare[0]["tier"]), ("unknown", "unknown"), bare)
         self.assertEqual(
             (checks["disk_used:box:/mnt/missing"]["state"],
              checks["disk_used:box:/mnt/missing"]["tier"]),

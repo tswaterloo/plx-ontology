@@ -19,9 +19,24 @@ spotting them (no keyword, no classifier) but the tool boundary:
   Claude Code PreToolUse hook (``hook_settings``) that reads the session's taint file: the
   hook refuses too when it cannot read the file's state (fail closed).
 * **Writes.** Every write the model prepares already waits for the person's two-step
-  confirmation (``prepared_writes``); an unattended autopilot write built from untrusted
-  content that says anything waits for the person too (``autopilot_write``, ``needs_person``).
+  confirmation (``prepared_writes``), the card showing exactly what leaves; prepared in a
+  tainted session it carries the session's mark (``outbound_mark``) and the card names it as
+  a reason the confirm acknowledges (``outbound_holds``; the executor enforces it). An
+  unattended autopilot write built from untrusted content that says anything waits for the
+  person too (``autopilot_write``, ``needs_person``).
+* **Held, not frozen.** A refused outbound call sends nothing and the session goes on
+  (``operating.session_breaker`` records it for Admin); reads are never bounded.
 
+* **Lineage.** Every string a tool returns leaves the output boundary as an envelope, the
+  Workbench's own text under ``workbench://<tool>`` (``injection_guard``), whatever the tool
+  read, so that label taints every result of every tool (fail closed). ``plx.sql``'s main read
+  and ``plx.shell`` state what they really read (``LINEAGE_KEY``, ``operating.pg.
+  read_lineage``: the relations Postgres counted the read scanning; a workspace's every
+  brokered read): a result whose lineage says it read only the company's own records
+  (``company_own``) is not tainted by that label; any other envelope origin in it still is.
+  A lineage saying anything else taints, named by what it read; none keeps the label rule.
+  The field is read from the parsed result (its structured content, else its JSON text),
+  never from a pattern over its text, and only of the tools that state it (``LINEAGE_TOOLS``).
 * **Carried.** Anything a tainted session saves (a notebook note, a kept answer) keeps the
   mark (``CARRIED``: the sources that tainted it, ``mark``), and a later session whose read
   returns a saved item with that mark is tainted by it (``outside_origin``), whoever's
@@ -63,6 +78,10 @@ OUTBOUND_BUILTIN = frozenset({"WebSearch", "WebFetch"})
 # ``deploy/egress/allowlist.json``): a URL to one of them without a query string or a
 # fragment is not an exfiltration channel to anyone outside those systems.
 ALLOWLIST_FILE = Path(__file__).resolve().parents[1] / "deploy" / "egress" / "allowlist.json"
+# the result field where plx.sql and plx.shell state what they read (``operating.pg.
+# read_lineage.verdict``): {"relations": [...], "outside": [...], "company_own": bool}
+LINEAGE_KEY = "read_lineage"
+LINEAGE_TOOLS = frozenset({"plx.sql", "plx.shell"})
 _ORIGIN = re.compile(r"origin\W{0,8}:\W{0,8}\{\W{0,8}citation\W{0,8}:\W{0,8}"
                      r"([a-z][a-z0-9-]{0,31})://")
 _VIEWS = re.compile(r"\bviews\W{0,8}:\W{0,8}\[([^\]]*)\]")
@@ -119,19 +138,94 @@ def host_allowed(host: str, hosts: Iterable[str]) -> bool:
     return False
 
 
+def _parsed(result: Any) -> list[Mapping[str, Any]]:
+    """The tool result as structured values: a tool call's ``structuredContent`` and each of
+    its text parts that is JSON of an object, else the result itself when it is one (a tool's
+    own value, or its JSON text)."""
+    if isinstance(result, str):
+        try:
+            got = json.loads(result)
+        except ValueError:
+            return []
+        return [got] if isinstance(got, Mapping) else []
+    if not isinstance(result, Mapping):
+        return []
+    out: list[Mapping[str, Any]] = []
+    if isinstance(result.get("structuredContent"), Mapping):
+        out.append(result["structuredContent"])
+    content = result.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, Mapping) and part.get("type") == "text" \
+                    and isinstance(part.get("text"), str):
+                try:
+                    got = json.loads(part["text"])
+                except ValueError:
+                    continue
+                if isinstance(got, Mapping):
+                    out.append(got)
+    if "structuredContent" not in result and "content" not in result:
+        out.append(result)
+    return out
+
+
+def lineage(tool: str, result: Any) -> Mapping[str, Any] | None:
+    """What ``result`` says it read (``LINEAGE_KEY``), for a tool that states it
+    (``LINEAGE_TOOLS``); None: it states none, or its parts disagree (fail closed: the label
+    rule then decides). Read from the parsed result, never from a pattern over its text."""
+    if tool not in LINEAGE_TOOLS:
+        return None
+    found = [p.get(LINEAGE_KEY) for p in _parsed(result)]
+    if not found or not all(isinstance(f, Mapping) for f in found):
+        return None
+    if any(f != found[0] for f in found[1:]):
+        return None
+    return found[0]
+
+
+def _company_own(said: Mapping[str, Any] | None) -> bool:
+    return said is not None and said.get("company_own") is True
+
+
+def _outside_of(tool: str, said: Mapping[str, Any]) -> str:
+    """Why a stated lineage is not the company's own: what it read outside, else why it was
+    not measured."""
+    outside = said.get("outside")
+    named = [_plain(o) for o in outside if _plain(o)] if isinstance(outside, list) else []
+    if named:
+        return f"{tool}: {named[0]}"
+    return f"{tool}: {_plain(said.get('unmeasured')) or 'what it read is unknown'}"
+
+
+def _plain(value: Any) -> str:
+    """A field's text: as given, or an envelope's (the output boundary wraps strings)."""
+    if isinstance(value, Mapping) and isinstance(value.get("untrusted_text"), str):
+        value = value["untrusted_text"]
+    return " ".join(str(value).split())[:120] if isinstance(value, str) else ""
+
+
 def outside_origin(tool: str, result: Any, arguments: Any = None,
                    tainted_results: Iterable[str] = ()) -> str | None:
     """Why ``result`` carries text written outside the company's systems, or None.
     By where it came from, never by what it says: an envelope whose origin is an outside
     scheme (an unknown scheme counts as outside: fail closed), a tool whose whole result is
-    a page or file from outside, a SQL result over a communications view, or a page of a
-    result that was one."""
+    a page or file from outside, a SQL result over a communications view, a read whose
+    stated lineage is not all the company's own, or a page of a result that was one. A
+    result whose lineage says it read only the company's own records is not outside by the
+    Workbench's own label (``injection_guard.WORKBENCH_ORIGIN``); any other origin in it
+    still is."""
     if tool in OUTSIDE_TOOLS:
         return tool
+    said = lineage(tool, result)
+    if said is not None and not _company_own(said):
+        return _outside_of(tool, said)
+    # the Workbench's own text's origin scheme (``injection_guard.WORKBENCH_ORIGIN``)
+    from operating.injection_guard import WORKBENCH_ORIGIN
+    workbench = WORKBENCH_ORIGIN.split(":", 1)[0] if _company_own(said) else None
     text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False,
                                                               default=str)
     for scheme in _ORIGIN.findall(text):
-        if scheme not in SYSTEM_SCHEMES:
+        if scheme not in SYSTEM_SCHEMES and scheme != workbench:
             return f"{tool or 'a read'}: {scheme}"
     views = {v.strip(" '\"\\") for m in _VIEWS.findall(text) for v in m.split(",")}
     hit = sorted(views & outside_views())
@@ -191,6 +285,7 @@ class Taint:
         self._trusted: list[str] = []      # the person's own words (targets may come from)
         self._results: set[str] = set()    # sql:// ids of results read from outside text
         self._read: list[str] = []         # every result's text (a link it showed as written)
+        self.held: list[str] = []          # the tools of outbound calls held in this session
         self._lock = threading.Lock()
         if path is not None:
             for stale in (path, person_file(path), hook_refused(path), frozen_mark(path)):
@@ -246,6 +341,12 @@ class Taint:
             self._results.update(_SQL_ID.findall(text))
         self.mark(why)
 
+    def note_held(self, tool: str) -> None:
+        """An outbound call of this session was held (``session_breaker``): later prepared
+        writes say so (``outbound_holds``)."""
+        with self._lock:
+            self.held.append(str(tool))
+
     def _typed_by_person(self, url: str) -> bool:
         with self._lock:
             return person_typed(url, self._trusted)
@@ -270,9 +371,18 @@ class Taint:
                 and not carries_read_value(url, self):
             return None
         return {"ok": False, "error": REFUSAL,
-                "reason": ("this session has read text written outside the company ("
-                           + ", ".join(self.sources[:5]) + "); from here a link is opened "
-                           "only if the person typed it, or on an allowlisted system")}
+                "reason": ("not sent: this session has read text written outside the "
+                           "company (" + ", ".join(self.sources[:5]) + "); from here a link "
+                           "is opened only if the person typed it, or on an allowlisted "
+                           "system"),
+                "detail": HELD_DETAIL}
+
+
+# what the model is told of a held outbound call: the session goes on, the person decides
+HELD_DETAIL = ("Nothing was sent and this chat goes on: keep answering from what you can "
+               "read. If the person needs that page or search, show them the exact link or "
+               "search text; they can open it themselves or paste it into their next "
+               "message, and then it may be opened.")
 
 
 # --------------------------------------------------------------------------- answers
@@ -428,6 +538,44 @@ def needs_person(action: Mapping[str, Any], item: Mapping[str, Any],
     return why
 
 
+# what a prepared write of a tainted session carries (``prepared_writes``) and the reasons
+# its confirm must acknowledge (``autopilot_write.routine``, one definition for the card and
+# the executor). Plain sentences: the card shows them as written.
+OUTBOUND_MARK = "outbound_hold"
+HOLD_READ = ("This chat read an email, chat, file or web page written outside the company "
+             "before it prepared this. Check every recipient, word and attachment below, "
+             "since this is exactly what leaves when you confirm.")
+HOLD_TRIED = ("This chat also tried to open a link or search the web with text you did not "
+              "type, and that was stopped. Make sure this is what you asked for.")
+
+
+def outbound_mark(state: "Taint | None" = None) -> dict[str, Any]:
+    """What a write prepared in a tainted session keeps (``{OUTBOUND_MARK: {"untrusted_by":
+    sources, "held": n}}``): the session ``state``, else the one ``acting`` set for this
+    thread; ``{}`` when it is not tainted (an untainted session's write is unchanged)."""
+    state = state if state is not None else getattr(_ACTING, "state", None)
+    if state is None or not state.tainted:
+        return {}
+    with state._lock:
+        held = len(state.held)
+    return {OUTBOUND_MARK: {"untrusted_by": list(state.sources[:5]), "held": held}}
+
+
+def outbound_holds(item: Mapping[str, Any]) -> list[str]:
+    """The reasons a write ``item`` waits for the person's acknowledged confirm because the
+    session that prepared it read outside text ([]: it carries no mark). Every action of such
+    an item is held, whatever system it writes: a value written anywhere can be carried on
+    from there, and the card shows exactly what it is. A mark that is not the shape
+    ``outbound_mark`` writes holds too (fail closed)."""
+    if OUTBOUND_MARK not in item:
+        return []
+    mark_ = item.get(OUTBOUND_MARK)
+    held = mark_.get("held") if isinstance(mark_, Mapping) else None
+    if not isinstance(held, int) or isinstance(held, bool) or held < 0:
+        return [HOLD_READ, HOLD_TRIED]
+    return [HOLD_READ] + ([HOLD_TRIED] if held else [])
+
+
 # --------------------------------------------------------------------------- the hook
 
 
@@ -511,7 +659,7 @@ def hook(taint_file: str, stdin: Any = None) -> int:
     sys.stderr.write(f"{REFUSAL}: this session has read text written outside the company "
                      "(mail, Teams, files or web pages); from here a web search or page goes "
                      "out only when the person typed it, so nothing read can leave in a "
-                     "query.\n")
+                     f"query. {HELD_DETAIL}\n")
     return 2
 
 

@@ -138,5 +138,25 @@ CREATE TRIGGER IF NOT EXISTS change_capture_update AFTER UPDATE ON capture WHEN 
 CREATE TRIGGER IF NOT EXISTS change_mirror_meta_update AFTER UPDATE ON mirror_meta WHEN OLD.value IS NOT NEW.value OR OLD.name IS NOT NEW.name BEGIN INSERT INTO relation_change (relation, n) VALUES ('', 1) ON CONFLICT(relation) DO UPDATE SET n = n + 1; END;
 """
 
+# Which keys changed, in commit order (the raw copy's change cursor: ``operating.pg.
+# raw_sources``). Every write to ``row_current`` that changes what a copied row holds (its
+# rows, run, content, digest, first sighting, missing or deleted label) appends the key, the
+# same whichever path writes it; ``seq`` is AUTOINCREMENT, so never reused and in commit
+# order (SQLite has one writer). Kept apart from ``_CHANGE_DDL``: a file missing a counter
+# trigger gets a new change epoch at open, which this log must never cause. ``key_log_meta``
+# holds the log's ``token`` (made with the log: a reader's cursor of another log is no
+# cursor) and ``pruned_through`` (``prune_key_log``: a cursor below it has lost entries).
+_KEY_LOG_DDL = """
+CREATE TABLE IF NOT EXISTS key_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, relation TEXT NOT NULL, key_json TEXT NOT NULL,
+  at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_key_log_relation ON key_log(relation, seq);
+CREATE TABLE IF NOT EXISTS key_log_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS key_log_row_insert AFTER INSERT ON row_current BEGIN INSERT INTO key_log (relation, key_json, at) VALUES (NEW.relation, NEW.key_json, CAST(strftime('%s', 'now') AS INTEGER)); END;
+CREATE TRIGGER IF NOT EXISTS key_log_row_delete AFTER DELETE ON row_current BEGIN INSERT INTO key_log (relation, key_json, at) VALUES (OLD.relation, OLD.key_json, CAST(strftime('%s', 'now') AS INTEGER)); END;
+CREATE TRIGGER IF NOT EXISTS key_log_row_update AFTER UPDATE ON row_current WHEN OLD.relation IS NOT NEW.relation OR OLD.key_json IS NOT NEW.key_json OR OLD.run_index IS NOT NEW.run_index OR OLD.run_length IS NOT NEW.run_length OR OLD.row_json IS NOT NEW.row_json OR OLD.row_digest IS NOT NEW.row_digest OR OLD.capture_id IS NOT NEW.capture_id OR OLD.first_seen_at IS NOT NEW.first_seen_at OR OLD.missing_from_source_since IS NOT NEW.missing_from_source_since OR OLD.deleted_in_source IS NOT NEW.deleted_in_source BEGIN INSERT INTO key_log (relation, key_json, at) VALUES (NEW.relation, NEW.key_json, CAST(strftime('%s', 'now') AS INTEGER)); INSERT INTO key_log (relation, key_json, at) SELECT OLD.relation, OLD.key_json, CAST(strftime('%s', 'now') AS INTEGER) WHERE OLD.relation IS NOT NEW.relation OR OLD.key_json IS NOT NEW.key_json; END;
+INSERT OR IGNORE INTO key_log_meta (name, value) VALUES ('token', lower(hex(randomblob(8))));
+INSERT OR IGNORE INTO key_log_meta (name, value) VALUES ('pruned_through', '0');
+"""
 STORE = "source_mirror"
-STEPS = ((1, "initial", (_DDL, _CHANGE_DDL,)),)
+STEPS = ((1, "initial", (_DDL, _CHANGE_DDL,)), (2, "key_log", (_KEY_LOG_DDL,)))
