@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "job_type": "doc_worker",
+  "schema_version": 1,
+  "description": "integrations.spark_doc_reader read: python -m integrations.spark_doc_worker in the Spark's code folder (a checkout of this repository's integrations and operating packages, by reference) with the host's Python, nice 10. A stream: after the envelope line, the worker's own frames (documents in, a hello then readings out). Documents leave the box only past the Gate.",
+  "inputs": {
+    "type": "object",
+    "required": [
+      "code",
+      "python"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "code": {
+        "type": "string",
+        "pattern": "^(?!.*(^|/)\\.\\.(/|$))[A-Za-z0-9._-][A-Za-z0-9._/-]*$"
+      },
+      "python": {
+        "type": "string",
+        "pattern": "^(?!.*(^|/)\\.\\.(/|$))[A-Za-z0-9._-][A-Za-z0-9._/-]*$"
+      }
+    }
+  },
+  "result": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

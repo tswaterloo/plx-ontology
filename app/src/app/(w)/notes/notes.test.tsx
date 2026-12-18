@@ -72,7 +72,7 @@ describe("Admin Notes", () => {
     expect(screen.getAllByTestId("note-row")[0]).toHaveTextContent("Disputed");
     api.checkNote.mockResolvedValueOnce({ ...NOTES[0], status: "disputed", yours: true, counted: false });
     fireEvent.click(within(detail).getByRole("radio", { name: "Holds" }));
-    expect(await within(screen.getByTestId("note-detail")).findByTestId("note-check-result")).toHaveTextContent("does not count");
+    expect(await within(screen.getByTestId("note-detail")).findByTestId("note-check-result")).toHaveTextContent("was kept but did not change the note");
   });
 
   it("adds a note in plain words, readable by all only when the writer says so", async () => {

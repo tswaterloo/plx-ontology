@@ -221,13 +221,20 @@ class Host:
     """One worker behind a pipe (``ssh host python image_ocr_gpu_worker.py``)."""
 
     def __init__(self, name: str, argv: Sequence[str], log: Path | None = None, *,
-                 answer_seconds: float = 1800.0) -> None:
+                 answer_seconds: float = 1800.0, preamble: bytes = b"") -> None:
         self.name = name
         self.answer_seconds = answer_seconds
         self._log = open(log, "ab") if log else subprocess.DEVNULL
         self.proc = subprocess.Popen(list(argv), stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=self._log,
                                      env=_scrubbed(os.environ))
+        if preamble:   # the job's envelope line, before any frame of the worker's own
+            try:
+                assert self.proc.stdin is not None
+                self.proc.stdin.write(preamble)
+                self.proc.stdin.flush()
+            except OSError as error:
+                raise HostFailed(f"{name}:{type(error).__name__}") from error
         self.hello: dict[str, Any] = {}
 
     def _frame(self) -> dict[str, Any]:
@@ -369,28 +376,24 @@ def _ssh_base(args: argparse.Namespace) -> list[str]:
     return base + (["-F", args.ssh_config] if args.ssh_config else [])
 
 
-def ship_worker(host: str, args: argparse.Namespace) -> None:
-    done = subprocess.run(
-        [*_ssh_base(args), host, f"mkdir -p {shlex.quote(args.remote_dir)} && cat > "
-         f"{shlex.quote(args.remote_dir)}/image_ocr_gpu_worker.py.tmp && mv "
-         f"{shlex.quote(args.remote_dir)}/image_ocr_gpu_worker.py.tmp "
-         f"{shlex.quote(args.remote_dir)}/image_ocr_gpu_worker.py"],
-        input=Path(worker.__file__).read_bytes(), capture_output=True, timeout=120,
-        env=_scrubbed(os.environ))
-    if done.returncode != 0:
-        raise HostFailed(f"{host}:ship_failed")
+def _home_rel(path: str) -> str:
+    return os.path.normpath(path[2:] if path.startswith("~/") else path)
 
 
-def ssh_argv(host: str, args: argparse.Namespace) -> list[str]:
-    d = shlex.quote(args.remote_dir)
-    # HF_HOME: the host's model cache (weights fetched once, offline from then on);
-    # C_INCLUDE_PATH: Python headers for Triton's one-time kernel build on the host
-    remote = (f"cd {d} && HF_HOME=$HOME/{shlex.quote(args.remote_hf)} HF_HUB_OFFLINE=1 "
-              f"C_INCLUDE_PATH=$HOME/{shlex.quote(args.remote_include)} "
-              "VLLM_ENABLE_V1_MULTIPROCESSING=0 "
-              f"exec nice -n {int(args.nice)} {shlex.quote(args.remote_python)} image_ocr_gpu_worker.py "
-              f"--gpu-memory {float(args.gpu_memory)} --max-seqs {int(args.max_seqs)}")
-    return [*_ssh_base(args), host, remote]
+def worker_job(host: str, args: argparse.Namespace) -> tuple[list[str], bytes]:
+    """The ocr_worker job on ``host`` (docs/spark-protocol.md): the worker travels in the
+    signed job bundle; its folder, interpreter, model cache and settings are the envelope's
+    inputs. The argv and the envelope line to write first; HostFailed when it cannot be sent."""
+    from integrations.spark_job_client import protocol
+    proto = protocol()
+    folder = _home_rel(args.remote_dir)
+    inputs = {"folder": folder, "python": os.path.normpath(os.path.join(folder, args.remote_python)),
+              "hf": _home_rel(args.remote_hf), "include": _home_rel(args.remote_include),
+              "nice": int(args.nice), "gpu_memory": float(args.gpu_memory), "max_seqs": int(args.max_seqs)}
+    try:
+        return proto.prepared(host, "ocr_worker", inputs, ssh=_ssh_base(args), env=_scrubbed(os.environ))
+    except (OSError, proto.Refused, proto.SchemaError, subprocess.SubprocessError) as error:
+        raise HostFailed(f"{host}:not_sent") from error
 
 
 # --- the pass -------------------------------------------------------------------------
@@ -595,13 +598,13 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
     hosts: list[Host] = []
     try:
         for i, name in enumerate(args.host):
+            preamble = b""
             if args.local_cmd:
                 argv_ = shlex.split(args.local_cmd[i % len(args.local_cmd)])
             else:
-                ship_worker(name, args)
-                argv_ = ssh_argv(name, args)
+                argv_, preamble = worker_job(name, args)
             log = Path(args.logs) / f"image-ocr-gpu-{name}-{i}.log" if args.logs else None
-            host = Host(name, argv_, log, answer_seconds=args.answer_seconds)
+            host = Host(name, argv_, log, answer_seconds=args.answer_seconds, preamble=preamble)
             hosts.append(host)
             host.start()
         if args.dry_run:

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "plx-spark-job/1/result",
+  "title": "A Spark's answer to one job: its last stderr line, after the mark 'plx-job-result '",
+  "type": "object",
+  "required": ["protocol", "job_id", "job_type", "schema_version", "status", "exit_code", "started_at", "ended_at", "result", "error"],
+  "additionalProperties": false,
+  "properties": {
+    "protocol": {"const": "plx-spark-job/1"},
+    "job_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+    "job_type": {"type": "string", "pattern": "^[a-z][a-z0-9_]{1,40}$"},
+    "schema_version": {"type": "integer", "minimum": 1},
+    "status": {"enum": ["ok", "failed", "refused"]},
+    "exit_code": {"type": "integer", "minimum": 0, "maximum": 255},
+    "started_at": {"type": "number", "minimum": 0},
+    "ended_at": {"type": "number", "minimum": 0},
+    "result": {"type": ["object", "null"]},
+    "error": {"type": ["string", "null"], "maxLength": 2000}
+  }
+}

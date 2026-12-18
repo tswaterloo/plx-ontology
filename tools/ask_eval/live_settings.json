@@ -13,6 +13,7 @@
     "PLX_SEARCH": "search mode (ontology_tools_search)",
     "PLX_SEARCH_OLDMAIL": "the old-mail search leg",
     "PLX_SEARCH_WORDS_PROCESS": "word index in its own process (sealed_search)",
+    "PLX_SEARCH_BQ": "chunk search on the binary-quantized vector index (operating/pg/dense.py)",
     "PLX_RERANK": "search rerank",
     "PLX_HUMANIZE": "answer wording pass (operating.humanize)",
     "PLX_APP_UNDERSTANDING": "cli understanding switch",
@@ -52,7 +53,9 @@
     "PLX_EXCLUDED_PEOPLE_CLEAR": "as above"
   },
   "off": {
+    "PLX_API_DRAIN_SECONDS": "how long a replaced API process drains in-flight answers at a release switch: not part of an answer",
     "PLX_RACI_EDITORS": "who may edit the RACI matrix (a write on the Team page): never in a bench",
+    "PLX_API_DRAIN_SECONDS": "how long a stopping API waits for running Asks (server.py drain_seconds): service lifecycle, not part of an answer",
     "PLX_ACTIONS_LIVE": "live sends: never in a bench", "PLX_ACTIONS_SENDERS": "live sends", "PLX_ACTIONS_GRAPH_CREDENTIALS": "live sends",
     "PLX_WRITES_LIVE_SYSTEMS": "writes", "PLX_APPROVED_WRITES": "writes", "PLX_AUTOPILOT_WRITES": "writes",
     "PLX_AUTOPILOT_BC_COMPANY_ID": "autopilot", "PLX_AUTOPILOT_BC_COMPANY_IDS": "autopilot", "PLX_AUTOPILOT_DRAFT_MODEL": "autopilot",

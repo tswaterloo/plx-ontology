@@ -401,11 +401,18 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
                 # left the view's old lineage dead and wrote both copies to WAL every build
                 lineage_apply.apply(write, S, name, f"{S}.{lin}")
             write.execute(f"DROP TABLE {S}.{lin}")
+            # the notes are this build's; when its rows last changed (``CHANGED_AT_NOTE``)
+            # stays the last change's until the build's caller says this one changed them
+            # (``build``): a build that changed no row is no change to its readers (the
+            # views built on it, the API's pages), where its build time used to stand for one
             write.execute(
-                f"INSERT INTO {S}.state (view, built_at, digest, rows, seconds, notes) "
+                f"INSERT INTO {S}.state AS st (view, built_at, digest, rows, seconds, notes) "
                 "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (view) DO UPDATE SET "
                 "built_at = excluded.built_at, digest = excluded.digest, rows = excluded.rows, "
-                "seconds = excluded.seconds, notes = excluded.notes",
+                "seconds = excluded.seconds, notes = excluded.notes || CASE WHEN "
+                f"st.notes ? '{CHANGED_AT_NOTE}' THEN jsonb_build_object("
+                f"'{CHANGED_AT_NOTE}', st.notes -> '{CHANGED_AT_NOTE}') "
+                "ELSE '{}'::jsonb END",
                 (name, dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), digest,
                  rows, seconds, json.dumps({"as_of": as_of.isoformat(),
                                                  "code": _code().fingerprint(v),

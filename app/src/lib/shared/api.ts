@@ -171,7 +171,9 @@ export type MadeFile = {
 };
 /** Every kept file; ``not_kept`` counts the ones an answer made that are no longer kept
  *  (never shown as cards), with the plain reason; ``removed``: the ones the person removed. */
-export type MadeFiles = { items: MadeFile[]; total: number; removed?: number; not_kept?: number; not_kept_reason?: string | null };
+/** A file an answer made that is not kept to open: when, in which chat (its name once decided). */
+export type GoneFile = { at?: string | null; conversation_id?: string | null; name?: string | null; chat_title?: string | null; elsewhere?: boolean };
+export type MadeFiles = { items: MadeFile[]; total: number; removed?: number; not_kept?: number; not_kept_reason?: string | null; gone?: GoneFile[] };
 export const listMadeFiles = (signal?: AbortSignal, withRemoved = false) =>
   json<MadeFiles>(`${base}/made${withRemoved ? "?removed=true" : ""}`, { signal });
 /** Rename a made file in your library ("" = its made name again), or remove / bring it back. */

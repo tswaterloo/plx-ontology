@@ -95,6 +95,8 @@ class MarkingDeclarationTest(unittest.TestCase):
                 else:
                     carrying.add((tid, prop["name"]))
         self.assertEqual(carrying, declared)
+        # the owner kept PO tax visible to staff (2026-12-17)
+        self.assertIn(("PurchaseOrder", "tax_amount"), declared)
         self.assertIn("2026-10-27", scoped["description"])
 
     def test_every_declared_column_is_generated_with_purchasing_prices(self):

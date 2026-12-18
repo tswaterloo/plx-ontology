@@ -1027,3 +1027,60 @@ class OffboxLineSaysWhatIsBehind(unittest.TestCase):
         chk = ab.offbox_check(self.now, 26.0, {ab.OFFBOX_STATE_ENV: str(self.state)}, self.root)[0]
         self.assertEqual(chk["state"], "ok", chk)
         self.assertIn("off-box holds set 20261213T084247Z (12.0 h old)", chk["detail"])
+
+
+class S3Target(unittest.TestCase):
+    """PLX_OFFBOX_RESTIC_REPO: the off-box copy to an S3 bucket in the box's own region (no
+    transfer charge) instead of a Spark ($0.09/GB). Unset keeps the Spark; anything not provably
+    in the box's region is refused, never sent."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.d, ignore_errors=True))
+        p = mock.patch.dict(os.environ, {"PLX_OFFBOX_STATE": str(self.d / "state"),
+                                         "PLX_OFFBOX_RESTIC_REPO": "", "PLX_OFFBOX_SAME_REGION": ""})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def settings(self, url: str, region: str) -> "r.Settings":
+        with mock.patch.dict(os.environ, {"PLX_OFFBOX_RESTIC_REPO": url,
+                                          "PLX_OFFBOX_SAME_REGION": region}):
+            return r.Settings()
+
+    def test_unset_keeps_the_spark_and_only_a_same_region_bucket_is_taken(self):
+        cfg = self.settings("", "")
+        self.assertEqual(cfg.target, cfg.hosts[0])
+        self.assertTrue(REAL_REPO(cfg, cfg.target).url.startswith("sftp:"))
+        url = "s3:s3.us-east-1.amazonaws.com/plx-offbox-backup/restic"
+        cfg = self.settings(url, "us-east-1")
+        self.assertEqual(cfg.target, url)
+        refused = {
+            "s3:s3.us-west-2.amazonaws.com/plx-offbox-backup/restic": "us-east-1",  # other region
+            "s3:s3.amazonaws.com/plx-offbox-backup": "us-east-1",                   # region unstated in URL
+            "s3:minio.example.com/plx": "us-east-1",                                # not AWS S3
+            "b2:bucket:path": "us-east-1",
+            "sftp:sb4ec:plx-restic": "us-east-1",
+            url: "",                                                                # box region unstated
+        }
+        for bad, region in refused.items():
+            with self.assertRaises(r.Fail, msg=bad):
+                self.settings(bad, region)
+
+    def test_the_s3_repository_gets_its_region_and_never_an_sftp_command_or_password_probe(self):
+        url = "s3:s3.us-east-1.amazonaws.com/plx-offbox-backup/restic"
+        cfg = self.settings(url, "us-east-1")
+        log = self.d / "argv"
+        fake = self.d / "restic"
+        fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {log}\n'
+                        'echo \'{"total_size": 1234, "total_file_count": 2}\'\n')
+        fake.chmod(0o755)
+        cfg.restic = str(fake)
+        repo = REAL_REPO(cfg, cfg.target)
+        with mock.patch.object(REAL_REPO, "ssh", side_effect=AssertionError("no shell on S3")):
+            repo.refuse_password_here()
+            self.assertEqual(repo.size(), 1234)
+        argv = log.read_text().splitlines()
+        self.assertEqual(argv[:4], ["-r", url, "-o", "s3.region=us-east-1"])
+        self.assertFalse(any("sftp" in a for a in argv))
+        with self.assertRaises(r.Fail):   # a state file naming an S3 repository not set now
+            REAL_REPO(cfg, "s3:s3.us-east-1.amazonaws.com/other-bucket")

@@ -382,7 +382,7 @@ def make(write: Any, v: bv.View, schema: str | None = None, *,
         if write.execute("SELECT to_regnamespace(%s)", (page,)).fetchone()[0] is not None:
             # migration 0043 applied: a person's pages read this one (no ai_ok)
             made |= put(write, f"{page}.{v.name}",
-                        door.view_ddl(write, v, src, page, ai_only=False))
+                        door.view_ddl(write, v, src, page))
             _grant(write, (PAGE_ROLE,), f"SELECT ON {page}.{v.name}")
     if follow:
         # plx.sql reads these views beside the door's: the door follows the exclusion set

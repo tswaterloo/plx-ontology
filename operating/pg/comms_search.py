@@ -284,6 +284,11 @@ STAGES, DEEPER = 2, 16
 # the words' whole match ran 40-48 s and past the 25 s limit (5 of 555 calls, 11-21). A
 # party with more rows reads the walk as before.
 PARTY_ROWS = 2000
+# A reader's own rows read one by one, the same bound and the same reason as a party's: the
+# rows of the units a reader holds (a staff reader's own mailbox and chats), when they are at
+# most this many in the dates, are each checked by their own header and text (``search_sql``'s
+# ``own_rows``), never found by walking the newest rows of the whole table through the door.
+READER_ROWS = PARTY_ROWS
 # the tables whose text is short (about one text chunk a row: Teams, 215,475 chunks for
 # 253,554 messages) read a common word's rows past the walk from their own rows, each row
 # checked by its own text (live, all of Teams: 1.6 s), never from the word index's whole
@@ -405,6 +410,30 @@ def reads_plan(pg: Any, q: str | None, views: Sequence[str], side: Mapping[str, 
     if q is not None and "sharepoint_files" in views and steps <= 1:
         out.add(("sharepoint_files", 0))
     return frozenset(out), steps
+
+
+_UNIT_VIEWS: dict[tuple[str, str], tuple[float, frozenset[str]]] = {}
+_UNIT_VIEWS_LOCK = __import__("threading").Lock()
+
+
+def unit_views(pg: Any, views: Sequence[str], *, biz: str) -> frozenset[str]:
+    """Those of ``views`` whose table carries the row's ``unit`` (the communications views'
+    door column; ``search_sql``'s ``own_rows``), read from the catalog, kept a few minutes."""
+    import time
+    info = getattr(pg, "info", None)
+    key = (f"{getattr(info, 'host', '')}/{getattr(info, 'dbname', '')}", biz)
+    now = time.monotonic()
+    with _UNIT_VIEWS_LOCK:
+        hit = _UNIT_VIEWS.get(key)
+    if hit is None or now - hit[0] > 300:
+        rows = pg.execute("SELECT c.relname FROM pg_attribute a JOIN pg_class c ON c.oid = "
+                          "a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE "
+                          "n.nspname = %s AND a.attname = 'unit' AND NOT a.attisdropped",
+                          (biz,)).fetchall()
+        hit = (now, frozenset(str(r[0]) for r in rows))
+        with _UNIT_VIEWS_LOCK:
+            _UNIT_VIEWS[key] = hit
+    return frozenset(v for v in views if v in hit[1])
 
 
 # the views the comms text sidecar (``biz.comm_text``, migration 0074, ``comm_text``) serves
@@ -581,7 +610,8 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
                cursor_tier: int = 0, side: frozenset[str] = frozenset(),
                direct: frozenset[tuple[str, int]] = frozenset(),
                teams_members: bool = False, floor_from: Mapping[str, str] | None = None,
-               header_only: bool = False, body_only: bool = False) -> str:
+               header_only: bool = False, body_only: bool = False,
+               own_rows: frozenset[str] = frozenset()) -> str:
     """The one statement (named parameters: q, party, since, until, c_at, c_h, k, k_own,
     walk; ``k_own`` <= ``k``: the rows read of mail and Teams, ``k`` of the files and in all).
     Its rows end with ``tier`` (1: the header holds every query word; 0: the text does, or
@@ -604,6 +634,13 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
 
     ``direct``: the (view, tier) pairs read from the word index's match at once, with no walk
     stage (``direct_reads``, by the message-level estimate); the rest walk as ``walk`` says.
+    The same rows either way.
+
+    ``own_rows``: the views whose table carries the row's ``unit`` (``unit_views``): with
+    query words and no party, the reader's own rows first (``READER_ROWS``), as a party's
+    are: when the units the reader holds hold at most that many rows in the dates, those rows
+    answer, each checked by its own header and text, and the walk is never read; else the
+    walk answers. Same rows, same order: only the time differs.
     The same rows either way."""
     parts, ctes = [], []
     email_own_text: str | None = None
@@ -755,6 +792,31 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
                                              f"{own_text} IS NOT NULL"]
                               + ([dedup_t0] if dedup_t0 else [])))
             conds = [f"{held} >= {PARTY_ROWS}", *conds]
+        elif party_kind is None and not cursor and view in own_rows:
+            # the reader's own rows first (``READER_ROWS``): the handles of the rows in the
+            # units they hold, from the table by its (unit, date) index (at most one past
+            # the bound read: a reader of most units stops there), each then read through
+            # the reader's view by handle with the same conditions. A walk of the table's
+            # newest rows found none of a reader who holds few (12-16 live: a staff reader
+            # with no mailbox walked every mail through the door, 4-5 min per statement)
+            from operating.pg.business_comms import reader_units_from
+            mine_of = f"mine_{at}"
+            on_b = [f"b.unit = ANY(ARRAY(SELECT u.unit {reader_units_from(biz)}))"] + (
+                [f"b.{when} >= %(since)s"] if since else []) + (
+                [f"b.{when} < %(until)s"] if until else []) + [f"b.{when} IS NOT NULL"]
+            ctes.append(f"{mine_of} AS MATERIALIZED (SELECT b.handle FROM {biz}.{view} b "
+                        "WHERE " + " AND ".join(on_b) + f" LIMIT {READER_ROWS + 1})")
+            held = f"(SELECT count(*) FROM {mine_of})"
+            by_reader = [f"{held} <= {READER_ROWS}", *conds,
+                         f"e.handle = ANY(ARRAY(SELECT handle FROM {mine_of}))"]
+            if not body_only:
+                parts.append(part(1, by_reader + [f"{own_header} IS NOT NULL"]
+                                  + ([dedup_t1] if dedup_t1 else [])))
+            if not header_only:
+                parts.append(part(0, by_reader + [f"{own_header} IS NULL",
+                                                  f"{own_text} IS NOT NULL"]
+                                  + ([dedup_t0] if dedup_t0 else [])))
+            conds = [f"{held} > {READER_ROWS}", *conds]
         # tier 1 (header rows) and tier 0 (text rows whose header lacks a word): a cursor
         # of tier 0 is past every header row; one of tier 1 has every text row still to come
         tiers = [] if (body_only or (cursor and cursor_tier == 0)) else [

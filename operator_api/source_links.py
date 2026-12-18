@@ -572,7 +572,13 @@ def _mail_url(conn: sqlite3.Connection, handle: str,
         if links is None:
             return _safe_https(row[2])
         from integrations import mail_links
-        return mail_links.lookup(links, row[0], row[1])
+        # the folder the message is in now (its current version): a REST id made in another
+        # folder (moved since) opens "moved or deleted", so it is no link until re-translated
+        cur = conn.execute(
+            "SELECT folder_id FROM messages WHERE mailbox_id = ? AND message_id = ? "
+            "ORDER BY (superseded_at IS NOT NULL) ASC, version_id DESC LIMIT 1",
+            (row[0], row[1])).fetchone()
+        return mail_links.lookup(links, row[0], row[1], cur[0] if cur else None)
 
     row = conn.execute(
         f"SELECT mailbox_id, message_id, {url_expr} FROM messages WHERE l1_handle = ? LIMIT 1",
@@ -646,6 +652,17 @@ def _sharepoint_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
     return None
 
 
+# A capture's own record that its source no longer holds an item (``versions``: the run that
+# should have seen it did not since that time; 12-16 measure: 3 of 59 calendar links were
+# recurring-meeting occurrences gone from Outlook since 12-07, all marked so): no link, the
+# item opens here as captured. A store without the column holds no such record.
+def _gone(conn: sqlite3.Connection) -> str:
+    """The ``versions`` column that says since when the source no longer holds an item, or
+    ``NULL`` for a store without it (fixtures, older stores)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(versions)")}
+    return "missing_from_source_since" if "missing_from_source_since" in cols else "NULL"
+
+
 def _teams_path_variants(handle: str, scheme: str) -> list[str]:
     _, raw_path = _split_version(handle, scheme)
     if "/" not in raw_path:
@@ -685,12 +702,12 @@ def _teams_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
         "json_extract(payload, '$.row.webUrl'))"
     )
     row = conn.execute(
-        f"SELECT {url_expr} FROM versions "
+        f"SELECT {url_expr}, {_gone(conn)} FROM versions "
         f"WHERE kind = ? AND path IN ({placeholders}) "
         "ORDER BY (superseded_at IS NOT NULL) ASC, capture_id DESC LIMIT 1",
         [kind, *candidates],
     ).fetchone()
-    if row and row[0]:
+    if row and row[0] and not row[1]:
         return _safe_https(row[0])
     return None
 
@@ -847,14 +864,49 @@ def _calendar_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
         "json_extract(payload, '$.row.original_url'))"
     )
     row = conn.execute(
-        f"SELECT {url_expr} FROM versions "
+        f"SELECT {url_expr}, {_gone(conn)} FROM versions "
         f"WHERE kind = 'calendar_event' AND path IN ({placeholders}) "
         "ORDER BY (superseded_at IS NOT NULL) ASC, capture_id DESC LIMIT 1",
         candidates,
     ).fetchone()
-    if row and row[0]:
+    if row and row[0] and not row[1]:
         return _safe_https(row[0])
     return None
+
+
+def calendar_join_urls(handles: Sequence[str], *, state_dir: Optional[Path]) -> dict[str, str]:
+    """``{handle: Teams join link}`` of calendar events as the meetings capture stored them
+    (Graph's own ``onlineMeeting.joinUrl``, never one read out of the location's text); an
+    event with none stored, or not in the capture, is left out."""
+    wanted = [h for h in dict.fromkeys(handles) if isinstance(h, str)
+              and h.startswith("calendar-event://")]
+    if not wanted or state_dir is None:
+        return {}
+    conn = _open_capture_store(Path(state_dir), "meetings-capture")
+    if conn is None:
+        return {}
+    from operating.briefs import _join_url   # the one check of a join link
+    out: dict[str, str] = {}
+    try:
+        for h in wanted:
+            _, raw_path = _split_version(h, "calendar-event://")
+            candidates = list(dict.fromkeys([raw_path, unquote(raw_path)] + (
+                [f"{quote(unquote(raw_path.split('/', 1)[0]), safe='')}/"
+                 f"{quote(unquote(raw_path.split('/', 1)[1]), safe='')}"] if "/" in raw_path else [])))
+            row = conn.execute(
+                "SELECT json_extract(payload, '$.row.online_meeting') FROM versions "
+                f"WHERE kind = 'calendar_event' AND path IN ({','.join('?' for _ in candidates)}) "
+                "ORDER BY (superseded_at IS NOT NULL) ASC, capture_id DESC LIMIT 1",
+                candidates).fetchone()
+            url = _join_url(row[0]) if row and row[0] else None
+            if url:
+                out[h] = url
+    except sqlite3.Error:
+        # the meetings list still shows; their join links are missing, said in the log
+        logging.getLogger(__name__).warning("calendar join links unread", exc_info=True)
+    finally:
+        conn.close()
+    return out
 
 
 def _sp_list_paths(handle: str) -> list[str]:
@@ -893,12 +945,12 @@ def _sharepoint_list_url(conn: sqlite3.Connection, handle: str,
         "json_extract(payload, '$.row.original_url'))"
     )
     row = conn.execute(
-        f"SELECT {url_expr}, path, json_extract(payload, '$.row.id') FROM versions "
+        f"SELECT {url_expr}, path, json_extract(payload, '$.row.id'), {_gone(conn)} FROM versions "
         f"WHERE kind = 'sharepoint_list' AND path IN ({placeholders}) "
         "ORDER BY (superseded_at IS NOT NULL) ASC, capture_id DESC LIMIT 1",
         candidates,
     ).fetchone()
-    if not row or not _safe_https(row[0]):
+    if not row or not _safe_https(row[0]) or row[3]:
         return None
     return _list_item_page(conn, row[0], row[1], row[2], {} if roots is None else roots)
 
@@ -1393,6 +1445,9 @@ def no_link_reason(handle: str, system: str = "", *, reader: Optional[LinkReader
         return "A row as the answer read it, shown above; its record could not be matched to a single page."
     if h.startswith(("teams-chat://", "teams-channel://")):
         return "Teams gave no link for this message; it opens here."
+    if h.startswith("calendar-event://"):
+        return ("Outlook has no openable link for this event (cancelled, or changed since it "
+                "was captured); it opens here as captured.")
     if h.startswith("sharepoint-list://"):
         return "SharePoint gave no web address for this list item; it opens here."
     if h.startswith("planner-task://"):

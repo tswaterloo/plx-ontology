@@ -110,24 +110,33 @@ class OrgRaciTest(unittest.TestCase):
         self.assertIn("A: Yard Lead? (unknown: the matrix marks it with ?)",
                       m.who(flag.row_key)["line"])
         index = m.index_text()
-        # the always-there index, fenced as data: every activity with R, A and I, unsettled
-        # ones as "?"; past its budget, R and A only, then each area (plx.who has the rest)
+        # the always-there index, fenced as data: every activity with R and A (who does it and
+        # who decides, the staff summary's: owner 12-17), unsettled ones as "?"; past its
+        # budget each area; never who is asked (C) or told (I), nor anyone named only there
         self.assertTrue(index.startswith(org_raci.FENCE_SAID + "\n" + org_raci.FENCE_OPEN))
         self.assertTrue(index.endswith(org_raci.FENCE_CLOSE))
         self.assertIn("3 activities", index)
         self.assertIn("Ada = Ada Fenwick", index)
-        self.assertIn("- Count the boxes; R Ada; A Cy; I Bo\n", index)
-        self.assertIn("- Flag a short shipment; R Ada; A ?; I Bo; Proposed", index)
-        self.assertIn("- Retire a supplier; R and A ?; I -; Open", index)
+        self.assertIn("- Count the boxes; R Ada; A Cy\n", index)
+        self.assertIn("- Flag a short shipment; R Ada; A ?; Proposed", index)
+        self.assertIn("- Retire a supplier; R and A ?; Open", index)
         self.assertIn("- Receiving (2): R Ada", m.index_text(1))      # the by-area form
         # a matrix of real size (148 activities): R and A within the budget, then by area
         from operating.tests import org_raci_fixture as fx
         real = fx.matrix_of()
-        self.assertIn("Every activity with R, A and I", real.index_text())
-        compact = real.index_text(len(real.index_text()) - 1)
-        self.assertIn("Every activity with R and A", compact)
-        self.assertIn(f"- {real.rows[0].action}; R ", compact)
-        self.assertIn("plx.who reads every activity", real.index_text(len(compact) - 1))
+        self.assertIn("Every activity with R and A", real.index_text())
+        self.assertIn(f"- {real.rows[0].action}; R ", real.index_text())
+        self.assertIn("plx.who reads every activity", real.index_text(len(real.index_text()) - 1))
+
+        # owner 12-17: never who is asked (C) or told (I), at any budget; Bo is named only as
+        # told (I) here, so never in the index
+        for matrix in (m, real):
+            for budget in (None, 10 ** 6, 1):
+                text = matrix.index_text(budget)
+                for marker in ("; I ", "; C ", org_raci.MEANING["i"], org_raci.MEANING["c"]):
+                    self.assertNotIn(marker, text, (marker, budget))
+        self.assertNotIn("Lindqvist", m.index_text())
+        self.assertNotIn("Bo Lindqvist", m.index_text(10 ** 6))
         self.assertIn(f"[{m.rows[0].row_key}] Receiving / New Receipt / Count the boxes",
                       org_raci.activity_block(m))
         self.assertIn(f"I for Receiving / New Receipt / Count the boxes [{m.rows[0].row_key}]",

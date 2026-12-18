@@ -13,7 +13,7 @@ import re
 from typing import Any, Callable, Mapping, Optional
 
 from .serving import (ACCESS_WORKERS, CHECK_WORKERS, ASK_WORKERS, ASK_WORKERS_MOST, DEFAULT_DATA_DIR,
-    READ_WORKERS, SECTION_WORKERS, WARM_HOSTS)
+    READ_WORKERS, SECTION_WORKERS, WALK_WORKERS, WARM_HOSTS)
 
 
 def session_store_path(state_dir: Any, chosen: Any = None) -> Optional[Path]:
@@ -61,6 +61,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--check-workers", type=int, default=CHECK_WORKERS,
                        help="the kept pages' access checks alone, on their own queue (each "
                             "its own runtime and thread, ~0.5 GB each); at least 1")
+    group.add_argument("--walk-workers", type=int, default=WALK_WORKERS,
+                       help="workers of their own for a record page's walk and margin reads "
+                            "(0: on the Ask pool's idle workers)")
     group.add_argument("--section-workers", type=int, default=SECTION_WORKERS,
                        help="page sections read at once (each its own process and "
                             "runtime); 0: the read worker reads them")

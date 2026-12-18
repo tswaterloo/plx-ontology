@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "job_type": "files_remove",
+  "schema_version": 1,
+  "description": "spark_run.sh --cleanup-ship: remove shipped copies under ~/plx-run/files (only there).",
+  "inputs": {
+    "type": "object", "required": ["paths"], "additionalProperties": false,
+    "properties": {"paths": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "^(?!.*/\\.\\.(/|$))/[A-Za-z0-9._/@+-]+$"}}}
+  },
+  "result": {
+    "type": "object", "required": ["removed"], "additionalProperties": false,
+    "properties": {"removed": {"type": "integer", "minimum": 0}}
+  }
+}

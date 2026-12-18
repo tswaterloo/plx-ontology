@@ -33,10 +33,9 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
-from typing import Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from operating.crypto import coverage
 from operating.crypto.classes import DataClass
@@ -124,26 +123,32 @@ def summarise(report: Mapping, files: Sequence[Mapping], as_of: str) -> Value:
 
 
 def ssh_probe(host: str, config: str = SSH_CONFIG,
-              run: Optional[Callable[[list[str]], subprocess.CompletedProcess]] = None
+              job: Optional[Callable[[Sequence[str]], Mapping[str, Any]]] = None
               ) -> Callable[[Sequence[str]], dict]:
-    """``coverage.local_probe`` for every path on ``host`` in one ssh call: each path is tested
-    and at most its first 4 bytes read (hex), nothing else leaves or reaches the host."""
+    """``coverage.local_probe`` for every path on ``host`` in one ``file_probe`` job (the signed
+    job protocol, docs/spark-protocol.md): each path is tested and at most its first 4 bytes
+    read (hex), nothing else leaves or reaches the host. ``job``: a stand-in (paths -> the
+    job's checked result envelope)."""
+    def call(paths: Sequence[str]) -> Mapping[str, Any]:
+        from integrations.spark_job_client import protocol
+        proto = protocol()
+        try:
+            return proto.call(host, "file_probe", {"paths": list(paths)},
+                              ssh=proto.ssh_base(config, ["-o", "ConnectTimeout=20"]), timeout=120)
+        except proto.JobFailed as exc:
+            raise coverage.CoverageError(f"{host}: file probe failed ({exc})") from exc
+
     def probe(paths: Sequence[str]) -> dict:
-        parts = []
-        for p in paths:
-            q = '"$HOME"' + shlex.quote(p[1:]) if p.startswith("~/") else shlex.quote(p)
-            parts.append(f'p={q}; if [ -f "$p" ]; then printf "F %s\\n" "$(head -c 4 "$p" | od -An -tx1 | tr -d " \\n")"; '
-                         f'elif [ -e "$p" ] || [ -L "$p" ]; then echo D; else echo N; fi')
-        argv = ["ssh", "-F", config, "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", host, "; ".join(parts)]
-        done = (run or (lambda a: subprocess.run(a, capture_output=True, text=True, timeout=120)))(argv)
-        lines = done.stdout.splitlines()
-        if done.returncode != 0 or len(lines) != len(paths):
-            raise coverage.CoverageError(f"{host}: file probe failed (exit {done.returncode}, "
-                                         f"{len(lines)} of {len(paths)} answers)")
+        res = (job or call)(paths)
+        files = (res.get("result") or {}).get("files") if res.get("status") == "ok" else None
+        if not isinstance(files, dict) or set(files) != set(paths):
+            raise coverage.CoverageError(f"{host}: file probe failed (exit {res.get('exit_code')}, "
+                                         f"{len(files or {})} of {len(paths)} answers)")
         out: dict = {}
-        for p, line in zip(paths, lines):
-            kind, _, hexed = line.partition(" ")
-            out[p] = None if kind == "N" else b"" if kind == "D" else bytes.fromhex(hexed)
+        for p in paths:
+            kind, head = files[p]["kind"], files[p]["head"]
+            out[p] = (None if kind == "missing" else b"" if kind == "other"
+                      else coverage.UNREADABLE if kind == "unreadable" else bytes.fromhex(head))
         return out
     return probe
 

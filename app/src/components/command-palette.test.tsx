@@ -1,6 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 const nav = vi.hoisted(() => ({ push: vi.fn() }));
 vi.mock("next/navigation", () => ({ useRouter: () => nav }));
@@ -43,6 +43,13 @@ async function typeAndEnter(text: string, settled: RegExp) {
 }
 
 afterEach(() => nav.push.mockClear());
+
+// The bar's dialog is a lazy module (loaded when the bar first opens). Loading it is module
+// transform and import time, not the bar's behaviour: on a loaded runner it took the first test
+// past its whole budget (10.2 s). It is loaded once here, so each test times only what it tests.
+beforeAll(async () => {
+  await import("./command-palette-dialog");
+});
 
 async function typeEnterAtOnce(text: string) {
   render(

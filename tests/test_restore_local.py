@@ -23,10 +23,12 @@ class FakeBox:
 
     def __init__(self, fail_on: str = ""):
         self.calls: list[list[str]] = []
+        self.timeouts: list = []
         self.fail_on = fail_on
 
     def __call__(self, cmd, stdin=None, capture_output=True, text=True, timeout=None):
         self.calls.append(list(cmd))
+        self.timeouts.append(timeout)
         script = cmd[-1]
         out = ""
         code = 0
@@ -73,6 +75,22 @@ class LocalRestore(unittest.TestCase):
             s for s in scripts if "pg_restore" in s))
         self.assertIn(f"rm -rf {self.home}/data", scripts[-1])
         self.assertIn("dropdb --if-exists --force plx_restore_test_1", scripts[-1])
+
+    def test_the_restore_and_count_run_to_the_unit_bound_and_the_rest_stay_bounded(self):
+        # 12-17: a 2 h bound on the pg_restore step killed the nightly test while it built its
+        # last indexes on a loaded box (the unit allows 4 h); the restore and the count are
+        # bounded by the unit alone, every other step (start, roles, listing, cleanup) by
+        # STEP_SECONDS (a hung step)
+        box = FakeBox()
+        sr.restore_on(sr.LOCAL, self.dump, {"a.t": 3}, "plx_restore_test_3",
+                      toc="4; 5 6 TABLE a t\n", runner=box)
+        by_step = list(zip((c[-1] for c in box.calls), box.timeouts))
+        unbounded = [s for s, t in by_step if t is None]
+        self.assertEqual(len(unbounded), 2, unbounded)
+        self.assertIn("pg_restore --exit-on-error", unbounded[0])
+        self.assertIn("count(*)", unbounded[1])
+        self.assertTrue(all(t == sr.STEP_SECONDS or t == 600 for s, t in by_step
+                            if s not in unbounded), by_step)
 
     def test_a_failed_restore_still_stops_and_removes_the_cluster(self):
         box = FakeBox(fail_on="pg_restore")

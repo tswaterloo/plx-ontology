@@ -174,8 +174,13 @@ class SectionPool:
         slot = self.slots[index % len(self.slots)]
         return slot if slot.ready.is_set() and not slot.gone.is_set() else None
 
-    def submit(self, slot: _Slot, reader_key: str, message: Any) -> Future:
-        """``message`` to ``slot``: queued behind every reader's earlier sections there."""
+    def submit(self, slot: _Slot, reader_key: str, message: Any, *,
+               ahead: bool = False) -> Future:
+        """``message`` to ``slot``: queued behind every reader's earlier sections there.
+        ``ahead``: read ahead for a later request, nothing of it in the read going on."""
+        if not ahead:
+            from operating.pg import business_views_reads
+            business_views_reads.elsewhere()   # read in another process: a measure misses it
         key = (slot.number, reader_key)
         with self._lock:
             ahead = self._load.get(key, 0)

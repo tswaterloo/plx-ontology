@@ -46,6 +46,15 @@ from typing import Any, Iterable, Mapping
 PREFIX = "department:"
 MODE_ENV = "PLX_MEETING_STAFF_ACCESS"
 MIN_PEOPLE_ENV = "PLX_MEETING_DEPARTMENT_MIN_PEOPLE"
+# The switch's settings, set in ONE place: ``@PLX_SETTINGS@/meetings.env`` (plain settings,
+# no credential; /etc/plx/host/meetings.env on the box: the meeting names only), which the
+# API and the learning job (memory commitments) read; the Ask's tool host
+# (``operating.host mcp``) gets them from the API that starts it. Never the services'
+# credential file (plx.env): a unit reading it holds the business systems' credentials
+# (tests/test_deploy_release). 12-16: plx-learning read neither file nor value and
+# logged staff_access_off every hour, and the tool host's allowlisted environment dropped
+# the switch, so a flip reached only the API.
+SETTINGS_ENV = (MODE_ENV, MIN_PEOPLE_ENV)
 MODES = ("off", "attendees", "department")
 DEFAULT_MIN_PEOPLE = 3
 

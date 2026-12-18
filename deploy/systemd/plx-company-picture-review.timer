@@ -1,0 +1,10 @@
+[Unit]
+Description=PLX company picture nightly self-review
+
+[Timer]
+OnCalendar=*-*-* 00:41:00 America/New_York
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

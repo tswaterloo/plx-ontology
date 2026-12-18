@@ -359,32 +359,29 @@ class SparkReach(unittest.TestCase):
     idempotent, so one whose connection failed (ssh's exit 255) is tried again, and every one
     rides the process's one shared connection; a remote command's own failure is not repeated."""
 
-    def transport(self, fails, remote_rc=0):
-        work = tempfile.mkdtemp()
-        self.addCleanup(lambda: __import__("shutil").rmtree(work, ignore_errors=True))
-        log, n = os.path.join(work, "log"), os.path.join(work, "n")
-        ssh = os.path.join(work, "ssh")
-        with open(ssh, "w") as fh:
-            fh.write('#!/bin/bash\n{ printf "%q " "$@"; echo; } >> "' + log + '"\n'
-                     'case " $* " in *" -N "*|*" -O "*) exit 0;; esac\n'
-                     'k=$(( $(cat "' + n + '" 2>/dev/null || echo 0) + 1 )); echo $k > "' + n + '"\n'
-                     f'[ $k -le {fails} ] && {{ echo "Connection timed out during banner exchange" >&2; exit 255; }}\n'
-                     f'echo a.jsonl; exit {remote_rc}\n')
-        os.chmod(ssh, 0o755)
-        env = mock.patch.dict(os.environ, {"PATH": f"{work}:{os.environ['PATH']}"})
+    def transport(self, fails):
+        """A stand-in Spark (tests.spark_fake: the job protocol's key made for the test) whose
+        first FAILS calls are not reached; its folder holds a.jsonl."""
+        from tests.spark_fake import FakeSpark
+        spark = FakeSpark(fail_calls=fails)
+        self.addCleanup(spark.close)
+        (spark.home / "plx-history/out").mkdir(parents=True)
+        (spark.home / "plx-history/out/a.jsonl").write_text("{}\n")
+        env = spark.patched()
         env.start()
         self.addCleanup(env.stop)
-        return psp.SshTransport("s7d3d", "plx-history/out", config="/dev/null"), log
+        return psp.SshTransport("s7d3d", "plx-history/out", config="/dev/null"), spark
 
     def test_a_missed_connection_is_tried_again_and_rides_the_shared_one(self):
-        t, log = self.transport(fails=2)
+        t, spark = self.transport(fails=2)
         with mock.patch.object(psp, "_sleep") as slept, \
                 self.assertLogs("operating.pg.plan_sections_pull", "WARNING"):
             self.assertEqual(t.names(), ["a.jsonl"])
         self.assertEqual([c.args[0] for c in slept.call_args_list], [2.0, 4.0])
-        ops = [l for l in open(log).read().splitlines() if " -N " not in l and " -O " not in l]
-        self.assertEqual(len(ops), 3)
+        ops = [l for l in spark.log.read_text().splitlines() if " -N " not in l and " -O " not in l]
+        self.assertEqual(sum(l.rstrip().endswith("spark_job.py") for l in ops), 1)   # one spool job
         self.assertTrue(all("ControlPath=" in l for l in ops))
+        self.assertTrue((spark.home / "plx-history/out" / psp.LEASE).exists())    # the lease, touched
 
     def test_an_unreached_spark_fails_after_its_tries_and_a_remote_failure_at_once(self):
         t, _ = self.transport(fails=99)
@@ -392,7 +389,9 @@ class SparkReach(unittest.TestCase):
                 self.assertLogs("operating.pg.plan_sections_pull", "WARNING"):
             t.names()
         self.assertIn("banner exchange", str(got.exception))
-        t, log = self.transport(fails=0, remote_rc=1)
+        t, spark = self.transport(fails=0)
+        (spark.home / "plx-history/out/a.jsonl").unlink()
+        (spark.home / "plx-history/out").rmdir()          # the job fails on the Spark: not repeated
         with mock.patch.object(psp, "_sleep") as slept, self.assertRaises(RuntimeError):
             t.read(["a.jsonl"])
         self.assertEqual(slept.call_count, 0)

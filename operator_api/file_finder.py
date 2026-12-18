@@ -731,7 +731,8 @@ def search(backend: Any, reader: Any, q: str, cursor: str = "", limit: int = 25)
     layout = _layout_handles(backend, reader, cands)
     cands = [c for c in cands if c.handle not in layout or _extension(c) in explicit_exts]
     cands = _hydrate_search_dates(backend, reader, cands, ws)
-    return _page(backend, reader, ranked(cands, ws), start, limit, words=ws)
+    page = _page(backend, reader, ranked(cands, ws), start, limit, words=ws)
+    return page.model_copy(update={"items": _with_links(backend, reader, page.items)})
 
 
 _MIRROR_LOG_RE = re.compile(
@@ -769,6 +770,7 @@ def for_record(backend: Any, reader: Any, record: str, cursor: str = "", limit: 
     verdicts = _evidence(backend, reader, record, cands)
     kept = [c for c in cands if (verdicts.get(c.handle) or {}).get("shown") == "evidence"]
     page = _page(backend, reader, kept, start, limit)
+    page = page.model_copy(update={"items": _with_links(backend, reader, page.items)})
     # counted only among the files this reader may open: a count never tells of a file
     # its reader could not see
     others = sorted({c.handle for c in cands
@@ -926,25 +928,27 @@ def for_document(backend: Any, reader: Any, record: str, cursor: str = "", limit
         cands.append(Candidate(c.kind, c.handle, c.name, c.content_type, c.size, c.at, c.place,
                                c.digest, subject=c.subject, sender=c.sender, ver=c.ver, to=to))
     page = _page(backend, reader, cands, start, limit, keep_order=True)
-    items = _with_outlook_links(backend, reader, page.items)
+    items = _with_links(backend, reader, page.items)
     return page.model_copy(update={"items": items, "searched_for": got["number"],
                                    "as_of": got.get("as_of")})
 
 
-def _with_outlook_links(backend: Any, reader: Any, items: Sequence[m.FileHit]) -> list[m.FileHit]:
-    """``items`` with each mail attachment's link into Outlook, through the reader's own copy of
-    its message only (``source_links``: another mailbox's copy is dead for them); none when no
-    copy of theirs is known (the file still opens here)."""
+def _with_links(backend: Any, reader: Any, items: Sequence[m.FileHit]) -> list[m.FileHit]:
+    """``items`` with each file's place in its own system, for this reader (the one resolver,
+    ``source_links``): a mail attachment's message in Outlook through the reader's own copy
+    only, a SharePoint file where its permissions name the reader. None where it would not
+    open for them (the file still opens here). 12-16: only the "went out as" list carried
+    them, so a record's files and a search never offered Outlook or SharePoint."""
     if not items:
         return list(items)
     from .card_evidence import link_reader
     from .source_links import resolve_external_links_batch
     try:
         links = resolve_external_links_batch(
-            [{"handle": f.handle} for f in items if f.kind == MAIL],
+            [{"handle": f.handle} for f in items],
             state_dir=getattr(backend, "state_dir", None), reader=link_reader(backend, reader))
     except Exception as exc:  # noqa: BLE001 - the files are still listed; said in the log
-        LOG.warning("file outlook links not resolved: %s", type(exc).__name__)
+        LOG.warning("file links not resolved: %s", type(exc).__name__)
         return list(items)
     return [f.model_copy(update={"external_url": links[f.handle][0],
                                  "external_label": links[f.handle][1]})

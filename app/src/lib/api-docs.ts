@@ -73,6 +73,11 @@ export interface SharePointBrowse {
   live?: { status: string; read_at?: string };
   /** The libraries page only: the folders the person saved files into, the latest first. */
   recent?: SharePointBrowseFolder[];
+  /** The libraries page only: the folders where the person last changed files (the
+   *  capture's lastModifiedBy), the latest first, none already in ``recent``. */
+  suggested?: (SharePointBrowseFolder & { why?: string; at?: string })[];
+  /** "reading" while the server's first read of who changed what runs; "failed": not read. */
+  suggested_status?: "ok" | "reading" | "failed";
 }
 
 /** One answer of the save routes: ``status`` "ok"/"saved" or the reason's code. */

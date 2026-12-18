@@ -1,9 +1,14 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ATTACHMENT_ONLY_WIRE_PROMPT, isAttachmentOnlyFallback, type Attachment } from "@/lib/attachments";
-import { AttachmentTiles, fromAttachments } from "./attachment-tiles";
+import { AttachmentTiles, fromAttachments, turnTiles } from "./attachment-tiles";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
+
+const fetchApiFile = vi.fn();
+vi.mock("@/lib/api", async (orig) => ({ ...(await orig<typeof import("@/lib/api")>()), fetchApiFile: (...a: unknown[]) => fetchApiFile(...a) }));
+const openHref = vi.fn();
+vi.mock("@/lib/api-links", async (orig) => ({ ...(await orig<typeof import("@/lib/api-links")>()), openHref: (...a: unknown[]) => openHref(...a) }));
 
 const reads: { done: (a: Attachment[]) => void }[] = [];
 vi.mock("@/lib/attachments", async (orig) => ({
@@ -17,6 +22,33 @@ vi.mock("@/lib/attachments", async (orig) => ({
 import { AskBox } from "./ask-box";
 
 describe("AttachmentTiles", () => {
+  it("shows a reopened chat's pasted image from the server's kept copy, read with the session, and opens it", async () => {
+    // 12-16: a reopened chat had no copy of a pasted image (only this tab's own blob): the
+    // answer names the kept copy, read through the session (a Microsoft reader's token)
+    URL.createObjectURL = vi.fn(() => "blob:kept-1");
+    URL.revokeObjectURL = vi.fn();
+    fetchApiFile.mockResolvedValue(new Response(new Blob(["png"], { type: "image/png" })));
+    const kept = [
+      { name: "Pasted image 1.png", size: 120, kind: "image", file_id: "f_" + "a".repeat(24) },
+      { name: "rates.pdf", size: 900, kind: "pdf", file_id: "f_" + "b".repeat(24) },
+      { name: "old.png", size: 5, kind: "image", file_id: null },
+    ];
+    render(<AttachmentTiles items={turnTiles(undefined, kept, "t1")} />);
+    const img = await screen.findByTestId("attachment-kept-image");
+    expect(img).toHaveAttribute("src", "blob:kept-1");
+    expect(fetchApiFile).toHaveBeenCalledWith("/api/instruct/files/f_" + "a".repeat(24), expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "Open Pasted image 1.png" }));
+    expect(openHref).toHaveBeenCalledWith("/api/instruct/files/f_" + "a".repeat(24));
+    fireEvent.click(screen.getByRole("button", { name: "Open rates.pdf" }));
+    expect(openHref).toHaveBeenLastCalledWith("/api/instruct/files/f_" + "b".repeat(24));
+    // a file with no kept copy is named, never a broken link
+    expect(screen.getByText("old.png")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open old.png" })).toBeNull();
+    // a turn sent from this tab keeps its own picture, and its kept copy once the answer names it
+    const sent = turnTiles([{ id: "x", name: "rates.pdf", size: 900, image: false, upload: "c".repeat(32) }], kept, "t2");
+    expect(sent).toEqual([expect.objectContaining({ name: "rates.pdf", url: "/api/instruct/files/f_" + "b".repeat(24) })]);
+  });
+
   it("renders square image thumbnails and badged document tiles with remove controls", () => {
     const onRemove = vi.fn();
     const items = fromAttachments([

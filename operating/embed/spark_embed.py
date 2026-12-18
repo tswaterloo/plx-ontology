@@ -6,7 +6,7 @@
 same order and through the same store path (``operating.embed.__main__.embed``), are encoded
 by ``remote_worker.py`` on a GPU host the Spark health check calls fit for embedding
 (``operating.spark_worker``: ``<state>/spark/health.json``, fresh, ``embed: true``) over
-the same ssh pipe as ``operating.embed remote``. A host whose worker does not say the same
+the same ssh pipe (an ``embed_worker`` job, docs/spark-protocol.md) as ``operating.embed remote``. A host whose worker does not say the same
 model, revision, sequence length and character cap (``remote.check_hello``) is not used.
 No fit host, a host that does not start, or one failing part way: the run embeds on the
 box's CPU as before (batches already stored stay stored). Only chunk texts go to the
@@ -93,11 +93,9 @@ def embedder(state: Path, model: str, column_dim: int, hosts: Sequence[str], *,
             try:
                 if local_cmd:
                     import shlex
-                    argv = shlex.split(local_cmd[index % len(local_cmd)])
+                    host = remote.Host(name, shlex.split(local_cmd[index % len(local_cmd)]))
                 else:
-                    remote.ship_worker(name, args)
-                    argv = remote.ssh_argv(name, args)
-                host = remote.Host(name, argv)
+                    host = remote.open_worker(name, args)
                 differs = remote.check_hello(_started(host, START_SECONDS), model, column_dim)
                 if differs is None and conn is not None:
                     sample = remote.stored_sample(conn, model, VERIFY_ROWS)

@@ -12,8 +12,8 @@ grouped by resolved DOOR v2 ``access_class`` and ``ai_ok``:
   the snapshotted columns (``amount_due``, ``amount_due_currency``, ``aging_bucket``,
   ``document_type``, ``days_overdue``, ``as_of``) are strictly folded (fail-closed union)
   into the snapshot row's ``access_class``.
-* ``biz_sql.ar_daily_snapshots`` (``plx_sql_reader``, ``ai_only=True``) and
-  ``biz_page.ar_daily_snapshots`` (``plx_page_reader``, ``ai_only=False``) are built via
+* ``biz_sql.ar_daily_snapshots`` (``plx_sql_reader``) and
+  ``biz_page.ar_daily_snapshots`` (``plx_page_reader``) are built via
   ``door.view_ddl``. Direct table grants to reader roles are revoked.
 
 CLI: ``python3 -m operating.pg.ar_daily_snapshots run [--dsn ...] [--date YYYY-MM-DD]``.
@@ -266,8 +266,7 @@ def snapshot(write: Any, schema: str = "biz",
 
 def ensure_views(write: Any, schema: str = "biz") -> dict[str, bool]:
     """Create/update guarded views ``<schema>_sql.ar_daily_snapshots`` (``plx_sql_reader``,
-    ``ai_only=True``) and ``<schema>_page.ar_daily_snapshots`` (``plx_page_reader``,
-    ``ai_only=False``) via ``door.view_ddl``."""
+    and ``<schema>_page.ar_daily_snapshots`` (``plx_page_reader``) via ``door.view_ddl``."""
     from operating.pg import door, sql_views
 
     if write.execute("SELECT to_regclass(%s)", (f"{schema}.{TABLE}",)).fetchone()[0] is None:
@@ -282,13 +281,13 @@ def ensure_views(write: Any, schema: str = "biz") -> dict[str, bool]:
     with write.transaction():
         if write.execute("SELECT to_regnamespace(%s)", (dst,)).fetchone()[0] is not None:
             made = sql_views.put(write, f"{dst}.{TABLE}",
-                                 door.view_ddl(write, v, schema, dst, ai_only=True))
+                                 door.view_ddl(write, v, schema, dst))
             sql_views._grant(write, (sql_views.ROLE,), f"SELECT ON {dst}.{TABLE}")
             out["sql"] = True
             made_any |= made
         if write.execute("SELECT to_regnamespace(%s)", (page,)).fetchone()[0] is not None:
             made = sql_views.put(write, f"{page}.{TABLE}",
-                                 door.view_ddl(write, v, schema, page, ai_only=False))
+                                 door.view_ddl(write, v, schema, page))
             sql_views._grant(write, (sql_views.PAGE_ROLE,), f"SELECT ON {page}.{TABLE}")
             out["page"] = True
             made_any |= made

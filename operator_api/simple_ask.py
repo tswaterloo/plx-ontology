@@ -145,16 +145,9 @@ NOTEBOOK_LINE = ("plx.notes is a notebook of what people have learned about this
                  "data and its systems, each note with its evidence and whether it is "
                  "confirmed; check it, and add to it.")
 
-# who does what (owner 12-15): the compact index of the company's RACI matrix is always in
-# the prompt (``org_raci.prompt_index``: per person, the areas where they do, decide, are asked
-# and are told), its rows and the org chart in ``plx.who``; the model decides when it matters
-WHO_LINE = ("People act on these answers. The company's own map of who does what is below "
-            "and in plx.who (each activity with who does it, decides, is asked and is told, "
-            "its status and source; the org chart's role cards). When what you find is "
-            "someone's work (a discrepancy, a decision, a hold, a change someone must know of), "
-            "say who does it, who decides and who should know, with the matrix's status, also "
-            "when the question did not ask who: that is often what the person acts on next. A "
-            "cell that is Open or marked ? is unknown, and you say so.")
+# who does what: the Ask's own sessions reach the company's RACI matrix only through
+# ``plx.who`` (its spec says what it holds), when the model decides to (owner 12-17: no
+# always-there index and no line telling it when to name people; "just let Ask decide")
 # a draft, job or assistant session has no plx.who: the index below is all it holds
 _BACKGROUND_WHO_LINE = ("People act on this work. The company's own map of who does what is "
                         "below (its RACI matrix: who does, decides and is told of each "
@@ -274,7 +267,8 @@ def system_prompt(blocks: bool = True, web: Optional[bool] = None) -> str:
              *([NOTEBOOK_LINE, ask_history.PROMPT_LINE, FILES_LINE] if blocks else []),
              *([WEB_LINE] if (blocks if web is None else web) else [])]
     from operating import org_raci
-    lines += ["", WHO_LINE if blocks else _BACKGROUND_WHO_LINE, org_raci.prompt_index()]
+    if not blocks:   # a draft, job or assistant session has no plx.who: the index is all it holds
+        lines += ["", _BACKGROUND_WHO_LINE, org_raci.prompt_index()]
     if ask_shell.available()[0]:
         lines.append(SHELL_LINE)
     further = sql.reach().schemas

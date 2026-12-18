@@ -335,6 +335,16 @@ class DeployFilesTest(unittest.TestCase):
             self.assertIn("plx-assist-readings", install.split('\nSYS_UNITS="', 1)[1]
                           .split('"', 1)[0].split())
 
+    def test_the_standby_api_reads_the_same_environment_files_as_the_api(self) -> None:
+        """12-17: plx-api.service gained an EnvironmentFile its standby template did not;
+        plx-release refused the warm switch ("plx-api@standby differs from plx-api in:
+        EnvironmentFiles") and every API restart went cold, with downtime."""
+        def files(unit: str) -> list[str]:
+            text = (DEPLOY / "systemd" / unit).read_text()
+            return re.findall(r"(?m)^EnvironmentFile=(.*)$", text)
+        self.assertEqual(files("plx-api@.service"), files("plx-api.service"))
+        self.assertTrue(files("plx-api.service"))
+
     def test_only_units_that_read_a_business_system_keep_its_credentials(self) -> None:
         """SEC-S-05: the shared env file holds the send-capable Graph app, the BC app and the
         MC key; a unit that reads no business system drops them, so a job's environment
@@ -1512,15 +1522,18 @@ class ProactiveIncRunnerTest(unittest.TestCase):
 
         # Run the wrapper with its normal prepare stub and only the launcher's
         # argument parser and remote arithmetic. No SSH, systemd or live state.
+        # the arithmetic is the run job's on the Spark (spark_job.scope_limits), fed the reserve,
+        # cap and MemoryHigh share the launcher chose
         text = (DEPLOY / "spark/spark_run.sh").read_text()
         parse = text[text.index("host=$"):text.index("top=$(git")]
-        calc = text[text.index("cap=\\$((mem-"):text.index("  exec systemd-run --user")]
+        calc = ('limits=$(python3 -c "import sys; sys.path.insert(0, sys.argv[1]); import spark_job; '
+                'print(*spark_job.scope_limits(int(sys.argv[2]), int(sys.argv[3]), '
+                'int(sys.argv[4]) if sys.argv[4] else None, int(sys.argv[5])))" '
+                f'{DEPLOY / "spark"} "$mem" "$mem_reserve" "$mem_cap" "$mem_high_percent")\n')
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runner, _, py, stub = self._setup(root, json.dumps({"sha": "a" * 40}))
-            stub.write_text("#!/bin/bash\nset -eu\n" + parse +
-                            'remote="' + calc + ' echo \\$cap \\$high"\n'
-                            'limits=$(bash -eu -c "$remote")\n'
+            stub.write_text("#!/bin/bash\nset -eu\n" + parse + calc +
                             'printf "%s\\0" "$limits" "$cpu_weight" "$swap_max" '
                             '"$name" "$state" "$pg" "$@" > "$REPORT"\n')
             report = root / "args"
@@ -1679,22 +1692,21 @@ class SearchFollowRunnerTest(unittest.TestCase):
         standby is gone) the other Spark's passing guard is used, not a long read on the box."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
+            # a stand-in for the job protocol's call: <host> <job type> <inputs> --get <fields>
             (tmp_p / "ssh-stub").write_text(
                 '#!/bin/bash\n'
-                'for a in "$@"; do h=$a; done\n'
-                'for a in "$@"; do case "$a" in sb4ec|s7d3d) h=$a;; esac; done\n'
-                'cat >/dev/null\n'
-                '[ "$h" = "$STANDBY_OK_ON" ] && { echo "standby: 0 s behind" >&2; exit 0; }\n'
-                'echo "box: could not read the standby" >&2; exit 3\n')
+                'h=$1\n'
+                'case "$2" in host_probe) echo 41943040; exit 0;; esac\n'
+                '[ "$h" = "$STANDBY_OK_ON" ] && { echo "1 standby: 0 s behind"; exit 0; }\n'
+                'echo "0 box: could not read the standby"\n')
             (tmp_p / "ssh-stub").chmod(0o755)
             for preferred, ok_on, want in (("sb4ec", "s7d3d", "s7d3d"), ("sb4ec", "sb4ec", "sb4ec"),
                                            ("s7d3d", "none", "s7d3d")):
                 runner, calls, py_stub, spark_stub = self._setup(
                     tmp_p / f"r-{preferred}-{ok_on}", json.dumps({"sha": "a" * 40}))
-                shutil.copy(ROOT / "deploy/spark/standby_guard.py", runner.parent)
                 env = {**os.environ, "SEARCH_FOLLOW_PYTHON": str(py_stub),
                        "SEARCH_FOLLOW_SPARK_RUN": str(spark_stub), "SPARK_HOST": preferred,
-                       "SEARCH_FOLLOW_SSH": str(tmp_p / "ssh-stub"), "STANDBY_OK_ON": ok_on,
+                       "SEARCH_FOLLOW_JOB": str(tmp_p / "ssh-stub"), "STANDBY_OK_ON": ok_on,
                        "SEARCH_FOLLOW_APPLY": "0"}
                 got = subprocess.run(["bash", str(runner), str(tmp_p / "state"),
                                       str(tmp_p / f"out-{preferred}-{ok_on}")],
@@ -1784,20 +1796,20 @@ class SearchFollowRunnerTest(unittest.TestCase):
     def test_a_spark_without_memory_for_the_model_is_passed_over(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
+            # a stand-in for the job protocol's call: <host> <job type> <inputs> --get <fields>
             (tmp_p / "ssh-stub").write_text(
                 '#!/bin/bash\n'
-                'for a in "$@"; do case "$a" in sb4ec|s7d3d) h=$a;; esac; done\n'
-                'case "$*" in *MemAvailable*)\n'
-                '  [ "$h" = s7d3d ] && echo 3 || echo 40; exit 0;; esac\n'
-                'cat >/dev/null; echo "standby: 0 s behind" >&2; exit 0\n')
+                'h=$1\n'
+                'case "$2" in host_probe)\n'
+                '  [ "$h" = s7d3d ] && echo $((3 * 1048576)) || echo $((40 * 1048576)); exit 0;; esac\n'
+                'echo "1 standby: 0 s behind"\n')
             (tmp_p / "ssh-stub").chmod(0o755)
             for preferred, want in (("s7d3d", "sb4ec"), ("sb4ec", "sb4ec")):
                 runner, calls, py_stub, spark_stub = self._setup(
                     tmp_p / f"r-{preferred}", json.dumps({"sha": "a" * 40}))
-                shutil.copy(ROOT / "deploy/spark/standby_guard.py", runner.parent)
                 env = {**os.environ, "SEARCH_FOLLOW_PYTHON": str(py_stub),
                        "SEARCH_FOLLOW_SPARK_RUN": str(spark_stub), "SPARK_HOST": preferred,
-                       "SEARCH_FOLLOW_SSH": str(tmp_p / "ssh-stub"), "SEARCH_FOLLOW_APPLY": "0"}
+                       "SEARCH_FOLLOW_JOB": str(tmp_p / "ssh-stub"), "SEARCH_FOLLOW_APPLY": "0"}
                 got = subprocess.run(["bash", str(runner), str(tmp_p / "state"),
                                       str(tmp_p / f"out-{preferred}")],
                                      env=env, capture_output=True, text=True)

@@ -26,10 +26,12 @@ transcript. Who may read it is decided by its markings and the normal permission
 people guard must still be usable (its exclusion list loaded), else nothing is admitted
 (``people_exclusion_unavailable``, fail closed).
 
-Markings (``markings``): every transcript is ``meeting`` (visible to its participants and
-the owner); one whose title, notes or any line speaks of pay, HR or personal matters
-(``SENSITIVE``: a general vocabulary, never a person or a case) is also ``hr`` and ``pii``.
-Over-marking only narrows who reads it.
+Markings (``markings``): a parsed transcript is ``meeting`` and also ``hr`` and ``pii``
+(``UNDECIDED``: restricted) until the model reads it: whether a meeting, or one thing said
+in it, is about pay, HR or a personal matter is the model's judgement
+(``operating.meeting_followup``, owner 2026-12-17: model-only, never a phrase rule; until
+then one pay-related word in any line marked the whole meeting ``hr``). Where nothing has
+decided, it stays restricted (fail safe).
 
 Stdlib only; no network call.
 """
@@ -47,38 +49,8 @@ MAX_CUES = 20_000
 MAX_TEXT = 2000
 MEETING, HR, PII = "meeting", "hr", "pii"
 
-# Pay, HR and personal matters, said any way a meeting says them (word bounded, any case,
-# word forms included). Fail closed: a phrase that may be about a person's pay, job, health
-# or leave marks the meeting hr; only business senses that are plainly not ("fire drill",
-# "freight rate") stay unmarked.
-_POSS = r"(?:\w+'s|his|her|their|your|my|our\s+staff'?s?)"
-SENSITIVE = re.compile(
-    r"\b(?:salar(?:y|ies)|payroll|pay\s?(?:cheque|check|stub|slip)s?|payslips?"
-    r"|pay\s+(?:rate|cut|raise|rise|increase|bump|review|grade|band|scale|equity|gap)s?"
-    r"|" + _POSS + r"\s+(?:pay|salary|wages?|(?:hourly\s+)?rate|raises?|bonus(?:es)?|"
-    r"review|leave|hours|overtime|benefits|contract)"
-    r"|pay\s+(?:is\s+|was\s+)?(?:going|goes|go|went|gone)\s+(?:up|down)"
-    r"|pay\s+(?:him|her|them)\s+(?:more|less)"
-    r"|(?:increase|increasing|raise|raising|bump|bumping|cut|cutting|lower|reduce|reducing)\s+"
-    r"(?:" + _POSS + r"\s+)?(?:pay|salary|salaries|wages?|hourly\s+rate)"
-    r"|(?:got|get|gets|getting|give|gives|giving|gave|asked\s+for|ask\s+for|deserves?)\s+"
-    r"(?:(?:him|her|them|me|you)\s+)?an?\s+raise|raises?\s+for"
-    r"|compensat\w*|bonus(?:es)?|wages?|hourly(?:\s+rate)?|overtime\s+(?:rate|pay)|per\s+hour"
-    r"|day\s+rate|terminat\w*|fir(?:e|es|ed|ing)\b(?!\s+(?:drill|alarm|extinguisher|"
-    r"marshal|safety|code|door|exit|inspection|suppression|hazard))"
-    r"|let(?:s|ting)?\s+(?:\w+\s+){1,2}go\b|lay\s?-?offs?|laid\s+off|laying\s+off"
-    r"|disciplin\w*|written\s+warning|misconduct|grievances?|harass\w*|resign\w*"
-    r"|performance\s+(?:review|improvement|issue|problem|plan|evaluation|appraisal)s?|\bpip\b"
-    r"|appraisals?"
-    r"|(?:on|sick|medical|maternity|paternity|parental|bereavement|stress|unpaid|disability|"
-    r"compassionate)\s+leave|leaves?\s+of\s+absence"
-    r"|medical\w*|sick\w*|surger(?:y|ies)|surgical|hospital\w*|illness\w*|injur(?:y|ies|ed)"
-    r"|diagnos\w+|disabilit\w+|doctor'?s?|therap(?:y|ist)|pregnan\w*|maternity|paternity"
-    r"|accommodations?\b(?!\s+(?:for|of)\s+(?:the\s+)?(?:order|delivery|shipment|customer))"
-    r"|benefits?\s+(?:enrol\w*|claim|plan)|\bsin\s+number|social\s+insurance|\bssn\b"
-    r"|date\s+of\s+birth|home\s+address|immigration|work\s+permit|background\s+check"
-    r"|personal\s+(?:matter|issue|reasons|situation)|family\s+emergency)",
-    re.I)
+# Before the model has read a transcript nothing has decided its sensitivity: restricted.
+UNDECIDED = (HR, MEETING, PII)
 
 _VTT_CUE = re.compile(r"^\s*((?:\d{1,2}:)?\d{2}:\d{2})[.,]\d{1,3}\s+-->")
 _CLOCK = re.compile(r"^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})$")
@@ -303,12 +275,9 @@ def parse(raw: Any, *, source: str | None = None) -> dict[str, Any]:
 
 
 def markings(transcript: Mapping[str, Any]) -> list[str]:
-    """``meeting``, plus ``hr`` and ``pii`` when its title, notes or any line is sensitive."""
-    texts = [transcript.get("title") or "", transcript.get("notes") or ""] + [
-        c.get("text") or "" for c in transcript.get("cues") or ()]
-    if any(SENSITIVE.search(t) for t in texts):
-        return [HR, MEETING, PII]
-    return [MEETING]
+    """``UNDECIDED`` (``meeting`` + ``hr`` + ``pii``) for any transcript: its sensitivity is
+    the model's to decide when it reads it (module doc), never a phrase in it."""
+    return list(UNDECIDED)
 
 
 def admit(transcript: Mapping[str, Any], people: Any) -> dict[str, Any]:
@@ -334,6 +303,6 @@ def admit(transcript: Mapping[str, Any], people: Any) -> dict[str, Any]:
     return out
 
 
-__all__ = ["HR", "MEETING", "PII", "SCHEMA", "SENSITIVE", "SOURCES", "TranscriptRefused",
+__all__ = ["HR", "MEETING", "PII", "SCHEMA", "SOURCES", "UNDECIDED", "TranscriptRefused",
            "admit", "from_json", "from_markdown", "from_teams", "markings", "parse",
            "parse_vtt"]

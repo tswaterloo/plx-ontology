@@ -1,7 +1,7 @@
 """Alarms on what runs on a schedule and on what failed anywhere (12-01, alarm delivery):
 the box and both Sparks, read the same way.
 
-One probe (``PROBE_SHELL``, run locally on the box and over ssh on each Spark by
+One probe (``PROBE_FILE``, run locally on the box and over ssh on each Spark by
 ``operating.spark_worker health``) lists every timer, the service each starts and every
 failed unit, system and user, with the systemd properties below. From it:
 
@@ -102,27 +102,19 @@ LABELS = (("timer_late:", "Scheduled job late"),
           ("walarch_prune:", "Spark standby WAL retention"))
 SPARK_STANDBY_AFTER = timedelta(minutes=20)
 
-# Every timer, the service it starts and every failed unit, per scope; ``systemctl show``
-# blocks after a ``@scope`` line. Read-only; the same text on the box and on a Spark.
-PROBE_SHELL = (
-    "for s in system user; do f=; [ \"$s\" = user ] && f=--user; echo \"@scope $s\"; "
-    "t=$(systemctl $f list-units --all --type=timer --plain --no-legend 2>/dev/null "
-    "| awk '{print $1}'); "
-    "x=$(systemctl $f list-units --all --state=failed --plain --no-legend 2>/dev/null "
-    "| awk '{print $1}'); "
-    "v=; [ -n \"$t\" ] && v=$(systemctl $f show -p Unit --value $t 2>/dev/null); "
-    "[ -n \"$t$x\" ] && systemctl $f --no-pager show --timestamp=unix -p "
-    + ",".join(PROPS) + " $t $v $x 2>/dev/null; echo; done; echo @end")
+# Every timer, the service it starts and every failed unit, per scope: one probe file, run
+# here and (the units_probe job, docs/spark-protocol.md) on each Spark with these properties.
+PROBE_FILE = Path(__file__).resolve().parents[1] / "deploy" / "spark" / "units_probe.sh"
 
 
 # ---- the probe ---------------------------------------------------------------------------
 
 def local_snapshot() -> str:
-    """``PROBE_SHELL`` on this host (the user manager through ``XDG_RUNTIME_DIR``)."""
+    """``PROBE_FILE`` on this host (the user manager through ``XDG_RUNTIME_DIR``)."""
     env = {k: v for k, v in os.environ.items()
            if k in ("PATH", "HOME", "LANG", "USER", "LOGNAME", "XDG_RUNTIME_DIR")}
     env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    done = subprocess.run(["bash", "-c", PROBE_SHELL], capture_output=True, text=True,
+    done = subprocess.run(["bash", str(PROBE_FILE), ",".join(PROPS)], capture_output=True, text=True,
                           timeout=PROBE_SECONDS, env=env)
     if done.returncode != 0:
         raise OSError(f"unit probe exit {done.returncode}")

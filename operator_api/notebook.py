@@ -234,7 +234,11 @@ class NotebookStore:
         if kind not in ("person", "run"):
             raise ValueError("notebook_check_kind_unknown")
         note = self.get(nid)
-        own = by == note["author"] if kind == "person" else (run is not None and run == note["run"])
+        # an Ask note's writer is the session that read the data, not the person it ran for:
+        # that person checking it against the data is a second, independent read and counts
+        # (owner 12-17: the owner verifies and approves the Ask candidates himself)
+        own = (by == note["author"] and note["source"] != "ask") if kind == "person" else (
+            run is not None and run == note["run"])
         now = _now()
         status, confirmed_by = note["status"], note["confirmed_by"]
         outranked = note.get("outranked_by")
@@ -792,7 +796,8 @@ class Reading:
                 store is not None and oid == store.manager_of(about)))
             can_check = not read_only and judge
         else:
-            can_check = (not read_only and note.get("author") != key
+            can_check = (not read_only
+                         and (note.get("author") != key or note["source"] == "ask")
                          and note["status"] != "confirmed")
         out = {"id": note["id"], "text": fb.clean(note["text"], self.guard, 10 ** 9) or "",
                # a sealed text the door did not open says why, never reads as an empty note

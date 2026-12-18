@@ -110,7 +110,9 @@ class StockReads(unittest.TestCase):
         ids = ["Product:pilot", "Product:test", "Product:finance", "Product:doc",
                "Product:no-ai", "Product:marked", "Product:real"]
         got = stock_reads.stated(self.conn, stock_reads.ITEM, ids)
-        self.assertEqual(sorted(got), ["Product:pilot", "Product:real"])
+        # 11-23: Freightcom is read like any other data (no ai_ok filter): a row with
+        # ai_ok false is read as any other row (12-16, view_reads.READABLE)
+        self.assertEqual(sorted(got), ["Product:no-ai", "Product:pilot", "Product:real"])
 
     def test_an_expired_lot_is_unavailable_judged_the_day_it_is_read(self):
         today = date.today()

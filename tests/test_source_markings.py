@@ -198,9 +198,12 @@ class RelationMarkingTests(unittest.TestCase):
         po = rm.relation_markings(rm.PORTAL, "public.app_purchase_order")
         self.assertEqual(po.of("subtotal"), {"purchasing_prices"})   # shadowed generated
         self.assertEqual(po.of("total_cost"), {"purchasing_prices"})
-        # supply costs: the PO freight estimate; tax stays finance
+        # supply costs: the PO freight estimate. PO tax: the owner
+        # kept it visible to staff on 2026-12-17:
+        # the curated PurchaseOrder.tax_amount carries purchasing_prices; this raw column
+        # keeps its generated finance beside it (not re-marked; the decision record says so)
         self.assertEqual(po.of("shipping_cost"), {"purchasing_prices"})
-        self.assertEqual(po.of("tax_amount"), {"finance"})
+        self.assertEqual(po.of("tax_amount"), {"finance", "purchasing_prices"})
         self.assertEqual(po.of("po_number"), frozenset())
         self.assertEqual(rm.relation_markings(rm.PORTAL, "sage.po_header").of("extended"),
                          {"purchasing_prices"})
@@ -209,7 +212,8 @@ class RelationMarkingTests(unittest.TestCase):
         po = rm.relation_markings(rm.BC, "purchaseOrders")
         self.assertEqual(po.of("totalAmountIncludingTax"), {"purchasing_prices"})
         self.assertEqual(po.of("totalAmountExcludingTax"), {"purchasing_prices"})
-        self.assertEqual(po.of("totalTaxAmount"), {"finance"})
+        # PO tax visible to staff (owner, 2026-12-17), as the totals beside it
+        self.assertEqual(po.of("totalTaxAmount"), {"purchasing_prices"})
         self.assertEqual(po.of("number"), frozenset())
         self.assertEqual(po.of("pricesIncludeTax"), frozenset())   # a boolean, not money
 

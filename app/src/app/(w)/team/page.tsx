@@ -191,7 +191,7 @@ function TeamContent() {
         {me && !me.team_leader ? (
           <section className={cardCls} data-testid="team-leadership-only">
             <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">Team</h2>
-            <p className="text-[13px] text-muted">The Team page is open to the company&apos;s leadership only.</p>
+            <p className="text-[13px] text-muted">Who does what is open to everyone; the rest of the Team page is open to the company&apos;s leadership only.</p>
           </section>
         ) : null}
         {approvalsFirst && approvals}
@@ -237,7 +237,7 @@ function TeamContent() {
             <WorkloadSection owner={!!me.owner} />
           </section>
         )}
-        {me && (leader || me.raci_editor) && (
+        {me && (
           <section
             id="who-does-what"
             aria-labelledby="who-does-what-title"

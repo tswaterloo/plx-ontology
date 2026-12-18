@@ -53,6 +53,7 @@ _VALID_SYSTEMS = frozenset({
     "MC",
     "Calendar",
     "Planner",
+    "Workbench",
 })
 
 _HANDLE_PREFIXES = (
@@ -1049,6 +1050,50 @@ CALCULATION_KIND = "Calculation"
 _COMPUTED = "Computed from "
 
 
+# the company's who-does-what matrix as a source (``who_tool``): each activity a plx.who read
+# returned, at its place on the Team page (12-16: "who works in maintenance with Max" was
+# answered from plx.who and listed no source at all)
+WHO_KIND = "Who does what"
+WHO_PAGE = "/team#who-does-what"
+
+
+def _who_items(result: Mapping[str, Any], ref_map: Mapping[str, str]) -> list[dict[str, Any]]:
+    """The sources of one ``plx.who`` read: each activity of the matrix it returned (handle
+    ``raci://<version>/<row key>``, its line as the excerpt, the matrix's document and date),
+    and each document an org-chart note it returned rests on (its own handle, opened as any
+    document is)."""
+    from .who_tool import HANDLE_SCHEME   # one definition of the matrix's source handles
+    matrix = result.get("matrix") if isinstance(result.get("matrix"), Mapping) else {}
+    out: list[dict[str, Any]] = []
+    for it in result.get("items") or ():
+        if not isinstance(it, Mapping):
+            continue
+        if it.get("kind") == "activity" and _unwrap(it.get("key")):
+            version = _unwrap(it.get("version")) or _unwrap(matrix.get("version")) or ""
+            what = " / ".join(str(_unwrap(it.get(k)) or "").strip() for k in
+                              ("area", "action") if str(_unwrap(it.get(k)) or "").strip())
+            out.append({
+                "handle": f"{HANDLE_SCHEME}{version}/{_unwrap(it.get('key'))}",
+                "system": "Workbench", "kind": WHO_KIND,
+                "title": (f"{what} · {_unwrap(it.get('document')) or _unwrap(matrix.get('document')) or ''}"
+                          .strip(" ·"))[:220] or WHO_KIND,
+                "who": None,
+                "when": str(_unwrap(it.get("as_of")) or _unwrap(matrix.get("as_of")) or "")[:64]
+                or None,
+                "excerpt": str(_unwrap(it.get("line")) or "")[:2000] or None,
+                "opened": True, "open_url": WHO_PAGE,
+                "_fields": {}, "_record_type": None, "_number": None, "_from_search": False})
+        elif it.get("kind") == "org_note":
+            for raw in it.get("evidence") or ():
+                handle = _is_handle(raw, ref_map)
+                if handle:
+                    got = _extract_from_mapping({"citation": handle}, ref_map=ref_map,
+                                                fallback_handle=handle, opened=False)
+                    if got:
+                        out.append(got)
+    return out
+
+
 def calculation_item(item: dict[str, Any]) -> dict[str, Any]:
     """A query result of ours (``sql://``) as the evidence list shows it: a calculation, never
     a record of a system (12-04: 13 of 22 items cited in one answer were our own calculations
@@ -1574,6 +1619,10 @@ def evidence_items(
                 elif oid:
                     add(_extract_object_id_row(oid, obj, opened=True))
 
+        elif name == "plx.who":
+            for it in _who_items(result, ref_map):
+                add(it)
+
         elif name == "plx.search":
             docs = result.get("documents")
             if isinstance(docs, list):
@@ -1714,11 +1763,14 @@ def evidence_items(
                     kind_label = view_kind or bare_view.replace("_", " ").capitalize()
                     row_type, row_views = view_type, [v.split(".")[-1] for v in views]
                     named = NUMBER_KINDS.get(str(num_col or ""))
+                    kind_views: list[str] = []
                     if named and bare_view not in named[2]:
                         # the number names another kind's record (a batch row's item code is
-                        # a product's): titled and looked for as that kind
+                        # a product's; a source table's row reads no view at all): titled as
+                        # that kind and looked for in its views when the statement's own
+                        # views name no one record (``resolve_rows``)
                         row_type, kind_label = named[0], named[1]
-                        row_views += [v for v in named[2] if v not in row_views]
+                        kind_views = [v for v in named[2] if v not in row_views]
                     title = (
                         f"{kind_label} {num} · {who}"[:220]
                         if who and who.lower() not in num.lower()
@@ -1752,6 +1804,7 @@ def evidence_items(
                         # every view the statement read: the number may be another view's
                         # column than the first one named (a receipt row with its PO's number)
                         "_views": row_views,
+                        "_kind_views": kind_views,
                         "_num_col": num_col,
                     })
                 if row_candidates:

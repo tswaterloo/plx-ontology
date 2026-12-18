@@ -20,6 +20,17 @@ its escrow host (never on the data host: refused). The capture backup writes its
 Retention asks for the newest PLX_OFFBOX_KEEP complete snapshots per host and input
 path group. Dated filenames split those groups, so this does not bound total space.
 
+Where (``PLX_OFFBOX_RESTIC_REPO``): unset (the default) = the sftp repository on the first of
+PLX_OFFBOX_HOSTS (a Spark: every byte leaves AWS at $0.09/GB, ~10-30 GB a night). Set to an S3
+repository in the box's OWN region (``s3:s3.<region>.amazonaws.com/<bucket>[/<path>]``, region
+equal to ``PLX_OFFBOX_SAME_REGION``, which must be stated): EC2 to S3 in one region has no
+data-transfer charge, only storage (~$0.023/GB-month). Anything else (another region, another
+service, no stated region) refuses the run: the switch exists to make the copy free to send.
+restic's encryption is the same either way (the password never goes to the bucket; it stays
+on this box and its escrow hosts). Credentials come from the box's instance role (restic reads
+the instance metadata), never from this file or the environment it logs. Steps to create the
+bucket: docs/offbox-s3-steps.md.
+
 ``sent_bytes`` in the status is the repository's growth on the host (``du -sb`` there, before
 and after). It is neither network traffic nor the amount of input processed.
 status.json and restore-status.json keep
@@ -135,6 +146,33 @@ class Settings(oc.Settings):
         if not re.fullmatch(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*", self.escrow_password):
             raise Fail("escrow_path_invalid")
         self.sample = max(1, int(oc._env("PLX_OFFBOX_RESTIC_SAMPLE", "6")))
+        self.repo_url, self.s3_region = s3_target(oc._env("PLX_OFFBOX_RESTIC_REPO", ""),
+                                                  oc._env("PLX_OFFBOX_SAME_REGION", ""))
+
+    @property
+    def target(self) -> str:
+        """Where the copy goes: the S3 repository when one is set, else the first host."""
+        return self.repo_url or self.hosts[0]
+
+
+S3_URL = re.compile(r"s3:s3\.([a-z0-9-]+)\.amazonaws\.com/([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])"
+                    r"(/[A-Za-z0-9._-]+)*")
+
+
+def s3_target(url: str, region: str) -> tuple[str, str]:
+    """``(url, region)`` of the S3 repository, or ``("", "")`` for the Spark host (unset).
+    Refuses an S3 URL it cannot prove is in the box's own region (a cross-region copy is
+    charged per GB) and any other repository kind."""
+    if not url:
+        return "", ""
+    m = S3_URL.fullmatch(url)
+    if not m:
+        raise Fail("restic_repo_invalid (s3:s3.<region>.amazonaws.com/<bucket>[/<path>])")
+    if not region:
+        raise Fail("s3_region_unstated (PLX_OFFBOX_SAME_REGION: the box's own region)")
+    if m.group(1) != region:
+        raise Fail(f"s3_region_not_the_box_region:{m.group(1)}!={region}")
+    return url, region
 
 
 def load_password(path: Path) -> bytes:
@@ -162,12 +200,27 @@ def init_key(path: Path) -> str:
 
 
 class Repo:
-    """restic on one host's repository folder, over the tailnet ssh config."""
+    """restic on one host's repository folder over the tailnet ssh config, or (``host`` an
+    ``s3:`` URL, Settings.target) on an S3 repository in the box's region."""
 
     def __init__(self, cfg: Settings, host: str):
         self.cfg, self.host = cfg, host
-        self.url = f"sftp:{host}:{cfg.repo_dir}"
-        self.sftp = f"ssh -F {shlex.quote(cfg.ssh_config)} -o BatchMode=yes {host} -s sftp"
+        self.s3 = host.startswith("s3:")
+        if self.s3:
+            # only the configured, region-checked URL (a state.json naming another is refused)
+            if host != cfg.repo_url:
+                raise Fail("restic_repo_not_configured:" + host)
+            self.url = host
+        else:
+            self.url = f"sftp:{host}:{cfg.repo_dir}"
+            self.sftp = f"ssh -F {shlex.quote(cfg.ssh_config)} -o BatchMode=yes {host} -s sftp"
+
+    @property
+    def opts(self) -> list[str]:
+        """restic's options for this repository kind."""
+        if getattr(self, "s3", False):
+            return ["-o", f"s3.region={self.cfg.s3_region}"]
+        return ["-o", f"sftp.command={self.sftp}"]
 
     def ssh(self, script: str, stdin: bytes | None = None, timeout: float = 300) -> str:
         got = subprocess.run([self.cfg.ssh, "-F", self.cfg.ssh_config, "-o", "BatchMode=yes",
@@ -181,7 +234,7 @@ class Repo:
         env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "TZ", "USER")}
         env["RESTIC_PASSWORD_FILE"] = str(self.cfg.password)
         env["RESTIC_CACHE_DIR"] = str(self.cfg.state / "restic-cache")
-        return subprocess.run([self.cfg.restic, "-r", self.url, "-o", f"sftp.command={self.sftp}",
+        return subprocess.run([self.cfg.restic, "-r", self.url, *self.opts,
                                "--quiet", *args],
                               input=stdin, capture_output=True, timeout=timeout, env=env)
 
@@ -201,7 +254,7 @@ class Repo:
         # stdout is a pipe. Request status frames explicitly on noninteractive runs.
         env["RESTIC_PROGRESS_FPS"] = str(1 / 60)
         errf = tempfile.TemporaryFile()
-        proc = subprocess.Popen([self.cfg.restic, "-r", self.url, "-o", f"sftp.command={self.sftp}",
+        proc = subprocess.Popen([self.cfg.restic, "-r", self.url, *self.opts,
                                  *args], stdout=subprocess.PIPE, stderr=errf, env=env, cwd=cwd)
         stopped: str | None = None
         summary, last_log = {}, None
@@ -263,11 +316,23 @@ class Repo:
         return code, summary, tail, stopped, counts
 
     def size(self) -> int:
+        if self.s3:
+            # no shell on a bucket: restic's own count of the stored data its snapshots use
+            got = self.restic("stats", "--mode", "raw-data", "--json", timeout=3600)
+            try:
+                return int(json.loads(got.stdout)["total_size"])
+            except (ValueError, KeyError, TypeError):
+                raise Fail(f"restic_stats_failed:{got.returncode}:"
+                           f"{got.stderr.decode(errors='replace')[-200:]}") from None
         out = self.ssh(f"du -sb {shlex.quote(self.cfg.repo_dir)} 2>/dev/null | cut -f1 || echo 0")
         return int((out.strip() or "0").split()[0])
 
     def refuse_password_here(self) -> None:
-        """The data host never holds the password (ciphertext and key on one machine)."""
+        """The data host never holds the password (ciphertext and key on one machine). An S3
+        repository has no home to look in: this box writes only restic's encrypted files
+        there, and the password goes only to the escrow hosts."""
+        if self.s3:
+            return
         p = f'"$HOME/{self.cfg.escrow_password}"'
         if "HELD" in self.ssh(f"if [ -e {p} ] || [ -L {p} ]; then echo HELD; fi; echo CLEAR"):
             raise Fail(f"restic_password_on_data_host:{self.host}")
@@ -449,7 +514,7 @@ def copy(cfg: Settings) -> tuple[int, dict[str, Any]]:
     started = time.monotonic()
     pw = load_password(cfg.password)
     oc.private_dir(cfg.state)
-    host = cfg.hosts[0]
+    host = cfg.target
     repo = Repo(cfg, host)
     repo.refuse_password_here()
     problems = escrow(cfg, pw)
@@ -710,7 +775,11 @@ def restore_test(cfg: Settings) -> tuple[int, dict[str, Any]]:
 
 def _restore_test(cfg: Settings) -> tuple[int, dict[str, Any]]:
     pw = load_password(cfg.password)
-    host = (oc._read_json(cfg.state / "state.json", {}) or {}).get("host") or cfg.hosts[0]
+    # the S3 repository when one is set (where copies now go), else the host the last copy
+    # wrote to; a state.json naming an S3 repository that is no longer set falls to the host
+    host = cfg.repo_url or next(
+        (h for h in [(oc._read_json(cfg.state / "state.json", {}) or {}).get("host")]
+         if h and not str(h).startswith("s3:")), cfg.hosts[0])
     repo = Repo(cfg, host)
     problems = escrow(cfg, pw)
     # 12-13: a copy stopped at its time limit died holding its lock and this test, started

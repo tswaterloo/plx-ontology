@@ -1460,19 +1460,19 @@ class Pull(Door):
                 mock.patch.object(pp, "pull_once", return_value={"files": 0}):
             self.assertEqual(pp.main(["--dsn", self.dsn, "--host", "s7d3d"]), 1)
 
-    def test_only_plain_file_names_are_listed_and_the_ssh_commands_quote_them(self):
+    def test_only_plain_file_names_are_listed_and_sent_in_the_spool_job(self):
         import os
         from operating.pg import plan_sections_pull as pp
         for name in ("a.jsonl", "b.txt", "c d.jsonl", "x;rm -rf.jsonl", ".hidden.tmp"):
             open(os.path.join(self.folder.name, name), "w").close()
         self.assertEqual(pp.DirTransport(self.folder.name).names(), ["a.jsonl"])
         sent = []
-        tr = pp.SshTransport("s7d3d", "plx-plan/out", "/dev/null", run=lambda s: sent.append(s) or "")
+        tr = pp.SshTransport("s7d3d", "plx-plan/out", "/dev/null", run=lambda s: sent.append(s) or {})
         tr.drop(["a.jsonl", "x;rm -rf.jsonl", "$(id).jsonl"])
         tr.read(["../../etc/passwd", "b.jsonl"])
-        self.assertIn("rm -f a.jsonl", sent[0])
-        self.assertNotIn("rm -rf", sent[0])
-        self.assertNotIn("passwd", sent[1])
+        # the spool job's inputs (its schema refuses anything else on the Spark too)
+        self.assertEqual(sent[0], {"action": "drop", "names": ["a.jsonl"], "bad": False, "lease": pp.LEASE})
+        self.assertEqual(sent[1], {"action": "read", "names": ["b.jsonl"], "max_bytes": pp.MAX_BYTES})
         for host, folder in (("a;b", "x"), ("h", "x y"), ("h", "$(id)"), ("h", "x;y")):
             with self.assertRaises(ValueError):
                 pp.SshTransport(host, folder)

@@ -179,8 +179,11 @@ class TheReplyIsTrustedOnlyForWhatItWasGiven(unittest.TestCase):
         got = self.parse([{"id": "C1", "decision": "keep"}], [legacy])
         self.assertEqual((got.decisions, got.refused), ([], 1))
         mine = item(open_=aj.Open("k", [{"concerns": "ann@ours.example", "topic": "k"}]))
-        self.assertEqual([d.decision for d in self.parse([{"id": "C1", "decision": "keep"}],
+        self.assertEqual([d.decision for d in self.parse([{"id": "C1", "decision": "keep",
+                                                           "why": "still late"}],
                                                          [mine]).decisions], ["keep"])
+        # a keep must say what still shows it holds
+        self.assertEqual(self.parse([{"id": "C1", "decision": "keep"}], [mine]).refused, 1)
         with self.assertRaises(ValueError):
             aj.parse("not json", [it], self.people, self.holders, self.m)
 
@@ -264,16 +267,32 @@ class OnPostgres(unittest.TestCase):
                   "boolean, link_ok boolean, fields jsonb, ver bigint, biz boolean, "
                   "fields_open jsonb)")
         c.execute("CREATE TABLE biz.staff (name text, email text, person_id text, active "
-                  "boolean, title text, department text)")
+                  "boolean, title text, department text, manager_email text)")
+        # the business views a record is read into (``record_business``): lineage, links,
+        # the door's classes and three views (a master one among them)
+        c.execute("CREATE TABLE biz.lineage (view text, handle text, object_ids text[])")
+        c.execute("CREATE TABLE biz.record_links (from_id text, link_type text, to_id text, "
+                  "tier text)")
+        c.execute("CREATE TABLE biz.access_classes (id integer, audience_keys text[], "
+                  "rec_marks text[], doc_marks text[], blocked boolean)")
+        c.execute("CREATE TABLE biz.col_classes (id integer, marks jsonb, needs jsonb)")
+        common = ("handle text, access_class integer, col_class integer, ai_ok boolean, "
+                  "record_class text")
+        c.execute(f"CREATE TABLE biz.purchase_orders ({common}, po_number text, status text, "
+                  "total numeric, lines_total numeric, days_late integer, supplier_handle text)")
+        c.execute(f"CREATE TABLE biz.purchase_order_lines ({common}, po_number text, "
+                  "line_total numeric, po_handle text, product_handle text, "
+                  "supplier_handle text)")
+        c.execute(f"CREATE TABLE biz.products ({common}, name text, on_hand numeric)")
         c.execute("CREATE TABLE biz.emails (handle text, records text[], thread text, "
                   "mailbox text, sender text, to_addresses text[], cc_addresses text[], "
                   "excluded boolean, ai_ok boolean)")
         sql = (Path(__file__).resolve().parents[1] / "pg/migrations/0111_record_keys.sql")
         c.execute(sql.read_text())
         c.execute("INSERT INTO biz.staff VALUES ('Ann', 'ann@ours.example', 'OID-ANN', true, "
-                  "'Buyer', 'Purchasing'), ('Bob', 'bob@ours.example', 'OID-BOB', true, '', ''), "
-                  "('Cy', 'cy@ours.example', 'OID-CY', true, '', ''), "
-                  "('Dee', 'dee@ours.example', 'OID-DEE', true, '', '')")
+                  "'Buyer', 'Purchasing', NULL), ('Bob', 'bob@ours.example', 'OID-BOB', true, "
+                  "'', '', NULL), ('Cy', 'cy@ours.example', 'OID-CY', true, '', '', NULL), "
+                  "('Dee', 'dee@ours.example', 'OID-DEE', true, '', '', 'ann@ours.example')")
 
     def setUp(self):
         self.state = Path(tempfile.mkdtemp())
@@ -289,7 +308,9 @@ class OnPostgres(unittest.TestCase):
     def tearDown(self):
         for t in ("biz.alerts", "biz.records", "biz.emails", "ontology.object_values",
                   "ontology.change_feed", "ontology.change_cycles", "ontology.change_cursors",
-                  "biz.alert_runs"):
+                  "biz.alert_runs", "biz.lineage", "biz.record_links", "biz.access_classes",
+                  "biz.col_classes", "biz.purchase_orders", "biz.purchase_order_lines",
+                  "biz.products"):
             self.conn.execute(f"DELETE FROM {t}")
 
     def record(self, n, *, version=V1, cls=1, fields=None, system="portal", ai=True):
@@ -355,6 +376,7 @@ class OnPostgres(unittest.TestCase):
         self.assertRegex(prompt, r"P\d+ Cy: on a mail thread about it: sent a message on it")
         self.assertNotRegex(prompt, r"P\d+ Dee:")
         self.assertIn("[raci-0000000001]", m.seen[-1][0])     # the activities, in the prefix
+        self.assertRegex(m.seen[-1][0], r"\[P\d+\] Dee, reports to P1")   # the org chart
         key = aj.record_key(f"api://po/1{V1}")
         self.assertEqual(self.rows(), [(f"api://po/1{V1}", key, "ann@ours.example", "open")])
         first = self.conn.execute("SELECT first_seen FROM biz.alerts").fetchone()[0]
@@ -390,6 +412,168 @@ class OnPostgres(unittest.TestCase):
         # and the model closes it when a change shows it is dealt with
         self.change([1], "5")
         self.judge_run(Model(lambda i, t: {"decision": "close", "why": "received"}))
+        self.assertEqual(self.rows(), [])
+
+    def row(self, view, handle, oids, *, cls=1, col=0, **cols):
+        """A business view row and its lineage."""
+        names = ["handle", "access_class", "col_class", "ai_ok", *cols]
+        self.conn.execute(f"INSERT INTO biz.{view} ({', '.join(names)}) VALUES "
+                          f"({', '.join(['%s'] * len(names))})",
+                          (handle, cls, col, True, *cols.values()))
+        self.conn.execute("INSERT INTO biz.lineage VALUES (%s, %s, %s)", (view, handle, oids))
+
+    def classes(self):
+        """The door's classes: access 1 (everyone), 2 (Bob only), 9 (a column's need nobody
+        holds); column classes 0 (open), 6 (purchasing prices alone), 7 (a price and a
+        need), 8 (unreadable marks)."""
+        need = {"blocked": False, "audience_keys": ["mail:box"], "rec_marks": ["[]"],
+                "doc_marks": []}
+        for cid, aks in ((1, []), (2, ["k:bob"]), (9, ["mail:box"])):
+            self.conn.execute("INSERT INTO biz.access_classes VALUES (%s, %s, '{\"[]\"}', "
+                              "'{}', false)", (cid, aks))
+        for cid, marks, needs in ((0, {}, {}), (6, {"x": '["purchasing_prices"]'}, {}),
+                                  (7, {"lines_total": '["purchasing_prices"]'},
+                                   {"days_late": need}),
+                                  (8, {"total": "not a marking set"}, {})):
+            self.conn.execute("INSERT INTO biz.col_classes VALUES (%s, %s, %s)",
+                              (cid, json.dumps(marks), json.dumps(needs)))
+
+    def test_the_judge_reads_what_the_business_views_say_never_wider_than_the_record(self):
+        """The 12-17 misreadings: a PO header whose source total is 0 while its value is in
+        its lines. The model reads the business rows (its own, what it names, its lines), not
+        the source's other fields; a row or a column fewer people may read than the record is
+        never shown, and what is shown is required of whoever gets the alert."""
+        self.classes()
+        for e in self.doors:
+            self.doors[e] = Door(frozenset({1}), frozenset({0, 6}))
+        self.doors["bob@ours.example"] = Door(frozenset({1, 2}), frozenset({0, 6}))
+        self.record(1, fields={"total": 0, "buyer": "ann@ours.example", "fm_code_x": "Q7"})
+        self.row("purchase_orders", "po-1", ["PurchaseOrder:1"], col=7, po_number="PO1",
+                 status="closed", total=0, lines_total=8332.8, days_late=4)
+        self.row("purchase_order_lines", "line-1", ["PurchaseOrderLine:1"], po_number="PO1",
+                 line_total=8332.8, po_handle="po-1", product_handle="prod-1")
+        self.row("purchase_order_lines", "line-2", ["PurchaseOrderLine:2"], cls=2,
+                 po_number="PO1", line_total=555.5, po_handle="po-1")   # Bob alone
+        self.row("products", "prod-1", ["Product:1"], name="Bottle", on_hand=40)
+        self.row("purchase_order_lines", "line-9", ["PurchaseOrderLine:9"], po_number="PO9",
+                 line_total=777.7, po_handle="po-9", product_handle="prod-1")
+        self.row("purchase_orders", "po-8", ["PurchaseOrder:1"], col=8, po_number="PO1b",
+                 total=4)
+        self.conn.execute("INSERT INTO biz.record_links VALUES ('PurchaseOrder:1', "
+                          "'PurchaseOrder.for_item', 'Product:1', 'verified'), "
+                          "('PurchaseOrder:1', 'PurchaseOrder.maybe', 'Product:2', 'lead')")
+        self.row("products", "prod-2", ["Product:2"], name="Guessed", on_hand=1)
+        self.start()
+        self.change([1], "2")
+        m = Model(alert_for("Ann", title="t", why="w"))
+        got = self.judge_run(m)
+        prompt = m.seen[-1][1]
+        # its own row, its line (a part of it) and the product it names, by id
+        self.assertRegex(prompt, r"\[B\d+\] purchase_orders: po_number=PO1; status=closed; "
+                                 r"total=0; lines_total=8332.8")
+        self.assertRegex(prompt, r"\[B\d+\] purchase_order_lines: po_number=PO1; "
+                                 r"line_total=8332.8; po_handle=B\d+; product_handle=B\d+")
+        self.assertIn("products: name=Bottle; on_hand=40", prompt)
+        self.assertRegex(prompt, r"Its business records: B\d+(, B\d+)* \(its own row\); B\d+ "
+                                 r"\(the row of a record it names: PurchaseOrder.for_item\); "
+                                 r"B\d+ \(part of B\d+, by its po_handle\)")
+        # the source's other fields are not what it is read from; the change itself is
+        self.assertNotIn("fm_code_x", prompt)
+        self.assertIn("total: ", prompt)
+        # never shown: a lead's row, a master's other transactions, a row Bob alone reads,
+        # a column whose need nobody's door meets, a column whose class cannot be read
+        for hidden in ("Guessed", "777.7", "555.5", "days_late", "total=4"):
+            self.assertNotIn(hidden, prompt)
+        self.assertIn("purchase_orders: po_number=PO1b", prompt)
+        self.assertEqual(got["business"], {"rows": 5, "rows_fewer_may_read": 1,
+                                           "columns_withheld": 2})
+        # what the alert rests on is required of its readers: the price column's class
+        needs, cols = self.conn.execute("SELECT needs, col_needs FROM biz.alerts").fetchone()
+        self.assertEqual((sorted(needs), sorted(cols)), ([1], [6]))
+        # a reader of the record who may not read the price never sees it, nor is narrowed
+        self.tearDown()
+        self.state = Path(tempfile.mkdtemp())
+        self.classes()
+        self.doors["dee@ours.example"] = Door(frozenset({1}), frozenset({0}))
+        self.record(1, fields={"total": 0, "buyer": "ann@ours.example",
+                               "checker": "dee@ours.example"})
+        self.row("purchase_orders", "po-1", ["PurchaseOrder:1"], col=7, po_number="PO1",
+                 status="closed", total=0, lines_total=8332.8)
+        self.start()
+        self.change([1], "2")
+        m = Model(alert_for("Ann", "Dee"))
+        got = self.judge_run(m)
+        self.assertNotIn("8332.8", m.seen[-1][1])
+        self.assertEqual(sorted(r[2] for r in self.rows()), ["ann@ours.example",
+                                                             "dee@ours.example"])
+
+    def test_one_event_over_several_records_is_one_alert(self):
+        """Lines of one order changed in one round: the model raises it once, naming the
+        others in "also"; their open alerts close into it, their own decisions are dropped."""
+        self.classes()
+        for n in (1, 2):
+            self.record(n)
+            self.row("purchase_order_lines", f"line-{n}", [f"PurchaseOrder:{n}"],
+                     po_number="PO9", line_total=n)
+            self.conn.execute("INSERT INTO biz.record_links VALUES (%s, 'X.line_of', "
+                              "'PurchaseOrder:9', 'verified')", (f"PurchaseOrder:{n}",))
+        self.row("purchase_orders", "po-9", ["PurchaseOrder:9"], po_number="PO9")
+        self.start()
+        self.change([2], "5")
+        self.judge_run(Model(alert_for("Ann", title="old")))     # record 2 has its alert
+        self.change([1], "7")
+        self.change([2], "8")
+        seen = {}
+
+        def decide(iid, text):
+            seen[iid] = text
+            if iid == "C1":
+                return {"decision": "alert", "people": [pid(text, "Ann")], "why": "one round",
+                        "also": ["C2"]}
+            return {"decision": "close", "why": "nothing"}
+        got = self.judge_run(Model(decide))
+        po1 = seen["C1"]
+        self.assertIn("\"PO1\"", po1.split("\n")[0])
+        self.assertRegex(po1, r"\[A1\] for Ann.*old")          # the related open alert
+        self.assertEqual(got["records"]["folded"], 1)
+        key1, key2 = (aj.record_key(f"api://po/{n}{V1}") for n in (1, 2))
+        self.assertEqual([(r[1], r[2]) for r in self.rows()], [(key1, "ann@ours.example")])
+        why = self.conn.execute("SELECT why FROM biz.alerts WHERE topic = %s", (key2,)
+                                ).fetchone()[0]
+        self.assertIn(f"the same event as the alert on {key1}", why)
+
+    def test_an_open_alert_is_reread_when_what_it_rests_on_changes(self):
+        """A "needs release" alert on a receipt stays open after its lot is released: the
+        lot's record is in the business row the alert rests on, so its change re-reads the
+        alert at once (not a day later), and the model closes it."""
+        self.classes()
+        self.record(1)
+        self.record(5)
+        self.record(7)
+        self.row("purchase_orders", "po-1", ["PurchaseOrder:1", "PurchaseOrder:5"],
+                 po_number="PO1", status="open")
+        self.start()
+        self.change([1], "2")
+        self.judge_run(Model(alert_for("Ann")))
+        reread = []
+
+        def decide(iid, text):
+            if iid.startswith("R"):
+                reread.append(text)
+                return {"decision": "close", "why": "released"}
+            return {"decision": "none"}
+        self.change([7], "3")                                   # not what it rests on
+        self.judge_run(Model(decide))
+        self.assertEqual((reread, len(self.rows())), ([], 1))
+        self.change([5], "4")                                   # in the row it rests on
+        small, strong = Model(decide), Model(decide)
+        got = self.judge_run(small, strong=strong)
+        self.assertEqual(len(reread), 1)
+        # an open alert is re-read by the strong model alone
+        self.assertTrue(any("[R1]" in p for _s, p in strong.seen))
+        self.assertFalse(any("[R1]" in p for _s, p in small.seen))
+        self.assertEqual(got["touched_alerts"], 1)
+        self.assertEqual(got["review"]["written"], {"closed": 1})
         self.assertEqual(self.rows(), [])
 
     def test_mail_naming_an_excluded_person_or_not_for_ai_never_makes_anyone_involved(self):
@@ -443,8 +627,11 @@ class OnPostgres(unittest.TestCase):
                 self.tearDown()
                 self.state = Path(tempfile.mkdtemp())
                 ids = list(range(100, 100 + n))
+                self.classes()
                 for i in ids:
                     self.record(i, fields={"total": i, "buyer": "ann@ours.example"})
+                    self.row("purchase_orders", f"po-{i}", [f"PurchaseOrder:{i}"],
+                             po_number=f"PO-{i}", status="open")
                 self.start()
                 for i in ids:   # each moves differently: no group
                     self.change([i], str(i * 7))
@@ -456,6 +643,15 @@ class OnPostgres(unittest.TestCase):
                 self.assertEqual(got["records"]["decided"], {"alert": n}, got)
                 self.assertEqual(len(self.rows()), n)
                 self.assertEqual(len({r[1] for r in self.rows()}), n)
+                # every record's business row reached the model, once, with how rows like it
+                # read (all n open POs)
+                decide = "".join(p for s_, p in m.seen if s_ not in (aj.SHORTLIST_SYSTEM,
+                                                                   aj.SHORTLIST_FIRST))
+                for i in ids:
+                    self.assertEqual(decide.count(f"po_number=PO-{i};"), 1)
+                if n > 1:
+                    self.assertIn(f"every one of the {n} rows of its view with status=open",
+                                  decide)
                 again = Model(alert_for("Ann"))
                 self.judge_run(again)
                 self.assertEqual(again.seen, [])            # nothing new: no call at all
@@ -474,7 +670,7 @@ class OnPostgres(unittest.TestCase):
             seen.append(text)
             return {"decision": "close", "why": "it was received"}
         got = self.judge_run(Model(decide))
-        self.assertIn("The record as it stands now:", seen[0])
+        self.assertIn("The record as it stands now", seen[0])
         self.assertIn("status=Received", seen[0])
         self.assertEqual(got["review"]["written"], {"closed": 1})
         self.assertEqual(self.rows(), [])

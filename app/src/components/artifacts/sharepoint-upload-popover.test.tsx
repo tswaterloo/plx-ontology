@@ -186,6 +186,40 @@ describe("SharePointUploadPopover", () => {
     await waitFor(() => expect(screen.getByTestId("sp-upload-submit")).toBeEnabled());
   });
 
+  it("an answer for a folder no longer chosen is never shown (its check is stopped)", async () => {
+    // 12-17: a check left running for the folder the dialog opened at could answer after the
+    // person moved on, and a "Use <free name>" shown for one folder blinked away for another
+    let late: (v: unknown) => void = () => undefined;
+    api.checkSharePointSave.mockImplementation((drive: string) =>
+      drive === "b!ana" ? new Promise((r) => (late = r)) : Promise.resolve(OK));
+    render(<SharePointUploadPopover artifact={ARTIFACT} defaultFormat="xlsx" onClose={vi.fn()} />);
+    await allLocations();
+    await openFolder("Operations · Documents");
+    await waitFor(() => expect(screen.getByTestId("sp-upload-submit")).toBeEnabled());
+    const signal = api.checkSharePointSave.mock.calls.find((c: unknown[]) => c[0] === "b!ana")?.[3] as AbortSignal;
+    expect(signal.aborted).toBe(true);
+    await act(async () => late({ ...OK, taken: true, free_name: "Vendor AP Ledger (2).xlsx" }));
+    expect(screen.queryByTestId("sp-upload-use-free-name")).toBeNull();
+    expect(screen.getByTestId("sp-upload-submit")).toBeEnabled();
+  });
+
+  it("says it is checking only while a check runs: emptying the name mid-check stops saying so", async () => {
+    let pending = false;
+    api.checkSharePointSave.mockImplementation((drive: string) => {
+      if (drive === "b!ana") return Promise.resolve(OK);
+      pending = true;
+      return new Promise(() => undefined);   // the folder's check never answers
+    });
+    render(<SharePointUploadPopover artifact={ARTIFACT} defaultFormat="xlsx" onClose={vi.fn()} />);
+    await allLocations();
+    await openFolder("Operations · Documents");
+    expect(await screen.findByText("Checking your access in SharePoint")).toBeInTheDocument();
+    expect(pending).toBe(true);
+    fireEvent.change(screen.getByTestId("sp-upload-name"), { target: { value: "" } });
+    await waitFor(() => expect(screen.queryByText("Checking your access in SharePoint")).toBeNull());
+    expect(screen.getByTestId("sp-upload-submit")).toBeDisabled();
+  });
+
   it("says why a folder cannot take the file and why a save failed, with retry only where safe", async () => {
     api.checkSharePointSave.mockResolvedValue({ status: "write_unconfirmed", reason: "write_unconfirmed", retry: false,
       message: "Your write access to this folder could not be confirmed." });

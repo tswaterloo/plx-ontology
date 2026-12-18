@@ -240,7 +240,8 @@ class InstructMixin(SharePointSaveMixin, ia.InstructAssistMixin):
         if store is None:
             return []
         viewer = self._meeting_viewer(reader)
-        return [r for r in store.all() if mf.visible(r, viewer)]
+        # each as this reader may read it: an item marked hr only for a reader holding hr
+        return [mf.seen(r, viewer) for r in store.all() if mf.visible(r, viewer)]
 
     def instruction_withheld(self, reader: Reader, answer: Mapping[str, Any]
                              ) -> Optional[str]:
@@ -652,8 +653,8 @@ class InstructMixin(SharePointSaveMixin, ia.InstructAssistMixin):
         from .feedback import clean
         batch = ask_attachments.decode(ask_files.items(self, request, reader))
         return [dataclasses.replace(f, text=clean(f.text, guard, len(f.text) + 1) or "",
-                                    data=None)
-                if f.text else dataclasses.replace(f, data=None)
+                                    data=None, original=None)
+                if f.text else dataclasses.replace(f, data=None, original=None)
                 for f in ask_attachments.screened(batch.read)]
 
     def _targets(self, mats: list[ins.Material], sources: list[Any]

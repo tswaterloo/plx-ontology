@@ -4,9 +4,10 @@ wrote on the Spark and put their answers in place (``plan_sections.upsert``).
 Each file is one record's answers under the stamps its run started at. A file is taken off the
 Spark only after its answers were put (a failed put leaves it for the next round; a file that
 fails alone, the rest being fine, is set aside in ``bad/`` so it cannot hold the others back). The
-box reads files and writes its own Postgres; it asks the Spark for nothing else, and the ssh
-login is the one the Spark runs already use. Names are checked (``^[A-Za-z0-9._-]+\\.jsonl$``)
-before they reach a shell, and a file's lines go through the same checks as a batch file's
+box reads files and writes its own Postgres; it asks the Spark for nothing else: each ask is a
+``spool`` job of the signed job protocol (docs/spark-protocol.md) over the ssh login the Spark
+runs already use. Names are checked (``^[A-Za-z0-9._-]+\\.jsonl$``) here and again by the
+job's schema on the Spark, and a file's lines go through the same checks as a batch file's
 (``plan_sections.item``: anything unknown is not stored).
 
   python3 -m operating.pg.plan_sections_pull [--host s7d3d] [--dir DIR] [--every SECONDS] [--once]
@@ -19,7 +20,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import sys
 import time
@@ -79,8 +79,8 @@ class DirTransport:
 
 
 class SshTransport:
-    """The folder on a Spark, over the ssh login the Spark runs use (one round trip per
-    operation, however many files)."""
+    """The folder on a Spark, over the ssh login the Spark runs use (one spool job per
+    operation, however many files). ``run``: a stand-in for the job (its inputs -> its result)."""
 
     def __init__(self, host: str, folder: str = DEFAULT_DIR, config: str | None = None,
                  run: Any = None, max_bytes: int | None = MAX_BYTES) -> None:
@@ -121,76 +121,65 @@ class SshTransport:
                 LOG.warning("ssh %s: the shared connection did not open (%s)", self.host,
                             err.read().decode(errors="replace").strip()[-200:])
 
-    def _ssh(self, script: str) -> str:
-        """``script`` on the Spark. Every operation here is idempotent (list, read, remove, a
-        whole-file write), so one whose CONNECTION failed (ssh's own exit 255: 12-16, banner
-        exchange timeouts through the tailnet proxy) is tried again after 2, 4, 8 s."""
+    def _ssh(self, inputs: Mapping[str, Any]) -> dict:
+        """The spool job on the Spark: its checked result. Every operation here is idempotent
+        (list, read, remove, a whole-file write), so one whose CONNECTION failed (ssh's own exit
+        255: 12-16, banner exchange timeouts through the tailnet proxy) is tried again after 2,
+        4, 8 s; a job the Spark refused or failed is not repeated."""
+        from integrations.spark_job_client import protocol
+        proto = protocol()
         wait = 2.0
         for attempt in range(1, SSH_TRIES + 1):
             try:
                 self._master()
             except (OSError, subprocess.SubprocessError) as exc:
                 LOG.warning("ssh %s: the shared connection: %s", self.host, exc)
-            got = subprocess.run(["ssh", "-F", self.config, "-o", "BatchMode=yes", "-o",
-                                  "ConnectTimeout=10", "-o",
-                                  f"ControlPath={os.path.join(self._mux or '/nonexistent', self.host)}",
-                                  self.host, script], capture_output=True, text=True,
+            ssh = ["ssh", "-F", self.config, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o",
+                   f"ControlPath={os.path.join(self._mux or '/nonexistent', self.host)}"]
+            try:
+                res = proto.call(self.host, "spool", {"folder": self.folder, **inputs}, ssh=ssh,
                                  timeout=120)
-            if got.returncode != 255 or attempt == SSH_TRIES:
-                break
-            LOG.warning("ssh %s: not reached (try %d of %d: %s); again in %.0f s", self.host,
-                        attempt, SSH_TRIES, got.stderr.strip()[-200:], wait)
-            _sleep(wait)
-            wait *= 2
-        if got.returncode:
-            raise RuntimeError(f"ssh {self.host}: {got.stderr.strip()[-200:]}")
-        return got.stdout
+            except proto.JobFailed as exc:
+                if exc.code != 255 or attempt == SSH_TRIES:
+                    raise RuntimeError(f"ssh {self.host}: {str(exc)[-200:]}") from exc
+                LOG.warning("ssh %s: not reached (try %d of %d: %s); again in %.0f s", self.host,
+                            attempt, SSH_TRIES, str(exc)[-200:], wait)
+                _sleep(wait)
+                wait *= 2
+                continue
+            if res["status"] != "ok":
+                raise RuntimeError(f"ssh {self.host}: spool {inputs.get('action')} failed: "
+                                   f"{(res.get('error') or '')[-200:]}")
+            return res["result"]
+        raise RuntimeError(f"ssh {self.host}: not reached")
 
     def names(self) -> list[str]:
         # the same round trip tells the runner someone is fetching (its lease: it ends without)
-        out = self._run(f"cd {shlex.quote(self.folder)} 2>/dev/null && touch {LEASE} && "
-                        "ls -1 *.jsonl 2>/dev/null; true")
-        return sorted(n for n in out.split() if NAME.match(n))
+        got = self._run({"action": "names", "lease": LEASE})
+        return sorted(n for n in got.get("names", []) if NAME.match(n))
 
     def read(self, names: Sequence[str]) -> dict[str, str]:
         names = [n for n in names if NAME.match(n)]
         if not names:
             return {}
-        mark = "=====PLXFILE====="
-        script = (f"cd {shlex.quote(self.folder)} && for f in {' '.join(shlex.quote(n) for n in names)}; "
-                  + (f"do if [ \"$(stat -c %s \"$f\")\" -le {int(self.max_bytes)} ]; then "
-                     if self.max_bytes is not None else "do if true; then ")
-                  + f"echo '{mark} '\"$f\"; cat \"$f\"; fi; done")
-        out, got, name = self._run(script), {}, None
-        for line in out.splitlines(keepends=True):
-            if line.startswith(mark + " "):
-                name = line[len(mark) + 1:].strip()
-                got[name] = ""
-            elif name is not None:
-                got[name] += line
-        return {n: v for n, v in got.items() if n in names}
+        got = self._run({"action": "read", "names": names, "max_bytes": self.max_bytes})
+        return {n: v for n, v in (got.get("files") or {}).items() if n in names}
 
     def put_ids(self, ids: Sequence[str], name: str) -> None:
         """Hand record ids to the runner: one ``.ids`` file in its queue folder (the sibling
         ``queue`` of the answers' ``out``), written whole then renamed into place."""
         if not re.fullmatch(r"[A-Za-z0-9._-]+\.ids", name):
             raise ValueError("a plain file name")
-        queue = re.sub(r"/out/?$", "/queue", self.folder)
-        body = "".join(i + "\n" for i in ids if "\n" not in i)
-        self._run(f"mkdir -p {shlex.quote(queue)} && printf %s {shlex.quote(body)} > "
-                  f"{shlex.quote(queue + '/.' + name)} && mv -f {shlex.quote(queue + '/.' + name)} "
-                  f"{shlex.quote(queue + '/' + name)}")
+        self._run({"action": "put_ids", "ids_name": name, "ids": [i for i in ids if "\n" not in i]})
 
     def drop(self, names: Sequence[str], bad: bool = False) -> None:
         names = [n for n in names if NAME.match(n)]
         if not names:
             return
-        quoted = " ".join(shlex.quote(n) for n in names)
-        move = f"mkdir -p bad && mv -f {quoted} bad/" if bad else f"rm -f {quoted}"
         # the lease again (as ``names``): a long pull's loads keep the runner going, which ends
         # itself when nobody fetched for its lease (12-16: History residents ended "nobody has
         # fetched the answers for 300 s" while the box was storing their files for 17 min)
-        self._run(f"cd {shlex.quote(self.folder)} && {move} && touch {LEASE}")
+        self._run({"action": "drop", "names": names, "bad": bad, "lease": LEASE})
 
 
 PLAN_ENV = "/etc/plx/plan-resident.env"

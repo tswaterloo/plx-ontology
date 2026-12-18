@@ -1,8 +1,7 @@
 """The alarm episodes of the last ``KEEP_HOURS`` (12-15): every incident that closed, by key,
 with when it opened and closed and its level. The alarm state keeps only the newest 20
-recovered incidents, too few to tell a recurring alarm from a new one; the release gate
-(``operating.release_gate``) reads this history from the status to judge whether an alarm
-that opened after a deploy is the release's doing or one that was already coming and going.
+recovered incidents, too few to tell a recurring alarm from a new one (whether an alarm that
+opened after a deploy is the release's doing or one that was already coming and going).
 
 Kept in the alarm state and the status under ``KEY``: ``{"since": <first pass that kept
 history>, "episodes": {key: [{"opened_at", "closed_at", "level"}, ...]}}``. ``since`` says how

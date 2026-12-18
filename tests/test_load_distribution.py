@@ -116,8 +116,17 @@ class LoadDistributionTest(unittest.TestCase):
         self.assertEqual(defaults["work_graph.sh"], "sb4ec")
 
         spark_run = (DEPLOY / "spark/spark_run.sh").read_text()
-        self.assertIn("mem_reserve=24", spark_run)
-        self.assertIn("mem_reserve=20", spark_run)
+        # the reserve a run leaves each Spark's own services, one function since ed8b080a43
+        # (also the fallback host's): run it as the script defines it
+        fn = re.search(r"(?ms)^mem_reserve_of\(\) \{\n.*?^\}\n", spark_run)
+        self.assertIsNotNone(fn, "spark_run.sh: mem_reserve_of")
+        env = {k: v for k, v in os.environ.items() if k != "SPARK_MEM_RESERVE_GB"
+               and "SECRET" not in k and "TOKEN" not in k}
+        got = subprocess.run(["bash", "-c", fn.group(0) + "mem_reserve_of sb4ec; "
+                              "mem_reserve_of s7d3d"], env=env, capture_output=True,
+                             text=True, timeout=30)
+        self.assertEqual(got.stdout.split(), ["24", "20"], got.stderr)
+        self.assertIn('mem_reserve=$(mem_reserve_of "$host")', spark_run)
         self.assertIn("MemoryHigh=", spark_run)
         self.assertIn("MemorySwapMax=", spark_run)
         self.assertIn("CPUWeight=", spark_run)

@@ -27,7 +27,7 @@ import {
   type McpSourceId,
 } from "@/lib/ask-commands";
 import { isAttachmentOnlyFallback, type Attachment } from "@/lib/attachments";
-import { AttachmentTiles, fromAttachments } from "@/components/attachment-tiles";
+import { AttachmentTiles, turnTiles } from "@/components/attachment-tiles";
 import { AskQuestionActions, QuestionEditor } from "@/components/ask-question-actions";
 import { forget as forgetTab } from "@/lib/tab-memory";
 import {
@@ -1260,7 +1260,7 @@ function Ask() {
                   const stripped = stripFocusPrefix(portStripped.cleanQuestion);
                   const displayQ = stripped.text || portStripped.cleanQuestion || t.question;
                   const spaceBadge = t.spaceLabel || portStripped.portedBadge || stripped.space;
-                  const turnFiles = t.request?.files?.length ? fromAttachments(t.request.files) : [];
+                  const turnFiles = turnTiles(t.request?.files, t.answer?.attachments, t.id);
                   const showQuestionHeading = !(turnFiles.length > 0 && isAttachmentOnlyFallback(displayQ));
                   return (
                   <section

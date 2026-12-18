@@ -360,3 +360,51 @@ class AskEvidenceSchemesAndSystemsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SourceTableRowsOpenTests(unittest.TestCase):
+    """12-10..16 live: a row of a source system's own table (the Ask's raw Sage reads) read no
+    business view, so it became ``record://records/<number>`` titled "Records" that never
+    opened (455 sources in 57 of 344 answers; 12-14 June revenue: UNIS09 404). Its number is
+    looked for in its kind's views; the statement's own views still decide first."""
+
+    def find(self, held):
+        calls = []
+
+        def find(view, column, number, party=None):
+            calls.append((view, column, number))
+            return held.get((view, column, number), [])
+        return find, calls
+
+    def test_a_source_table_row_opens_as_its_kinds_record(self) -> None:
+        events = [{"name": "plx.sql", "result": json.dumps({
+            "result": "sql://abcdef0123456789abcd", "views": [],
+            "columns": ["customer_code", "customer", "amount_due"],
+            "rows": [{"cite": "sql://abcdef0123456789abcd#row=0", "cells": ["SYN09", "Synth Ltd", 10]},
+                     {"cite": "sql://abcdef0123456789abcd#row=1", "cells": ["SYN10", "Other Ltd", 5]}]})}]
+        find, calls = self.find({("customers", "customer_code", "SYN09"): ["sage://customer/SYN09@v1"]})
+        items = ask_evidence.evidence_items(events, find_rows=find)
+        by_title = {it["title"]: it for it in items}
+        found = by_title["Customer SYN09 · Synth Ltd"]
+        self.assertEqual(found["handle"], "sage://customer/SYN09@v1")
+        self.assertTrue(found["open_url"])
+        # none found: the row stays its snapshot, said as a customer, never a fake link
+        other = by_title["Customer SYN10 · Other Ltd"]
+        self.assertTrue(other["handle"].startswith("record://"))
+        self.assertFalse(other["open_url"])
+        # the source page opens an old record://records handle the same way
+        self.assertEqual(ask_evidence.row_record(find, "record://records/SYN09"),
+                         "sage://customer/SYN09@v1")
+
+    def test_the_statements_own_view_decides_before_the_kind(self) -> None:
+        events = [{"name": "plx.sql", "result": json.dumps({
+            "result": "sql://bbcdef0123456789abcd", "views": ["sales_invoices"],
+            "columns": ["order_number", "customer", "total"],
+            "rows": [{"cite": "sql://bbcdef0123456789abcd#row=0", "cells": ["OR9", "Synth Co", 1]}]})}]
+        find, calls = self.find({
+            ("sales_invoices", "order_number", "OR9"): ["sage://order/OR9@v1"],
+            ("sales_orders", "order_number", "OR9"): ["portal://order/OR9-other@v1"]})
+        items = ask_evidence.evidence_items(events, find_rows=find)
+        self.assertEqual([it["handle"] for it in items if it.get("open_url")
+                          and "OR9" in it["title"]], ["sage://order/OR9@v1"])
+        self.assertNotIn(("sales_orders", "order_number", "OR9"), calls)

@@ -145,7 +145,10 @@ class ReceivableReads(unittest.TestCase):
         self.invoice("SalesInvoice:real", "9", col=2)    # only the due date is marked
         ids = ["SalesInvoice:" + n for n in ("pilot", "test", "finance", "no-ai", "marked", "real")]
         got = receivable_reads.stated(self.conn, ids)
-        self.assertEqual(sorted(got), ["SalesInvoice:pilot", "SalesInvoice:real"])
+        # 11-23: Freightcom is read like any other data (no ai_ok filter): a row with
+        # ai_ok false is read as any other row (12-16, view_reads.READABLE)
+        self.assertEqual(sorted(got), ["SalesInvoice:no-ai", "SalesInvoice:pilot",
+                                       "SalesInvoice:real"])
         self.assertIsNone(got["SalesInvoice:real"]["due_date"])
 
     def test_rows_that_state_a_figure_differently_are_answered_with_every_copy(self):

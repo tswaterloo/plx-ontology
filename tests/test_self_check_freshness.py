@@ -1,8 +1,8 @@
-"""The hourly self-check's capture-age reader (deploy/ops/guards/self_check.sh): a fresh
-store reads as its real age, a store it cannot read is an ERROR(...) naming the cause,
-never a bare "?"."""
+"""The hourly self-check's capture-age reader (deploy/ops/guards/self_check.sh), read from the
+freshness alarm's capture_newest checks: each source reads as its real age (a source the alarm
+could not judge keeps its age, marked "?"), and a status it cannot read is an ERROR(...)
+naming the cause."""
 import re
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -41,18 +41,35 @@ class SelfCheckFreshness(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), "3")
 
     def test_fresh_store_reads_its_age_and_an_unreadable_one_is_an_error(self):
+        # since 29ba445df4 (12-15) the line is read from the freshness alarm's own checks
+        # (capture_newest:<source> in the alarm status), not from each store
+        import json
+        now = datetime.now(timezone.utc)
+        stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        checks = [{"name": "capture_newest:bc", "state": "ok", "value": 7 / 60},
+                  {"name": "capture_newest:mail", "state": "breach", "value": 30.0},
+                  {"name": "capture_newest:teams", "state": "unknown", "value": 3.0},
+                  {"name": "capture_newest:bc:unknown_too_long", "state": "ok", "value": 1},
+                  {"name": "disk_free", "state": "ok", "value": 99}]
         with tempfile.TemporaryDirectory() as tmp:
-            bc = Path(tmp) / "bc.sqlite"
-            then = (datetime.now(timezone.utc) - timedelta(minutes=7)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-            with sqlite3.connect(bc) as c:
-                c.execute("CREATE TABLE runs (updated_at TEXT)")
-                c.execute("INSERT INTO runs VALUES (?)", (then,))
-            gone = str(Path(tmp) / "missing.sqlite")
-            out = self.run_reader({"/data/plx-state/bc-capture/capture.sqlite": str(bc),
-                                   "/data/plx-state/mail-capture/capture.db": gone})
-        self.assertRegex(out, r"bc [67]m")
-        self.assertIn("mail ERROR(OperationalError: ", out)
-        self.assertNotIn("?(", out)
+            status = Path(tmp) / "status.json"
+            status.write_text(json.dumps({"checked_at": stamp, "checks": checks}))
+            out = self.run_reader({"/data/plx-state/ops-alarms/status.json": str(status)})
+            # each source its real age; a stale one said; one not judged keeps its age
+            self.assertTrue(out.startswith("bc 7m, mail 30.0h STALE, teams 3.0h?"), out)
+            self.assertNotIn("disk", out)
+            self.assertNotIn("ALARM STATUS", out)
+            old = (now - timedelta(minutes=40)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            status.write_text(json.dumps({"checked_at": old, "checks": checks[:1]}))
+            out = self.run_reader({"/data/plx-state/ops-alarms/status.json": str(status)})
+            self.assertRegex(out, r"^bc 7m \(ALARM STATUS 4[01] min old\)$")
+            # no capture check at all, or no status to read: an ERROR naming the cause
+            status.write_text(json.dumps({"checked_at": stamp, "checks": checks[-1:]}))
+            out = self.run_reader({"/data/plx-state/ops-alarms/status.json": str(status)})
+            self.assertTrue(out.startswith("ERROR(no capture_newest check"), out)
+            gone = str(Path(tmp) / "missing.json")
+            out = self.run_reader({"/data/plx-state/ops-alarms/status.json": gone})
+        self.assertTrue(out.startswith("ERROR(FileNotFoundError: "), out)
 
 
 if __name__ == "__main__":

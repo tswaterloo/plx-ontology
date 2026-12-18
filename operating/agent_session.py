@@ -387,6 +387,22 @@ def _close_quietly(stream: Any) -> None:
         pass
 
 
+def _end_child(child: subprocess.Popen, wait: float = 5.0) -> None:
+    """A child process ended for good: its group killed when it still runs, reaped (at
+    most ``wait`` seconds) and every pipe end of it closed now. Left to the collector, the
+    pipes of a stopped host stayed open in the API for as long as anything referenced its
+    ``Popen`` (12-17 live: 150 pipe ends of exited hosts, "Too many open files" at a soft
+    limit of 1024)."""
+    if child.poll() is None:
+        _kill_group(child)
+    try:
+        child.wait(timeout=wait)
+    except subprocess.TimeoutExpired:
+        pass
+    for stream in (child.stdin, child.stdout, child.stderr):
+        _close_quietly(stream)
+
+
 def _host_process(server: Sequence[str], env: Mapping[str, str] | None, cwd: str | None, *,
                   own_group: bool) -> subprocess.Popen:
     """The host's MCP server for one gate (stdio pipes; ``own_group``: its own process
@@ -923,8 +939,15 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                 if isinstance(message, dict):
                     deliver(peer, message)
         finally:
+            if peer is not primary or reader is None:
+                # its output read to its end here: closed here, never left to the
+                # collector (a primary read by an early start is closed by that reader)
+                _close_quietly(peer.child.stdout)
             if peer is not primary:
                 peer.dead = True
+                # an ended helper: reaped and its input closed (its writer thread, if
+                # any, ends on the closed pipe)
+                _end_child(peer.child, HOST_EXIT_SECONDS)
                 # its calls still open are answered, never left waiting
                 for key in list(peer.open):
                     peer.open.pop(key, None)
@@ -1781,16 +1804,8 @@ class Spare:
         os.replace(tmp, path)
 
     def stop(self) -> None:
-        if self.child.poll() is None:
-            try:
-                self.child.stdin.close()
-            except OSError:
-                pass
-            _kill_group(self.child)
-        try:
-            self.child.wait(HOST_EXIT_SECONDS)
-        except subprocess.TimeoutExpired:
-            pass
+        _close_quietly(self.child.stdin)
+        _end_child(self.child, HOST_EXIT_SECONDS)
         self.release()
 
     def release(self) -> None:
@@ -3624,6 +3639,9 @@ class ClaudeCodeAgent:
                 run.agent[model_view.RESTORE_MISSED] = missed
                 logging.getLogger("operating.agent_session").warning(
                     "model view: %d shortened results no longer kept whole", missed)
+        # a shell command's psql/plx.sql reads, as the session's own plx.sql calls
+        from operating import ask_shell
+        ask_shell.shell_reads(run.events)
         # Where the session's time went (milliseconds; tool names only): the first reads,
         # when the task reached the session, and each call the session made.
         run.agent["timing"] = {**(run.agent.get("timing") or {}),
@@ -4416,6 +4434,9 @@ SEARCH_ENV = ("PLX_SEARCH", "PLX_PG_DSN", "PLX_SEARCH_WEIGHTS", "PLX_SEARCH_OWNE
               "PLX_SEARCH_MODELS", "PLX_SEARCH_MODEL_DIR",
               "PLX_RERANK", "PLX_RERANK_MODEL", "PLX_RERANK_ONNX", "PLX_RERANK_THREADS",
               "PLX_EMBED_MODEL", "PLX_EMBED_ALLOW_REMOTE",
+              # the meaning walk's index (operating.pg.dense: the bit index, 12-17), so the
+              # Ask's own search tools walk what the API walks
+              "PLX_SEARCH_BQ",
               "ORT_DISABLE_TELEMETRY")
 # The store the host reads (no credential: a switch and a local folder): a host started by
 # an API process reading Postgres (``PLX_ONTOLOGY_PG``) reads it too, with the same kept
@@ -4430,6 +4451,16 @@ SEARCH_ENV = ("PLX_SEARCH", "PLX_PG_DSN", "PLX_SEARCH_WEIGHTS", "PLX_SEARCH_OWNE
 # plx.business reads (unset = biz; a scratch copy for a benchmark).
 STORE_ENV = ("PLX_ONTOLOGY_PG", "PLX_PG_FACTS_DIR", "PGUSER", "PGHOST", "PGPORT",
              "PGDATABASE", "PLX_BIZ_SCHEMA")
+# Who reads a recorded meeting beyond full readers (``operating.meeting_audience``: the one
+# switch, its department minimum) and whether a pointer names organizers
+# (``operating.pg.meeting_notes``): the host decides a reader's transcript door and the
+# meeting items itself (``business_comms.transcript_reader``, ``_meeting_notes``), so it
+# reads them as the API does. Without them the host read the switch as off whatever the
+# API's unit said (12-16): turning it on reached no Ask.
+from operating.meeting_audience import MIN_PEOPLE_ENV as _MEETING_MIN  # noqa: E402
+from operating.meeting_audience import MODE_ENV as _MEETING_MODE  # noqa: E402
+from operating.pg.meeting_notes import POINTER_NAMES_ENV as _MEETING_NAMES  # noqa: E402
+MEETING_ENV = (_MEETING_MODE, _MEETING_MIN, _MEETING_NAMES)
 LIST_SECONDS = 180.0   # the host's start-up and its tool list
 
 
@@ -4478,7 +4509,8 @@ class ReaderHost:
                 "env": {"PYTHONPATH": str(REPO_ROOT), self.ticket_env: self.ticket(),
                         si.SESSION_TICKET_SECRET_ENV: self._secret,
                         **{name: os.environ[name] for name in EXCLUSION_ENV + FULL_READERS_ENV + SEARCH_ENV
-                           + STORE_ENV + (JOURNAL_DIR_ENV,) if os.environ.get(name)},
+                           + STORE_ENV + MEETING_ENV + (JOURNAL_DIR_ENV,)
+                           if os.environ.get(name)},
                         **self._extra_env,
                         # The app asked its person before the session
                         # (operating.ask_back); no person reads an agent's session.
@@ -4581,8 +4613,7 @@ class ReaderHost:
         except (BrokenPipeError, OSError):
             raise HostListRefused("host_session_ended") from None
         finally:
-            _kill_group(child)
-            child.wait()
+            _end_child(child, wait=HOST_EXIT_SECONDS)
 
     def close(self) -> None:
         pass

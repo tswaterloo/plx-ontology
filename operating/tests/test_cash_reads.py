@@ -166,8 +166,10 @@ class CashReads(unittest.TestCase):
         self.invoice("SalesInvoice:finance", "9", access=2)
         self.invoice("SalesInvoice:no-ai", "9", ai_ok=False)
         self.invoice("SalesInvoice:real", "9")
-        self.assertEqual([r["oids"] for r in self.book()],
-                         [["SalesInvoice:pilot"], ["SalesInvoice:real"]])
+        # 11-23: Freightcom is read like any other data (no ai_ok filter): a row with
+        # ai_ok false is read as any other row (12-16, view_reads.READABLE)
+        self.assertEqual(sorted(r["oids"][0] for r in self.book()),
+                         ["SalesInvoice:no-ai", "SalesInvoice:pilot", "SalesInvoice:real"])
 
     def test_a_credit_memos_remaining_is_the_views_not_its_total(self):
         self.invoice("SalesInvoice:cm", "-20", kind="credit_note", total="-120")

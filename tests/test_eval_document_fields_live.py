@@ -49,6 +49,17 @@ TEXT_PO = [["PURCHASE ORDER", "PO Number: 4500000002", "Date: 2026-09-02",
             "packing slip showing our PO number.",
             "Order acknowledgement is required within 48 hours."]]
 PDFS = importlib.util.find_spec("pypdf") and importlib.util.find_spec("reportlab")
+
+
+def broken_pdf() -> bytes:
+    """A damaged PDF: a real one cut at 60% (no cross-reference, no trailer), which no reader
+    opens. Not text: since MarkItDown's PDF path is ready (pdfminer, with pdfplumber's pin)
+    a few text bytes named .pdf (b"%PDF-1.7 broken", as the seeded drive's stubs) are read
+    as the text they are, as on the box since 10-28 (12-17: 24 misnamed files on the served
+    store are read so)."""
+    from operating.tests.test_attested_missing import pdf
+    whole = pdf([["PACKING SLIP", "Ship to: Dock 4", "Qty 10"]])
+    return whole[: len(whole) * 6 // 10]
 # One blank page, 253 bytes: whole, with a content stream that draws nothing.
 BLANK_PAGE = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
               b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
@@ -341,7 +352,7 @@ class StageFunnelTests(unittest.TestCase):
         spec = json.loads(SPEC.read_text("utf-8"))
         slip = pdf([["PACKING SLIP", "Ship to: Dock 4", "Qty 10"]])
         report, code = self.run_check([("01SLIP", "slip.pdf", slip),
-                                       ("01BAD", "broken.pdf", b"%PDF-1.7 broken")])
+                                       ("01BAD", "broken.pdf", broken_pdf())])
         funnel = report["funnel"]
         self.assertEqual((report["documents"], report["ok"], funnel["dropped_at"], code),
                          (0, False, "class", 1), funnel)
@@ -411,17 +422,18 @@ class StageFunnelTests(unittest.TestCase):
         # broken.pdf are shared by many tests) is not remembered into this run.
         from operating.tests.test_attested_missing import pdf
         files = [("01SLIP", "slip.pdf", pdf([["PACKING SLIP", "Ship to: Dock 4"]])),
-                 ("01BAD", "broken.pdf", b"%PDF-1.7 broken")]
+                 ("01BAD", "broken.pdf", broken_pdf())]
         with mock.patch("integrations.captured_text.read_text",
                         side_effect=RuntimeError("transient read failure")):
             failed, _code = self.run_check(files)
         self.assertEqual(failed["funnel"]["excluded"], {"unreadable": 5}, failed["funnel"])
         report, code = self.run_check(files)
         funnel = report["funnel"]
-        # Read in this run: the slip is of another class, broken.pdf and the seeded PDFs
-        # are of an unsupported type, the seeded text is read and of no class.
+        # Read in this run: the slip is of another class, broken.pdf is unread (no reader
+        # opens it), the seeded text and the seeded drive's two text stubs named .pdf are
+        # read and of no class.
         self.assertEqual((funnel["excluded"], funnel["dropped_at"], code),
-                         ({"other_class": 1, "unclassified": 1, "unsupported": 3}, "class", 1),
+                         ({"other_class": 1, "unclassified": 3, "unsupported": 1}, "class", 1),
                          funnel)
         self.assert_sums(funnel)
 

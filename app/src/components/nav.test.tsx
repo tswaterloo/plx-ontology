@@ -15,20 +15,18 @@ const ROUTES = readdirSync(join(__dirname, "../app/(w)"), { withFileTypes: true 
   .map((d) => `/${d.name}`);
 
 describe("the sidebar: one fixed list (owner, 11-17: items moved depending on the page)", () => {
-  it("a plain reader sees Home, Assist, Ask, Insights, Artifacts, Data; Meetings is folded into Home; no Team, no Admin; Memory, Templates and Work log in the account menu", () => {
-    expect(navSectionsFor({}).filter((s) => s.group === "main").map((s) => s.label)).toEqual(["Home", "Assist", "Ask", "Insights", "Artifacts", "Data"]);
+  it("a plain reader sees Home, Assist, Ask, Insights, Artifacts, Data and Team; Meetings is folded into Home; no Admin; Memory, Templates and Work log in the account menu", () => {
+    expect(navSectionsFor({}).filter((s) => s.group === "main").map((s) => s.label)).toEqual(["Home", "Assist", "Ask", "Insights", "Artifacts", "Data", "Team"]);
     expect(navSectionsFor({}).filter((s) => s.group === "account").map((s) => s.href)).toEqual(["/memory", "/templates", "/work-log"]);
     expect(navSectionsFor({}).some((s) => s.group === "last")).toBe(false);
   });
 
-  it("Team shows only to leadership (owner 12-02): the server's team_leader, never a grant or ops role alone", () => {
+  it("Team shows to every staff member (owner 12-17: its Who does what is open to everyone; the rest stays leadership's on the server)", () => {
     const team = (me: Record<string, unknown>) => navSectionsFor(me).some((s) => s.key === "team");
-    expect(team({})).toBe(false);
-    expect(team({ roles: ["purchasing"] })).toBe(false);
-    expect(team({ access_label: "Viewing with full-read access" })).toBe(false);
-    expect(team({ ops_reader: true })).toBe(false);
+    expect(team({})).toBe(true);
+    expect(team({ roles: ["purchasing"] })).toBe(true);
     expect(team({ team_leader: true })).toBe(true);
-    expect(navFor({}).map((n) => n.href)).not.toContain("/team");
+    expect(navFor({}).map((n) => n.href)).toContain("/team");
   });
 
   it("Admin shows to an ops reader (Reliability, Data health) and to a feedback admin (triage only)", () => {
@@ -178,8 +176,10 @@ describe("the sidebar drawn on every page is identical", () => {
       { href: "/?view=reply", label: "Replies to send" },
     ];
     expect(sidebarPins(pins, { owner: true, team_leader: true }).map((p) => p.href)).toEqual(["/?show=alerts&for=purchasing#alerts", "/?view=reply"]);
-    // Team is not in a plain reader's nav, so a pin to it stays theirs
-    expect(sidebarPins([{ href: "/team#approvals", label: "Approvals" }], {}).map((p) => p.href)).toEqual(["/team#approvals"]);
+    // Team is in every reader's nav now (owner 12-17), so a pin to it is left out for them too;
+    // Admin is not in a plain reader's nav, so a pin to it stays theirs
+    expect(sidebarPins([{ href: "/team#approvals", label: "Approvals" }], {})).toEqual([]);
+    expect(sidebarPins([{ href: "/ops", label: "Admin" }], {}).map((p) => p.href)).toEqual(["/ops"]);
     expect(sidebarPins([{ href: "/help", label: "Help" }, { href: "/ask", label: "Ask" }], {})).toEqual([]);
   });
 });

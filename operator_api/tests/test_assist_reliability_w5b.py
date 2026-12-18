@@ -168,6 +168,7 @@ class RecordSectionSpeedTests(unittest.TestCase):
         fake_self = SimpleNamespace(
             sections=pool,
             ask_workers=(),
+            _spreaders=lambda: (),
             reads=reads,
             _spread=lambda _r, fn: fn,
         )

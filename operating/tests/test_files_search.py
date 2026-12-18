@@ -44,7 +44,10 @@ class TheRule(unittest.TestCase):
     def test_only_a_search_statement_reads_files(self):
         sql = _ddl()
         self.assertIn("current_setting('plx.reader_files', true) IN ('search', 'full')", sql)
-        self.assertIn("t.ai_ok IS NOT FALSE", sql)
+        # the owner dropped the Freightcom no-AI rule on 11-23: the AI's views read every row
+        # a person's own views do (12-16: they still filtered on ai_ok)
+        self.assertNotIn("ai_ok", sql)
+        self.assertNotIn("ai_ok", bc.view_ddl(bv.VIEWS["emails"], "biz", "biz_sql"))
         for held in (f"t.unit {bc.UNIT_OP} (", "t.excluded IS FALSE", "plx.reader_hidden"):
             self.assertIn(held, sql)
         # mail keeps its text-only Freightcom rule

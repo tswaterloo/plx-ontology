@@ -127,7 +127,12 @@ class SqlCatalogAndRetrievalTest(unittest.TestCase):
         self.assertIn("50%", d["customers"]["columns"]["chain"])
         self.assertIn("99.9%", d["sales_invoices"]["columns"]["due_date"])
         self.assertIn("misc", d["sales_invoice_lines"]["columns"]["line_type"])
-        self.assertIn("0 rows", d["meeting_transcripts"]["about"])
+        # transcripts are captured since 12-16 (d62447958c): no "0 rows" claim any more, but
+        # still never read as "no meeting happened", and what was settled is meeting_notes
+        about = d["meeting_transcripts"]["about"]
+        self.assertIn("absence of rows never means no meeting", about)
+        self.assertIn("meeting_notes", about)
+        self.assertNotIn("0 rows", about)
         self.assertIn("subject", d["teams_messages"]["columns"])
         self.assertIn("0% filled", d["teams_messages"]["columns"]["subject"])
         self.assertIn("0% filled", d["shipments"]["columns"]["freight_cost"])

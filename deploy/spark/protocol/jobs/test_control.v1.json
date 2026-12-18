@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "job_type": "test_control",
+  "schema_version": 1,
+  "description": "spark_test.sh's coordination on a host (spark_capacity.sh): probe its capacity, let the lander preempt lane runs, ask whether the lander holds it, release the lander's claim, ask whether a share list exists, forget this run's lists.",
+  "inputs": {
+    "type": "object",
+    "required": [
+      "action"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "action": {
+        "enum": [
+          "probe",
+          "preempt",
+          "lander_busy",
+          "lander_release",
+          "share_exists",
+          "forget"
+        ]
+      },
+      "names": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^(ids|skip|skip2|share)-[0-9a-f]{10}-[0-9]+(-[0-9]+)?\\.txt$"
+        },
+        "description": "share_exists: one name; forget: the run's lists"
+      }
+    }
+  },
+  "result": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "cores": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "load": {
+        "type": "number",
+        "minimum": 0
+      },
+      "mem_gb": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "scope": {
+        "enum": [
+          0,
+          1
+        ]
+      },
+      "headroom_gb": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 0
+      },
+      "said": {
+        "type": "string",
+        "maxLength": 400
+      },
+      "busy": {
+        "type": "boolean"
+      },
+      "exists": {
+        "type": "boolean"
+      },
+      "removed": {
+        "type": "integer",
+        "minimum": 0
+      }
+    }
+  }
+}

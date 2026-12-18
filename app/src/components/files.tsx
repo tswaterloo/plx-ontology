@@ -292,8 +292,8 @@ export function FileRows({
             .filter(Boolean)
             .join(" · ");
           return (
-            <li key={f.handle}>
-              <Link href={fileOpenHref(f)} className="group flex items-baseline gap-3 px-1.5 py-2 hover:bg-row-on">
+            <li key={f.handle} className="flex items-baseline hover:bg-row-on">
+              <Link href={fileOpenHref(f)} className="group flex min-w-0 flex-1 items-baseline gap-3 px-1.5 py-2">
                 <span className="min-w-0 flex-1">
                   <span className="flex items-baseline gap-2">
                     <span className="truncate text-[13px] font-medium text-fg group-hover:underline">{f.name}</span>
@@ -309,6 +309,17 @@ export function FileRows({
                   <span className="shrink-0 text-[11.5px] tabular-nums text-faint">{day}</span>
                 )}
               </Link>
+              {safeHref(f.external_url) && (
+                <a
+                  href={safeHref(f.external_url)!}
+                  target="_blank"
+                  rel="noreferrer"
+                  data-testid="file-row-external"
+                  className="shrink-0 px-1.5 text-[11.5px] text-muted hover:text-fg hover:underline"
+                >
+                  {f.external_label || "Open in its system"}
+                </a>
+              )}
             </li>
           );
         })}

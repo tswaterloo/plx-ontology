@@ -173,6 +173,7 @@ def meeting_card_of(view: Any, card_id: str, who: Any, state_dir: Any
     for record in store.all():
         if not mf.visible(record, viewer):
             continue
+        record = mf.seen(record, viewer)   # never an item marked hr for a reader without it
         for action in record.get("actions") or ():
             if "meeting:" + action["id"] != card_id:
                 continue
@@ -388,11 +389,49 @@ def upcoming_model(view: Any, who: Any = None, state_dir: Any = None, *,
     except TypeError:
         raw = upcoming_of(view, who, state_dir) or []
     cal_status, cal_note = _calendar_connection_status(who, state_dir)
+    raw = with_event_links(raw, who, state_dir)
     return m.UpcomingMeetings(
         meetings=[upcoming_entry(e) for e in raw],
         calendar_status=cal_status,
         calendar_note=cal_note,
     )
+
+
+def with_event_links(raw: list, who: Any, state_dir: Any) -> list:
+    """Each meeting with its own places, as the capture stored them (12-16 measure: the
+    Postgres list read a join link only out of the location's text, so 2 of 2 of the owner's
+    Teams meetings had no Join): ``join_url`` from the event's stored Teams join link when the
+    row has none, and ``outlook_url`` the event in the reader's own Outlook calendar (the one
+    resolver: only their own calendar's copy opens for them). A private event keeps neither."""
+    from .card_evidence import link_reader
+    from .source_links import calendar_join_urls, resolve_external_links_batch
+    handles = {id(e): next((s.get("handle") for s in e.get("sources") or ()
+                            if isinstance(s, Mapping) and str(s.get("handle") or "")
+                            .startswith("calendar-event://")), None) for e in raw}
+    wanted = [h for h in handles.values() if h]
+    if not wanted or state_dir is None:
+        return raw
+    try:
+        joins = calendar_join_urls(wanted, state_dir=Path(state_dir))
+        links = resolve_external_links_batch([{"handle": h} for h in wanted],
+                                             state_dir=Path(state_dir),
+                                             reader=link_reader(None, who))
+    except Exception:  # noqa: BLE001 - the meetings still show; their links are missing, logged
+        LOG.warning("meeting links not resolved", exc_info=True)
+        return raw
+    out = []
+    for e in raw:
+        h = handles.get(id(e))
+        if not h or e.get("private"):
+            out.append(e)
+            continue
+        extra: dict[str, Any] = {}
+        if not e.get("join_url") and e.get("online") and joins.get(h):
+            extra["join_url"] = joins[h]
+        if h in links:
+            extra["outlook_url"] = links[h][0]
+        out.append({**e, **extra} if extra else e)
+    return out
 
 
 def upcoming_entry(e: Mapping[str, Any]) -> m.UpcomingMeeting:
@@ -413,7 +452,8 @@ def upcoming_entry(e: Mapping[str, Any]) -> m.UpcomingMeeting:
     return m.UpcomingMeeting(
         object=_ref(e["object_id"], label), start=e.get("start"), end=e.get("end"),
         all_day=bool(e.get("all_day")), location=clean_location(e.get("location")),
-        online=bool(e.get("online")), join_url=e.get("join_url"), agenda=agenda,
+        online=bool(e.get("online")), join_url=e.get("join_url"),
+        outlook_url=e.get("outlook_url"), agenda=agenda,
         organizer=invitee(e.get("organizer")), attendees=attendees,
         is_organizer=bool(e.get("is_organizer")), private=bool(e.get("private")),
         people_withheld=bool(e.get("people_withheld")), parties=parties,

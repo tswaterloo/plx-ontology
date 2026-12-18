@@ -43,6 +43,19 @@ def reader(uid: str) -> runner.ReaderHost:
                              "s" * 64, tenant="plx")
 
 
+class HostSearchSettingsTests(unittest.TestCase):
+    def test_the_bit_index_switch_reaches_the_hosts_search_tools(self):
+        """PLX_SEARCH_BQ (operating.pg.dense) set on the API reaches the host it starts (the
+        host's environment is a list of names, ``SEARCH_ENV``); unset, it is not invented."""
+        from unittest import mock
+        with mock.patch.dict("os.environ", {"PLX_SEARCH_BQ": "1"}):
+            self.assertEqual(reader("a").mcp_server()["env"].get("PLX_SEARCH_BQ"), "1")
+        with mock.patch.dict("os.environ", {}, clear=False):
+            import os
+            os.environ.pop("PLX_SEARCH_BQ", None)
+            self.assertNotIn("PLX_SEARCH_BQ", reader("a").mcp_server()["env"])
+
+
 class WarmHostTests(unittest.TestCase):
     def setUp(self) -> None:
         self.spares = runner.HostSpares(most=6)

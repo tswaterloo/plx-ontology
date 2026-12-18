@@ -45,7 +45,9 @@ def matrix() -> o.Matrix:
 class WhoReads(unittest.TestCase):
     def test_plx_who_reads_matching_activities_with_people_and_status(self):
         backend = SimpleNamespace()
+        # leadership and the matrix's editors read the whole matrix
         with mock.patch.object(who_tool, "matrix", lambda b: (matrix(), "")), \
+                mock.patch.object(who_tool, "whole", lambda b, r: True), \
                 mock.patch("operator_api.notebook.readable", lambda *a, **k: []):
             got = who_tool.read(backend, tn.reader("staff:ana"), {"query": "discrepancy"})
             batching = who_tool.read(backend, tn.reader("staff:ana"), {"area": "batching"})
@@ -57,6 +59,37 @@ class WhoReads(unittest.TestCase):
         line = batching["items"][0]["line"]
         self.assertIn("R: Production Manager (unknown: the row is Open in the matrix)", line)
         self.assertIn("A: ? (unknown: the matrix marks it with ?)", line)
+
+    def test_a_staff_reader_reads_the_staff_summary_as_on_the_team_page(self):
+        """Owner 12-17: plx.who follows the Team page's rule (``who_tool.whole``): a staff reader
+        reads the summary (``who_tool.summary``, the one definition): who does it, who decides,
+        its status; never C or I, sources, notes, the matcher's reasons or anyone's status, and
+        a word only a left-out cell holds finds nothing."""
+        backend = SimpleNamespace()
+        with mock.patch.object(who_tool, "matrix", lambda b: (matrix(), "")), \
+                mock.patch("operator_api.team_access.is_leader", lambda b, r: False), \
+                mock.patch("operator_api.team_access.may_edit_raci", lambda b, r: False), \
+                mock.patch("operator_api.notebook.readable", lambda *a, **k: []):
+            got = who_tool.read(backend, tn.reader("staff:ana"), {"query": "discrepancy"})
+            batching = who_tool.read(backend, tn.reader("staff:ana"), {"area": "batching"})
+            told = who_tool.read(backend, tn.reader("staff:ana"), {"query": "Moreau"})
+            source = who_tool.read(backend, tn.reader("staff:ana"), {"query": "6:10"})
+        self.assertEqual(got["level"], "summary")
+        (item,) = got["items"]
+        self.assertEqual((item["key"], item["status"]), (KEY, "Stated"))
+        self.assertEqual([h["name"] for h in item["R"]["people"]], ["Ada Fenwick"])
+        self.assertEqual([h["name"] for h in item["A"]["people"]], ["Bo Lindqvist"])
+        said = json.dumps(got)
+        for hidden in ("Cy Moreau", "Purchasing", "V1 6:10", "chart title", '"line"', '"C"',
+                       '"I"', '"source"'):
+            self.assertNotIn(hidden, said, hidden)
+        self.assertEqual(set(got["matrix"]["meaning"]), {"R", "A"})
+        # the matrix's own open or ? is said; the matcher's reasons never are
+        row = batching["items"][0]
+        self.assertEqual(row["R"]["unknown"], "the row is Open in the matrix")
+        self.assertTrue(row["R"]["unsettled"])
+        # a word only a left-out cell or the source holds finds nothing
+        self.assertEqual((told["items"], source["items"]), ([], []))
 
     def test_a_needs_item_shows_the_matched_activity_from_the_store(self):
         need = nj.Need(key="event:e1", source="message", title="Short shipment", why=("x",),
@@ -127,12 +160,30 @@ class TeamRoutes(unittest.TestCase):
 
     def test_only_editors_edit_and_an_edit_is_kept_under_the_signed_in_person(self):
         client = client_for(self.backend, "staff:zed")
+        # every staff member reads the summary (owner 12-17): who does and decides each
+        # activity, by name, and its status; nothing more, and no edit
         with mock.patch("operator_api.team_access.is_leader", lambda b, r: False), \
-                mock.patch("operator_api.team_access.may_edit_raci", lambda b, r: False):
-            self.assertEqual(client.get("/api/team/who-does-what").status_code, 403)
+                mock.patch("operator_api.team_access.may_edit_raci", lambda b, r: False), \
+                mock.patch.object(who_tool, "matrix", lambda b: (matrix(), "")):
+            staff = client.get("/api/team/who-does-what")
             self.assertEqual(client.post("/api/team/who-does-what/edits",
                                          json={"source": "x", "row_key": KEY, "field": "r",
                                                "value": "y"}).status_code, 403)
+        self.assertEqual(staff.status_code, 200)
+        brief = staff.json()
+        self.assertEqual((brief["level"], brief["can_edit"]), ("summary", False))
+        self.assertEqual([a["area"] for a in brief["areas"]], ["Receiving", "Batching"])
+        self.assertEqual((brief["questions"], brief["edits"], brief["loaded_by"]), ([], 0, None))
+        self.assertEqual(set(brief["meaning"]), {"R", "A"})
+        for area in brief["areas"]:
+            for row in area["rows"]:
+                self.assertEqual((row["source"], row["notes"], row["edits"]), ("", "", []))
+                self.assertEqual((row["C"]["text"], row["I"]["text"], row["C"]["people"]),
+                                 ("", "", []))
+                self.assertTrue(all(h["why"] == "" for c in ("R", "A")
+                                    for h in row[c]["people"]))
+                for c in ("R", "A"):   # the matching's reasoning is never said; the matrix's own open is
+                    self.assertEqual(row[c]["unknown"] is not None, row[c]["unsettled"])
         kept = []
 
         @contextmanager
@@ -164,6 +215,7 @@ class TeamRoutes(unittest.TestCase):
                                json={"source": "Luis, call", "row_key": KEY, "field": "r",
                                      "value": "Dock Clerk"})
         self.assertEqual(view["state"], "ready")
+        self.assertEqual(view["level"], "full")
         self.assertTrue(view["can_edit"])
         self.assertEqual([a["area"] for a in view["areas"]], ["Receiving", "Batching"])
         self.assertEqual(view["questions"][0]["action"], "Cancel a batch")
@@ -176,3 +228,28 @@ class TeamRoutes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WhoIsASource(unittest.TestCase):
+    """12-16 Spark run: "who works in maintenance with Max?" was answered from plx.who and
+    listed no source. Each activity a plx.who read returned is a source (at its place on the
+    Team page), and a kept answer citing one is decided open, never left undecided."""
+
+    def test_an_activity_read_is_listed_and_a_kept_answer_citing_it_stays_open(self):
+        from operator_api import ask_evidence, who_tool
+        from operator_api.backend_ask import AskMixin
+        result = {"matrix": {"document": "RACI.xlsx", "as_of": "2026-12-15", "version": 4},
+                  "items": [{"kind": "activity", "key": "maint-7", "area": "Maintenance",
+                             "action": "Preventive maintenance", "version": 4,
+                             "document": "RACI.xlsx", "as_of": "2026-12-15",
+                             "line": "R: Julius Garello; A: Max Azeez; per RACI.xlsx, Stated"}]}
+        events = [{"type": "tool_call", "name": "plx.who", "is_error": False,
+                   "arguments": {"query": "maintenance"}, "result": result}]
+        items = ask_evidence.evidence_items(events, answer_text="Julius works with Max.")
+        got = [i for i in items if i["handle"].startswith(who_tool.HANDLE_SCHEME)]
+        self.assertEqual(len(got), 1, items)
+        self.assertEqual((got[0]["system"], got[0]["kind"], got[0]["open_url"]),
+                         ("Workbench", ask_evidence.WHO_KIND, ask_evidence.WHO_PAGE))
+        self.assertIn("Julius Garello", got[0]["excerpt"])
+        reader = SimpleNamespace(key="staff:ana", session=SimpleNamespace())
+        self.assertIsNone(AskMixin.ask_withheld(object(), reader, [got[0]["handle"]]))

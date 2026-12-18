@@ -46,15 +46,17 @@ class Person:
     title: str = ""
     department: str = ""
     pid: str = ""                  # the id the model sees (P1, P2 ...)
+    manager: str = ""              # whom they report to (address; the org chart)
 
 
 def people_from(conn: Any, spec: str) -> tuple[list[Person], list[str]]:
     """Who may be in an audience, from ``PLX_ALERT_JUDGE_PEOPLE``: addresses or ``all``;
     returns (people with their model ids, addresses not found among active staff)."""
-    rows = conn.execute(f"SELECT lower(email), lower(person_id), name, title, department FROM "
-                        f"{_s()}.staff WHERE active AND email IS NOT NULL AND person_id IS NOT "
-                        "NULL ORDER BY lower(email)").fetchall()
-    staff = {e: Person(e, o, n or "", t or "", d or "") for e, o, n, t, d in rows if e and o}
+    rows = conn.execute(f"SELECT lower(email), lower(person_id), name, title, department, "
+                        f"lower(manager_email) FROM {_s()}.staff WHERE active AND email IS NOT "
+                        "NULL AND person_id IS NOT NULL ORDER BY lower(email)").fetchall()
+    staff = {e: Person(e, o, n or "", t or "", d or "", manager=m or "")
+             for e, o, n, t, d, m in rows if e and o}
     wanted = [s.strip().lower() for s in (spec or "").split(",") if s.strip()]
     if wanted == ["all"]:
         got, unknown = list(staff.values()), []
@@ -67,10 +69,13 @@ def people_from(conn: Any, spec: str) -> tuple[list[Person], list[str]]:
 
 
 def directory_block(people: Sequence[Person]) -> str:
-    """The people the model may name, each by id (fenced as data)."""
+    """The people the model may name, each by id, with whom each reports to (the org chart),
+    fenced as data."""
+    pid = {p.email: p.pid for p in people}
     return org_raci.fenced(["The company's people (the ids you may name):"] + [
         f"[{p.pid}] {p.name or p.email}" + (f", {p.title}" if p.title else "")
-        + (f" ({p.department})" if p.department else "") for p in people])
+        + (f" ({p.department})" if p.department else "")
+        + (f", reports to {pid[p.manager]}" if p.manager in pid else "") for p in people])
 
 
 def raci_block(matrix: Optional[org_raci.Matrix], said: str,
@@ -139,6 +144,17 @@ class Involvement:
                 for p, basis in self.forms.get(self._text(v), ()):
                     out.setdefault(p.email, []).append(
                         f"named by {c.type} \"{c.label or c.handle}\" as its {k} ({basis})")
+        return out
+
+    def named_rows(self, business: Sequence[Any]) -> dict[str, list[str]]:
+        """Staff a business row names (``(reach, row)`` pairs, ``record_business``), by the
+        same comparison as ``named``."""
+        out: dict[str, list[str]] = {}
+        for _reach, row in business:
+            for k, v in sorted(row.cols.items()):
+                for p, basis in self.forms.get(self._text(v), ()):
+                    out.setdefault(p.email, []).append(
+                        f"named by its business record in {row.view} as its {k} ({basis})")
         return out
 
     def threads(self, keys: Sequence[str]) -> dict[str, dict[str, list[str]]]:

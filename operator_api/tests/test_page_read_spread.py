@@ -178,6 +178,72 @@ class FullPageQuickReadSpread(unittest.TestCase):
         self.assertEqual(self.read(quick=True), [("quick", True, True), ("ahead", None, None)])
 
 
+class WalkWorkersOwnTheWalk(unittest.TestCase):
+    """12-16 live: the biggest customer's page read every hop one after another while the
+    Ask pool was busy (``fan_out`` cancels the helpers no worker started), 2+ min against
+    5-15 s calm, so it was never current within the numbers check's 150 s. With walk workers
+    the walk is spread on them, never queued behind a question on the Ask pool."""
+
+    def backend(self, walkers: int) -> "be.WorkspaceBackend":
+        import queue
+        backend = be.WorkspaceBackend.__new__(be.WorkspaceBackend)
+        backend.ask_jobs, backend.ask_stopped = queue.PriorityQueue(), threading.Event()
+        backend.ask_workers = [object(), object(), object()]   # every one busy: never drained
+        backend.walk_jobs, backend.walk_stopped = queue.PriorityQueue(), threading.Event()
+        backend.walk_workers = []
+        self.addCleanup(backend.walk_stopped.set)
+        for n in range(walkers):
+            def drain(name: str = f"walk-{n}") -> None:
+                view = SimpleNamespace(_call=lambda tool, args: threading.current_thread().name)
+                while not backend.walk_stopped.is_set():
+                    try:
+                        _p, _s, item = backend.walk_jobs.get(timeout=0.05)
+                    except Exception:  # noqa: BLE001 - empty: look again
+                        continue
+                    if item is None:
+                        return
+                    future, _reader, job = item
+                    if future.set_running_or_notify_cancel():
+                        future.set_result(job(view))
+            threading.Thread(target=drain, name=f"walk-{n}", daemon=True).start()
+            backend.walk_workers.append(object())
+        return backend
+
+    def walked(self, walkers: int) -> tuple[list, "be.WorkspaceBackend"]:
+        backend = self.backend(walkers)
+        walking = threading.Event()
+
+        def task(call):
+            name = call("plx.object", {})
+            if name.startswith("walk-"):
+                walking.set()
+            elif walkers:
+                walking.wait(5)   # the caller holds its task until a walk worker took one
+            return name
+
+        def job(view):
+            spread = WORKSPACE_SPREAD.get()
+            return spread(lambda tool, args: threading.current_thread().name,
+                          [task] * 6, lambda: False)
+        who = SimpleNamespace(key="u:reader", mode="dev", session=SimpleNamespace())
+        return backend._spread(who, job)(SimpleNamespace()), backend
+
+    def test_the_walk_is_read_on_its_own_workers_while_the_ask_pool_is_busy(self) -> None:
+        got, backend = self.walked(2)
+        self.assertEqual(len(got), 6)                       # every task read, none dropped
+        self.assertTrue({"walk-0", "walk-1"} & set(got))    # on the walk workers too
+        self.assertTrue(backend.ask_jobs.empty())           # nothing queued on the Ask pool
+        self.assertEqual(len(backend._spreaders()), 3)
+        self.assertFalse(be.on_slots("margin", backend._spreaders()))
+
+    def test_without_walk_workers_the_ask_pool_spreads_as_before(self) -> None:
+        backend = self.backend(0)
+        self.assertEqual(len(backend._spreaders()), 3)
+        got, backend = self.walked(0)
+        self.assertEqual(len(got), 6)
+        self.assertFalse(backend.ask_jobs.empty())          # its helpers were asked there
+
+
 class Pool:
     """The section pool: which sections were sent to a slot."""
 
@@ -187,7 +253,7 @@ class Pool:
     def slot_for(self, section, sections):
         return SimpleNamespace(warm=lambda: True)
 
-    def submit(self, slot, key, message):
+    def submit(self, slot, key, message, ahead=False):
         self.sent.append(message[3])
         done: Future = Future()
         done.set_result(None)

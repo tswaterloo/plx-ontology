@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "job_type": "test",
+  "schema_version": 1,
+  "description": "spark_test.sh: a commit's test modules (spark_test_remote.sh) in a named, memory-bounded scope. Inputs by reference: the commit by sha; the ids and skip lists by file name in ~/plx-tests and their sha256 (checked before the run). Result: the exit code and why the scope ended early, if it did (its watchdog, the lander's preemption).",
+  "inputs": {
+    "type": "object",
+    "required": [
+      "sha",
+      "workers",
+      "modules",
+      "unit",
+      "cpu_weight",
+      "mem_high_mb",
+      "mem_max_gb",
+      "nosmoke",
+      "ids",
+      "skip",
+      "shard",
+      "share_out"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "sha": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{40}$"
+      },
+      "workers": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1024
+      },
+      "modules": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:/-]+$"
+        }
+      },
+      "unit": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "pattern": "^plx-test-(lander|lane)-[0-9a-f]{10}-[0-9]+-[0-9]+-[0-9]+$",
+        "description": "null: the Spark cannot make a scope; the run goes without one"
+      },
+      "cpu_weight": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9999
+      },
+      "mem_high_mb": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "mem_max_gb": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "nosmoke": {
+        "type": "boolean"
+      },
+      "ids": {
+        "anyOf": [
+          {
+            "type": "null"
+          },
+          {
+            "type": "object",
+            "required": [
+              "name",
+              "sha256"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^(ids|skip|skip2)-[0-9a-f]{10}-[0-9]+(-[0-9]+)?\\.txt$"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "name",
+              "sha256"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^share-[0-9a-f]{10}-[0-9]+-[0-9]+\\.txt$"
+              },
+              "sha256": {
+                "type": "null"
+              }
+            }
+          }
+        ],
+        "description": "a list in ~/plx-tests: one the box copied (its sha256, checked) or the share this Spark wrote for an earlier try (sha256 null)"
+      },
+      "skip": {
+        "anyOf": [
+          {
+            "type": "null"
+          },
+          {
+            "type": "object",
+            "required": [
+              "name",
+              "sha256"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^(ids|skip|skip2)-[0-9a-f]{10}-[0-9]+(-[0-9]+)?\\.txt$"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "name",
+              "sha256"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^share-[0-9a-f]{10}-[0-9]+-[0-9]+\\.txt$"
+              },
+              "sha256": {
+                "type": "null"
+              }
+            }
+          }
+        ],
+        "description": "a list in ~/plx-tests: one the box copied (its sha256, checked) or the share this Spark wrote for an earlier try (sha256 null)"
+      },
+      "shard": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "pattern": "^[0-9]+/[0-9]+(:[0-9]+(,[0-9]+)*)?$"
+      },
+      "share_out": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "pattern": "^share-[0-9a-f]{10}-[0-9]+-[0-9]+\\.txt$"
+      }
+    }
+  },
+  "result": {
+    "type": "object",
+    "required": [
+      "ended"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "ended": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "maxLength": 400
+      }
+    }
+  }
+}

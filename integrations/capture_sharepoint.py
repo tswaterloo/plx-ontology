@@ -154,6 +154,14 @@ Folder changes (``integrations.capture_sharepoint_follow``): a new, moved, renam
 re-shared or deleted folder and a file moved out of the walked folders are settled by
 walking only the folders they touched; the root stays complete and follows on.
 
+Walks at once (``_ConcurrentWalks``, ``walk_width``): with a budget, the walks the
+scheduler ranks run on up to ``MOST_WALKS`` walker threads at once, each a sibling capture
+with its own store connection and slice (its share of the budget left over the walks not
+started, divided by how many run at once). How many run at once is never more than half the shared read width,
+which halves on every 429/503 and grows back while Graph answers, so a throttled app walks
+one root at a time. A walk keeps its position at a folder's end every
+``WALK_CHECKPOINT_SECONDS``, so a run killed mid-walk resumes there.
+
 Reading ahead (``integrations.read_width``): a listing reads several children's
 permissions and new files' bytes at once on reader threads, as many as Graph's own
 throttling allows, still recording and counting them one by one in listing order; a child
@@ -419,6 +427,7 @@ from operating import doc_metadata_taxonomy as taxonomy
 from . import live_source_grammar as grammar
 from . import people_exclusion
 from .read_width import MOST as MOST_READS, START as START_READS, ReadWidth
+from .capture_sharepoint_walks import MOST_WALKS, ConcurrentWalks as _ConcurrentWalks
 from .capture_mail import (DROP_ORIGINALS_ABOVE, MailCaptureStore,
                            budget_cut_block, keep_store_modes, private_mode)
 from .capture_mail_scope import CaptureError, assert_outside_git, check_state_dir
@@ -552,6 +561,9 @@ FOLDER_CHANGE = "folder_change"
 ROOT_SLICE_MIN_SECONDS = 20.0
 # The run's passes over the roots its slices cut (the first pass over every root aside).
 ROOT_PASSES_MAX = 16
+# A walk keeps its position at the end of the first folder after this many seconds since
+# the last (``_walk``), so a killed run loses at most about this much of a walk.
+WALK_CHECKPOINT_SECONDS = 120.0
 # The listItem reader's version: raise it when the way a column is read or kept changes,
 # so every version read before is re-read once (``column_set_version``).
 LIST_ITEM_READER_VERSION = 1
@@ -2809,9 +2821,15 @@ class SharePointCapture:
                  sleep: Callable[[float], None] = time.sleep,
                  extract_workers: int = EXTRACT_WORKERS,
                  read_content: bool = True, extraction_processes: bool = False,
-                 reads: ReadWidth | None = None) -> None:
+                 reads: ReadWidth | None = None, walk_width: int = 1) -> None:
         if not isinstance(read_content, bool):
             raise CaptureError("read_content_invalid")
+        if isinstance(walk_width, bool) or not isinstance(walk_width, int) \
+                or not 1 <= walk_width <= MOST_WALKS:
+            raise CaptureError("walk_width_invalid")
+        # Roots walked at once (``_ConcurrentWalks``); 1: one after another.
+        self.walk_width = walk_width
+        self._walk_pools: list[_ConcurrentWalks] = []
         # INT-010: each file's text read in a killable extraction process (mail's
         # ``_Extractors``: scrubbed environment, kernel boundary, per-document deadline),
         # so a file that wedges a parser is its own named gap, never a stuck walk.
@@ -3886,6 +3904,7 @@ class SharePointCapture:
             store.save_root(drive_id, root, status="in_progress", reason=None,
                             round_started_at=started)
         cut, throttled_cut, continued = False, False, None
+        kept_at, checkpointed = self._monotonic(), False   # the last checkpoint (below)
         if not self._spent():
             # Bytes an earlier read failed, then scanned pages a cut run left unread
             # (``ocr_pending``), each within a share.
@@ -4010,6 +4029,17 @@ class SharePointCapture:
                     continue
                 queue.pop(0)
                 self._slice_moved = True
+                if self._monotonic() - kept_at >= WALK_CHECKPOINT_SECONDS:
+                    # The walk's position as a cut would keep it, at a folder's end, so
+                    # a run killed mid-walk (a drain past its bound, an OOM, a reboot)
+                    # resumes here, not where this run started it (12-16: the ingest
+                    # restarted 7 times in a day).
+                    self._extraction.drain()   # every file read recorded before it
+                    store.save_walk_position(drive_id, root, started, cursor, {
+                        "queue": queue, "reasons": sorted(reasons),
+                        "folders_listed": listed, "cursor_read_at": cursor_read_at,
+                        "refresh": refresh})
+                    kept_at, checkpointed = self._monotonic(), True
             # Every file read is recorded before the walk's position or end is.
             self._extraction.drain()
         except CaptureError as exc:
@@ -4036,7 +4066,7 @@ class SharePointCapture:
             walk["position"] = {"folders_listed": listed, "folders_left": len(queue),
                                 "items_held": len(queue[0]["held"])}
         elif not cut:
-            if position is not None:
+            if position is not None or checkpointed:
                 store.save_walk_position(drive_id, root, started, None, None)
             walk["walk_cursor"] = cursor   # the run stores it (see :meth:`run`)
             walk["cursor_read_at"] = cursor_read_at or started
@@ -4334,8 +4364,34 @@ class SharePointCapture:
         try:
             return self._run(scope)
         finally:
+            for pool in list(self._walk_pools):   # concurrent walkers a failure left
+                pool.close()
             self.close_extractors()
             self.reads.close()   # its reader threads end with the run
+
+    def _walker(self) -> "SharePointCapture":
+        """A sibling of this capture for one concurrent walk (``_ConcurrentWalks``): its
+        own connection to the store and its own slice, extraction and counts; the same
+        readers, actor, read pool, run deadline and settings, and this run's once-a-run
+        sets (failed reads, first tried, repairs, refetch failures), shared."""
+        store = SharePointCaptureStore(self.store.root.parent, clock=self.store._clock,
+                                       max_store_bytes=self.store.max_store_bytes)
+        if "people" in vars(self.store):
+            store.people = self.store.people
+        walker = SharePointCapture(
+            store, self.readers, self.actor, site_drive=self.site_drive, estate=self.estate,
+            max_content_bytes=self.max_content_bytes, monotonic=self._monotonic,
+            sleep=self._sleep, extract_workers=self.extract_workers,
+            read_content=self.read_content, extraction_processes=self.extraction_processes,
+            reads=self.reads)
+        walker._deadline = self._deadline
+        walker.list_item_columns = self.list_item_columns
+        walker.permission_reread_hours = self.permission_reread_hours
+        walker.retry_first, walker.named_items = self.retry_first, self.named_items
+        walker.first_tried, walker.failed_reads = self.first_tried, self.failed_reads
+        walker.repaired = self.repaired
+        walker._reread_down, walker._reread_failed = self._reread_down, self._reread_failed
+        return walker
 
     def _sweep_streams(self) -> int:
         """Remove the temporary stream files (``.stream.<pid>.<thread>.<n>.tmp``) a
@@ -4581,16 +4637,20 @@ class SharePointCapture:
                 walk_one(((entry, reader, drive_id, root, target), "structural_change"),
                          roots_left, least, res=res)
 
+        appending = threading.Lock()   # walks and bounds stay paired (concurrent walks)
+
         def walk_one(pair: tuple, roots_left: int, least: float, *, res: float = 0.0,
-                     until: float | None = None) -> dict[str, Any]:
+                     until: float | None = None, by: "SharePointCapture | None" = None
+                     ) -> dict[str, Any]:
             (entry, reader, drive_id, root, target), why = pair
             feed = feeds[drive_id]
-            walk = self._sliced_walk(roots_left, reader, drive_id, root, reserve=res,
-                                     least=least, until=until, max_depth=target.max_depth,
-                                     max_folders=target.max_folders, why=why,
-                                     cursor=feed["cursor"], cursor_read_at=feed["read_at"])
-            walks.append((entry, walk))
-            bounds.append(target)
+            walk = (by or self)._sliced_walk(
+                roots_left, reader, drive_id, root, reserve=res, least=least, until=until,
+                max_depth=target.max_depth, max_folders=target.max_folders, why=why,
+                cursor=feed["cursor"], cursor_read_at=feed["read_at"])
+            with appending:
+                walks.append((entry, walk))
+                bounds.append(target)
             return walk
 
         def run_lane(roots_left: int, least: float, res: float) -> None:
@@ -4615,7 +4675,28 @@ class SharePointCapture:
                 if walk_one(pair, 1, 0.0, until=until).get("position") is not None:
                     until = self._monotonic()   # cut: no other refresh starts this pass
 
+        # Walks of several roots at once (``_ConcurrentWalks``): each on its own walker (a
+        # sibling capture: its own store connection and slice), as many as Graph's
+        # throttling allows.
+        together = (_ConcurrentWalks(self) if self.walk_width > 1
+                    and self._deadline is not None else None)
+        if together is not None:
+            together.start()
+            # Those follow here meanwhile.
+            for unit in units:
+                if unit == "lane" or unit[1] == FOLDER_CHANGE:
+                    continue
+                why = unit[1]
+                floor = why == "resumed" and not oldest_floored
+                oldest_floored = oldest_floored or floor
+                least_here = ROOT_SLICE_MIN_SECONDS if floor else 0.0
+                together.add(lambda by, slices, unit=unit, least_here=least_here:
+                             walk_one(unit, slices, least_here, res=reserve, by=by),
+                             lambda unit=unit: defer(unit[0][0], unit[0][2], unit[0][3],
+                                                     unit[1]))
         for number, unit in enumerate(units):
+            if together is not None and unit != "lane" and unit[1] != FOLDER_CHANGE:
+                continue   # with the walkers (above)
             if unit == "lane":
                 first = lane[0][1] == "resumed" and not oldest_floored
                 oldest_floored = oldest_floored or first
@@ -4633,6 +4714,8 @@ class SharePointCapture:
             oldest_floored = oldest_floored or floor
             walk_one(unit, len(units) - number, ROOT_SLICE_MIN_SECONDS if floor else 0.0,
                      res=reserve)
+        if together is not None:
+            together.finish()
         for _pass in range(ROOT_PASSES_MAX):
             # Budget left after every walk had its share: the walks slices cut resume in
             # turn, each at least ROOT_SLICE_MIN_SECONDS, pass after pass, the one with the
@@ -4647,20 +4730,34 @@ class SharePointCapture:
                     run_lane(1, 0.0, 0.0)
                     continue
                 break
-            for number, k in enumerate(again):
-                if self._spent():
-                    break
+            def again_one(k: int, roots_left: int,
+                          by: "SharePointCapture | None" = None) -> None:
                 entry, earlier = walks[k]
-                walk = self._sliced_walk(len(again) - number, earlier["reader"],
-                                         earlier["drive_id"], earlier["root"],
-                                         least=ROOT_SLICE_MIN_SECONDS,
-                                         max_depth=bounds[k].max_depth,
-                                         max_folders=bounds[k].max_folders)
+                walk = (by or self)._sliced_walk(roots_left, earlier["reader"],
+                                                 earlier["drive_id"], earlier["root"],
+                                                 least=ROOT_SLICE_MIN_SECONDS,
+                                                 max_depth=bounds[k].max_depth,
+                                                 max_folders=bounds[k].max_folders)
                 # One root, one result: what every slice read, the outcome of the last.
                 walk["counts"] = {key: earlier["counts"].get(key, 0) + value
                                   for key, value in walk["counts"].items()}
                 walk["why"], walk["slices"] = earlier["why"], earlier.get("slices", 1) + 1
-                walks[k] = (entry, walk)
+                with appending:
+                    walks[k] = (entry, walk)
+
+            if together is not None:
+                together.start()
+                for k in again:
+                    together.add(lambda by, slices, k=k: again_one(k, slices, by),
+                                 lambda: None)
+                together.finish()
+                continue
+            for number, k in enumerate(again):
+                if self._spent():
+                    break
+                again_one(k, len(again) - number)
+        if together is not None:
+            together.close()
         finished = [(entry, walk, self._finish(walk)) for entry, walk in walks]
         for entry, walk, result in finished:
             drive_id, root = walk["drive_id"], walk["root"]
@@ -5043,6 +5140,10 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
                         help="plx-source-registry/v1 file: an estate run names every site its "
                              "sharepoint site entries name, by outcome, with the typed reason "
                              "of each one not captured (registry_sites)")
+    parser.add_argument("--walk-width", type=int, default=None,
+                        help="roots walked at once (1..%d; default %d, or 1 when reads are "
+                             "one at a time), never more than half the read width Graph's "
+                             "throttling leaves" % (MOST_WALKS, MOST_WALKS))
     parser.add_argument("--read-width", type=int, default=None,
                         help="most listed children a walk reads at once (1..8); default: "
                              "set by the source's own throttling up to 8 on the live "
@@ -5372,13 +5473,19 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
             most = 1 if transport.sender_injected else MOST_READS
         reads = (ReadWidth.inline() if most == 1 else ReadWidth(
             most=most, start=min(most, START_READS), throttled=transport.throttled_total))
+        # roots walked at once: as many as the reads allow (one at a time with an injected
+        # sender or inline reads, as before)
+        walk_width = getattr(args, "walk_width", None)
+        if walk_width is None:
+            walk_width = 1 if most == 1 else MOST_WALKS
         capture = SharePointCapture(store, reader_for, actor, site_drive=site_drive,
                                     estate=None if host is None else SharePointSites(api, host),
                                     max_content_bytes=scope.max_content_bytes,
                                     budget_seconds=getattr(args, "budget_seconds", None),
                                     monotonic=monotonic, sleep=sleep or time.sleep,
                                     read_content=getattr(args, "read_content", True),
-                                    extraction_processes=True, reads=reads)
+                                    extraction_processes=True, reads=reads,
+                                    walk_width=walk_width)
         capture.retry_first = retry_first
         if getattr(args, "named_originals", False):
             from integrations.case_original_receipts import sharepoint_items
@@ -5419,6 +5526,7 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
                       "request_mix": transport.request_mix(),
             "read_width": {"most": reads.most, "widest": reads.widest,
                            "narrowed": reads.narrowed},
+            "walk_width": capture.walk_width,
                       "throttle_hold": capture.throttle_hold,
                       "retry_after_waits": capture.retry_after_waits,
                       "retry_after_seconds": round(capture.retry_after_seconds, 1),
@@ -5560,6 +5668,7 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
             "request_mix": transport.request_mix(),
             "read_width": {"most": reads.most, "widest": reads.widest,
                            "narrowed": reads.narrowed},
+            "walk_width": capture.walk_width,
             "throttle_hold": capture.throttle_hold,
             # Throttled reads read again once after the source's own Retry-After wait.
             "retry_after_waits": capture.retry_after_waits,

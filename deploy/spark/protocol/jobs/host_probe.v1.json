@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "job_type": "host_probe",
+  "schema_version": 1,
+  "description": "A host's resources: CPUs, load, available memory, free disk on a folder (default the login's home), whether the test sandbox is installed, GPUs and each GPU's free memory as nvidia-smi says it (\"[N/A]\" on unified memory). Read-only.",
+  "inputs": {
+    "type": "object", "required": [], "additionalProperties": false,
+    "properties": {"disk": {"type": "string", "pattern": "^(~|/)[A-Za-z0-9._/@+-]*$"}}
+  },
+  "result": {
+    "type": "object",
+    "required": ["cpus", "load1", "mem_avail_kb", "disk_free_kb", "tests_ready", "gpus", "gpu_free"],
+    "additionalProperties": false,
+    "properties": {
+      "cpus": {"type": "integer", "minimum": 1},
+      "load1": {"type": "number", "minimum": 0},
+      "mem_avail_kb": {"type": "integer", "minimum": 0},
+      "disk_free_kb": {"type": "integer", "minimum": 0},
+      "tests_ready": {"type": "boolean"},
+      "gpus": {"type": "integer", "minimum": 0},
+      "gpu_free": {"type": "array", "items": {"type": "string", "maxLength": 40}}
+    }
+  }
+}

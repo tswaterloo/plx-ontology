@@ -1,9 +1,85 @@
 {
-  "why": "FINAL-PLAN L5: a change to any of these paths lands only with a human-recorded review PASS for its exact sha (review_add.sh <sha> PASS <reviewer> --human), on top of the independent review every change needs. The lander reads this list from origin/main before the batch merges anything, so a change cannot take itself off it. A path ending in / covers everything under it.",
-  "paths": [
-    "tools/security-paths.json",
-    "tools/reviews_ledger.py",
-    "deploy/ops/lander/batch_land.sh",
-    "deploy/ops/lander/review_add.sh"
-  ]
+  "why": "The risky paths (12-16, plx-ship): a lane that changes any of these lands only with a review PASS for its exact sha: needs=review takes an independent reviewer's (plx_ship.py review <sha> PASS <name>), needs=human a person's, recorded only by the supervisor with their own words (plx_ship.py review <sha> PASS supervisor --quote \"<words>\" --by <name>). Which group needs which is the owner's call (pending 12-16): change one word here; every other lane lands on its tests alone. The lander reads this list from origin/main before the batch merges anything, so a change cannot take itself off it. A path ending in / covers everything under it. Measured 12-16 over the 673 lane merges of the 14 days before: 131 touched one of these (migrations 42, crypto 34, record door 19, egress budget 15). A rename counts at both its old and new path.",
+  "groups": {
+    "lander and deploy": {
+      "needs": "review",
+      "paths": [
+        "tools/security-paths.json",
+        "tools/reviews_ledger.py",
+        "deploy/ops/lander/",
+        "deploy/release/",
+        "deploy/ops/host/units/user/plx-ship.service",
+        "deploy/ops/host/units/user/plx-batch-land.service"
+      ]
+    },
+    "migrations": {
+      "needs": "review",
+      "paths": [
+        "operating/pg/migrations/",
+        "operating/pg/ontology_migrate.py",
+        "ontology/step_migrate.py",
+        "ontology/schema_migrate.py",
+        "tools/digest_gate.py"
+      ]
+    },
+    "permissions": {
+      "needs": "human",
+      "paths": [
+        "operating/employee_permissions.py",
+        "operating/employee_permissions_entra.py",
+        "operating/employee_permissions_portal.py",
+        "operating/pg/permissions.py",
+        "operating/pg/rls.py",
+        "operating/pg/door.py",
+        "operating/pg/access_classes.py",
+        "operating/pg/business_views_access.py",
+        "operating/record_door/",
+        "operating/oidc_auth.py",
+        "operating/chunking/permissions.py",
+        "operating/search/authority.py",
+        "operator_api/auth.py",
+        "operator_api/team_access.py",
+        "operator_api/view_as.py",
+        "integrations/people_exclusion.py",
+        "integrations/people_exclusion.json"
+      ]
+    },
+    "money and writes": {
+      "needs": "review",
+      "paths": [
+        "operating/prepared_writes.py",
+        "ontology/write_gate.py",
+        "integrations/write_transports.py",
+        "integrations/graph_send.py",
+        "operating/autopilot_write.py",
+        "operating/autopilot_write_adapters.py",
+        "operating/autopilot_write_rules.json",
+        "operating/autopilot_payables.py",
+        "operating/assist_writes.py"
+      ]
+    },
+    "egress": {
+      "needs": "review",
+      "paths": [
+        "integrations/live_source_guard.py",
+        "integrations/plx_hub_guard.py",
+        "scripts/check_http_egress.py",
+        "deploy/egress/",
+        "deploy/ops/egress/",
+        "deploy/spark/egress_budget.json"
+      ]
+    },
+    "secrets": {
+      "needs": "human",
+      "paths": [
+        "deploy/aws_secrets/",
+        "deploy/crypto_service/",
+        "deploy/backup/root_secrets.sh",
+        "deploy/ops/secret_values.py",
+        "deploy/ops/secret_value_scan.py",
+        "deploy/ops/plx-mint-link",
+        "operating/crypto/"
+      ]
+    }
+  }
 }

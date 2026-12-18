@@ -30,6 +30,7 @@ import {
   markMadeFile,
   patchSharedItem,
   readNotices,
+  type GoneFile,
   type MadeFile,
   type SharedItem,
   type SharedNotice,
@@ -167,16 +168,16 @@ type CardMenu = { label: string; onSelect: () => void; danger?: boolean }[];
 
 /** The card's picture, as Claude's gallery draws it (measured from the owner's reference: the
  * band is half as tall as the card is wide; the sheet starts 22% down it, 76% of its width,
- * centred, rounded at the top and cut by the band's foot). The band is its kind's colour
- * (every kind has one, so no card sits on white or grey), rich but calm; the sheet a light
- * surface of it. Every
+ * centred, rounded at the top and cut by the band's foot). The band is its kind's own colour,
+ * deep and full as Claude's are (12-16 owner: the pale mixes read washed out), so no card
+ * sits on white, grey or a pastel; the sheet a light surface of it. Every
  * kind shows its own first page, slide or sheet the same way once the server has drawn it
  * (its top, cut to the sheet, softened); quiet skeleton lines only while it is drawn or when
  * it cannot be drawn. */
 function Preview({ state, tone, note, content }: { state: ThumbState | null; tone: string; note?: string | null; content?: React.ReactNode }) {
   const ready = state?.k === "ready" ? state : null;
   const t = tone;
-  const band = `color-mix(in srgb, ${t} 46%, #e9e7e1)`;
+  const band = `color-mix(in srgb, ${t} 86%, #0d0d0d)`;
   const sheet = `color-mix(in srgb, ${t} 4%, #ffffff)`;
   const ink = `color-mix(in srgb, ${t} 30%, #e6e5e0)`;
   return (
@@ -188,11 +189,11 @@ function Preview({ state, tone, note, content }: { state: ThumbState | null; ton
         {note ? (
           <SheetNote text={note} />
         ) : content ? (
-          <span className="block h-full opacity-90">{content}</span>
+          <span className="block h-full">{content}</span>
         ) : ready ? (
-          // its own first page, slide or sheet: the top, softened as Claude's is
+          // its own first page, slide or sheet: the top, as drawn
           // eslint-disable-next-line @next/next/no-img-element
-          <img alt="" src={ready.src} className="block h-full w-full object-cover object-left-top opacity-90 saturate-[0.85]" data-testid="library-thumb" />
+          <img alt="" src={ready.src} className="block h-full w-full object-cover object-left-top" data-testid="library-thumb" />
         ) : (
           <span className="block px-[9%] pt-[9%]" data-testid="library-skeleton">
             <span className="block h-[11px] w-[38%] rounded-full" style={{ background: ink }} />
@@ -443,7 +444,7 @@ function MadeCard({ file, chosen, act, hidden }: { file: MadeFile; chosen: boole
       hidden={hidden}
       title={label}
       pending={!name}
-      sub={closed && shown.k === "withheld" ? "Hidden from you now" : `${typeWord(file.kind)} · Edited ${ago(file.at)}`}
+      sub={closed && shown.k === "withheld" ? "Hidden from you now" : `${typeWord(file.kind)}${name && label !== stem(name) && label !== name ? ` · ${stem(name)}` : ""} · Edited ${ago(file.at)}`}
       preview={<Preview state={shown} tone={KIND_TONE[kindOf(file.kind)]} note={shown.k === "withheld" ? "Hidden from you now" : shown.k === "failed" ? shown.message : null} />}
       menu={menu}
       onOpen={() => act.open({ ...file, name })}
@@ -598,7 +599,7 @@ function Notices() {
   );
 }
 
-type Loaded = { made: MadeFile[]; mine: SharedItem[]; shared: SharedItem[]; notKept: string | null };
+type Loaded = { made: MadeFile[]; mine: SharedItem[]; shared: SharedItem[]; notKept: string | null; gone: GoneFile[] };
 
 export function Library() {
   const [data, setData] = useState<Loaded | null>(null);
@@ -611,6 +612,7 @@ export function Library() {
   const [renaming, setRenaming] = useState<{ title: string; save: (name: string) => Promise<void> } | null>(null);
   const [told, setTold] = useState<{ text: string; undo?: () => Promise<void> } | null>(null);
   const [showRemoved, setShowRemoved] = useState(false);
+  const [showGone, setShowGone] = useState(false);
   const referencedRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -629,6 +631,7 @@ export function Library() {
         mine: mine?.items ?? [],
         shared: shared?.items ?? [],
         notKept: made?.not_kept ? (made.not_kept_reason ?? null) : null,
+        gone: made?.gone ?? [],
       });
     });
     return () => ctl.abort();
@@ -735,7 +738,40 @@ export function Library() {
               empty={query.trim() ? "Nothing here matches that." : "Nothing shared with you yet. What a colleague shares with you shows here."}
             />
           </div>
-          {data.notKept && <p className="text-[12.5px] text-muted" data-testid="library-made-not-kept">{data.notKept}</p>}
+          {data.notKept && (
+            <section className="space-y-2" data-testid="library-made-not-kept">
+              <p className="text-[12.5px] text-muted">
+                {data.notKept}
+                {data.gone.length > 0 && (
+                  <>
+                    {" "}
+                    <button type="button" className="text-[12.5px] text-muted underline underline-offset-2 hover:text-fg" onClick={() => setShowGone((v) => !v)} aria-expanded={showGone}>
+                      {showGone ? "Hide them" : "Which ones"}
+                    </button>
+                  </>
+                )}
+              </p>
+              {showGone && (
+                <ul className="space-y-1" data-testid="library-gone">
+                  {data.gone.map((g, i) => (
+                    <li key={i} className="flex items-center gap-3 text-[13px]">
+                      <span className="min-w-0 flex-1 truncate text-muted">
+                        {g.name ?? "A file"}
+                        {g.at ? ` · made ${ago(g.at)}` : ""}
+                        {g.chat_title ? ` in "${g.chat_title}"` : ""}
+                        {g.elsewhere ? " · kept under another account" : ""}
+                      </span>
+                      {g.conversation_id && (
+                        <Link href={`/ask?c=${encodeURIComponent(g.conversation_id)}`} className="shrink-0 text-fg underline underline-offset-2">
+                          Open chat
+                        </Link>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
           {removed.length > 0 && (
             <section className="space-y-2" data-testid="library-removed">
               <button type="button" className="text-[12.5px] text-muted hover:text-fg" onClick={() => setShowRemoved((v) => !v)} aria-expanded={showRemoved}>

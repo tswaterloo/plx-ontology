@@ -761,9 +761,8 @@ def snapshot(write: Any, schema: str = "biz",
 
 
 def ensure_views(write: Any, schema: str = "biz") -> dict[str, bool]:
-    """Create/update guarded views ``<schema>_sql.po_value_snapshots`` (``plx_sql_reader``,
-    ``ai_only=True``) and ``<schema>_page.po_value_snapshots`` (``plx_page_reader``,
-    ``ai_only=False``) via ``door.view_ddl``."""
+    """Create/update guarded views ``<schema>_sql.po_value_snapshots`` (``plx_sql_reader``)
+    and ``<schema>_page.po_value_snapshots`` (``plx_page_reader``) via ``door.view_ddl``."""
     from operating.pg import door, sql_views
 
     schema = _schema(schema)
@@ -779,13 +778,13 @@ def ensure_views(write: Any, schema: str = "biz") -> dict[str, bool]:
     with write.transaction():
         if write.execute("SELECT to_regnamespace(%s)", (dst,)).fetchone()[0] is not None:
             made = sql_views.put(write, f"{dst}.{TABLE}",
-                                 door.view_ddl(write, v, schema, dst, ai_only=True))
+                                 door.view_ddl(write, v, schema, dst))
             sql_views.grant_select(write, sql_views.ROLE, f"{dst}.{TABLE}")
             out["sql"] = True
             made_any |= made
         if write.execute("SELECT to_regnamespace(%s)", (page,)).fetchone()[0] is not None:
             made = sql_views.put(write, f"{page}.{TABLE}",
-                                 door.view_ddl(write, v, schema, page, ai_only=False))
+                                 door.view_ddl(write, v, schema, page))
             sql_views.grant_select(write, sql_views.PAGE_ROLE, f"{page}.{TABLE}")
             out["page"] = True
             made_any |= made

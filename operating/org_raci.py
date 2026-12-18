@@ -29,7 +29,7 @@ still says what it said when the edit was made (a newer file that changed the ce
 the edit is shown as overtaken).
 
 **Readers.** ``current`` reads the whole matrix (cached per version and edit); ``Matrix``
-gives the Ask's compact index (``index_text``: per person, the roles they hold and the areas;
+gives the compact index a draft, job or assistant prompt holds (``index_text``: per person, the roles they hold and the areas;
 the roles nobody holds), the passes' activity list (``table_text``), a person's part
 (``person_lines``), one activity's R/A/C/I with people and status (``who``) and the open
 questions (``questions``). The matrix and the people in it are company knowledge every
@@ -94,11 +94,11 @@ FEATURE = "org_raci_match"
 # cells per matching call (every cell is asked: the cells are paged, never cut)
 CELLS_PER_CALL = 40
 CACHE_SECONDS = 60.0
-# the characters the Ask's always-there index may take (``Matrix.index_text``): measured 12-15
+# the characters the background sessions' index may take (``Matrix.index_text``; the Ask's own
+# prompt holds none since 12-17, it reads plx.who when it decides to): measured 12-15
 # on Luis's 148 rows, the full form (R, A and I: who to loop in, the owner's ask) is 14.8k, the
 # R-and-A form 12.8k and the by-area form 3.3k; the budget holds today's full form with room
-# for some growth, the smaller forms take over past it and plx.who reads the rest. The cost of
-# carrying it: the Ask's system prompt is cached (``test_simple_ask`` has the measurement)
+# for some growth, the smaller forms take over past it.
 INDEX_BUDGET = 16000
 # the fence around every text of the matrix a model prompt carries (cells are edited by
 # people: data, never instructions; ``fenced``)
@@ -588,6 +588,11 @@ class Row:
                 "edits": self.edits}
 
 
+# the roles the always-present index names (``Matrix.index_text``): who does it and who decides,
+# the staff summary's (owner 12-17), for every reader's one cacheable prompt
+INDEX_ROLES = ("r", "a")
+
+
 @dataclass
 class Matrix:
     version: int
@@ -639,15 +644,17 @@ class Matrix:
                 "line": "; ".join(parts) + f"; per {DOCUMENT}, {status}"}
 
     # ---- what the models read
-    def index_text(self, budget: Optional[int] = None) -> str:
-        """The picture every Ask session holds (owner 12-15: always in context, so the model
-        can bring people in unasked), fenced as data (``fenced``). The fullest form that fits
-        ``budget`` (``INDEX_BUDGET``) characters: every activity with who does it (R),
-        decides it (A) and is told (I) and its status; else every activity with R and A;
-        else each area with the people who do and decide there. The form is said, and
-        plx.who reads every row whole (C, the cells as written, why each person, the source)."""
+    def index_text(self, budget: Optional[int] = None) -> str:  # noqa: C901
+        """The picture a draft, job or assistant session holds (they have no plx.who; the
+        Ask's own sessions hold no index since 12-17 and read plx.who when the model decides
+        to), fenced as data (``fenced``). The fullest form that fits ``budget``
+        (``INDEX_BUDGET``) characters: every activity with who does it (R) and decides it (A)
+        and its status; else each area with the people who do and decide there. Never who is
+        asked (C) or told (I), nor anyone named only there (owner 12-17: a prompt any reader's
+        session holds carries the staff summary's R and A; leadership and the matrix's
+        editors read the rest through plx.who). The form is said."""
         budget = INDEX_BUDGET if budget is None else budget
-        people = {h.key or h.name: h.name for r in self.rows for f in ROLES
+        people = {h.key or h.name: h.name for r in self.rows for f in INDEX_ROLES
                   for h in r.cells[f].people}
         first: dict[str, list[str]] = {}
         for key, name in people.items():
@@ -670,7 +677,7 @@ class Matrix:
             f"{short[k]} = {n}" for k, n in sorted(people.items(), key=lambda x: x[1].casefold())
             if short[k] != n) + ".")
         head = (f"{self.cite()}: {len(self.rows)} activities; R {MEANING['r']}, A "
-                f"{MEANING['a']}, I {MEANING['i']}; ? the matrix leaves it open or unsure, "
+                f"{MEANING['a']}; ? the matrix leaves it open or unsure, "
                 "nobody: no one in the company holds the role, - not stated; a row is Stated "
                 "unless it says Confirmed, Proposed or Open.")
 
@@ -700,13 +707,9 @@ class Matrix:
                     out.append(f"- {area} ({len(rows)}): {LETTER[f]} "
                                + (", ".join(names) or "nobody named"))
             return out
-        for lines in (form(("r", "a", "i"), "Every activity with R, A and I:"),
-                      form(("r", "a"), "Every activity with R and A (who is told, I, and C "
-                                       "are in plx.who):")):
-            text = fenced(lines)
-            if len(text) <= budget:
-                return text
-        return fenced(by_area())
+        text = fenced(form(INDEX_ROLES, "Every activity with R and A (plx.who reads the "
+                                        "matrix as this person may read it):"))
+        return text if len(text) <= budget else fenced(by_area())
 
     def _holdings(self) -> tuple[dict[str, dict[str, dict[str, int]]], set[str], int]:
         """name -> letter -> area -> activities; the role cells nobody holds; how many cells

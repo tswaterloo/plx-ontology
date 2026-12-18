@@ -18,6 +18,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sqlite3
@@ -2531,7 +2532,8 @@ class PostgresKeptFactsTests(KeptFactsTests):
 class PostgresHopReachTests(unittest.TestCase):
     """On Postgres a hop reads its links by id first and its reached objects only by the
     ids those links name (``_link_pages``): every scan of ``objects`` in a hop statement
-    is an index read bounded by the reach's own ends (``= ANY``), never one driven by the
+    is an index read bounded by the reach's own ends (``= ANY``, or each read link's own
+    end, the links read by id, type and end first), never one driven by the
     planner's guess at the links (live: 182,671 loose name mentions hash-joined to 8 M
     objects, 2-4 GB of temp files a call), and the answers are SQLite's."""
 
@@ -2605,5 +2607,10 @@ class PostgresHopReachTests(unittest.TestCase):
             for node in nodes:
                 if node.get("Relation Name") != "objects":
                     continue
-                self.assertIn("ANY", str(node.get("Index Cond") or ""),
-                              f"objects read without the reach's ends: {node}\n{text[:600]}")
+                # by the reach's ends: their list (``= ANY``), or each read link's own end
+                # (``object_id = l.<end>``: the links are read by id, type and end first)
+                cond = str(node.get("Index Cond") or "")
+                self.assertTrue("ANY" in cond or re.fullmatch(
+                    r'\(object_id = (l(_\d+)?|"\*SELECT\* \d+")\.(from|to)_object\)', cond),
+                    f"objects read without the reach's ends: {text[:300]}\n"
+                    f"{node.get('Node Type')} {node.get('Alias')} cond={cond!r}")

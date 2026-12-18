@@ -111,10 +111,16 @@ def _start(host: str) -> str:
 START = _start("")   # the Spark's (kept for readers of the old name)
 
 
+# A step's bound (seconds) except the restore and the count: the cluster start, the roles, the
+# listing, the cleanup take seconds; past this one is hung.
+STEP_SECONDS = 7200
+
+
 def _ssh(host: str, script: str, *, stdin: Any = None, runner: Runner = subprocess.run,
-         timeout: int = 7200) -> subprocess.CompletedProcess:
+         timeout: int | None = STEP_SECONDS) -> subprocess.CompletedProcess:
     """``script`` in bash on ``host`` over ssh; ``local``: on this box, at idle IO priority and
-    nice 15 (nothing crosses the network)."""
+    nice 15 (nothing crosses the network). ``timeout`` None: no bound of its own (the unit's
+    ``TimeoutStartSec`` bounds the whole test)."""
     if host == LOCAL:
         cmd = ["ionice", "-c", "3", "nice", "-n", "15", "bash", "-c", _env_prefix(host) + script]
     else:
@@ -205,12 +211,17 @@ def restore_on(host: str, dump: Path, want: Mapping[str, Any], db: str, *, toc: 
             listing, _left = without_unavailable_extensions(toc, have)
             _ssh(host, f"cat > {listing_at}", stdin=_Text(listing), runner=runner)
             use = f"-L {listing_at} "
+        # The restore and the count have no bound of their own: they take as long as the
+        # dump's size and the host's IO allow (12-16: 51 min; 12-17, the box's disks at 90%
+        # all morning, a 2 h step bound killed it while it built its last indexes, with
+        # 1 h 58 min of the unit's 4 h left). The unit's TimeoutStartSec bounds the test.
         with (opener() if opener else open(dump, "rb")) as f:
             _ssh(host, f"pg_restore --exit-on-error --no-owner --no-privileges --no-tablespaces {use}-d {db}",
-                 stdin=f, runner=runner)
+                 stdin=f, runner=runner, timeout=None)
         sql = " UNION ALL ".join(
             f"SELECT '{t}', count(*) FROM {t.split('.')[0]}.{t.split('.')[1]}" for t in tables)
-        out = _ssh(host, f"psql -X -At -F '|' -d {db} -c {shlex.quote(sql)}", runner=runner)
+        out = _ssh(host, f"psql -X -At -F '|' -d {db} -c {shlex.quote(sql)}", runner=runner,
+                   timeout=None)
         counts = {}
         for line in out.stdout.splitlines():
             name, _, n = line.partition("|")

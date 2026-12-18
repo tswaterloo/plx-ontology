@@ -59,6 +59,13 @@ NARROW_ROWS = 20000
 # Each statement of that exact scan is cancelled past this (measured cold 2.8 s at 20k rows on
 # the 10% copy); the search then runs on the whole-table index instead.
 NARROW_TIMEOUT_MS = 5000
+# When a kind partition is read as the reader's slice (operating.pg.chunk_bits, migration 0157)
+# rather than walked (operating.search.retrievers._slice_rows): the cost of one walked
+# candidate over one slice row. Measured 12-17 live, cold: a staff reader's attachment walk
+# visited 23,574 candidates in 21.5 s (0.91 ms each: the vector row's page and the permission
+# index, random reads); the slice of the same reader's 126,729 attachment rows ranked in 36 ms
+# from memory (0.28 us a row), ~0.65 us a row with its index pages read from disk.
+SLICE_COST_RATIO = 1400.0
 # Each per-kind walk's ef_search (pgvector's cap is 1000): 400 gave recall@10 0.94, 800 0.99
 # on the 10% copy of the served chunks.
 KIND_EF_SEARCH = 800
@@ -182,6 +189,20 @@ def bq_candidates(need: int) -> int:
     return min(BQ_EF_CAP, max(need, min(BQ_MAX_CANDIDATES, max(BQ_MIN_CANDIDATES, 2 * need))))
 
 
+# The narrow table's walk (search.chunk_vectors, every kind partition) takes this many bit-index
+# candidates per row it keeps: measured 12-17 on sb4ec (1,417,230 real vectors of every kind,
+# 104 as queries, the 40 largest audiences visible, 160 kept): 2x kept (320) recall@10 0.988 /
+# recall@160 0.852, 4x 0.993 / 0.918, 6.25x (1,000) 0.995 / 0.946 at p50 75 / p90 88 ms;
+# today's halfvec index 0.968 / 0.948 at 470 / 1,330 ms.
+NARROW_BQ_FACTOR = 6
+
+
+def narrow_bq_candidates(keep: int) -> int:
+    """Bit-index candidates for a narrow walk that keeps ``keep`` rows (never fewer than
+    ``bq_candidates``; at most ``BQ_EF_CAP``, pgvector's ef_search bound)."""
+    return min(BQ_EF_CAP, max(bq_candidates(keep), NARROW_BQ_FACTOR * keep))
+
+
 def bq_order(column: str, query: str, dim: int) -> str:
     """The Hamming-distance ORDER BY expression; it must match the index expression
     ``(binary_quantize(embedding))::bit(dim)`` for the planner to use the index."""
@@ -294,16 +315,32 @@ def _narrow_knn(conn: psycopg.Connection, scope: SearchScope, vector: Sequence[f
             raise ValueError("knn_kinds_invalid")
         where.append("c.kind = ANY(%(kinds)s::text[]) AND v.kind = ANY(%(kinds)s::text[])")
         extra["kinds"] = list(kinds)
-    params = scope.params(**extra)
     distance = "v.embedding <=> %(q)s::halfvec"
     source = ("search.chunk_vectors v JOIN search.chunks c ON c.kind = v.kind "
               "AND c.content_sha = v.content_sha")
-    hnsw = (f"WITH hits AS MATERIALIZED (SELECT c.chunk_id AS id, {distance} AS d "
-            f"FROM {source} WHERE {' AND '.join(where)} ORDER BY {distance} "
-            f"LIMIT %(k)s) SELECT id, d FROM hits ORDER BY d, id")
+    dim = None
+    if bq_enabled():
+        row = conn.execute("SELECT a.atttypmod FROM pg_attribute a WHERE a.attrelid = "
+                           "'search.chunk_vectors'::regclass AND a.attname = 'embedding'"
+                           ).fetchone()
+        dim = int(row[0]) if row and row[0] and row[0] > 0 else None
+    if dim:
+        # PLX_SEARCH_BQ: the bit index's Hamming order yields the visible candidates, the
+        # stored halfvec's exact cosine orders them (retrievers._narrow_inner's measure)
+        extra["cand"] = cand = narrow_bq_candidates(k)
+        hnsw = (f"WITH hits AS MATERIALIZED (SELECT c.chunk_id AS id, v.embedding AS e "
+                f"FROM {source} WHERE {' AND '.join(where)} ORDER BY "
+                f"{bq_order('v.embedding', '%(q)s', dim)} LIMIT %(cand)s) "
+                "SELECT id, e <=> %(q)s::halfvec AS d FROM hits ORDER BY d, id LIMIT %(k)s")
+        ef = min(BQ_EF_CAP, max(ef_search, cand, NARROW_EF_SEARCH))
+    else:
+        hnsw = (f"WITH hits AS MATERIALIZED (SELECT c.chunk_id AS id, {distance} AS d "
+                f"FROM {source} WHERE {' AND '.join(where)} ORDER BY {distance} "
+                f"LIMIT %(k)s) SELECT id, d FROM hits ORDER BY d, id")
+        ef = min(1000, max(ef_search, k, NARROW_EF_SEARCH))
+    params = scope.params(**extra)
     with conn.transaction():
-        search_defaults(conn, ef_search=min(1000, max(ef_search, k, NARROW_EF_SEARCH)),
-                        max_scan_tuples=max_scan_tuples, local=True)
+        search_defaults(conn, ef_search=ef, max_scan_tuples=max_scan_tuples, local=True)
         # each partition's walk feeds a merge that takes its input as sorted: relaxed order
         # let a merge cut the nearest rows off (1 of 20 live queries, full-scale copy 11-21)
         conn.execute("SET LOCAL hnsw.iterative_scan = strict_order")

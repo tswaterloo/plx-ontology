@@ -286,7 +286,9 @@ class AskMixin:
         budget = budget or ask_reopen.Budget()
         sql_handles = [h for h in handles if h.startswith("sql://")]
         row_handles = [h for h in handles if h.startswith("record://")]
-        other_handles = [h for h in handles if not h.startswith(("sql://", "record://"))]
+        from . import who_tool   # the who-does-what matrix: open to every reader it serves
+        other_handles = [h for h in handles if not h.startswith(("sql://", "record://"))
+                         and not who_tool.open_to(reader, h)]
         if sql_handles or row_handles or shared_owner_key is not None:
             why, again = ask_reopen.check(self, reader, answer or {}, sql_handles,
                                           self._ask_door_mark(reader), budget,
@@ -383,6 +385,7 @@ class AskMixin:
         batch.files = [_attached_kept(self, reader, f)
                        if f.data else
                        dataclasses.replace(f, data=None, whole=None) for f in batch.files]
+        batch.files = [_keep_copy(self, reader, f) for f in batch.files]
         return batch
 
     def _ocr_rest(self, reader: Reader, citation: str) -> bool:
@@ -609,6 +612,50 @@ def value_source(source: m.Source, value: Mapping[str, Any]) -> m.Source:
     if isinstance(system, str) and system != source.system and system in get_args(m.System):
         return source.model_copy(update={"system": system})
     return source
+
+
+def _keep_copy(backend: Any, reader: Optional[Reader], f: "ask_attachments.Attached"
+               ) -> "ask_attachments.Attached":
+    """``f`` with ``file_id``: the file as it arrived, kept as the reader's own copy in the
+    one store of made things (the same rule as every made file: theirs only), so the
+    question shows it and opens it later, in a reopened chat too (12-16: a pasted image
+    had no stored copy, so a reopened chat could not show or open it). The copy
+    ``_keep_attached`` already kept is the same item (same content). Nothing kept, and no
+    ``file_id``, for a session that is not the person's own (viewing as someone, the
+    canary) or with no store; a store that refuses is logged and said by the missing
+    ``file_id`` (the turn then shows the file's name without opening it). The bytes are
+    dropped either way."""
+    from operating.instruct_files import file_name
+    from .feedback import _ADDRESS
+    session = getattr(reader, "session", None)
+    uploads = getattr(backend, "_uploads", None)
+    data = f.original
+    if reader is None or not data or not callable(uploads) \
+            or getattr(session, "view_as", False) or getattr(session, "canary", False):
+        return dataclasses.replace(f, original=None)
+    kind = _attachment_kind(f)
+    try:
+        same = not kind or f.name.lower().endswith("." + kind)
+        row = uploads().prepare(reader.key, name=f.name if same else file_name(f.name, kind),
+                                kind=kind, data=data, target=None, origin="ask_attachment",
+                                source="upload", people=sorted(
+                                    {a.lower() for a in _ADDRESS.findall(f.text or "")}))
+    except Exception as exc:  # noqa: BLE001 - the answer still reads it; said in the log
+        logging.getLogger("operator_api.ask").warning(
+            "an attached file's copy was not kept: %s", type(exc).__name__)
+        return dataclasses.replace(f, original=None)
+    return dataclasses.replace(f, original=None, file_id=str(row["file_id"]))
+
+
+def _attachment_kind(f: "ask_attachments.Attached") -> str:
+    """The kept copy's file kind: its name's own extension when the store knows it, else
+    the kind its bytes were read as (a pasted picture named without one: its media type)."""
+    from operating.instruct_files import CONTENT_TYPES
+    ext = f.name.rsplit(".", 1)[-1].lower() if "." in f.name else ""
+    if ext in CONTENT_TYPES:
+        return ext
+    media = (f.media_type or "").split(";")[0].strip().lower()
+    return next((k for k, v in CONTENT_TYPES.items() if v.split(";")[0] == media), "")
 
 
 def _attached_kept(backend: Any, reader: Reader, f: "ask_attachments.Attached"

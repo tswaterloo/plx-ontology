@@ -26,7 +26,8 @@ text the box holds (HARD20 h07, 11-21: 19 of 20 random SharePoint PDFs have text
 none on a Spark).
 
 How, per file, all read-only on the box:
-* a SQLite store in WAL mode: ``sqlite3_rsync`` (SQLite 3.54) over ssh with compression. It
+* a SQLite store in WAL mode: ``sqlite3_rsync`` (SQLite 3.54) over ssh through this script's
+  own zlib pipe (``--transport zlib``, below). It
   reads the store inside one read transaction (a consistent snapshot; writers carry on, a
   checkpoint only waits to truncate the WAL) and sends only the pages that differ, so a re-run
   moves what changed since the last one. The copy is updated in a transaction: a run reading it
@@ -35,6 +36,19 @@ How, per file, all read-only on the box:
   copies, so only files up to ``ROLLBACK_MAX`` bytes; bigger ones are reported ``skipped``),
   then rsync.
 * any other file: rsync (temp name, then rename).
+
+The zlib pipe (``--zpipe``, what ``sqlite3_rsync --ssh`` runs from the box): OpenSSH's own
+compression (``ssh -C``) packed the pages this sends to 0.65 of their size (12-17, ssh -v on
+3,000 random source-mirror pages: 12,291,508 -> 7,942,973 bytes; the 12-17 08:52 UTC run sent
+24.0 GB of pages and the meter counted 15.1 GB), while one zlib stream over the same pages
+packs them to 0.14-0.15 (level 6, flushed after every read so the protocol's round trips never
+wait). So the box runs ssh WITHOUT -C and both ends pass the bytes through one zlib stream per
+direction: the same pages cross at ~0.15 of their size (~4x fewer bytes leave AWS). The far end
+is this pipe's code handed to the Spark's python3 on the ssh command line (nothing to install
+there); a far end that cannot run it fails the store (the unit fails and alarms), never a quiet
+fall back to plain ssh. Each store's result carries ``wire`` (the compressed bytes this pipe
+wrote toward the Spark), and the summary ``wire_bytes`` (``wire`` plus rsync's own compressed
+counts). The relay between the Sparks (``--via``) keeps plain ``ssh -C``: that LAN costs nothing.
 
 Prints one JSON line per file and a summary line; exit 1 when any file failed.
 """
@@ -49,7 +63,9 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -94,6 +110,147 @@ DENY = re.compile(
     r")(/|$)", re.I)
 BLOB_DIRS = re.compile(r"(^|/)(blobs|blobs\.nvme)(/|$)")
 SQLITE_MAGIC = b"SQLite format 3\x00"
+TRANSPORTS = ("zlib", "ssh")
+ZLIB_LEVEL = 6          # measured 12-17: 0.139-0.147 of the pages at 41-73 MB/s (9: 0.135-0.143
+                        # at 18-35 MB/s; 1: 0.165-0.174); the link moves ~5 MB/s
+PIPE_READ = 1 << 16
+STATS_ENV = "PLX_ZPIPE_STATS"   # where the box end of the pipe appends its byte counts
+
+
+# --- the zlib pipe ---------------------------------------------------------------------------
+# ``_pump`` and ``_far_end`` are also the code the Spark end runs (``_far_source``): they use
+# only os, sys, subprocess, threading and zlib, and nothing else from this file.
+
+def _pump(src, dst, pack, counts, failed):
+    """Copy fd ``src`` to fd ``dst`` until EOF, packing (``pack`` True: one zlib stream, flushed
+    after every read so nothing waits in a buffer) or unpacking it. ``counts`` gets [bytes read,
+    bytes written]. A stream that ends before its zlib end, or carries bytes after it, sets
+    ``failed`` (a cut connection is an error, never a short copy); a reader gone away ends the
+    copy (its process reports its own exit)."""
+    import os
+    import zlib
+    z = zlib.compressobj(ZLIB_LEVEL) if pack else zlib.decompressobj()
+
+    def put(data):
+        view = memoryview(data)
+        while view:
+            view = view[os.write(dst, view):]
+    try:
+        while True:
+            data = os.read(src, PIPE_READ)
+            if not data:
+                break
+            counts[0] += len(data)
+            if pack:
+                out = z.compress(data) + z.flush(zlib.Z_SYNC_FLUSH)
+            else:
+                if z.eof:
+                    failed.set()
+                    break
+                out = z.decompress(data)
+            counts[1] += len(out)
+            put(out)
+        if pack:
+            out = z.flush(zlib.Z_FINISH)
+            counts[1] += len(out)
+            put(out)
+        elif counts[0] and (not z.eof or z.unused_data):
+            failed.set()
+    except BrokenPipeError:
+        pass
+    except (OSError, zlib.error):
+        failed.set()
+    finally:
+        try:
+            os.close(dst)
+        except OSError:
+            pass
+
+
+def _far_end(command):
+    """The Spark end: run ``command`` with sh (as ssh would) and unpack stdin into it, pack its
+    stdout back; exit with its code, or 255 when a stream broke."""
+    import os
+    import subprocess
+    import sys
+    import threading
+    proc = subprocess.Popen(["/bin/sh", "-c", command], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE)
+    failed = threading.Event()
+    down = threading.Thread(target=_pump, args=(0, os.dup(proc.stdin.fileno()), False,
+                                                [0, 0], failed), daemon=True)
+    up = threading.Thread(target=_pump, args=(proc.stdout.fileno(), os.dup(1), True,
+                                              [0, 0], failed))
+    proc.stdin.close()
+    os.close(1)
+    down.start()
+    up.start()
+    code = proc.wait()
+    up.join()
+    sys.exit(255 if failed.is_set() else code)
+
+
+def _far_source() -> str:
+    """The far end's program, given to ``python3 -I -c`` on the Spark."""
+    import inspect
+    return (f"ZLIB_LEVEL = {ZLIB_LEVEL}\nPIPE_READ = {PIPE_READ}\n"
+            + inspect.getsource(_pump) + inspect.getsource(_far_end)
+            + "import sys\n_far_end(sys.argv[1])\n")
+
+
+def zpipe(argv: list[str], config: str | None = None, stats: str | None = None) -> int:
+    """What ``sqlite3_rsync --ssh`` runs: ``-e none [-p PORT] HOST WORD...``. Runs ssh (no -C)
+    to HOST with the far end, and packs/unpacks both directions. An option it does not know
+    fails (255) rather than being passed on unread."""
+    opts: list[str] = []
+    rest = list(argv)
+    while rest and rest[0].startswith("-"):
+        if rest[0] in ("-e", "-p") and len(rest) > 1:
+            opts += rest[:2]
+            rest = rest[2:]
+        else:
+            print(f"spark_state_sync --zpipe: unknown ssh option {rest[0]!r}", file=sys.stderr)
+            return 255
+    if len(rest) < 2:
+        print("spark_state_sync --zpipe: needs HOST and a command", file=sys.stderr)
+        return 255
+    host, command = rest[0], " ".join(rest[1:])
+    far = "python3 -I -c " + shlex.quote(_far_source()) + " " + shlex.quote(command)
+    cmd = (ssh_base(config) if config else ssh_base()) + opts + [host, far]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    failed = threading.Event()
+    out_counts, in_counts = [0, 0], [0, 0]
+    up = threading.Thread(target=_pump, args=(0, os.dup(proc.stdin.fileno()), True,
+                                              out_counts, failed), daemon=True)
+    down = threading.Thread(target=_pump, args=(proc.stdout.fileno(), os.dup(1), False,
+                                                in_counts, failed))
+    proc.stdin.close()
+    up.start()
+    down.start()
+    code = proc.wait()
+    down.join()
+    if stats:
+        with open(stats, "a") as f:
+            f.write(json.dumps({"raw_out": out_counts[0], "wire_out": out_counts[1],
+                                "wire_in": in_counts[0], "raw_in": in_counts[1],
+                                "code": code, "failed": failed.is_set()}) + "\n")
+    return 255 if failed.is_set() else code
+
+
+def zpipe_wire(stats: str) -> int | None:
+    """The compressed bytes the pipe wrote toward the Spark for one store (all its ssh runs:
+    sqlite3_rsync retries once with a PATH prefix); None when nothing was recorded."""
+    try:
+        lines = Path(stats).read_text().splitlines()
+    except OSError:
+        return None
+    total = None
+    for line in lines:
+        try:
+            total = (total or 0) + int(json.loads(line)["wire_out"])
+        except (ValueError, KeyError, TypeError):
+            return None
+    return total
 
 
 def ssh_base(config: str = SSH_CONFIG) -> list[str]:
@@ -191,11 +348,12 @@ def plan(state: Path, *, blobs: bool = False, only: tuple[str, ...] = (),
     return out
 
 
-def _run(cmd: list[str], *, timeout: float, keep: str = "") -> tuple[int, str]:
+def _run(cmd: list[str], *, timeout: float, keep: str = "",
+         env: dict | None = None) -> tuple[int, str]:
     """(exit code, the last 400 characters of stderr else stdout); ``keep="stdout"``: stdout
     whole, then stderr (rsync --stats prints its byte counts on stdout)."""
     try:
-        got = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        got = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return 124, "timeout"
     if keep == "stdout":
@@ -239,9 +397,13 @@ def remote_sizes(host: str, dest: str, rels: list[str]) -> dict[str, int]:
     return out
 
 
-def sync_wal(state: Path, rel: str, host: str, dest: str, wrapper: str) -> dict:
+def sync_wal(state: Path, rel: str, host: str, dest: str, wrapper: str,
+             stats: str | None = None) -> dict:
+    """``stats``: a fresh file the zlib pipe appends its counts to (``--transport zlib``)."""
+    env = None if stats is None else {**os.environ, STATS_ENV: stats}
     code, msg = _run([RSYNC_BIN, str(state / rel), f"{host}:{dest}/{rel}", "--exe", REMOTE_RSYNC_BIN,
-                      "--ssh", wrapper, "--wal-only", "-v"], timeout=6 * 3600)
+                      "--ssh", wrapper, "--wal-only", "-v"], timeout=6 * 3600, env=env)
+    wire = zpipe_wire(stats) if stats is not None else None
     if code != 0 and not (state / rel).exists():
         # a transient store removed between the listing and its copy is skipped; a store still
         # present that cannot be synced still fails
@@ -249,6 +411,7 @@ def sync_wal(state: Path, rel: str, host: str, dest: str, wrapper: str) -> dict:
     sent = re.search(r"sent ([\d,]+) bytes, received ([\d,]+) bytes", msg)
     return {"state": "ok" if code == 0 else "failed", "code": code,
             "sent": int(sent.group(1).replace(",", "")) if sent else None,
+            **({} if stats is None else {"wire": wire}),
             **({} if code == 0 else {"error": msg})}
 
 
@@ -294,7 +457,7 @@ def sync_files(state: Path, rels: list[str], host: str, dest: str) -> dict:
     rsync (exit 24 vanished, or exit 23 with listed paths now absent) is pruned and retried once
     so a live rotation does not fail the sync; any remaining error still fails."""
     if not rels:
-        return {"state": "ok", "files": 0}
+        return {"state": "ok", "files": 0, "sent": 0}
 
     def run_batch(batch: list[str]) -> tuple[int, str]:
         with tempfile.NamedTemporaryFile("w", suffix=".list", delete=False) as f:
@@ -332,6 +495,9 @@ def sync_files(state: Path, rels: list[str], host: str, dest: str) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["--zpipe"]:
+        return zpipe(argv[1:], stats=os.environ.get(STATS_ENV) or None)
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--host", required=True, choices=("s7d3d", "sb4ec"))
     ap.add_argument("--state", default=STATE)
@@ -342,6 +508,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="only the extracted text of captured files, not the file bodies")
     ap.add_argument("--only", action="append", default=[])
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--transport", choices=TRANSPORTS, default="zlib",
+                    help="zlib: sqlite3_rsync through this script's zlib pipe (ssh without -C; "
+                         "~0.15 of the pages cross); ssh: plain ssh -C (~0.65; the --via relay's "
+                         "LAN, which costs nothing)")
     ap.add_argument("--via", choices=("s7d3d", "sb4ec"), default=None,
                     help="make --host's copy from this Spark's copy over the Sparks' LAN "
                          "(the box sends commands only)")
@@ -374,7 +544,11 @@ def main(argv: list[str] | None = None) -> int:
     wrapper_dir = tempfile.mkdtemp(prefix="plx-spark-sync-")  # tmp-lint: standalone sync script, removed in its own finally
     wrapper = os.path.join(wrapper_dir, "ssh")
     with open(wrapper, "w") as f:   # sqlite3_rsync runs --ssh as one program name
-        f.write("#!/bin/sh\nexec " + shlex.join(ssh_base() + ["-C"]) + ' "$@"\n')
+        if a.transport == "zlib":
+            f.write("#!/bin/sh\nexec " + shlex.join([sys.executable, "-I", os.path.abspath(__file__),
+                                                     "--zpipe"]) + ' "$@"\n')
+        else:
+            f.write("#!/bin/sh\nexec " + shlex.join(ssh_base() + ["-C"]) + ' "$@"\n')
     os.chmod(wrapper, 0o700)
     started = time.time()
     failed = 0
@@ -391,7 +565,11 @@ def main(argv: list[str] | None = None) -> int:
         if seeded and seeded["state"] != "ok":
             res = seeded
         elif r["kind"] == "wal":
-            res = sync_wal(state, r["rel"], a.host, a.dest, wrapper)
+            stats = None
+            if a.transport == "zlib":
+                fd, stats = tempfile.mkstemp(prefix="zpipe-", dir=wrapper_dir)
+                os.close(fd)
+            res = sync_wal(state, r["rel"], a.host, a.dest, wrapper, stats)
             if seeded:
                 res["seed"] = seeded
         else:
@@ -437,16 +615,23 @@ def sent_summary(results: list[dict]) -> dict:
     failed copy), said, never counted as zero silently."""
     known = [r for r in results if isinstance(r.get("sent"), int)]
     top = sorted(known, key=lambda r: -r["sent"])[:8]
+    # what left for the Spark after compression: the zlib pipe's own count for a store,
+    # rsync's (already compressed) count for files; a store synced over plain ssh -C has no
+    # count of its own (``wire_unknown``)
+    wired = [r.get("wire") if "wire" in r or r.get("kind") == "wal" else r.get("sent")
+             for r in results]
     return {"sent_bytes": sum(r["sent"] for r in known),
             "sent_top": [[r.get("rel"), r["sent"]] for r in top],
-            "sent_unknown": len(results) - len(known)}
+            "sent_unknown": len(results) - len(known),
+            "wire_bytes": sum(w for w in wired if isinstance(w, int)),
+            "wire_unknown": sum(1 for w in wired if not isinstance(w, int))}
 
 
 def relay_command(a: argparse.Namespace) -> str:
     """The command run on ``a.via``: this script over its copy toward ``a.host``, with its LAN
     ssh settings and its own sqlite3_rsync."""
     args = ["--host", a.host, "--state", f"$HOME/{a.dest}", "--dest", a.dest,
-            "--jobs", str(a.jobs)]
+            "--jobs", str(a.jobs), "--transport", "ssh"]
     args += ["--blobs"] if a.blobs else []
     args += ["--text-blobs"] if a.text_blobs else []
     for o in a.only:

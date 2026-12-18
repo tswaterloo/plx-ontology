@@ -290,8 +290,11 @@ class StateStores(Keyed, unittest.TestCase):
             self.assertEqual(found, sorted(app_seal.STATE_READERS[store]), store)
 
 
-# what a module calls to open (or, a writer, to seal) the sealed values it touches
-OPENS = ("opened_sql", "relation", "sealed_sql", "seal_row", "seal_rows", "items_sql", "item_sql")
+# what a module calls to open (or, a writer, to seal) the sealed values it touches: in the
+# database (opened_sql, relation, items_sql, item_sql) or in its own process (open_values,
+# open_one: operating.made_migrate opens the sealed Assist plans 0154 hands it)
+OPENS = ("opened_sql", "relation", "sealed_sql", "seal_row", "seal_rows", "items_sql", "item_sql",
+         "open_values", "open_one")
 
 
 class Census(unittest.TestCase):

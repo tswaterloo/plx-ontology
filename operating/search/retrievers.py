@@ -211,8 +211,9 @@ def dense(conn: Any, scope: dict[str, Any], vectors: Sequence[Sequence[float]], 
         if lend is not None:
             return _narrow_walks(conn, lend, scope, vectors, model, limit, dim, deep,
                                  ef_search, timeout_ms=timeout_ms)
-        return _dense_run(conn, scope, vectors, model, limit, dim, deep, False, "vectors",
-                          ef_search, timeout_ms=timeout_ms)
+        return _dense_run(conn, scope, vectors, model, limit, dim, deep,
+                          dim is not None and pgd.bq_enabled(), "vectors", ef_search,
+                          timeout_ms=timeout_ms)
     if dim is not None and _bits_reader(conn, scope):
         # a reader of only part of the audience units (operating.pg.reader_bits): their
         # own rows in Hamming order, the best re-checked with the full vector; bounded
@@ -284,9 +285,9 @@ def _dense_run(conn: Any, scope: dict[str, Any], vectors: Sequence[Sequence[floa
         # distance order, each joined to the chunks holding its text, the reader's
         # permission predicate on the chunk row (a vector alone names no chunk); the walk
         # goes on (iterative scan) until ``deep`` visible chunks or max_scan_tuples
-        cand = 0
-        inner = _narrow_inner()
-        ef = _narrow_ef(ef_search, deep)
+        cand = pgd.narrow_bq_candidates(deep) if bq else 0
+        inner = _narrow_inner(bq_dim=dim if bq else None)
+        ef = _narrow_ef(ef_search, deep, cand)
     elif shape == "exact":
         # PLX_SEARCH_KINDS, a narrow reader: the exact nearest of the visible rows ("+ 0"
         # keeps the planner off the HNSW indexes; the audience btree finds the rows).
@@ -365,12 +366,31 @@ def _dense_run(conn: Any, scope: dict[str, Any], vectors: Sequence[Sequence[floa
     return sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
 
 
-def _narrow_inner(part: str = "") -> str:
+def _narrow_inner(part: str = "", bq_dim: int | None = None) -> str:
     """The narrow table's nearest visible chunks (``chunk_id, s``, at most ``deep``, nearest
     first): the vectors' HNSW in distance order, each joined to the chunks holding its text,
     the reader's permission predicate on the chunk row (a vector alone names no chunk); the
     walk goes on (iterative scan) until ``deep`` visible chunks or max_scan_tuples. ``part``:
-    a condition on ``v.kind`` naming the kind partitions walked (all of them when empty)."""
+    a condition on ``v.kind`` naming the kind partitions walked (all of them when empty).
+
+    ``bq_dim`` (``PLX_SEARCH_BQ``, ``operating.pg.dense``): the walk is the bit index's
+    (Hamming order of the sign bits, ``%(cand)s`` visible candidates) and the stored halfvec's
+    exact cosine orders them; the same predicate, the same rows (``narrow_bq_candidates``
+    holds the measure: equal recall of the whole list, better at its top, 6-15x faster; the
+    bit index 16% of the halfvec one's size)."""
+    if bq_dim is not None:
+        from operating.pg.dense import bq_order
+        return f"""SELECT h.chunk_id, 1 - (h.embedding <=> %(v)s::halfvec) AS s
+                FROM (SELECT c.chunk_id, v.embedding
+                      FROM search.chunk_vectors v
+                      JOIN search.chunks c ON c.kind = v.kind AND c.content_sha = v.content_sha
+                      WHERE v.embed_model = %(model)s AND {PERM} {KINDS}
+                        AND (%(kinds)s::text[] IS NULL OR v.kind = ANY(%(kinds)s::text[]))
+                        {part}
+                      ORDER BY {bq_order("v.embedding", "%(v)s", int(bq_dim))}
+                      LIMIT %(cand)s) h
+                ORDER BY h.embedding <=> %(v)s::halfvec, h.chunk_id
+                LIMIT %(deep)s"""
     return f"""SELECT c.chunk_id, 1 - (v.embedding <=> %(v)s::halfvec) AS s
                 FROM search.chunk_vectors v
                 JOIN search.chunks c ON c.kind = v.kind AND c.content_sha = v.content_sha
@@ -380,9 +400,144 @@ def _narrow_inner(part: str = "") -> str:
                 LIMIT %(deep)s"""
 
 
-def _narrow_ef(ef_search: int, deep: int) -> int:
+# The index that finds a reader's rows of one kind (migration 0151): with it a kind partition
+# whose rows the reader may not read is not walked, and one where they may read few is
+# scanned exactly. 12-16 live: every staff search's dense list ran past its 8 s limit
+# (QueryCanceled, 95 of 95 staff searches in 24 h) because the HNSW walk of a partition
+# they hold no row of (mail, meetings: 0 rows for a staff reader with no captured mailbox)
+# read max_scan_tuples candidates, each joined to its chunk, to find none: 12.5 s for
+# mail, 6.6 s for meetings, and teams 7.2 s for 14 of their 2,016 rows.
+KIND_AUDIENCE_INDEX = "chunks_kind_audience"
+
+
+def _kind_reads(conn: Any, scope: dict[str, Any], kinds: Sequence[str], *,
+                slices: Any = frozenset(), want: int = 0,
+                lend: Callable[[], Any] | None = None,
+                slots: "WalkSlots | None" = None) -> dict[str, str]:
+    """Per kind partition: "none" (no row of it is in the reader's audience units: none they
+    may read), "slice" (a kind of ``slices``, ``chunk_bits.ready_kinds``, where the reader's
+    rows are few against the kind: ranked over those rows only, ``_kind_slice``; at most
+    ``_slice_rows`` of them), "exact" (no slice; at most ``dense.NARROW_ROWS`` such rows: every
+    one compared under the full permission predicate, ``_kind_exact``) or "walk" (the HNSW
+    walk). Counted through ``KIND_AUDIENCE_INDEX`` (index only, stopped past the bound; the
+    markings are left to the read, so the count is never below what the reader may read);
+    without that index every partition is walked, as before. ``want``: the candidates one
+    walk must find visible. ``lend``: each kind counted on a lent connection, all at once
+    (holding one of the host-wide ``slots``), else one after another on ``conn``."""
     from operating.pg import dense as pgd
-    return min(max(int(ef_search), deep, pgd.NARROW_EF_SEARCH), 1000)
+    if not kinds or not _has_kind_audience_index(conn):
+        return {}
+    sizes = {}
+    if slices:
+        from operating.pg import chunk_bits
+        sizes = chunk_bits.kind_sizes(conn)
+
+    def bound(kind: str) -> int:
+        if kind in slices:
+            return max(pgd.NARROW_ROWS, _slice_rows(sizes.get(kind, 0.0), want))
+        return pgd.NARROW_ROWS
+
+    def count(c: Any, kind: str) -> str:
+        most = bound(kind)
+        n = int(c.execute(
+            "SELECT count(*) FROM (SELECT 1 FROM search.chunks c WHERE c.kind = %(k)s "
+            "AND c.audience_key = ANY(%(allowed)s::text[]) LIMIT %(n)s) x",
+            {"k": kind, "allowed": list(scope["allowed"]), "n": most + 1}).fetchone()[0])
+        if n == 0:
+            return "none"
+        if n <= most:
+            return "slice" if kind in slices else "exact"
+        return "walk"
+
+    if lend is None:
+        return {kind: count(conn, kind) for kind in kinds}
+    slots = WALK_SLOTS if slots is None else slots
+
+    def lent(kind: str) -> str:
+        with slots.hold(conn), lend() as c:
+            return count(c, kind)
+    pool = _walk_pool()
+    futures = {kind: pool.submit(lent, kind) for kind in kinds}
+    return {kind: future.result() for kind, future in futures.items()}
+
+
+def _slice_rows(size: float, want: int) -> int:
+    """The most rows of a kind a reader may hold for their slice to be read rather than the
+    kind's walk (``size``: the kind's vectors; ``want``: the candidates the walk must find
+    visible). The walk of a reader holding ``n`` of ``size`` visits about ``want * size / n``
+    vectors (each a random read of its row, then the permission check); the slice reads
+    ``n`` rows in index order: the slice is cheaper while ``n * n <= want * size *
+    dense.SLICE_COST_RATIO``."""
+    from operating.pg import dense as pgd
+    if size <= 0 or want <= 0:
+        return 0
+    return int(math.sqrt(float(want) * float(size) * pgd.SLICE_COST_RATIO))
+
+
+def _kind_slice(kind: str, dim: int) -> str:
+    """The reader's rows of one kind (``search.chunk_bits``, migration 0157: their audience
+    units' rows, read from the index alone) in Hamming order of the sign bits, the best
+    ``%(cand)s`` text hashes checked again on the chunk rows holding them under the full
+    permission predicate and ordered by the stored vector's exact cosine: the same
+    ``chunk_id, s`` nearest first as ``_narrow_inner``. A hash in two of the reader's units is
+    one candidate. ``kind`` is one of the catalog's partitions (checked against
+    ``chunk_vectors.KIND`` by the caller)."""
+    return f"""SELECT c.chunk_id, 1 - (v.embedding <=> %(v)s::halfvec) AS s
+                FROM (SELECT DISTINCT b.content_sha FROM (
+                        SELECT b.content_sha FROM search.chunk_bits b
+                        WHERE b.kind = '{kind}' AND b.audience_key = ANY(%(allowed)s::text[])
+                          AND b.embed_model = %(model)s
+                        ORDER BY b.bits <~> binary_quantize(%(v)s::halfvec)::bit({int(dim)}),
+                                 b.content_sha
+                        LIMIT %(cand)s) b) b
+                JOIN search.chunks c ON c.content_sha = b.content_sha AND c.kind = '{kind}'
+                JOIN search.chunk_vectors v ON v.kind = '{kind}'
+                     AND v.content_sha = b.content_sha AND v.embed_model = %(model)s
+                WHERE {PERM} {KINDS}
+                ORDER BY v.embedding <=> %(v)s::halfvec, c.chunk_id
+                LIMIT %(deep)s"""
+
+
+def _has_kind_audience_index(conn: Any) -> bool:
+    """``KIND_AUDIENCE_INDEX`` is built and valid (cached a few minutes per database)."""
+    key = (_db(conn), "kind_audience_index")
+    now = time.monotonic()
+    with _INDEX_LOCK:
+        hit = _INDEX_SEEN.get(key)
+        if hit is not None and now - hit[0] < 300:
+            return hit[1]
+    row = conn.execute(
+        "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'search' "
+        "AND c.relname = %s", (KIND_AUDIENCE_INDEX,)).fetchone()
+    ok = bool(row and row[0])
+    with _INDEX_LOCK:
+        _INDEX_SEEN[key] = (now, ok)
+    return ok
+
+
+_INDEX_SEEN: dict[tuple, tuple[float, bool]] = {}
+_INDEX_LOCK = threading.Lock()
+
+
+def _kind_exact(kind: str) -> str:
+    """The reader's rows of one kind, every one compared with the question (the same
+    ``chunk_id, s`` nearest first as ``_narrow_inner``: the exact nearest instead of the
+    walk's approximation); "+ 0" keeps the planner off the HNSW index, the reader's rows are
+    found through ``KIND_AUDIENCE_INDEX``. ``kind`` is one of the catalog's partitions
+    (checked against ``chunk_vectors.KIND`` by the caller)."""
+    return f"""SELECT c.chunk_id, 1 - (v.embedding <=> %(v)s::halfvec) AS s
+                FROM search.chunks c
+                JOIN search.chunk_vectors v ON v.kind = c.kind AND v.content_sha = c.content_sha
+                WHERE c.kind = '{kind}' AND v.kind = '{kind}' AND v.embed_model = %(model)s
+                  AND {PERM} {KINDS}
+                ORDER BY (v.embedding <=> %(v)s::halfvec) + 0, c.chunk_id
+                LIMIT %(deep)s"""
+
+
+def _narrow_ef(ef_search: int, deep: int, cand: int = 0) -> int:
+    from operating.pg import dense as pgd
+    return min(max(int(ef_search), deep, cand, pgd.NARROW_EF_SEARCH), 1000)
 
 
 # Threads that run kind-partition walks in one process (each walk first takes a host-wide
@@ -497,7 +652,13 @@ def _narrow_walks(conn: Any, lend: Callable[[], Any], scope: dict[str, Any],
     limit included) fails the list, as the one statement did: never a list without it.
     Partitions are read from the catalog (``chunk_vectors.attached``), plus the default
     partition's rows (any kind none of them holds). Each walk holds one of the host-wide
-    ``slots`` (``WalkSlots``) while its connection is open: past them it waits, never fails."""
+    ``slots`` (``WalkSlots``) while its connection is open: past them it waits, never fails.
+
+    A kind where the reader's rows are few against its size is read as their slice instead
+    (``_kind_reads``, ``_kind_slice``): the walk filters the reader's rows out of the whole
+    kind after reading each candidate's vector row, ~``want / share`` random reads (12-17
+    live, a staff reader: 23,574 attachment candidates read for 1,000 visible, 21.5 s), where
+    the slice reads only the reader's rows, from one index."""
     from operating.pg import chunk_vectors
     slots = WALK_SLOTS if slots is None else slots
     slots._count(conn)   # read here, on this thread's own connection
@@ -508,13 +669,27 @@ def _narrow_walks(conn: Any, lend: Callable[[], Any], scope: dict[str, Any],
         raise ValueError("kind_invalid")
     # each kind a literal, so the planner keeps one partition even in a generic plan (a
     # parameter list is pruned only in a custom one: 3.7 s of sequential reads measured)
-    walks = [f"AND v.kind = '{k}'" for k in kinds]
+    # how each kind partition is read for this reader (``_kind_reads``): not at all when
+    # they may read none of its rows, their own rows (the slice, or an exact scan without
+    # one) when those are few against the kind, else the HNSW walk
+    from operating.pg import chunk_bits
+    from operating.pg import dense as pgd
+    bq_dim = dim if dim is not None and pgd.bq_enabled() else None
+    cand = pgd.narrow_bq_candidates(deep) if bq_dim is not None else 0
+    ef = _narrow_ef(ef_search, deep, cand)
+    # a kind whose unit rows are filled (``chunk_bits``) may be read as the reader's slice
+    slices = chunk_bits.ready_kinds(conn) if dim is not None else frozenset()
+    how = _kind_reads(conn, scope, kinds, slices=slices, want=cand or deep, lend=lend,
+                      slots=slots)
+    walks = [(f"AND v.kind = '{k}'", how.get(k, "walk"), k) for k in kinds
+             if how.get(k, "walk") != "none"]
     # the default partition: every kind no partition is attached for
-    walks.append("AND v.kind <> ALL(ARRAY[" + ",".join(f"'{k}'" for k in sorted(parts))
-                 + "]::text[])" if parts else "")
-    ef = _narrow_ef(ef_search, deep)
+    walks.append(("AND v.kind <> ALL(ARRAY[" + ",".join(f"'{k}'" for k in sorted(parts))
+                  + "]::text[])" if parts else "", "walk", None))
+    slice_cand = pgd.narrow_bq_candidates(deep)
 
-    def walk(part: str, vector: str) -> list[tuple[str, float]]:
+    def walk(part: tuple[str, str, str | None], vector: str) -> list[tuple[str, float]]:
+        cond, mode, kind = part
         with slots.hold(conn), lend() as c:
             with c.transaction():
                 # the merged statement's settings, sent in one round trip
@@ -523,9 +698,22 @@ def _narrow_walks(conn: Any, lend: Callable[[], Any], scope: dict[str, Any],
                     if timeout_ms is not None else "",
                     "SET LOCAL hnsw.iterative_scan = strict_order",
                     f"SET LOCAL hnsw.ef_search = {ef}",
-                    f"SET LOCAL hnsw.max_scan_tuples = {MAX_SCAN_TUPLES}"))))
-                rows = c.execute(_narrow_inner(part), _params(
-                    scope, v=vector, model=model, deep=deep)).fetchall()
+                    f"SET LOCAL hnsw.max_scan_tuples = {MAX_SCAN_TUPLES}",
+                    # a walk is the vector index's distance order: the reader's rows read
+                    # whole and sorted is the exact read's (``_kind_exact``, for few rows),
+                    # never a walk's. With the kind and audience index (0151) the planner
+                    # took a restricted reader's audience list for a few rows and read every
+                    # visible row of the kind by it, then sorted them (12-17 live, a staff
+                    # reader's portal_text: 197,193 rows, 15.5 s, against 0.4 s walked)
+                    "SET LOCAL enable_sort = off" if mode == "walk" else ""))))
+                if mode == "slice" and kind is not None and dim is not None:
+                    sql, n = _kind_slice(kind, dim), slice_cand
+                elif mode == "exact" and kind is not None:
+                    sql, n = _kind_exact(kind), cand
+                else:
+                    sql, n = _narrow_inner(cond, bq_dim), cand
+                rows = c.execute(sql, _params(
+                    scope, v=vector, model=model, deep=deep, cand=n)).fetchall()
             return [(str(cid), float(s)) for cid, s in rows if s is not None]
 
     pool = _walk_pool()

@@ -6,8 +6,11 @@ content hash still without a vector of the configured local model is read here i
 ``content_sha`` order (a keyset walk over the ``chunks_content_sha`` index, one short
 transaction per block, never the whole list in memory), its text (``header + "\\n\\n" +
 body``, as ``store.texts_for``) shipped over an ``ssh`` pipe to
-``operating/embed/remote_worker.py`` on each host, and the vectors brought back and
-stored with ``store.store_embeddings`` (the backfill's write path: by hash, idempotent).
+``operating/embed/remote_worker.py`` on each host (an ``embed_worker`` job of the signed
+job protocol, docs/spark-protocol.md: the worker travels in its bundle, the envelope names
+the model settings, and only then do the worker's own frames follow on the pipe), and the
+vectors brought back and stored with ``store.store_embeddings`` (the backfill's write path:
+by hash, idempotent).
 
 * **Same vectors in kind**: each host says which model, revision, sequence length and
   character cap it runs before any text goes out; a run whose host differs from the
@@ -111,11 +114,19 @@ class HostFailed(RuntimeError):
 class Host:
     """One worker process behind a pipe (``ssh host python remote_worker.py``)."""
 
-    def __init__(self, name: str, argv: Sequence[str], log: Path | None = None) -> None:
+    def __init__(self, name: str, argv: Sequence[str], log: Path | None = None,
+                 preamble: bytes = b"") -> None:
         self.name = name
         self._log = open(log, "ab") if log else subprocess.DEVNULL
         self.proc = subprocess.Popen(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self._log)
+        if preamble:   # the job's envelope line, before any frame of the worker's own
+            try:
+                assert self.proc.stdin is not None
+                self.proc.stdin.write(preamble)
+                self.proc.stdin.flush()
+            except OSError as error:
+                raise HostFailed(f"{name}:{type(error).__name__}") from error
         self.hello: dict[str, Any] = {}
         self.texts = 0
         self.seconds_busy = 0.0
@@ -190,17 +201,6 @@ def check_hello(hello: dict[str, Any], model: str, column_dim: int) -> str | Non
     return None
 
 
-def ssh_argv(host: str, args: argparse.Namespace) -> list[str]:
-    remote = (f"cd {args.remote_dir} && HF_HOME={args.remote_dir}/hf HF_HUB_OFFLINE=1 "
-              # oom_score_adj 800: under memory pressure the worker goes before the host's
-              # standby (11-22: an OOM on s7d3d took the standby); a pass resumes from its cursor
-              f"exec choom -n 800 -- venv/bin/python remote_worker.py "
-              f"--model {shlex.quote(args.model_name)} "
-              f"--precision {args.precision} --batch {args.batch} "
-              f"--memory-fraction {args.memory_fraction}")
-    return [*_ssh_base(args), host, remote]
-
-
 def _ssh_base(args: argparse.Namespace) -> list[str]:
     base = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30"]
     if args.ssh_config:
@@ -208,27 +208,43 @@ def _ssh_base(args: argparse.Namespace) -> list[str]:
     return base
 
 
-def ship_worker(host: str, args: argparse.Namespace) -> None:
-    """Put this repository's ``remote_worker.py`` on the host (the one that answers)."""
-    done = subprocess.run([*_ssh_base(args), host,
-                           f"mkdir -p {args.remote_dir} && cat > {args.remote_dir}/"
-                           "remote_worker.py.tmp && mv "
-                           f"{args.remote_dir}/remote_worker.py.tmp "
-                           f"{args.remote_dir}/remote_worker.py"],
-                          input=WORKER_FILE.read_bytes(), capture_output=True, timeout=120)
-    if done.returncode != 0:
-        raise HostFailed(f"{host}:ship_failed")
+def worker_inputs(args: argparse.Namespace) -> dict[str, Any]:
+    """The embed_worker job's inputs: the folder (under the login's home) holding venv/ and
+    hf/, and the model settings. oom_score_adj 800 on the Spark: under memory pressure the
+    worker goes before the host's standby (11-22: an OOM on s7d3d took the standby); a pass
+    resumes from its cursor."""
+    folder = str(args.remote_dir)
+    if folder.startswith("~/"):
+        folder = folder[2:]
+    if folder.startswith("/") or not folder:
+        raise ValueError("--remote-dir is a folder under the host login's home (~/...)")
+    return {"folder": folder, "model": args.model_name, "precision": args.precision,
+            "batch": int(args.batch), "memory_fraction": float(args.memory_fraction)}
+
+
+def open_worker(host: str, args: argparse.Namespace, log: Path | None = None) -> "Host":
+    """The worker on ``host``: the job bundle staged (once per content), a signed
+    embed_worker envelope, then the pipe. HostFailed when it cannot be sent."""
+    from integrations.spark_job_client import protocol
+    proto = protocol()
+    ssh = _ssh_base(args)
+    try:
+        code = proto.stage(host, ssh)
+        envelope = proto.make_envelope("embed_worker", worker_inputs(args), code=code)
+    except (OSError, ValueError, proto.Refused, proto.SchemaError, subprocess.SubprocessError) as error:
+        raise HostFailed(f"{host}:not_sent") from error
+    return Host(host, [*ssh, host, proto.remote_command(code)], log,
+                preamble=(json.dumps(envelope) + "\n").encode())
 
 
 def open_hosts(args: argparse.Namespace, logs: Path | None) -> list[Host]:
     hosts = []
     for index, name in enumerate(args.host):
+        log = logs / f"remote-{name}.log" if logs else None
         if args.local_cmd:
-            argv = shlex.split(args.local_cmd[index % len(args.local_cmd)])
+            hosts.append(Host(name, shlex.split(args.local_cmd[index % len(args.local_cmd)]), log))
         else:
-            ship_worker(name, args)
-            argv = ssh_argv(name, args)
-        hosts.append(Host(name, argv, logs / f"remote-{name}.log" if logs else None))
+            hosts.append(open_worker(name, args, log))
     return hosts
 
 

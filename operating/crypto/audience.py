@@ -88,6 +88,9 @@ COLUMNS: tuple[Column, ...] = (
            "operating.embed.store"),
     Column("search.reader_bits", "audience_key", KIND_AUDIENCE, "text",
            "trigger from search.chunks (migration 0056)"),
+    Column("search.chunk_bits", "audience_key", KIND_AUDIENCE, "text",
+           "triggers from search.chunks and search.chunk_vectors (migration 0157), "
+           "operating.pg.chunk_bits"),
     Column("biz.access_classes", "audience_keys", KIND_AUDIENCE, "text[]",
            "operating.pg.door (set-based, from the view rows)"),
     Column("biz.col_classes", "needs", KIND_AUDIENCE, "jsonb",

@@ -440,6 +440,18 @@ function AgendaRow({ m, now, onOpen }: { m: UpcomingMeeting; now: Date; onOpen: 
             Join
           </a>
         )}
+        {safeHref(m.outlook_url) && (
+          <a
+            href={safeHref(m.outlook_url)!}
+            target="_blank"
+            rel="noreferrer"
+            title="Open in Outlook"
+            data-testid="meeting-outlook-link"
+            className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-medium text-muted transition-colors hover:bg-hover hover:text-fg"
+          >
+            Outlook
+          </a>
+        )}
         {!m.private && (
           <Link
             prefetch={false}

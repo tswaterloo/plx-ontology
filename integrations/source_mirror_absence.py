@@ -11,7 +11,7 @@ from hashlib import sha256
 import json
 import sqlite3
 import threading
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from ontology.types import Actor
 
@@ -47,6 +47,17 @@ def presence_confirmed(db: sqlite3.Connection) -> dict[str, dict[str, Any]]:
                          "basis": "key_scan" if by_scan else "full_traversal",
                          "last_refresh_at": refreshed, "scan_in_progress_since": open_since}
     return out
+
+
+def close_numbers(closes: Mapping[str, Any] | None) -> dict[str, int]:
+    """The closer's report (``_start_closes``) as the sync report's top-level whole numbers
+    (the host keeps those): scans it closed, failed and its seconds."""
+    if closes is None:
+        return {}
+    scans = closes["scans"]
+    return {"close_scans_complete": sum(i["outcome"] == "complete" for i in scans),
+            "close_scans_failed": sum(i["outcome"] == "failed" for i in scans),
+            "close_seconds": int(sum(i.get("seconds") or 0 for i in scans))}
 
 
 def rotation_numbers(rotation: Mapping[str, Any] | None) -> dict[str, int]:
@@ -201,17 +212,24 @@ class AbsenceScans:
                     gone = (relation, json.dumps(sorted(missing)), started)
                     marked = (f"{keyed} AND absent_since_capture IS NULL "
                               f"AND {_SEEN_AT} < ?")
-                    totals["keys_missing"] += self._db.execute(
-                        f"SELECT COUNT(DISTINCT key_json) FROM row_current WHERE {marked}",
-                        gone).fetchone()[0]
-                    self._start_removals(marked, gone, finish_at)
-                    changed = self._db.execute(
+                    # One pass under the write lock: the rows marked name the keys whose
+                    # removal opens and that the scan counts (12-16: a count, the
+                    # removals' insert and the update each re-read the range's 100,000
+                    # rows while every other writer of the file waited).
+                    marked_keys = [key for (key,) in self._db.execute(
                         f"UPDATE row_current SET last_seen_capture = {_SEEN_CAPTURE}, "
                         f"last_seen_at = {_SEEN_AT}, absent_since_capture = ?, "
-                        f"missing_from_source_since = ?, missing_basis = ? WHERE {marked}",
+                        f"missing_from_source_since = ?, missing_basis = ? WHERE {marked} "
+                        "RETURNING key_json",
                         (state["last_capture_id"], finish_at, f"key_scan:{scan_id}",
-                         *gone)).rowcount
-                    moved += changed
+                         *gone)).fetchall()]
+                    opened = sorted(set(marked_keys))
+                    self._db.executemany(
+                        "INSERT OR IGNORE INTO row_removal (relation, key_json, basis, since) "
+                        "VALUES (?, ?, ?, ?)",
+                        [(relation, key, MISSING_FROM_SOURCE, finish_at) for key in opened])
+                    totals["keys_missing"] += len(opened)
+                    moved += len(marked_keys)
                 if returned:
                     back = (relation, json.dumps(sorted(returned)))
                     # never a mark of this scan's own (a resumed close)
@@ -506,9 +524,68 @@ class AbsenceScans:
         """:func:`presence_confirmed` of this mirror."""
         return presence_confirmed(self._db)
 
+    def _closes_pending(self, names: Sequence[str]) -> list[str]:
+        """The relations of ``names`` whose scan read every key page and has only its close
+        left, the fewest held rows first."""
+        wanted = set(names)
+        rows = self._db.execute(
+            "SELECT a.relation FROM absence_scan a LEFT JOIN relation_state s "
+            "ON s.relation = a.relation WHERE a.state = 'in_progress' AND a.pages > 0 "
+            "AND a.cursor IS NULL ORDER BY COALESCE(s.row_count, 0), a.scan_id").fetchall()
+        return list(dict.fromkeys(row[0] for row in rows if row[0] in wanted))
+
+    def _start_closes(self, tenant: str, names: Sequence[str], catalog: Mapping[str, Any],
+                      deadline: float | None
+                      ) -> tuple[list[str], Callable[[], dict[str, Any]]]:
+        """Close, beside a sync's refreshes and until ``deadline`` (the sync's end), the
+        scans of ``names`` that read every key page (``_closes_pending``), one at a time on
+        one sibling connection; returns those relations (the rotation leaves them to this
+        closer) and a call that waits for it and returns its report.
+
+        A close reads and marks the mirror only (no Portal page), so it need not wait for
+        the rotation's seconds at the end of the sync. 12-16: the first scans of the two
+        ETL re-inserted relations read their 24,544 and 58,702 Portal keys in seconds, then
+        had 9M and 31.7M mirror rows to mark gone at ~15-33 s per 100,000 (cold reads of a
+        110 GB file); in the rotation's 360 s of each ~80-minute cycle that was ~40 hours,
+        while the deletions they found stayed served (portal_removals_unapplied)."""
+        closing = self._closes_pending(names)
+        items: list[dict[str, Any]] = []
+        errors: list[BaseException] = []
+        waits: list[float] = []
+        if not closing:
+            return closing, lambda: {"relations": [], "scans": []}
+        confirmed = self.presence_confirmed()
+
+        def work() -> None:
+            mirror = None
+            try:
+                mirror = self._sibling()
+                for name in closing:
+                    items.append(mirror._rotation_scan(
+                        name, tenant, (confirmed.get(name) or {}).get("at"), catalog,
+                        deadline))
+            except BaseException as exc:  # noqa: BLE001 - re-raised by the caller
+                errors.append(exc)
+            finally:
+                if mirror is not None:
+                    waits.extend(mirror.throttle_waits)
+                    mirror.close()
+
+        thread = threading.Thread(target=work, name="mirror-close", daemon=True)
+        thread.start()
+
+        def finished() -> dict[str, Any]:
+            thread.join()
+            self.throttle_waits.extend(waits)
+            if errors:
+                raise errors[0]
+            return {"relations": list(closing), "scans": items}
+        return closing, finished
+
     def _absence_rotation(self, tenant: str, names: Sequence[str],
                           catalog: Mapping[str, Any], deadline: float | None,
-                          seconds: float, workers: int = 1) -> dict[str, Any]:
+                          seconds: float, workers: int = 1,
+                          closing: Sequence[str] = ()) -> dict[str, Any]:
         """Key-only absence scans of ``names`` (the visible, served relations of this sync)
         that the mirror holds, until ``deadline``: a scan in progress first (it resumes),
         then the relation whose presence was confirmed longest ago (``presence_confirmed``),
@@ -542,11 +619,13 @@ class AbsenceScans:
             item = confirmed[name]
             return (0 if item["scan_in_progress_since"] else 1, item["at"] or "", name)
 
-        order = sorted((name for name in confirmed if name in wanted), key=place)
+        # a scan the sync's closer is closing (``_start_closes``) is its, not the rotation's
+        order = sorted((name for name in confirmed if name in wanted
+                        and name not in set(closing)), key=place)
         report: dict[str, Any] = {
             "seconds_reserved": seconds, "relations": len(order), "scans": [],
             "workers": max(1, min(int(workers), len(order) or 1)),
-            "earlier_keys": leftover,
+            "earlier_keys": leftover, "closed_beside": list(closing),
             "oldest_confirmed_at": confirmed[order[0]]["at"] if order else None}
         report["scans"] = self._rotation_scans(tenant, order, confirmed, catalog, deadline,
                                                report["workers"])

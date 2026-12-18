@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "job_type": "ocr_worker",
+  "schema_version": 1,
+  "description": "integrations.image_ocr_gpu read: the bundle's image_ocr_gpu_worker.py on the Spark GPU (vLLM), run from its folder with the host's model cache and Python headers. A stream: after the envelope line, the worker's own frames (images in, a hello then readings out), each checked by the box as it arrives. Images leave the box only past the Gate (people exclusion, undecided addresses).",
+  "inputs": {
+    "type": "object",
+    "required": [
+      "folder",
+      "python",
+      "hf",
+      "include",
+      "nice",
+      "gpu_memory",
+      "max_seqs"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "folder": {
+        "type": "string",
+        "pattern": "^(?!.*(^|/)\\.\\.(/|$))[A-Za-z0-9._-][A-Za-z0-9._/-]*$"
+      },
+      "python": {
+        "type": "string",
+        "pattern": "^(?!.*(^|/)\\.\\.(/|$))[A-Za-z0-9._-][A-Za-z0-9._/-]*$",
+        "description": "the interpreter, under the login's home"
+      },
+      "hf": {
+        "type": "string",
+        "pattern": "^(?!.*(^|/)\\.\\.(/|$))[A-Za-z0-9._-][A-Za-z0-9._/-]*$"
+      },
+      "include": {
+        "type": "string",
+        "pattern": "^(?!.*(^|/)\\.\\.(/|$))[A-Za-z0-9._-][A-Za-z0-9._/-]*$"
+      },
+      "nice": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 19
+      },
+      "gpu_memory": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      },
+      "max_seqs": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100000
+      }
+    }
+  },
+  "result": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

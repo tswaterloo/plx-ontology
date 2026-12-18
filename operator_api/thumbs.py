@@ -403,10 +403,13 @@ def _office_title(kind: str, data: bytes) -> Optional[str]:
 
 def _pdf_title(data: bytes) -> Optional[str]:
     """A PDF's own title: the text set largest on its first page (its heading, by the type
-    size the document itself uses), else its properties' title. None: neither."""
-    import io
-    from pypdf import PdfReader
-    reader = PdfReader(io.BytesIO(data))
+    size the document itself uses), else its properties' title. None: neither. Opened and
+    walked through the one PDF reader (``integrations.document_understanding``: ``open_pdf``,
+    ``pdf_page_text``); a PDF it cannot open raises, said by the caller."""
+    from integrations import document_understanding as du
+    reader, failure = du.open_pdf(data)
+    if reader is None:
+        raise ValueError(f"pdf not opened: {failure}")
     meta = reader.metadata
     said = str(meta.title) if meta is not None and (meta.title or "").strip() else None
     if not reader.pages:
@@ -416,7 +419,7 @@ def _pdf_title(data: bytes) -> Optional[str]:
     def seen(text: str, _cm: Any, tm: Any, _font: Any, size: float) -> None:
         if text and text.strip():
             runs.append((abs(float(size) * float(tm[3] or 1)) or float(size), text))
-    reader.pages[0].extract_text(visitor_text=seen)
+    du.pdf_page_text(reader.pages[0], visitor=seen)
     if not runs:
         return said           # no visible text: its properties' title, if any
     top = max(size for size, _t in runs)

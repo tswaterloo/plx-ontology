@@ -117,6 +117,19 @@ class BuildFile(unittest.TestCase):
         got = self.build("pass", keep=["y.csv"])
         self.assertIn("no such output", got["not_kept"])
 
+    def test_a_build_that_keeps_nothing_says_the_person_was_given_nothing(self):
+        """12-16: dashboards built and looked at but never kept, while the answer said the
+        page was beside it. A build without keep says it gave the person nothing; it holds
+        nothing back and decides nothing (a report)."""
+        made = "open('/work/out/a.csv','w').write('customer,balance\\nAcme,1200.50\\n')"
+        got = self.build(made)
+        self.assertNotIn("kept", got)
+        self.assertEqual(self.host.up.kept, [])
+        self.assertIn("keep: [their names] gives them to the person", got["given"])
+        got = self.build(made, keep=["a.csv"])
+        self.assertNotIn("given", got)
+        self.assertEqual([k["name"] for k in got["kept"]], ["a.csv"])
+
     def test_a_given_file_changed_is_a_new_version_its_original_untouched(self):
         # the person's (or an earlier answer's) file, changed and kept under its own name:
         # a new file that says what it is a version of; the answer shows only the newest
@@ -275,6 +288,9 @@ class Look(unittest.TestCase):
         wb.save(buf)
         return buf.getvalue()
 
+    # drawn in the build sandbox (pdfinfo/pdftoppm under bubblewrap, as the server does):
+    # a host that cannot make its namespaces (sb4ec) cannot draw a page at all
+    @unittest.skipUnless(sandbox_runs(), "this host does not let bubblewrap make namespaces")
     def test_a_kept_workbook_is_seen_sheet_by_sheet_whole(self):
         from unittest import mock
         from operator_api import doc_layout, file_build
@@ -299,6 +315,9 @@ class Look(unittest.TestCase):
             got = file_build.look(Host(), Reader(), {"file": "file:f_1", **args})
         return got, got.pop("_image_blocks", [])
 
+    # drawn in the build sandbox (pdfinfo/pdftoppm under bubblewrap, as the server does):
+    # a host that cannot make its namespaces (sb4ec) cannot draw a page at all
+    @unittest.skipUnless(sandbox_runs(), "this host does not let bubblewrap make namespaces")
     def test_a_huge_page_at_high_dpi_is_drawn_part_by_part_never_whole(self):
         # 14,400 pt square at 300 dpi is 60,000 px a side (~10 GB drawn whole): only the
         # parts shown are ever drawn, each one image; a picture too large to decode is said

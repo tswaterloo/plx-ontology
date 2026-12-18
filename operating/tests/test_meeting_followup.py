@@ -32,6 +32,7 @@ DANA = "dana.price@plx.example"
 SAM = "sam.okafor@plx.example"
 PRIYA = "priya.nair@plx.example"
 MARCO = "marco.silva@plx.example"
+DSN = {"PLX_PG_DSN": "postgresql:///t"}
 # test data: the dates the synthetic meetings' words name (meeting id, line) -> (date, words)
 DUES = {("ops-2026-11-02", 5): ("2026-11-02", "today"),
         ("ops-2026-11-02", 8): ("2026-11-04", "by Wednesday")}
@@ -71,7 +72,8 @@ class LabelModel:
         for path in ev.transcripts(directory):
             t = mt.parse(_raw(path.name, directory), source=_source(path.name))
             mid = path.name.split(".")[0]
-            self.by_meeting[(t["title"], t["start"][:10])] = (mid, labels[mid]["actions"])
+            self.by_meeting[(t["title"], t["start"][:10])] = (mid, labels[mid]["actions"],
+                                                              bool(labels[mid]["hr"]))
             for p in ([t["organizer"]] if t.get("organizer") else []) + t["attendees"]:
                 self.names[p["address"]] = p["name"]
 
@@ -79,7 +81,7 @@ class LabelModel:
         self.prompts.append(prompt)
         got = json.loads(prompt)
         lines = {line["i"]: line for line in got["lines"]}
-        mid, gold = self.by_meeting[(got["meeting"]["title"], got["meeting"]["date"])]
+        mid, gold, hr = self.by_meeting[(got["meeting"]["title"], got["meeting"]["date"])]
         items = []
         for g in gold:
             line = lines[g["line"]]
@@ -94,10 +96,11 @@ class LabelModel:
                 "due": {"date": due[0], "lines": [g["line"], g["line"]], "quote": due[1]}
                 if due else None,
                 "records": [{"mention": _mention(r), "type": r.split(":")[0]}
-                            for r in g["records"]]})
+                            for r in g["records"]], "sensitive": hr})
         first = got["lines"][0]
         return json.dumps({"summary": [{"text": "The meeting opened.", "lines": [first["i"]] * 2,
-                                        "quote": first["text"]}], "items": items}), "0.05"
+                                        "quote": first["text"], "sensitive": hr}],
+                           "items": items, "sensitive_meeting": hr}), "0.05"
 
 
 def scripted(reply: dict) -> mf.ModelExtractor:
@@ -171,13 +174,16 @@ class AdmissionTest(Base):
                     mt.parse(raw)
 
     def test_markings(self) -> None:
+        """The model decides sensitivity (owner 2026-12-17): its labelled HR one-on-one is
+        restricted, the ops meeting is not; a parsed transcript is restricted until read."""
         self.ingest("hr-2026-11-04.granola.md")
         self.ingest("ops-2026-11-02.granola.md")
         marks = {r["meeting"]["title"]: r["meeting"]["markings"] for r in self.store.all()}
         self.assertEqual(marks["1:1 Sam / Hannah"], ["hr", "meeting", "pii"])
         self.assertEqual(marks["Ops weekly"], ["meeting"])
         self.assertEqual(mt.markings({"title": "x", "cues": [
-            {"text": "I'll raise a PO for the freight."}]}), ["meeting"])
+            {"text": "I'll raise a PO for the freight."}]}), ["hr", "meeting", "pii"])
+        self.assertFalse(hasattr(mt, "SENSITIVE"))   # no phrase rule left
 
 
 class UnderstandTest(Base):
@@ -742,11 +748,285 @@ class TeamsJoinAndCycleTest(unittest.TestCase):
             (Path(tmp) / mf.EXPORTS_DIR / "a.granola.md").write_text(
                 (ev.HERE / "ops-2026-11-02.granola.md").read_text())
             out = mf.cycle(tmp, ev.World(), people=ev.Guard(), today=date(2026, 11, 3),
-                           environ={"PLX_MEETING_MODEL": "off"})
+                           environ={"PLX_MEETING_MODEL": "off", "PLX_PG_DSN": "dbname=nowhere"})
             self.assertEqual(out["counts"], {"kept:off:model_off": 1})
-            self.assertEqual(out["published"], {"status": "not_configured"})
+            self.assertEqual(out["published"]["status"], "failed")   # said, never silent
             self.assertNotIn("commitments", out)   # the learning job writes them
             self.assertEqual((out["sent"], out["writes"]), (False, 0))
+
+
+    # ------------------------------------------------------------ publishing on the box
+
+    def _store_with(self, tmp: str, people: object) -> "mf.FollowUps":
+        store = mf.FollowUps(tmp, ev.Guard())
+        store.ingest(_raw("ops-2026-11-02.granola.md"), ev.Guard(), ev.World(),
+                     source="granola", model=None)
+        return mf.FollowUps(tmp, people)
+
+    def test_publish_needs_the_writer_named_and_uses_it(self) -> None:
+        """No PLX_PG_DSN: ``not_configured`` (said, nothing read or written); the box's pass
+        unit names it (deploy/systemd/plx-proactive-whole.service)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store_with(tmp, ev.Guard())
+            with mock.patch.object(meeting_notes, "run") as run:
+                self.assertEqual(mf.publish(store, {}),
+                                 {"published": {"status": "not_configured"}})
+            run.assert_not_called()
+            seen = {}
+            with mock.patch.object(meeting_notes, "run", lambda dsn, records, **kw: seen.update(
+                    dsn=dsn, n=len(records), **kw) or {"status": "ok"}):
+                out = mf.publish(store, DSN)
+            self.assertEqual(out, {"published": {"status": "ok"}})
+            self.assertEqual(seen, {"dsn": DSN["PLX_PG_DSN"], "n": 1, "remove_gone": True})
+        unit = (Path(__file__).resolve().parents[2] / "deploy" / "systemd"
+                / "plx-proactive-whole.service").read_text()
+        self.assertIn("Environment=PLX_PG_DSN=postgresql:///plx", unit)
+
+    def test_publish_with_the_people_guard_unavailable_writes_and_removes_nothing(self) -> None:
+        """A manual box run without the host's exclusion settings read 0 follow-ups: it must
+        say so, never publish the empty read (which would remove every meeting's rows)."""
+        class Unavailable(ev.Guard):
+            unavailable = "excluded_people_oids_absent"
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store_with(tmp, Unavailable())
+            with mock.patch.object(meeting_notes, "run") as run:
+                out = mf.publish(store, DSN)
+            run.assert_not_called()
+            self.assertEqual(out, {"published": {"status": "people_exclusion_unavailable",
+                                                 "withheld": 1}})
+            with mock.patch.object(mf, "people_for", return_value=Unavailable()), \
+                    mock.patch.dict("os.environ", DSN), \
+                    mock.patch.object(meeting_notes, "run") as run, \
+                    mock.patch("sys.stdout"):
+                self.assertEqual(mf.main(["publish", "--state-dir", tmp]), 1)
+            run.assert_not_called()
+
+    def test_an_unreadable_follow_up_keeps_its_meetings_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store_with(tmp, ev.Guard())
+            (store.dir / "broken.json").write_text("{not json")
+            seen = {}
+            with mock.patch.object(meeting_notes, "run", lambda dsn, records, **kw: seen.update(
+                    n=len(records), **kw) or {"status": "ok"}):
+                out = mf.publish(store, DSN)
+            self.assertEqual(seen, {"n": 1, "remove_gone": False})
+            self.assertEqual(out["published"], {"status": "ok", "unreadable": 1})
+
+    def test_a_standby_is_never_written(self) -> None:
+        class Pg:
+            executed = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql, *a):
+                self.executed.append(sql)
+                return mock.Mock(fetchone=lambda: (True,))
+        with mock.patch("psycopg.connect", return_value=Pg()):
+            self.assertEqual(meeting_notes.run("postgresql:///plx", [{"x": 1}]),
+                             {"status": "standby"})
+        self.assertEqual(Pg.executed, ["SELECT pg_is_in_recovery()"])
+
+class _Sensitive(Base):
+    """A meeting with one pay-related line, read by a scripted model."""
+
+    LINES = [("Dana Price", "Sam, can you ship SO 104511 on Thursday?"),
+             ("Sam Okafor", "Yes, I will ship it Thursday morning."),
+             ("Dana Price", "Also Sam, your salary review is moved to next week."),
+             ("Dana Price", "Let's go with Gulf Coast Starch for November.")]
+
+    def reply(self, **over) -> dict:
+        reply = {"summary": [{"text": "Shipping and the November buy.", "lines": [0, 0],
+                              "quote": "can you ship SO 104511", "sensitive": False}],
+                 "items": [
+                     {"kind": "action", "text": "Sam ships SO 104511 on Thursday.",
+                      "lines": [0, 1], "quote": "ship SO 104511 on Thursday? Yes, I will ship",
+                      "owner": {"name": "Sam Okafor", "lines": [1, 1],
+                                "quote": "I will ship it"}, "sensitive": False},
+                     {"kind": "action", "text": "Sam's salary review moves to next week.",
+                      "lines": [2, 2], "quote": "your salary review is moved to next week",
+                      "owner": {"name": "Sam Okafor", "lines": [2, 2],
+                                "quote": "Also Sam, your salary review"}, "sensitive": True},
+                     {"kind": "decision", "text": "Buy from Gulf Coast Starch.",
+                      "lines": [3, 3], "quote": "go with Gulf Coast Starch",
+                      "sensitive": False}],
+                 "sensitive_meeting": False}
+        reply.update(over)
+        return reply
+
+    def read(self, reply: dict) -> dict:
+        self.store.ingest(_md("s1", self.LINES), ev.Guard(), self.world, model=scripted(reply))
+        (record,) = self.store.all()
+        return record
+
+
+
+class SensitivityTest(_Sensitive):
+    """Owner 2026-12-17: one pay-related line no longer marks a whole meeting; the model
+    marks the item, the meeting is restricted as a whole only when the model judges it so,
+    and wherever the model did not decide, restricted (fail safe)."""
+
+    def test_one_pay_line_marks_its_item_never_the_meeting(self) -> None:
+        record = self.read(self.reply())
+        self.assertEqual(record["meeting"]["markings"], ["meeting"])
+        self.assertEqual(record["extraction"]["sensitivity"], "ordinary")
+        sam, hr = mf.Viewer.of([], [], SAM), mf.Viewer.of([], ["hr"], SAM)
+        self.assertTrue(mf.visible(record, sam))
+        page = mf.page(record, sam, self.world)
+        self.assertEqual([a["text"] for a in page["actions"]], ["Sam ships SO 104511 on Thursday."])
+        self.assertEqual(len(mf.page(record, hr, self.world)["actions"]), 2)
+        self.assertNotIn("salary", json.dumps(page))
+        self.assertNotIn("salary", json.dumps(mf.my_items(self.store, sam)))
+        self.assertNotIn("salary", json.dumps(mf.seen(record, sam)))
+        # the database rows: the pay item restricted, the rest as their meeting
+        marks = {r["text"]: r["markings"] for r in meeting_notes.rows_of(
+            {**record, "meeting": {**record["meeting"], "handle": "meeting-transcript://x@1"}})}
+        self.assertEqual(marks["Sam's salary review moves to next week."], ["hr", "meeting", "pii"])
+        self.assertEqual(marks["Buy from Gulf Coast Starch."], ["meeting"])
+        self.assertEqual(marks["Shipping and the November buy."], ["meeting"])
+        # nor into anyone's memory
+        writer = mock.Mock()
+        writer.remember_for.return_value = {"id": 1}
+        record["actions"][0]["owner"]["oid"] = record["actions"][1]["owner"]["oid"] = "o-sam"
+        self.store.put(record)
+        got = mf.commitments(self.store, writer)
+        self.assertEqual((got["kept"], got["sensitive"]), (1, 1))
+        self.assertNotIn("salary", json.dumps(writer.remember_for.call_args_list))
+
+    def test_a_meeting_the_model_judges_sensitive_is_restricted_whole(self) -> None:
+        record = self.read(self.reply(sensitive_meeting=True))
+        self.assertEqual(record["meeting"]["markings"], ["hr", "meeting", "pii"])
+        self.assertFalse(mf.visible(record, mf.Viewer.of([], [], SAM)))
+        self.assertTrue(mf.visible(record, mf.Viewer.of([], ["hr"], SAM)))
+
+    def test_undecided_is_restricted(self) -> None:
+        reply = self.reply()
+        del reply["sensitive_meeting"]
+        for item in reply["items"]:
+            item.pop("sensitive")
+        record = self.read(reply)
+        self.assertEqual(record["extraction"]["sensitivity"], "undecided")
+        self.assertEqual(record["extraction"]["items_sensitivity_undecided"], 3)
+        self.assertEqual(record["meeting"]["markings"], ["hr", "meeting", "pii"])
+        self.assertFalse(mf.visible(record, mf.Viewer.of([], [], SAM)))
+        # a reading that failed, or a model switched off: restricted too
+        with tempfile.TemporaryDirectory() as tmp:
+            store = mf.FollowUps(tmp, ev.Guard())
+            store.ingest(_md("s2", self.LINES), ev.Guard(), self.world, model=None)
+            (off,) = store.all()
+            self.assertEqual(off["meeting"]["markings"], ["hr", "meeting", "pii"])
+        # an item kept without a true/false (a reading before 2026-12-17) is restricted
+        self.assertEqual(mf.item_markings({"text": "x"}, {"markings": ["meeting"]}),
+                         ["hr", "meeting", "pii"])
+
+    def test_a_reading_before_the_model_decided_is_read_again(self) -> None:
+        record = self.read(self.reply())
+        record["extraction"].pop("reading")          # as every reading kept before 12-17
+        record["meeting"]["markings"] = ["hr", "meeting", "pii"]   # the phrase rule's mark
+        self.store.put(record)
+        model = scripted(self.reply())
+        got = self.store.ingest(_md("s1", self.LINES), ev.Guard(), self.world, model=model)
+        self.assertEqual((got["status"], len(model.prompts)), ("kept", 1))
+        (again,) = self.store.all()
+        self.assertEqual((again["extraction"]["reading"], again["meeting"]["markings"]),
+                         (mf.READING, ["meeting"]))
+        model = scripted(self.reply())                # read once: never again for nothing
+        self.assertEqual(self.store.ingest(_md("s1", self.LINES), ev.Guard(), self.world,
+                                           model=model)["status"], "unchanged")
+        self.assertEqual(model.prompts, [])
+        self.assertIn("sensitive_meeting", mf.SYSTEM)
+
+
+class RereadKeepsTheHeldRecordTest(_Sensitive):
+    """Review 12-17: the once-only re-read must never replace a good record with no reading
+    (a usage wall at the first box pass would have wiped every meeting's items, and publish
+    then their rows); a successful one keeps what tracking found."""
+
+    def held_v1(self) -> dict:
+        record = self.read(self.reply())
+        record["extraction"].pop("reading")              # a reading kept before 12-17
+        action = record["actions"][0]
+        action.update(status="done", evidence=[{"what": "card sent"}],
+                      updates=[{"what": "said later"}], done_at="2026-11-04T10:00:00Z")
+        self.store.put(record)
+        return record
+
+    def failing(self) -> mf.ModelExtractor:
+        calls: list[str] = []
+
+        def ask(system: str, prompt: str):
+            calls.append(prompt)
+            return "the model's usage limit is reached", None
+        model = mf.ModelExtractor("test", ask=ask)
+        model.prompts = calls
+        return model
+
+    def ingest_again(self, model):
+        return self.store.ingest(_md("s1", self.LINES), ev.Guard(), self.world, model=model)
+
+    def test_a_failed_reread_keeps_the_items_restricted(self) -> None:
+        held = self.held_v1()
+        model = self.failing()
+        got = self.ingest_again(model)
+        self.assertEqual((got["status"], got["read"]), ("kept_held", "failed"))
+        (kept,) = self.store.all()
+        self.assertEqual([a["text"] for a in kept["actions"]],
+                         [a["text"] for a in held["actions"]])
+        self.assertEqual((kept["actions"][0]["status"], kept["actions"][0]["evidence"]),
+                         ("done", [{"what": "card sent"}]))
+        self.assertEqual(kept["meeting"]["markings"], ["hr", "meeting", "pii"])
+        self.assertEqual(kept["extraction"]["sensitivity"], "undecided")
+        self.assertFalse(mf.visible(kept, mf.Viewer.of([], [], SAM)))
+        # its rows stay published, full-reader only
+        rows = meeting_notes.rows_of({**kept, "meeting": {**kept["meeting"],
+                                                          "handle": "meeting-transcript://x@1"}})
+        self.assertEqual(len(rows), 1 + len(kept["actions"]) + len(kept["decisions"]))
+        self.assertTrue(all("hr" in r["markings"] for r in rows))
+        # not tried again within the hour
+        self.assertEqual(self.ingest_again(model)["status"], "unchanged")
+        self.assertEqual(len(model.prompts), 1)
+
+    def test_the_model_off_keeps_the_items_restricted(self) -> None:
+        self.held_v1()
+        got = self.ingest_again(None)
+        self.assertEqual((got["status"], got["read"]), ("kept_held", "off"))
+        (kept,) = self.store.all()
+        self.assertEqual(kept["actions"][0]["status"], "done")
+        self.assertEqual(kept["meeting"]["markings"], ["hr", "meeting", "pii"])
+        self.assertEqual(self.ingest_again(None)["status"], "unchanged")   # no rewrite
+
+    def test_a_successful_reread_keeps_each_actions_progress(self) -> None:
+        held = self.held_v1()
+        self.assertEqual(self.ingest_again(scripted(self.reply()))["status"], "kept")
+        (again,) = self.store.all()
+        self.assertEqual(again["extraction"]["reading"], mf.READING)
+        first = next(a for a in again["actions"] if a["id"] == held["actions"][0]["id"])
+        self.assertEqual((first["status"], first["evidence"], first["updates"],
+                          first["done_at"]),
+                         ("done", [{"what": "card sent"}], [{"what": "said later"}],
+                          "2026-11-04T10:00:00Z"))
+        self.assertEqual(again["meeting"]["markings"], ["meeting"])
+
+    def test_a_part_not_read_leaves_the_meeting_undecided(self) -> None:
+        asked: list[str] = []
+
+        def ask(system: str, prompt: str):   # the first part read, every other one not
+            asked.append(prompt)
+            return (json.dumps(self.reply()) if len(asked) == 1 else None), "0.01"
+        with mock.patch.object(mf, "PART_CHARS", 60):
+            record = self.read_with(mf.ModelExtractor("test", ask=ask))
+        self.assertGreater(record["extraction"]["parts"], 1)
+        self.assertEqual(record["extraction"]["parts_failed"], record["extraction"]["parts"] - 1)
+        self.assertEqual(record["extraction"]["sensitivity"], "undecided")
+        self.assertEqual(record["meeting"]["markings"], ["hr", "meeting", "pii"])
+
+    def read_with(self, model) -> dict:
+        self.store.ingest(_md("s3", self.LINES), ev.Guard(), self.world, model=model)
+        (record,) = self.store.all()
+        return record
 
 
 if __name__ == "__main__":

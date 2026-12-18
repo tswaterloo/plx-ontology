@@ -2,12 +2,17 @@
 One JSON line per review, appended under a lock, never rewritten:
 
     {"sha": <40 hex>, "verdict": "PASS"|"FAIL"|"CHANGES_REQUIRED", "reviewer": ..., "at": ...,
-     "of": <40 hex>, "basis": "test-only"|"merge-only", "note": ..., "fixes": [<alarm key>...]}
+     "of": <40 hex>, "basis": "test-only"|"merge-only", "note": ...,
+     "human": true, "quote": <the person's own words>, "by": <the person>, "recorder": <user, pid, process>}
 
-``fixes`` (12-16, only on a PASS): the open alarms the reviewer confirmed this commit is the fix
-for. The release gate (``operating.release_gate``) lets such a change land while one of those
-alarms holds landings after a release; every other change stays held. An equivalence line without
-its own ``fixes`` carries the reviewed commit's (``reviewed_fixes``).
+The ledger keeps the
+quote, who said it, the recording process and the time, and plx-ship logs every human PASS with its
+quote so a person can audit it.
+
+One that does needs
+its newest line to be a human-recorded PASS.
+A line with a "fixes" field (the retired release gate's) is read as
+before; the field means nothing now.
 
 ``Sha`` carries the PASS of the
 reviewed commit ``of`` because every commit between them that is not on origin/main is a merge
@@ -19,15 +24,12 @@ an equivalence line, ``of`` passes too. A commit that changes a security path (`
 beside this file, read from origin/main by the lander) also needs that newest PASS to be
 human-recorded (``--human``: a named person approved it).
 
-    python3 -m tools.reviews_ledger add <sha> <verdict> <reviewer> [--of <reviewed>] [--human] [--note T]
-                                       [--fixes <alarm key>[,<alarm key>...]]
-    python3 -m tools.reviews_ledger check <sha> [--base <main sha>]   exit 0 pass, 1 needs review
+    python3 -m tools.reviews_ledger add <sha> <verdict> <recorder> [--of <reviewed>] [--note T]
+                                       [--human --quote "<the person's words>" --by <person>]
+    python3 -m tools.reviews_ledger check <sha> [--base <main sha>] [--risky-only]
+                                       exit 0 pass, 1 needs review
     python3 -m tools.reviews_ledger release <held-file> <queue-file>
                                        move every held queue line that now passes to the queue
-    python3 -m tools.reviews_ledger gate-pick --state-dir DIR --queue <queue-file>
-                                       while the release gate holds, the queued changes whose
-                                       PASS was reviewed as the fix for a blocking alarm
-                                       (operating.release_gate.pick), one queue line each
 
 ``--ledger`` (default $REVIEWS_LEDGER or /data/scratch/reviews-ledger.jsonl) and ``--repo`` (the
 git repository commits are resolved in; default the current directory) apply to each command.
@@ -109,23 +111,6 @@ def verdict(entries: Sequence[dict], sha: str, _seen: frozenset = frozenset()) -
     return True, f"{last.get('basis', '?')} of {of[:10]} ({why})"
 
 
-def reviewed_fixes(entries: Sequence[dict], sha: str) -> frozenset[str]:
-    """The alarm keys the newest PASS of the full id ``sha`` was reviewed as the fix for
-    (``fixes``); an equivalence PASS without its own carries its reviewed commit's. Empty
-    when ``sha`` does not pass (a withdrawn PASS withdraws its fixes too)."""
-    if not verdict(entries, sha)[0]:
-        return frozenset()
-    seen: set[str] = set()
-    while sha and sha not in seen:
-        seen.add(sha)
-        last = [e for e in entries if e["sha"] == sha][-1]
-        got = last.get("fixes")
-        if isinstance(got, list) and got:
-            return frozenset(k for k in got if isinstance(k, str) and k)
-        sha = last.get("of") or ""
-    return frozenset()
-
-
 def equivalence(repo: Path, reviewed: str, sha: str) -> str:
     """'merge-only' or 'test-only' when ``sha`` differs from ``reviewed`` only by merges that
     resolved nothing by hand and commits that change test files only (commits already on
@@ -168,7 +153,7 @@ def _locked_append(ledger: Path, line: str) -> None:
 
 def add(ledger: Path, repo: Path, sha: str, verdict_: str, reviewer: str,
         of: Optional[str] = None, note: str = "", at: Optional[str] = None,
-        human: bool = False, fixes: Sequence[str] = ()) -> dict:
+        human: bool = False, quote: str = "", by: str = "") -> dict:
     v = verdict_.strip().upper()
     if v not in VERDICTS:
         raise LedgerError(f"verdict {verdict_!r} is not one of {', '.join(VERDICTS)}")
@@ -184,52 +169,87 @@ def add(ledger: Path, repo: Path, sha: str, verdict_: str, reviewer: str,
         if not ok:
             raise LedgerError(f"{entry['of'][:10]} has no PASS to carry ({why})")
         entry["basis"] = equivalence(repo, entry["of"], entry["sha"])
-    keys = sorted({k.strip() for k in fixes if k and k.strip()})
-    if keys:
-        if v != "PASS":
-            raise LedgerError("--fixes is what a PASS was reviewed as the fix for")
-        bad = [k for k in keys if any(c.isspace() for c in k) or "|" in k or len(k) > 200]
-        if bad:
-            raise LedgerError(f"--fixes takes alarm keys (no spaces, no '|'): {bad[0][:60]!r}")
-        entry["fixes"] = keys
     if human:
-        entry["human"] = True
+        if not quote.strip() or not by.strip():
+            raise LedgerError("--human needs --quote (the person's own words) and --by (the person)")
+        entry.update(human=True, quote=quote.strip(), by=by.strip(), recorder=recorder())
     if note:
         entry["note"] = note
     _locked_append(ledger, json.dumps(entry, sort_keys=True))
     return entry
 
 
-def security_paths(path: Path = SECURITY_PATHS) -> list[str]:
+NEEDS = ("review", "human")
+
+
+def security_groups(path: Path = SECURITY_PATHS) -> dict[str, tuple[str, list[str]]]:
+    """``{group: (needs, [path...])}`` from ``{"groups": {<name>: {"needs": "review"|"human",
+    "paths": [...]}}}``: ``review`` asks for any reviewer's PASS, ``human`` for one a person recorded.
+    Any other shape is unreadable, so nothing is decided on half a list."""
     try:
-        paths = json.loads(path.read_text())["paths"]
-    except (OSError, ValueError, KeyError, TypeError) as error:
+        raw = json.loads(path.read_text())["groups"]
+        out = {name: (g["needs"], list(g["paths"])) for name, g in raw.items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         raise LedgerError(f"security path list {path} unreadable ({error})") from None
-    if not isinstance(paths, list) or not all(isinstance(p, str) and p for p in paths):
-        raise LedgerError(f"security path list {path} is not a list of paths")
-    return paths
+    for name, (needs, paths) in out.items():
+        if needs not in NEEDS or not paths or not all(isinstance(p, str) and p for p in paths):
+            raise LedgerError(f"security path list {path}: group {name!r} needs one of {NEEDS} and paths")
+    if not out:
+        raise LedgerError(f"security path list {path} has no group")
+    return out
+
+
+def security_paths(path: Path = SECURITY_PATHS) -> list[str]:
+    return [p for _needs, paths in security_groups(path).values() for p in paths]
+
+
+def _covers(pattern: str, f: str) -> bool:
+    return f == pattern or (pattern.endswith("/") and f.startswith(pattern))
 
 
 def touched_security(repo: Path, base: str, sha: str, paths: Sequence[str]) -> list[str]:
-    """The security paths the branch changes against ``base`` (what the merge brings in)."""
-    done = _git(repo, "diff", "--name-only", f"{base}...{sha}")
+    """The security paths the branch changes against ``base`` (what the merge brings in). A rename
+    is both its old and its new path (--no-renames): moving a file off the list is a change to it."""
+    done = _git(repo, "diff", "--no-renames", "--name-only", f"{base}...{sha}")
     if done.returncode != 0:
         raise LedgerError(f"git diff {base[:10]}...{sha[:10]} failed")
-    return [f for f in done.stdout.split("\n") if f and any(
-        f == p or (p.endswith("/") and f.startswith(p)) for p in paths)]
+    return [f for f in done.stdout.split("\n") if f and any(_covers(p, f) for p in paths)]
 
 
-def check(ledger: Path, repo: Path, sha: str, base: Optional[str] = None) -> tuple[bool, str]:
+def needs_human(hit: Sequence[str], groups: dict[str, tuple[str, list[str]]]) -> list[str]:
+    """The groups among those ``hit`` touches whose PASS a person must record."""
+    return sorted(name for name, (needs, paths) in groups.items()
+                  if needs == "human" and any(_covers(p, f) for p in paths for f in hit))
+
+
+def check(ledger: Path, repo: Path, sha: str, base: Optional[str] = None,
+          risky_only: bool = False) -> tuple[bool, str]:
+    """(passes, why). One that does needs a human-recorded PASS."""
     try:
         full = resolve(repo, sha)
         entries = read(ledger)
+        if risky_only:
+            if base is None:
+                raise LedgerError("--risky-only needs --base (what the lane changes is read against it)")
+            groups = security_groups()
+            hit = touched_security(repo, resolve(repo, base), full, security_paths())
+            if not hit:
+                return True, f"no risky path changed by {full[:10]}: no review record needed"
+            ok, why = verdict(entries, full)
+            if not ok:
+                return False, f"{why} (risky paths: {', '.join(hit[:6])}; plx_ship.py review <sha> PASS <reviewer>)"
+            human = needs_human(hit, groups)
+            if human and not [e for e in entries if e["sha"] == full][-1].get("human"):
+                return False, (f"needs review: {full[:10]} changes {', '.join(human)} paths ({', '.join(hit[:6])}): "
+                               "it needs a person's PASS, recorded by the supervisor with their own words (plx_ship.py review --quote --by)")
+            return True, why + (f" (human: {said(entries, full)}, " if human else " (reviewed, ") + "risky paths)"
         ok, why = verdict(entries, full)
         if not ok or base is None:
             return ok, why
         hit = touched_security(repo, resolve(repo, base), full, security_paths())
-        if hit and not [e for e in entries if e["sha"] == full][-1].get("human"):
+        if needs_human(hit, security_groups()) and not [e for e in entries if e["sha"] == full][-1].get("human"):
             return False, (f"needs review: {full[:10]} changes security paths ({', '.join(hit)}): "
-                           "it needs a human-recorded PASS (review_add.sh --human)")
+                           "it needs a human PASS (review_add.sh --human --quote ... --by ...)")
         return True, why + (" (human-recorded, security paths)" if hit else "")
     except LedgerError as error:
         return False, f"needs review: {error}"
@@ -258,19 +278,21 @@ def release(ledger: Path, repo: Path, held: Path, queue: Path) -> list[str]:
     return moved
 
 
-def gate_pick(ledger: Path, repo: Path, state: Path, queue: Path) -> list[tuple[str, list[str]]]:
-    """The queue lines the holding release gate lets through (``operating.release_gate.pick``
-    over its live verdict), each with the blocking alarm keys its reviewed ``fixes`` meet.
-    A damaged ledger raises (nothing picked); an unknown commit is no fix."""
-    from operating import release_gate
-    verdict = release_gate.check(state)
+def recorder() -> str:
+    """Who wrote the line: the user, this process and its parent's command (the audit trail)."""
+    import getpass
     try:
-        lines = [x for x in queue.read_text().splitlines() if x.strip()]
-    except FileNotFoundError:
-        return []
-    entries = read(ledger)
-    return release_gate.pick(verdict, lines,
-                             lambda sha: reviewed_fixes(entries, resolve(repo, sha)))
+        parent = Path(f"/proc/{os.getppid()}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        parent = "?"
+    return f"{getpass.getuser()} pid {os.getpid()} parent {os.getppid()}: {parent.strip()[:200]}"
+
+
+def said(entries: Sequence[dict], sha: str) -> str:
+    """'<by>: "<quote>" (recorded by <reviewer> at <at>)' of the newest line of ``sha``."""
+    last = [e for e in entries if e["sha"] == sha][-1]
+    return (f"{last.get('by', '?')}: \"{last.get('quote', '')}\" "
+            f"(recorded by {last.get('reviewer', '?')} at {last.get('at', '?')})")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -286,36 +308,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     a.add_argument("--of", help="the reviewed commit whose PASS this commit carries")
     a.add_argument("--note", default="")
     a.add_argument("--at", help="when the review was given (ISO 8601; default now)")
+    a.add_argument("--quote", default="", help="with --human: the person's own words approving it")
+    a.add_argument("--by", default="", help="with --human: the person who said them")
     a.add_argument("--human", action="store_true", help="a named person gave this verdict "
                    "(needed for a change to a security path)")
-    a.add_argument("--fixes", default="", help="comma-separated alarm keys this PASS was "
-                   "reviewed as the fix for (the release gate lets it land past them)")
     c = sub.add_parser("check")
     c.add_argument("sha")
     c.add_argument("--base", help="origin/main before the merge: also require a human PASS "
                    "when the lane changes a security path")
+    c.add_argument("--risky-only", action="store_true", help="plx-ship: no record needed unless "
+                   "the lane changes a security path (then a human PASS); needs --base")
     r = sub.add_parser("release")
     r.add_argument("held", type=Path)
     r.add_argument("queue", type=Path)
-    g = sub.add_parser("gate-pick")
-    g.add_argument("--state-dir", type=Path, required=True)
-    g.add_argument("--queue", type=Path, required=True)
     args = ap.parse_args(argv)
-    if args.cmd == "gate-pick":   # one queue line per change let through, nothing else on stdout
-        for line, met in gate_pick(args.ledger, args.repo, args.state_dir, args.queue):
-            print(line)
-            print(f"release gate: {line.split('|')[0]} is the reviewed fix for "
-                  f"{', '.join(met)}", file=sys.stderr)
-        return 0
     try:
         if args.cmd == "add":
             entry = add(args.ledger, args.repo, args.sha, args.verdict, args.reviewer,
                         of=args.of, note=args.note, at=args.at, human=args.human,
-                        fixes=args.fixes.split(","))
+                        quote=args.quote, by=args.by)
             print(json.dumps(entry, sort_keys=True))
             return 0
         if args.cmd == "check":
-            ok, why = check(args.ledger, args.repo, args.sha, args.base)
+            ok, why = check(args.ledger, args.repo, args.sha, args.base, args.risky_only)
             print(why)
             return 0 if ok else 1
         for line in release(args.ledger, args.repo, args.held, args.queue):

@@ -103,6 +103,39 @@ class Finder(unittest.TestCase):
         self.assertEqual(params, {"w0": "%coa%", "w1": "%glycerin%"})
         self.assertEqual(file_finder._like("50%_x"), "%50\\%\\_x%")
 
+    def test_each_listed_file_carries_its_own_systems_link_only_where_it_opens(self) -> None:
+        """12-16 measure: a search and a record's files never offered Outlook or SharePoint
+        (only the "went out as" list did). Every list now carries the one resolver's link for
+        the reader: a SharePoint file whose permissions name them, none for one that does not,
+        none for an attachment in another person's mailbox."""
+        import json
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "sharepoint-capture").mkdir()
+            db = sqlite3.connect(Path(d) / "sharepoint-capture" / "capture.db")
+            db.execute("CREATE TABLE items (version_id INTEGER PRIMARY KEY, l1_handle TEXT, drive_id TEXT,"
+                       " item_id TEXT, record TEXT, source_acl TEXT, superseded_at TEXT)")
+            for n, granted in ((1, [ALICE[0]]), (2, ["sitegroup:5"])):
+                db.execute("INSERT INTO items VALUES (?,?,?,?,?,?,NULL)", (
+                    n, f"sharepoint://drive/item{n}@%22v1%22", "drive", f"item{n}",
+                    json.dumps({"webUrl": f"https://petra.sharepoint.example/sites/QA/COA/f{n}.pdf"}),
+                    json.dumps({"status": "read", "identities": granted})))
+            db.commit()
+            db.close()
+            self.backend.state_dir = d
+            self.rows = [sp(1, "COA lot 1.pdf", "2026-11-12T10:00:00+00:00"),
+                         sp(2, "COA lot 2.pdf", "2026-11-11T10:00:00+00:00"),
+                         mail(3, D1, "COA lot 3.pdf", "2026-11-10T10:00:00+00:00", "bobbox")]
+            self.allowed = {ALICE[1]: {r[1] for r in self.rows}}
+            got = {i["name"]: (i["external_url"], i["external_label"])
+                   for i in self.files(ALICE, q="COA lot")["items"]}
+        self.assertEqual(got, {
+            "COA lot 1.pdf": ("https://petra.sharepoint.example/sites/QA/COA/f1.pdf", "Open in SharePoint"),
+            "COA lot 2.pdf": (None, None),     # granted only through a site group: not known to open
+            "COA lot 3.pdf": (None, None)})    # another person's mailbox: their copy is dead here
+
     def test_a_signature_picture_is_listed_only_when_its_extension_is_typed(self) -> None:
         """12-15 trust watch: signature images (image003.png, one digest in 155,695 messages)
         were listed as files. A mail attachment whose bytes are a picture of a mail's layout

@@ -35,14 +35,16 @@ CHUNKS_HNSW_DDL = ("CREATE INDEX IF NOT EXISTS chunks_embedding_hnsw ON search.c
 
 
 def _partition_index_valid(conn: Any) -> bool:
-    """A valid partitioned parent covers every attached partition, including DEFAULT."""
-    return bool(conn.execute(
-        "SELECT EXISTS (SELECT 1 FROM pg_index i "
+    """The parent declares a vector index (the halfvec ``chunk_vectors_hnsw``, the bit
+    ``chunk_vectors_bq`` of migration 0153, or both while the one replaces the other) and
+    every one it declares is valid: a valid partitioned parent covers every attached
+    partition, including DEFAULT."""
+    total, valid = conn.execute(
+        "SELECT count(*), count(*) FILTER (WHERE i.indisvalid AND i.indisready) FROM pg_index i "
         "JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am a ON a.oid = c.relam "
         "WHERE i.indrelid = to_regclass('search.chunk_vectors') "
-        "AND i.indexrelid = to_regclass('search.chunk_vectors_hnsw') "
-        "AND c.relkind = 'I' AND a.amname = 'hnsw' AND i.indisvalid AND i.indisready)"
-    ).fetchone()[0])
+        "AND c.relkind = 'I' AND a.amname = 'hnsw'").fetchone()
+    return int(total) > 0 and int(valid) == int(total)
 
 
 def vector_index_present(conn: Any) -> bool:

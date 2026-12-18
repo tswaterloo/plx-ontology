@@ -71,12 +71,18 @@ class Graph:
         self.files = {}
         self.down = False
         self.gets = []
+        self.lists = {}       # drive -> its list facet as Graph answers /drives/{d}/list
+        self.facets = {}      # folder id -> extra facets (specialFolder, createdBy)
+        self.changes = {}     # folder id -> its files' lastModifiedBy
 
     def get_json(self, url, **_kw):
         self.gets.append(url)
         if self.down:
             raise SourceUnavailable("graph down")
         path = unquote(urlsplit(url).path)
+        if path.endswith("/list"):
+            drive = path.split("/drives/", 1)[1].split("/")[0]
+            return self.lists.get(drive, {"list": {"hidden": False, "template": "documentLibrary"}})
         if "/root:" in path:
             wanted = path.split("/root:", 1)[1].rstrip(":")
             if wanted in self.files:
@@ -91,7 +97,7 @@ class Graph:
     def _item(self, item):
         where = self.folders[item]
         got = {"id": item, "folder": {"childCount": 0}, "name": where.rsplit("/", 1)[1],
-               "webUrl": "https://host/sites/ops" + where}
+               "webUrl": "https://host/sites/ops" + where, **self.facets.get(item, {})}
         if item in self.parents:   # a library's root has no parent
             got["parentReference"] = {"driveId": SITE_DRIVE, "id": self.parents[item],
                                       "path": f"/drives/{SITE_DRIVE}/root:" + where.rsplit("/", 1)[0]}
@@ -103,7 +109,10 @@ class Graph:
         path = unquote(urlsplit(url).path)
         item = path.split("/items/", 1)[1].split("/")[0]
         if path.endswith("/children"):
-            return [self._item(f) for f, up in self.parents.items() if up == item], {"complete": True}
+            files = [{"id": f"file{i}", "lastModifiedBy": m, "createdDateTime": made,
+                      "lastModifiedDateTime": changed}
+                     for i, (m, made, changed) in enumerate(self.changes.get(item, ()))]
+            return [self._item(f) for f, up in self.parents.items() if up == item] + files, {"complete": True}
         return list(self.perms.get(item, ())), {"complete": True}
 
 
@@ -338,6 +347,130 @@ class SharePointSaveTest(Desk):
         self.assertEqual([(r["drive_id"], r["folder_id"]) for r in recent], [(SITE_DRIVE, Q2026)])
         self.assertIn("2026", recent[0]["location"])
         self.assertEqual(self.ben.get("/api/sharepoint/browse").json()["recent"], [])
+
+    def _file(self, drive, item, path, acl=None, record=None):
+        store = cs.SharePointCaptureStore(self.tmp)
+        store.db.execute("INSERT INTO items (l1_handle, drive_id, item_id, etag, root_path, path, "
+                   "record, resources, source_acl, digest, content_status, text_status, "
+                   "recorded_at, last_seen_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (f"sharepoint://{drive}/{item}@e", drive, item, "e", "/", path,
+                    json.dumps(record or {}), "[]", json.dumps(acl or {"status": "read"}), "d",
+                    "read", "read", NOW, NOW))
+        store.db.commit()
+        store.close()
+
+    def _worked_read(self, client=None):
+        """Let the background reads (the capture's who-changed-what, SharePoint's flags) end,
+        asking again until the list says it read everything."""
+        import threading
+        for _ in range(5):
+            for t in threading.enumerate():
+                if t.name in ("sharepoint-worked", "sharepoint-flags"):
+                    t.join(10)
+            got = (client or self.ana).get("/api/sharepoint/browse").json()
+            if got["suggested_status"] == "ok":
+                return got
+        return got
+
+    def test_a_onedrive_whose_first_file_is_shared_is_still_its_owners(self):
+        """12-16 live: the owner's OneDrive (44 files) was not offered because only its first
+        file's permissions were read, and that file, shared with two people, inherits no
+        owner grant; the picker opened on a hidden cache library. The owner is read from a
+        file that inherits the site's owner grant, wherever it is."""
+        store = cs.SharePointCaptureStore(self.tmp)
+        store.db.execute("DELETE FROM items WHERE drive_id = ?", (ANA_ONEDRIVE,))
+        store.db.commit()
+        store.close()
+        shared = {"status": "read", "identities": [ANA[0], BEN[0]], "grants": [
+            _grant(("read",), BEN[0], inherited=False), _grant(("owner",), ANA[0], inherited=False)]}
+        self._file(ANA_ONEDRIVE, "f0", "/shared.docx", shared)
+        own = {"status": "read", "identities": [ANA[0]], "grants": [_grant(("owner",), ANA[0])]}
+        self._file(ANA_ONEDRIVE, "f2", "/mine.docx", own)
+        libs = self.ana.get("/api/sharepoint/browse").json()["libraries"]
+        self.assertIn(ANA_ONEDRIVE, [d["drive_id"] for d in libs if d["personal"]])
+        self.assertNotIn(ANA_ONEDRIVE, [d["drive_id"] for d in
+                                        self.ben.get("/api/sharepoint/browse").json()["libraries"]])
+
+    def test_suggested_folders_are_where_the_person_changed_files_latest_first(self):
+        """Beside the folders saved into before: the folders where the person last changed
+        files (the capture's lastModifiedBy), latest first, only in libraries they may
+        browse, each once and never one already in Recent; another person gets their own."""
+        def changed(drive, item, path, who, at):
+            self._file(drive, item, path, record={"last_modified_by": who, "last_modified": at})
+        changed(SITE_DRIVE, "q1", "/Quotes/2026/a.docx", ANA[0].upper(), "2026-12-10T09:00:00Z")
+        changed(SITE_DRIVE, "q2", "/Quotes/b.docx", ANA[0], "2026-12-12T09:00:00Z")
+        changed(SITE_DRIVE, "q3", "/Quotes/2026/c.docx", ANA[0], "2026-12-11T09:00:00Z")
+        changed(FIN_DRIVE, "f9", "/x.xlsx", ANA[0], "2026-12-15T09:00:00Z")   # not hers to browse
+        changed(SITE_DRIVE, "q4", "/Quotes/d.docx", BEN[0], "2026-12-16T09:00:00Z")
+        # read in the background (a whole-capture read is never on a request): said meanwhile
+        first = self.ana.get("/api/sharepoint/browse").json()
+        self.assertIn(first["suggested_status"], ("reading", "ok"))
+        got = self._worked_read()
+        self.assertEqual(got["suggested_status"], "ok")
+        got = got["suggested"]
+        self.assertEqual([(r["folder_id"], r["at"]) for r in got],
+                         [(QUOTES, "2026-12-12T09:00:00Z"), (Q2026, "2026-12-11T09:00:00Z")])
+        self.assertTrue(all(r["why"] for r in got))
+        self.assertEqual([r["folder_id"] for r in self._worked_read(self.ben)["suggested"]], [QUOTES])
+        self.save()                                        # Quotes/2026 is now a Recent place
+        got = self.ana.get("/api/sharepoint/browse").json()
+        self.assertEqual([r["folder_id"] for r in got["recent"]], [Q2026])
+        self.assertEqual([r["folder_id"] for r in got["suggested"]], [QUOTES])
+
+    def test_what_sharepoint_marks_as_an_apps_is_never_offered(self):
+        """12-16 screenshots: the owner's suggestions led with a hidden cache library,
+        Teams' chat-files folder and Outlook's attachments folder. SharePoint's own flags
+        decide, never a name: a library marked hidden (or system) is neither listed nor
+        suggested; a special folder (Graph's specialFolder) and a folder an application made
+        where every file of the person's was put there once and never changed (an app's drop
+        folder) are not suggested; a folder where the person edited a file is."""
+        extra = [(ANA_ONEDRIVE, "01CACHE", "/Cache", "Cache", 1),
+                 (ANA_ONEDRIVE, "01ATT", "/Attachments", "Attachments", 1),
+                 (ANA_ONEDRIVE, "01CHAT", "/Chat files", "Chat files", 1),
+                 (ANA_ONEDRIVE, "01WORK", "/Lavender", "Lavender", 1)]
+        store = cs.SharePointCaptureStore(self.tmp)
+        cache_drive = "b!ana-cache"
+        store.db.execute("INSERT INTO planned_libraries VALUES (?,?,?,?,?,?,?)",
+                         (cache_drive, "host,a,b", None, "host", 1, "PersonalCacheLibrary", NOW))
+        store.db.execute("INSERT INTO root_walks VALUES (?,?,?)", (cache_drive, "/", NOW))
+        store.db.execute("INSERT INTO walked_folders VALUES (?,?,?,?,?,?,?)",
+                         (cache_drive, "01CROOT", "/", "/", None, None, 0))
+        store.db.execute("INSERT INTO walked_folders VALUES (?,?,?,?,?,?,?)",
+                         (cache_drive, "01CSUB", "/", "/WebPartCache", "WebPartCache", "01CROOT", 1))
+        for drive, fid, path, name, depth in extra:
+            store.db.execute("INSERT INTO walked_folders VALUES (?,?,?,?,?,?,?)",
+                             (drive, fid, "/", path, name, ROOT + drive[-3:], depth))
+        store.db.commit()
+        store.close()
+        own = {"status": "read", "identities": [ANA[0]], "grants": [_grant(("owner",), ANA[0])]}
+        self._file(cache_drive, "c1", "/c.json", own)
+        for n, (folder, day) in enumerate((("/WebPartCache", "15"), ("/Attachments", "14"),
+                                           ("/Chat files", "13"), ("/Lavender", "12")), 1):
+            drive = cache_drive if folder == "/WebPartCache" else ANA_ONEDRIVE
+            self._file(drive, f"x{n}", f"{folder}/f{n}.docx",
+                       record={"last_modified_by": ANA[0], "last_modified": f"2026-12-{day}T09:00:00Z"})
+        g = self.graph
+        for fid, where in (("01CSUB", "/WebPartCache"), ("01ATT", "/Attachments"),
+                           ("01CHAT", "/Chat files"), ("01WORK", "/Lavender")):
+            g.folders[fid] = where
+        g.lists[cache_drive] = {"list": {"hidden": True, "template": "documentLibrary"}}
+        g.facets["01ATT"] = {"specialFolder": {"name": "attachments"}}
+        teams = {"id": "teams-app", "displayName": "Microsoft Teams Web Client"}
+        office = {"id": "office-app", "displayName": "Microsoft Office"}
+        me = {"id": ANA[1], "email": ANA[0]}
+        put, edited = "2026-12-13T09:00:00Z", "2026-12-13T10:30:00Z"
+        g.facets["01CHAT"] = {"createdBy": {"application": teams, "user": me}}
+        g.changes["01CHAT"] = [({"application": teams, "user": me}, put, put),
+                               ({"application": {"id": "teams-desktop"}, "user": me}, put, put)]
+        g.facets["01WORK"] = {"createdBy": {"application": office, "user": me}}
+        g.changes["01WORK"] = [({"application": teams, "user": me}, put, put),
+                               ({"application": office, "user": me}, put, edited)]
+        got = self._worked_read()
+        self.assertEqual([r["folder_id"] for r in got["suggested"]], ["01WORK"])
+        self._worked_read()
+        libs = self.ana.get("/api/sharepoint/browse").json()["libraries"]
+        self.assertNotIn(cache_drive, [d["drive_id"] for d in libs])
+        self.assertIn(ANA_ONEDRIVE, [d["drive_id"] for d in libs])
 
     def test_every_failure_is_a_reason_the_person_reads(self):
         """No silent failure: each refusal or SharePoint answer is a typed outcome with

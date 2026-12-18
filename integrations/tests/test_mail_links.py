@@ -102,28 +102,31 @@ class LinkShape(unittest.TestCase):
 
 
 class FakeApi:
-    """translate_immutable_ids over an in-memory map; ids in ``gone`` are not found."""
-    def __init__(self, gone=(), fail_after=None):
+    """translate_immutable_ids over an in-memory map; ids in ``gone`` are not found. ``where``
+    names a message's folder now: its REST id carries the folder (as Exchange's does)."""
+    def __init__(self, gone=(), fail_after=None, where=None):
         self.calls, self.gone, self.fail_after = [], set(gone), fail_after
+        self.where, self.ids = dict(where or {}), []
 
     def translate_immutable_ids(self, user, ids):
         if self.fail_after is not None and len(self.calls) >= self.fail_after:
             raise RuntimeError("throttled")
         assert 1 <= len(ids) <= 1000
         self.calls.append((user, len(ids)))
-        return {i: (None if i in self.gone else "AAMk" + i[4:]) for i in ids}
+        self.ids.extend(ids)
+        return {i: (None if i in self.gone else "AAMk" + i[4:] + self.where.get(i, "F1")) for i in ids}
 
 
 def _capture(tmp: Path, n: int, mailboxes=(MB,)) -> sqlite3.Connection:
     conn = sqlite3.connect(tmp / "capture.db")
     conn.execute("CREATE TABLE messages (version_id INTEGER PRIMARY KEY, l1_handle TEXT, mailbox_id TEXT,"
-                 " message_id TEXT, record TEXT, superseded_at TEXT)")
+                 " message_id TEXT, record TEXT, superseded_at TEXT, folder_id TEXT, recorded_at TEXT)")
     k = 0
     for mb in mailboxes:
         for i in range(n):
             k += 1
             url = "https://outlook.office365.com/owa/?ItemID=" + _imm(i) + "&exvsurl=1&viewmodel=ReadMessageItem"
-            conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,NULL)",
+            conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,NULL,'F1','2026-12-01T00:00:00Z')",
                          (k, f"graph-mail://{mb}/{_imm(i)}", mb, _imm(i), json.dumps({"original_url": url})))
     conn.commit()
     return conn
@@ -186,10 +189,79 @@ class SyncTests(unittest.TestCase):
             mail_links.sync(FakeApi(gone={_imm(1)}), cap, store)
             self.assertIsNone(mail_links.lookup(store, MB, _imm(1)))
             self.assertIsNotNone(mail_links.lookup(store, MB, _imm(0)))
-            cap.execute("INSERT INTO messages VALUES (99,'graph-mail://x/new',?,?,'{}',NULL)", (MB, _imm(50)))
+            cap.execute("INSERT INTO messages VALUES (99,'graph-mail://x/new',?,?,'{}',NULL,'F1',"
+                        "'2026-12-02T00:00:00Z')", (MB, _imm(50)))
             cap.commit()
             mail_links.sync(FakeApi(), cap, store)
             self.assertIsNotNone(mail_links.lookup(store, MB, _imm(50)))
+
+
+def _move(cap: sqlite3.Connection, i: int, folder: str, at: str = "2026-12-16T03:41:23Z") -> None:
+    """The capture's record of a move: the old version superseded, a new one in ``folder``."""
+    vid = cap.execute("SELECT max(version_id) FROM messages").fetchone()[0] + 1
+    cap.execute("UPDATE messages SET superseded_at=? WHERE message_id=? AND superseded_at IS NULL",
+                (at, _imm(i)))
+    url = "https://outlook.office365.com/owa/?ItemID=" + _imm(i) + "&exvsurl=1&viewmodel=ReadMessageItem"
+    cap.execute("INSERT INTO messages VALUES (?,?,?,?,?,NULL,?,?)",
+                (vid, f"graph-mail://{MB}/{_imm(i)}@v2", MB, _imm(i),
+                 json.dumps({"original_url": url}), folder, at))
+    cap.commit()
+
+
+class MovedMessages(unittest.TestCase):
+    """12-16 measure: 2 of 60 recent messages' links said "moved or deleted": both were moved
+    after their REST id was translated, and the sync never translated them again."""
+
+    def test_a_moved_message_is_translated_again_and_never_linked_stale(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            cap = _capture(tmp, 3)
+            store = mail_links.open_store(tmp, create=True)
+            mail_links.sync(FakeApi(), cap, store)
+            _move(cap, 1, "F2")
+            handle = f"graph-mail://{MB}/{_imm(1)}@v2"
+            # moved, not yet synced: no link (the kept REST id is the old folder's)
+            self.assertIsNone(source_links._mail_url(cap, handle, store))
+            self.assertIsNotNone(source_links._mail_url(cap, f"graph-mail://{MB}/{_imm(0)}@ck", store))
+            api = FakeApi(where={_imm(1): "F2"})
+            stats = mail_links.sync(api, cap, store)
+            self.assertEqual((stats["moved"], api.ids), (1, [_imm(1)]))   # only the moved one
+            self.assertTrue(source_links._mail_url(cap, handle, store).endswith(
+                "F2&exvsurl=1&viewmodel=ReadMessageItem"))
+
+    def test_links_kept_before_folders_were_recorded_are_checked_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            cap = _capture(tmp, 60)
+            # the 12-02 store: no folder column, every message translated in folder F1
+            (tmp / mail_links.STORE_DIR).mkdir()
+            old = sqlite3.connect(mail_links.store_path(tmp))
+            old.executescript("CREATE TABLE links (mailbox_id TEXT NOT NULL, message_id TEXT NOT NULL,"
+                              " rest_id TEXT, checked_at TEXT NOT NULL, PRIMARY KEY (mailbox_id, message_id))"
+                              " WITHOUT ROWID; CREATE TABLE progress (k TEXT PRIMARY KEY, v TEXT NOT NULL);")
+            old.executemany("INSERT INTO links VALUES (?,?,?,?)",
+                            [(MB, _imm(i), "AAMk" + _imm(i)[4:] + "F1", "2026-12-02T17:36:49Z")
+                             for i in range(60)])
+            old.execute("INSERT INTO progress VALUES ('version_id', '60')")
+            old.commit()
+            old.close()
+            for i in (7, 41):
+                _move(cap, i, "F9")
+            store = mail_links.open_store(tmp, create=True)
+            api = FakeApi(where={_imm(7): "F9", _imm(41): "F9"})
+            stats = mail_links.sync(api, cap, store)
+            self.assertEqual(sorted(api.ids), sorted([_imm(7), _imm(41)]))
+            self.assertEqual((stats["legacy_checked"], stats["legacy_moved"]), (60, 2))
+            self.assertEqual(store.execute("SELECT count(*) FROM links").fetchone()[0], 60)
+            self.assertEqual(store.execute("SELECT count(*) FROM links WHERE folder_id IS NULL")
+                             .fetchone()[0], 0)
+            for i in range(60):
+                url = source_links._mail_url(cap, f"graph-mail://{MB}/{_imm(i)}@x", store)
+                self.assertTrue(url.endswith(("F9" if i in (7, 41) else "F1")
+                                             + "&exvsurl=1&viewmodel=ReadMessageItem"), i)
+            again = FakeApi()
+            mail_links.sync(again, cap, store)
+            self.assertEqual(again.calls, [])      # checked once, nothing repeated
 
 
 class LinkBuilder(unittest.TestCase):

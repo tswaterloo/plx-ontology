@@ -324,10 +324,15 @@ MAX_BLOCKED_PARTS = 20
 ANSWER_COUNTS = ("sampled", "blocked_upstream", "not_held", "unscored_other",
                  "product_error", "scored", "correct", "wrong", "abstain_ok", "missed")
 DEFAULT_TIMEOUT, MAX_TIMEOUT = 300, 1800
-CADENCES = ("hourly", "daily", "weekly")
+# ``on-demand``: never in a scheduled run (hourly) nor the daily set's rotation; run only when
+# named (``--only <id>``) or with ``--cadence on-demand`` / ``all`` (a one-off comparison that
+# would otherwise take a recurring slot it does not need)
+CADENCES = ("hourly", "daily", "weekly", "on-demand")
 DEFAULT_CADENCE = "hourly"
-# The hourly run must finish inside its hour; a daily or weekly check gets a longer ceiling.
-MAX_TIMEOUT_BY_CADENCE = {"hourly": MAX_TIMEOUT, "daily": 7200, "weekly": 7200}
+# The hourly run must finish inside its hour; a daily, weekly or on-demand check (a command of
+# its own) gets a longer ceiling.
+MAX_TIMEOUT_BY_CADENCE = {"hourly": MAX_TIMEOUT, "daily": 7200, "weekly": 7200,
+                          "on-demand": 7200}
 # A weekly spec runs in the daily set only once its held result is this old; a held result of
 # any verdict (blocked included) counts, so a blocked weekly spec waits out the week.
 WEEKLY_DAYS = 7

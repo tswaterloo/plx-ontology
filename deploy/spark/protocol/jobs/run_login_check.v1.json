@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "job_type": "run_login_check",
+  "schema_version": 1,
+  "description": "spark_run.sh before a run with Claude calls: is the Spark's synced Claude login present and not about to run out, per profile.",
+  "inputs": {
+    "type": "object", "required": ["profiles"], "additionalProperties": false,
+    "properties": {"profiles": {"type": "array", "minItems": 1, "items": {"enum": ["plx-workbench", "autopilot"]}}}
+  },
+  "result": {
+    "type": "object", "required": ["bad"], "additionalProperties": false,
+    "properties": {"bad": {"type": "array", "items": {"type": "string", "maxLength": 300}}}
+  }
+}

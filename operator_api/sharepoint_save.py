@@ -55,6 +55,8 @@ PAGE = 200                      # a display page of folders; ``next_offset`` rea
 _GRAPH_ID = re.compile(r"^[A-Za-z0-9!_-]{2,200}$")
 _FILE_ID = re.compile(r"^f_[0-9a-f]{24}$")
 _OWNERS_TTL = 3600.0
+_FLAGS_TTL = 86400.0            # a library's or folder's SharePoint flags: read again daily
+_FLAGS_RETRY = 300.0            # a flag read that failed: tried again after five minutes
 
 # what the person reads for each outcome (``reason``); ``retry``: trying again is safe
 WORDS = {
@@ -133,30 +135,229 @@ class SharePointSaveMixin:
         return files.own_claims(link_reader(self, reader).own())
 
     def _sp_personal_owners(self, db: Any) -> dict[str, frozenset[str]]:
-        """drive id -> who its captured files inherit an owner grant from (personal
-        OneDrives); kept an hour (a OneDrive's owner does not change)."""
+        """drive id -> who holds its owner grant (personal OneDrives): the site's owner grant
+        any of its captured files inherits, read from the first file that inherits one. 12-16:
+        only the first file's permissions were read, and a file shared with someone carries
+        none inherited, so the owner's own OneDrive (44 files, its first one shared) was not
+        offered and the picker opened on a hidden cache library instead. Kept an hour (a
+        OneDrive's owner does not change)."""
         held = getattr(self, "_sp_owners", None)
         if held is not None and time.monotonic() - held[0] < _OWNERS_TTL:
             return held[1]
         owners: dict[str, frozenset[str]] = {}
         for (drive,) in db.execute(
                 "SELECT drive_id FROM planned_libraries WHERE personal = 1").fetchall():
-            row = db.execute("SELECT source_acl FROM items WHERE drive_id = ? AND "
-                             "superseded_at IS NULL LIMIT 1", (drive,)).fetchone()
-            names: set[str] = set()
+            row = db.execute(
+                "SELECT g.value FROM items i, json_each(i.source_acl, '$.grants') g "
+                "WHERE i.drive_id = ? AND i.superseded_at IS NULL AND json_valid(i.source_acl) "
+                "AND json_extract(g.value, '$.inherited') = 1 AND EXISTS (SELECT 1 FROM "
+                "json_each(g.value, '$.roles') r WHERE r.value = 'owner') LIMIT 1",
+                (drive,)).fetchone()
             try:
-                acl = json.loads(row[0]) if row else {}
+                grant = json.loads(row[0]) if row else {}
             except (TypeError, ValueError):
                 log.warning("sharepoint_save: unreadable permission list on a OneDrive")
-                acl = {}
-            for grant in acl.get("grants") or () if isinstance(acl, Mapping) else ():
-                if isinstance(grant, Mapping) and grant.get("inherited") is True \
-                        and "owner" in (grant.get("roles") or ()):
-                    names |= files.own_claims(grant.get("identities") or ())
+                grant = {}
+            names = files.own_claims(grant.get("identities") or ()) \
+                if isinstance(grant, Mapping) else frozenset()
             owners[str(drive)] = frozenset(n for n in names if not n.startswith(
                 ("group:", "sitegroup:", "link-scope:")))
         self._sp_owners = (time.monotonic(), owners)
         return owners
+
+    def _sp_worked(self) -> Optional[dict[str, list[tuple[str, str, str]]]]:
+        """person (address, lower case) -> ``[(drive, folder path, last change)]``: the
+        folders whose files they last changed, as the SharePoint capture read each file's
+        ``lastModifiedBy`` and time, the latest first, each folder once. One read of the
+        whole capture for everyone (12-16: ~10 s cold over 2.4 GB, so never on a request):
+        read in the background and kept an hour; None while the first read runs."""
+        held = getattr(self, "_sp_worked_held", None)
+        fresh = held is not None and time.monotonic() - held[0] < _OWNERS_TTL
+        if not fresh:
+            lock = self.__dict__.setdefault("_sp_worked_lock", threading.Lock())
+            if lock.acquire(blocking=False):
+                self._sp_worked_failed = False
+                threading.Thread(target=self._sp_worked_read, args=(lock,), daemon=True,
+                                 name="sharepoint-worked").start()
+        return held[1] if held is not None else None
+
+    def _sp_worked_read(self, lock: Any) -> None:
+        try:
+            db = self._sp_db()
+            try:
+                latest: dict[tuple[str, str, str], str] = {}
+                for who, drive, path, at in db.db.execute(
+                        "SELECT lower(json_extract(record, '$.last_modified_by')), drive_id, path, "
+                        "json_extract(record, '$.last_modified') FROM items WHERE superseded_at "
+                        "IS NULL AND removed_reason IS NULL AND json_valid(record)"):
+                    if not who or not path or "/" not in str(path):
+                        continue
+                    folder = str(path).rsplit("/", 1)[0] or "/"
+                    key = (str(who), str(drive), folder)
+                    if str(at or "") > latest.get(key, ""):
+                        latest[key] = str(at or "")
+            finally:
+                db.close()
+            out: dict[str, list[tuple[str, str, str]]] = {}
+            for (who, drive, folder), at in sorted(latest.items(), key=lambda kv: kv[1],
+                                                   reverse=True):
+                out.setdefault(who, []).append((drive, folder, at))
+            self._sp_worked_held = (time.monotonic(), out)
+        except Exception:  # noqa: BLE001 - the picker says it could not read them; logged
+            log.warning("sharepoint_save: the folders people changed files in were not read",
+                        exc_info=True)
+            self._sp_worked_failed = True
+        finally:
+            lock.release()
+
+    def _sp_suggested(self, reader: Reader, db: Any, by_drive: Mapping[str, Any],
+                      recent: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+        """Folders to offer first beside the ones saved into before, and their status: the
+        folders, in a library the reader may browse, where they last changed files
+        themselves (the capture's ``lastModifiedBy``), the latest first, each with when,
+        and none SharePoint itself marks as an app's (``_sp_app_folder``: 12-16 the owner's
+        list led with a hidden cache library, Teams' chat-files folder and Outlook's
+        attachments folder). Every other one; "reading" while the capture's read or a
+        folder's SharePoint flags are still being read, "failed" when the capture could not
+        be read (said in the picker, logged), else "ok"."""
+        worked = self._sp_worked()
+        if worked is None:
+            return [], "failed" if getattr(self, "_sp_worked_failed", False) else "reading"
+        own = self._sp_own(reader)
+        addrs = {a for a in own if "@" in a}
+        seen = {(r["drive_id"], r["folder_id"]) for r in recent}
+        rows: dict[tuple[str, str], str] = {}
+        for addr in addrs:
+            for drive, folder, at in worked.get(addr, ()):
+                if drive in by_drive and at > rows.get((drive, folder), ""):
+                    rows[(drive, folder)] = at
+        out, unread = [], []
+        for (drive, folder), at in sorted(rows.items(), key=lambda kv: kv[1], reverse=True):
+            row = db.execute("SELECT drive_id, folder_id, path, name, parent_id, depth FROM "
+                             "walked_folders WHERE drive_id = ? AND path = ?",
+                             (drive, folder)).fetchone()
+            if row is None or (row[0], row[1]) in seen:
+                continue
+            seen.add((row[0], row[1]))
+            flag = self._sp_app_folder(row[0], row[1], own)
+            if flag is None:
+                unread.append((row[0], row[1]))
+                continue
+            if flag:
+                continue
+            out.append({**self._sp_folder_row(by_drive[drive], tuple(row), db),
+                        "why": "You changed files here", "at": at})
+        if unread:
+            self._sp_read_flags(unread, own)
+            return out, "reading"
+        return out, "ok"
+
+    # ---- SharePoint's own flags ---------------------------------------------------------
+
+    def _sp_flags(self) -> dict[Any, Any]:
+        return self.__dict__.setdefault("_sp_flags_held", {})
+
+    def _sp_library_hidden(self, drive: str) -> Optional[bool]:
+        """Whether SharePoint marks a library hidden (``list.hidden``) or as a system one
+        (the ``system`` facet): a cache or app library nobody saves into (12-16: the owner's
+        ``PersonalCacheLibrary``, hidden). None while not read; read once a day in the
+        background (``_sp_read_flags``); unreadable: not hidden (listed), logged, read again
+        after five minutes."""
+        held = self._sp_flags().get(("lib", drive))
+        if held is not None and time.monotonic() - held[0] < held[2]:
+            return held[1]
+        return None
+
+    def _sp_app_folder(self, drive: str, folder: str, own: frozenset[str]) -> Optional[bool]:
+        """Whether a folder is an app's, by SharePoint's own record of it: in a hidden or
+        system library, a special folder (Graph's ``specialFolder``: Documents, Attachments,
+        Recordings ...), or made by an application with every file the person has there put
+        there once and never changed (12-16: ``Microsoft Teams Chat Files``, made by Teams,
+        42 chat attachments, none ever edited).
+        None while not read."""
+        hidden = self._sp_library_hidden(drive)
+        held = self._sp_flags().get(("folder", drive, folder, own))
+        if hidden is None or held is None or time.monotonic() - held[0] >= held[2]:
+            return None
+        return bool(hidden or held[1])
+
+    def _sp_read_flags(self, folders: list[tuple[str, str]], own: frozenset[str],
+                       drives: tuple[str, ...] = ()) -> None:
+        """Read the flags ``_sp_app_folder`` needs, in the background through the GET-only
+        client (one read per library and per folder, kept a day); a read already running
+        for the same folders is not started again."""
+        key = ("reading", tuple(sorted(folders)), own, tuple(sorted(drives)))
+        flags = self._sp_flags()
+        if flags.get(key):
+            return
+        flags[key] = True
+
+        def run() -> None:
+            try:
+                self._sp_flags_read(folders, own, drives)
+            finally:
+                flags.pop(key, None)
+        threading.Thread(target=run, daemon=True, name="sharepoint-flags").start()
+
+    def _sp_flags_read(self, folders: list[tuple[str, str]], own: frozenset[str],
+                       drives: tuple[str, ...] = ()) -> None:
+        from integrations import live_source_grammar as grammar
+        api = self._sp_api()
+        if api is None:
+            # no Graph client on this server: nothing is read, every place stays listed and
+            # offered (the flags are tried again after _FLAGS_RETRY), said in the log
+            log.warning("sharepoint_save: no Graph client; SharePoint's flags not read")
+        flags = self._sp_flags()
+        now = time.monotonic()
+        ids = {i for i in own if "@" not in i}
+        for drive in dict.fromkeys([*drives, *(d for d, _ in folders)]):
+            if self._sp_library_hidden(drive) is not None:
+                continue
+            hidden, ttl = False, _FLAGS_RETRY if api is None else _FLAGS_TTL
+            try:
+                got = api.get_json(grammar.url("graph.drive_list", {"$select": "list,system"},
+                                               drive=drive)) if api is not None else {}
+                facet = got.get("list") if isinstance(got, Mapping) else None
+                hidden = bool(isinstance(facet, Mapping) and facet.get("hidden")) \
+                    or (isinstance(got, Mapping) and got.get("system") is not None)
+            except Exception as error:  # noqa: BLE001 - listed as not hidden; logged
+                log.warning("sharepoint_save: library flags unread (%s)", type(error).__name__)
+                ttl = _FLAGS_RETRY
+            flags[("lib", drive)] = (now, hidden, ttl)
+        for drive, folder in folders:
+            app, ttl = False, _FLAGS_RETRY if api is None else _FLAGS_TTL
+            try:
+                if api is not None:
+                    item = api.get_json(grammar.url(
+                        "graph.drive_item", {"$select": "id,specialFolder,createdBy"},
+                        drive=drive, item=folder))
+                    maker = ((item.get("createdBy") or {}).get("application") or {}).get("id")
+                    if item.get("specialFolder") is not None:
+                        app = True
+                    elif maker:
+                        raws, done = api.get_pages(grammar.url(
+                            "graph.drive_children", {
+                                "$select": "id,folder,lastModifiedBy,createdDateTime,"
+                                           "lastModifiedDateTime", "$top": "200"},
+                            drive=drive, item=folder), max_pages=50, max_items=5000)
+                        mine = [r for r in raws if not r.get("folder") and str(
+                            ((r.get("lastModifiedBy") or {}).get("user") or {}).get("id")
+                            or "").lower() in ids]
+                        complete = not (isinstance(done, Mapping) and done.get("truncated"))
+                        # an application's drop folder: every file the person has there was
+                        # put there once and never changed since (12-16: all 42 of the
+                        # owner's Teams chat files); every one read, else a working folder.
+                        # createdBy.application alone is not enough: 2 of 30 sampled
+                        # business-site folders were made by OneDrive's sync app and the
+                        # browser's own folder command names an application too, so this
+                        # rule on SharePoint's own times stays (a shape rule, said here)
+                        app = complete and bool(mine) and all(
+                            r.get("createdDateTime") and
+                            r.get("createdDateTime") == r.get("lastModifiedDateTime") for r in mine)
+            except Exception as error:  # noqa: BLE001 - offered as a working folder; logged
+                log.warning("sharepoint_save: folder flags unread (%s)", type(error).__name__)
+                ttl = _FLAGS_RETRY
+            flags[("folder", drive, folder, own)] = (now, app, ttl)
 
     def _sp_libraries(self, reader: Reader, db: Any) -> list[dict[str, Any]]:
         """The libraries this reader may browse (module doc), each with its root folder."""
@@ -167,7 +368,7 @@ class SharePointSaveMixin:
         classes = dict(db.execute("SELECT drive_id, security_class FROM drive_classes"))
         restricted = set(taxonomy.RESTRICTED_CLASS_READERS) | {"SCRATCH"}
         finance = _can_see_finance(reader)
-        out = []
+        out, unread = [], []
         for drive, site, personal, library, walked, root, folders in db.execute(
                 "SELECT p.drive_id, p.site_name, p.personal, p.library_name, w.walked_at, "
                 "(SELECT folder_id FROM walked_folders f WHERE f.drive_id = p.drive_id "
@@ -182,11 +383,18 @@ class SharePointSaveMixin:
                     continue        # someone else's OneDrive
             elif classes.get(drive) in restricted and not finance:
                 continue
+            hidden = self._sp_library_hidden(drive)
+            if hidden is None:
+                unread.append(drive)    # listed until SharePoint's flag is read (background)
+            elif hidden:
+                continue            # SharePoint's own hidden or system library (a cache)
             out.append({"drive_id": drive, "folder_id": root,
                         "site": "OneDrive" if personal else (site or "Unnamed site"),
                         "library": library or "Documents", "personal": bool(personal),
                         "folders": int(folders or 0) - 1, "walked_at": walked,
                         "note": "" if personal else TEAM_SITE_NOTE})
+        if unread:
+            self._sp_read_flags([], frozenset(), tuple(unread))
         out.sort(key=lambda d: (not d["personal"], d["site"].lower(), d["library"].lower()))
         return out
 
@@ -219,10 +427,13 @@ class SharePointSaveMixin:
                                     for r in page]}
             if not drive_id:
                 page = libraries[offset:offset + PAGE]
+                recent = self._sp_recent(reader, db.db, by_drive) if not offset else []
+                suggested, said = self._sp_suggested(reader, db.db, by_drive, recent) \
+                    if not offset else ([], "ok")
                 return {"kind": "libraries", "total": len(libraries),
                         "next_offset": offset + PAGE if offset + PAGE < len(libraries)
-                        else None, "libraries": page,
-                        "recent": self._sp_recent(reader, db.db, by_drive) if not offset else []}
+                        else None, "libraries": page, "recent": recent,
+                        "suggested": suggested, "suggested_status": said}
             library = by_drive.get(drive_id)
             if library is None:
                 raise UserFacing("folder_unknown", WORDS["folder_unknown"], 404)

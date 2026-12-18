@@ -23,9 +23,10 @@ from operating.pg import business_views_twins as twins
 _IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
 
 # The one fail-closed "an AI reader may open this row" clause (also imported by
-# autopilot_changes via stock_reads): ai_ok, not blocked, no document marks, no non-empty
-# record marks. ``{r}`` is the alias of the row's view; the access class is ``a``.
-READABLE = """{r}.ai_ok AND NOT a.blocked AND coalesce(array_length(a.doc_marks, 1), 0) = 0
+# autopilot_changes via stock_reads): not blocked, no document marks, no non-empty record
+# marks (no ``ai_ok``: the owner dropped the Freightcom no-AI rule on 11-23); the access class
+# is ``a`` (callers still pass ``r``, the row's alias, which the clause no longer reads).
+READABLE = """NOT a.blocked AND coalesce(array_length(a.doc_marks, 1), 0) = 0
           AND NOT EXISTS (SELECT 1 FROM unnest(a.rec_marks) m WHERE m NOT IN ('[]', ''))"""
 # plus a column nobody marks: no column marking or further requirement on the figure
 _READABLE = READABLE + " AND (c.marks -> '{q}') IS NULL AND (c.needs -> '{q}') IS NULL"

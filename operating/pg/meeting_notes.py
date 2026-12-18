@@ -4,15 +4,17 @@ The model reads each transcript once (``operating.meeting_followup``: summary, d
 action items with their owner, due date and records, open questions, risks, each tied to its
 exact quote). ``publish`` keeps every follow-up read from a captured Teams transcript in
 ``assist.meeting_items`` (migration 0149): one row per summary sentence and item, with the
-capture handle of the transcript it came from (``handle``: its provenance) and the meeting's
-markings.
+capture handle of the transcript it came from (``handle``: its provenance) and its own
+markings (``meeting_followup.item_markings``: the meeting's, plus ``hr`` and ``pii`` when the
+model found that sentence or item sensitive or did not say: owner 2026-12-17, model-only).
 
 WHO SEES A ROW (``view_ddl``): the guarded view ``<schema>_sql.meeting_notes`` (plx.sql's AI
 door) shows an item only with the transcript it came from, as the reader's own guarded
 ``meeting_transcripts`` view shows that transcript now (its unit, its participants and their
 departments, ``operating.meeting_audience``; the people exclusion; Freightcom): access
-follows from the source mechanically, never from anything the model said. An item of an
-``hr``-marked meeting is shown to a full reader only. The table itself is read by no reader
+follows from the source mechanically; what the model said only ever narrows it: an
+``hr``-marked item (its meeting judged sensitive, or the item itself, or undecided) is shown
+to a full reader only. The table itself is read by no reader
 role (migration 0149 revokes it): only through this view.
 
 ``elsewhere``: how many meetings the reader may NOT open, only because they are not theirs or
@@ -42,6 +44,9 @@ WORDS = ("to_tsvector('english', coalesce(m.text, '') || ' ' || coalesce(m.quote
          "|| coalesce(m.meeting_title, ''))")
 _FULL = ("coalesce((nullif(current_setting('plx.reader_self', true), '')::jsonb->>'full') "
          "= 'true', false)")
+# the reader is a full reader (the transcript door's own setting): the one definition, read by
+# the company picture's views too (``picture_views``)
+FULL_READER_SQL = _FULL
 
 
 def rows_of(record: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -52,14 +57,15 @@ def rows_of(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     extraction = record.get("extraction") or {}
     if not handle or extraction.get("status") != "read":
         return []
+    from operating.meeting_followup import item_markings
     base = {"meeting_id": meeting["meeting_id"], "handle": handle,
             "meeting_title": meeting.get("title"), "meeting_start": meeting.get("start"),
-            "markings": sorted(meeting.get("markings") or ["meeting"]),
             "model": extraction.get("model") or "", "digest": meeting.get("digest") or ""}
     out = []
     for n, point in enumerate(record.get("summary_points") or ()):
         out.append({**base, "item_id": f"s_{n}", "kind": "summary", "text": point["text"],
-                    "quote": point.get("quote"), "cite": point["citations"][0]})
+                    "quote": point.get("quote"), "cite": point["citations"][0],
+                    "markings": item_markings(point, meeting)})
     for plural in ("decisions", "actions", "questions", "risks"):
         for item in record.get(plural) or ():
             owner = item.get("owner") or {}
@@ -72,7 +78,8 @@ def rows_of(record: Mapping[str, Any]) -> list[dict[str, Any]]:
                         "due": item.get("due"),
                         "records": [lk["object_id"] for lk in item.get("records") or ()
                                     if lk.get("status") == "linked"],
-                        "status": item.get("status")})
+                        "status": item.get("status"),
+                        "markings": item_markings(item, meeting)})
     stamp = hashlib.sha256(json.dumps(out, sort_keys=True, default=str).encode("utf-8")
                            ).hexdigest()[:32]  # guard-ok: fixed-length derived identifier
     return [{**{c: None for c in COLUMNS}, "records": [], **r, "rows_digest": stamp}
@@ -106,11 +113,13 @@ def embed_rows(rows: list[dict[str, Any]], embedder: Any) -> str | None:
     return None
 
 
-def publish(pg: Any, records: Iterable[Mapping[str, Any]], embedder: Any = None
-            ) -> dict[str, Any]:
+def publish(pg: Any, records: Iterable[Mapping[str, Any]], embedder: Any = None, *,
+            remove_gone: bool = True) -> dict[str, Any]:
     """Each follow-up's rows in the table, a meeting's rows replaced whole in one
     transaction only when they changed (``rows_digest``) or were kept without their
-    embedding; a meeting no longer read (or gone from the store) keeps no row. Counts."""
+    embedding; a meeting no longer read (or gone from the store) keeps no row, unless
+    ``remove_gone`` is False (the store could not read every follow-up: ``kept`` says how
+    many meetings were left as they were). Counts."""
     held = dict(pg.execute(f"SELECT meeting_id, max(rows_digest) FROM {TABLE} "
                            "GROUP BY meeting_id").fetchall())
     bare = {r[0] for r in pg.execute(f"SELECT DISTINCT meeting_id FROM {TABLE} WHERE "
@@ -144,7 +153,9 @@ def publish(pg: Any, records: Iterable[Mapping[str, Any]], embedder: Any = None
         counts["written"] += 1
         counts["rows"] += len(rows)
     gone = sorted(set(held) - seen)
-    if gone:
+    if gone and not remove_gone:
+        counts["kept"] = len(gone)
+    elif gone:
         pg.execute(f"DELETE FROM {TABLE} WHERE meeting_id = ANY(%s)", (gone,))
         counts["removed"] = len(gone)
     return counts
@@ -228,18 +239,27 @@ def create_view(write: Any, schema: str | None = None) -> bool:
     return True
 
 
-def run(dsn: str, records: Sequence[Mapping[str, Any]], embedder: Any = None
-        ) -> dict[str, Any]:
+def run(dsn: str, records: Sequence[Mapping[str, Any]], embedder: Any = None, *,
+        remove_gone: bool = True) -> dict[str, Any]:
     """``publish`` and the guarded view made where missing, on ``dsn`` (the follow-up
-    cycle's step). A table not migrated yet: ``not_migrated`` (said, nothing written)."""
+    cycle's step). A standby (a Spark's copy): ``standby``; a table not migrated yet:
+    ``not_migrated``; no follow-up given while the table holds rows (an empty or wrong
+    store, never a reason to remove every meeting): ``empty_store`` with ``held`` (each
+    said, nothing written or removed)."""
     import psycopg
     with psycopg.connect(dsn, autocommit=True) as pg:
+        if pg.execute("SELECT pg_is_in_recovery()").fetchone()[0]:
+            return {"status": "standby"}
         if pg.execute("SELECT to_regclass(%s) IS NULL", (TABLE,)).fetchone()[0]:
             return {"status": "not_migrated"}
+        if not records:
+            held = pg.execute(f"SELECT count(*) FROM {TABLE}").fetchone()[0]
+            if held:
+                return {"status": "empty_store", "held": held}
         if embedder is None:
             from operating.search.models import default_embedder
             embedder = default_embedder()
-        counts = publish(pg, records, embedder)
+        counts = publish(pg, records, embedder, remove_gone=remove_gone)
         from operating.pg import sql_views
         made = False
         if pg.execute("SELECT to_regclass(%s) IS NULL",
@@ -249,5 +269,5 @@ def run(dsn: str, records: Sequence[Mapping[str, Any]], embedder: Any = None
     return {"status": "ok", **counts, "view": made}
 
 
-__all__ = ["embed_rows", "words_of", "POINTER_NAMES_ENV", "elsewhere_organizers_sql", "pointer_names_on", "COLUMNS", "KINDS", "TABLE", "VIEW", "create_view", "drop_view", "elsewhere_sql",
+__all__ = ["FULL_READER_SQL", "embed_rows", "words_of", "POINTER_NAMES_ENV", "elsewhere_organizers_sql", "pointer_names_on", "COLUMNS", "KINDS", "TABLE", "VIEW", "create_view", "drop_view", "elsewhere_sql",
            "publish", "rows_of", "run", "view_ddl"]

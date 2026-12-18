@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "job_type": "app_test",
+  "schema_version": 1,
+  "description": "spark_test.sh --app: the app's typecheck and/or vitest for a commit (spark_app_remote.sh), its output merged on stdout.",
+  "inputs": {
+    "type": "object", "required": ["sha", "what", "files"], "additionalProperties": false,
+    "properties": {
+      "sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+      "what": {"enum": ["typecheck", "test", "both"]},
+      "files": {"type": "array", "items": {"type": "string", "pattern": "^(?!.*\\.\\.)[A-Za-z0-9_./()@+-]+$"}}
+    }
+  },
+  "result": {"type": "object", "additionalProperties": false, "properties": {}}
+}

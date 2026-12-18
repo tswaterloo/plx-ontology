@@ -680,7 +680,7 @@ _ADDED_COLUMNS["row_current"] += (
 
 
 from .source_mirror_absence import (  # noqa: E402 - its methods read this module
-    SCAN_FINISH_KEYS, AbsenceScans, presence_confirmed, rotation_numbers)
+    SCAN_FINISH_KEYS, AbsenceScans, close_numbers, presence_confirmed, rotation_numbers)
 
 
 class SourceMirror(AbsenceScans):
@@ -3413,6 +3413,14 @@ class SourceMirror(AbsenceScans):
 
         names.sort(key=place)
         waits_before = len(self.throttle_waits)
+        # A scan that read every key page has only its close left (local reads and marks,
+        # no Portal page): with a budget and a rotation, it closes beside the refreshes for
+        # the whole budget, not only in the rotation's seconds (``_start_closes``).
+        closing: list[str] = []
+        closes_done = None
+        if absence_rotation_seconds is not None and rotation_deadline is not None:
+            closing, closes_done = self._start_closes(audience.tenant, names, catalog,
+                                                      rotation_deadline)
         # mirrored relations small enough to read whole every call (never-captured ones
         # are filled whole anyway)
         whole = frozenset(name for name in names if full_below_rows is not None
@@ -3451,7 +3459,8 @@ class SourceMirror(AbsenceScans):
                 rotation_deadline = self._deadline(absence_rotation_seconds)
             rotation = self._absence_rotation(audience.tenant, names, catalog,
                                               rotation_deadline, absence_rotation_seconds,
-                                              workers)
+                                              workers, closing)
+        closes = None if closes_done is None else closes_done()
         waits = self.throttle_waits[waits_before:]
         for run in runs:
             if "record_error" not in run:
@@ -3482,6 +3491,7 @@ class SourceMirror(AbsenceScans):
                 "full_below_rows": full_below_rows, "read_whole": len(whole),
                 "absence_rotation": rotation,
                 **rotation_numbers(rotation),
+                "absence_closes": closes, **close_numbers(closes),
                 "throttle_waits": {"count": len(waits), "seconds": round(sum(waits), 3)},
                 "coverage": self._coverage(actor, audience, catalog, fetched_at, None)
                 if coverage else None}

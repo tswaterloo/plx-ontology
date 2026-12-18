@@ -463,6 +463,21 @@ Changed:
 - Kept pages: a staff reader's page is served (marked stale, re-read behind) when only data-driven access parts moved and nothing they could read was taken away
 - a real narrowing still refuses
 
+## Update 2026-12-18
+Changed:
+- Open-in links: moved Outlook mail gets a fresh link, deleted items say why, file lists and meetings gain their Outlook/SharePoint/Join links
+- the save picker lists your OneDrive and the real folders you work in
+- Library bands in each type's own colour
+- a pasted chat attachment is kept as the person's own copy and opens in a reopened chat
+- files the library can no longer keep are listed with their chats
+- Portal absence scans mark missing keys through the whole sync in short resumable ranges
+- a relation the Portal no longer offers is not judged late
+- sampler timer and state-sync egress budget listed
+- SharePoint walks up to four libraries at once within Graph's width and resumes a killed walk at its last folder
+- Record pages get their own walk workers
+- a kept page goes stale only when a view it read changed
+- a staff reader's comms search reads their own rows first
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

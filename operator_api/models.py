@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 API_VERSION = "1.0.0"
 
 System = Literal["BC", "Portal", "Sage", "FileMaker", "Email", "Teams", "File", "MC", "Calendar",
-                 "Planner", "Query"]
+                 "Planner", "Query", "Workbench"]
 AuthMode = Literal["entra", "dev", "mock"]
 SignIn = Literal["microsoft", "access_link", "demo"]
 Intent = Literal["status", "why", "who", "how_much", "compare", "find_document", "policy",
@@ -1295,6 +1295,10 @@ class AskAttachmentNote(_Model):
     digest: str
     read: bool
     note: Optional[str] = Field(None, description="Why it was not read, or read in part.")
+    file_id: Optional[str] = Field(None, pattern=r"^f_[0-9a-f]{24}$", json_schema_extra=_optional,
+                                   description="The file as it arrived, kept as your own "
+                                   "copy: GET /api/instruct/files/{file_id} (none: no copy "
+                                   "was kept, e.g. viewing as someone).")
 
 
 AskOptionalityMode = Literal["auto", "fast", "deep", "builder", "action"]
@@ -1856,6 +1860,10 @@ class WhoDoesWhat(_Model):
     questions: list[WhoQuestion] = Field(default_factory=list)
     can_edit: bool = Field(False, description="Whether this reader may edit the matrix (full "
                                               "readers and the named editors).")
+    level: Literal["full", "summary"] = Field(
+        "full", description="full: the whole matrix (leadership and its editors); summary: "
+                            "who does (R) and decides (A) each activity and its status, every "
+                            "other staff member (owner 12-17).")
 
 
 class WhoEditRequest(_Model):
@@ -3058,7 +3066,9 @@ class FileHit(_Model):
                           description="Parent email recipients for a mail attachment, when read.")
     external_url: Optional[str] = Field(
         None, json_schema_extra=_optional,
-        description="The parent email in Outlook, through the reader's own copy of it only.")
+        description="The file's place in its own system for this reader: a mail attachment's "
+                    "message in Outlook (their own copy only), a SharePoint file where its "
+                    "permissions name them; null where it would not open for them.")
     external_label: Optional[str] = Field(None, json_schema_extra=_optional)
     viewable: bool = False
     original: Literal["held", "text_only", "unknown"] = Field(
@@ -5050,6 +5060,8 @@ class UpcomingMeeting(_Model):
     online: bool = False
     join_url: Optional[str] = Field(None, description="The Teams join link (teams.microsoft.com "
                                                       "only).")
+    outlook_url: Optional[str] = Field(None, description="The event in the reader's own Outlook "
+                                       "calendar (only their own calendar's copy opens for them).")
     agenda: Optional[str] = Field(None, description="The invitation's body preview, clipped.")
     organizer: Optional[MeetingInvitee] = None
     attendees: list[MeetingInvitee] = Field(default_factory=list)

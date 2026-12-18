@@ -9,6 +9,7 @@ chunk."""
 from __future__ import annotations
 
 import hashlib
+import os
 import random
 import tempfile
 import threading
@@ -289,7 +290,12 @@ class NarrowVectors(unittest.TestCase):
         with psycopg.connect(self.dsn, autocommit=True) as admin:
             with self.assertRaisesRegex(ValueError, "inactive_in_narrow_mode"):
                 kind_indexes.build(admin)
+        # the bit index alone (migration 0153; the state once the halfvec one is dropped
+        # under PLX_SEARCH_BQ) is a vector index; none at all is refused
         self.conn.execute("DROP INDEX search.chunk_vectors_hnsw")
+        self.assertIsNotNone(self.count("SELECT to_regclass('search.chunk_vectors_bq')"))
+        self.assertTrue(bulk.vector_index_present(self.conn))
+        self.conn.execute("DROP INDEX search.chunk_vectors_bq")
         self.assertFalse(bulk.vector_index_present(self.conn))
         self.conn.commit()
         self.assertEqual(bulk.rebuild_vector_index(self.conn)["refused"],
@@ -469,6 +475,65 @@ class NarrowVectors(unittest.TestCase):
                                                      & {"m0-ceo", "t0", "t1"})
                 self.assertGreater(len(opened), 0)   # the walks did run on lent connections
 
+    def test_bit_index_walk_returns_the_halfvec_walks_rows_and_keeps_to_the_scope(self):
+        """PLX_SEARCH_BQ on the narrow table (migration 0153, ``narrow_bq_candidates``): the
+        bit index's Hamming order yields the candidates and the stored halfvec orders them,
+        so where the candidates cover every visible row (these sizes) the list is the halfvec
+        walk's own, one statement or partition walks, for every reader, at 1/10/60 hashes;
+        and the walk is the bit index's."""
+        from unittest import mock
+        readers = {"all": [BUYER, CEO, TEAMS], "buyer": [BUYER], "teams": [TEAMS], "none": []}
+        rnd = random.Random(11)
+        for n in (1, 10, 60):
+            with self.subTest(n=n):
+                self.conn.execute("TRUNCATE search.chunks")
+                for k, p in cv.attached(self.conn).items():
+                    self.conn.execute(f"DROP TABLE search.{p}")
+                self.conn.execute("TRUNCATE search.chunk_vectors")
+                self.conn.execute("UPDATE search.vector_mode SET mode = 'chunks'")
+                self.conn.commit()
+                cv.clear_cache()
+                self.fill(n)
+                cv.build(self.dsn, log=self.quiet, min_free=0)
+                cv.switch(self.dsn, "narrow")
+                self.assertIsNotNone(self.count("SELECT to_regclass('search.chunk_vectors_bq')"))
+                lend, _opened = self.lend()
+                for name, allowed in readers.items():
+                    for kinds in (None, ["mail"]):
+                        vectors = [[1.0] + [rnd.gauss(0, 0.5) for _ in range(DIM - 1)]]
+                        scope = {"allowed": allowed, "held": [], "kinds": kinds}
+                        for limit in (1, 10, 80):
+                            halfvec = retrievers.dense(self.conn, scope, vectors, "m", limit)
+                            self.conn.commit()
+                            sscope = perm.SearchScope(tuple(allowed), ())
+                            knn_half = (dense.filtered_knn(self.conn, sscope, vectors[0], limit,
+                                                           kinds=kinds) if allowed else None)
+                            self.conn.commit()
+                            with mock.patch.dict(os.environ, {"PLX_SEARCH_BQ": "1"}):
+                                bits = retrievers.dense(self.conn, scope, vectors, "m", limit)
+                                self.conn.commit()
+                                walks = retrievers.dense(self.conn, scope, vectors, "m", limit,
+                                                         lend=lend)
+                                self.conn.commit()
+                                knn = (dense.filtered_knn(self.conn, sscope, vectors[0], limit,
+                                                          kinds=kinds) if allowed else None)
+                                self.conn.commit()
+                            key = (name, kinds, limit)
+                            self.assertEqual([c for c, _ in bits], [c for c, _ in halfvec], key)
+                            self.assertEqual(walks, bits, key)
+                            if allowed:
+                                self.assertEqual([h[0] for h in knn["hits"]],
+                                                 [h[0] for h in knn_half["hits"]], key)
+                            if name in ("buyer", "none", "teams"):
+                                self.assertFalse({c for c, _ in bits} & {"m0-ceo"}, key)
+        plan = "\n".join(r[0] for r in self.conn.execute(
+            "EXPLAIN SELECT v.content_sha FROM search.chunk_vectors v ORDER BY "
+            f"binary_quantize(v.embedding)::bit({DIM}) <~> "
+            f"binary_quantize(%s::halfvec)::bit({DIM}) LIMIT 5",
+            ("[" + ",".join(["1"] * DIM) + "]",)).fetchall())
+        self.conn.commit()
+        self.assertIn("bq", plan)
+
     def test_twenty_searches_at_once_share_the_host_wide_slots_and_all_finish(self):
         """20 people searching at once (owner bar 12-09): every Ask session is its own
         process, so the walks' connections are bounded by host-wide slots, not per process.
@@ -645,8 +710,12 @@ class NarrowVectors(unittest.TestCase):
             writer.execute(*late)
         self.assertEqual(self.count("SELECT count(*) FROM search.chunk_vectors_k_fresh"), 3)
         self.assertEqual(self.count("SELECT count(*) FROM search.chunk_vectors_other"), 1)
+        # one valid index per index the parent declares (key, vector indexes): each adopted
+        # once, none built twice
         self.assertEqual(self.count("SELECT count(*) FROM pg_index WHERE indisvalid AND "
-                                    "indrelid='search.chunk_vectors_k_fresh'::regclass"), 2)
+                                    "indrelid='search.chunk_vectors_k_fresh'::regclass"),
+                         self.count("SELECT count(*) FROM pg_index WHERE "
+                                    "indrelid='search.chunk_vectors'::regclass"))
         self.assertEqual(self._attach_fresh(budget)["skipped"], "attached")
 
     def test_default_attachment_rolls_back_and_refuses_existing_build_debris(self):

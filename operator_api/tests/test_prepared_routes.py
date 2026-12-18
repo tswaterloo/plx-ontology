@@ -542,8 +542,16 @@ class PreparedRoutes(unittest.TestCase):
         self.assertIn(HIDDEN[0], batch.files[3].text)
         lines = "\n".join(simple_ask.attached(batch.files)[0])
         self.assertIn(json.dumps(kept[0]), lines)
-        # the meta the saved Ask keeps holds no handle to the file
-        self.assertNotIn("f_", json.dumps([f.meta for f in batch.files]))
+        # the meta the saved Ask keeps holds no content, and since b9fd73dd0d (12-16: a
+        # reopened chat shows and opens what was attached) the id of the person's own kept
+        # copy, which opens for them only: a colleague the chat is shared with gets nothing
+        metas = [f.meta for f in batch.files]
+        self.assertNotIn("Net 30", json.dumps(metas))
+        ids = [meta.get("file_id") for meta in metas]
+        self.assertTrue(all(i and i.startswith("f_") for i in ids), ids)
+        for fid in ids:
+            self.assertIsNotNone(b._uploads().file(ana.key, fid))
+            self.assertIsNone(b._uploads().file(sam.key, fid))
 
         def tool(who):
             return {t.spec["name"]: t for t in b.prepared_tools(who)}["plx.edit_document"]

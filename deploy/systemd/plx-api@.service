@@ -25,12 +25,20 @@ Environment=PLX_ONTOLOGY_PG=only
 Environment=PLX_BC_GO_LIVE_DATE=2026-03-28
 # Bound glibc per-thread malloc arenas (100+ threads) so freed heap returns cleanly instead of fragmenting into swap
 Environment=MALLOC_ARENA_MAX=4
+# open files: the default soft limit of 1024 ran out ("Too many open files" at ~600 held
+# plus bursts of Ask hosts' pipes); a defence in depth, never a substitute for closing what
+# is opened (operating.agent_session._end_child). The same in plx-api.service and
+# plx-api@.service: the warm switch refuses units that differ.
+LimitNOFILE=65536
 Environment=PGAPPNAME=%N
 Type=simple
 User=plx-workbench
 Group=plx-workbench
 WorkingDirectory=@PLX_CURRENT@
 EnvironmentFile=/etc/plx/workbench-api.env
+# the meeting access switch, its one place (as plx-api.service: the warm switch needs the
+# same environment files)
+EnvironmentFile=-@PLX_SETTINGS@/meetings.env
 # the measured system-of-record precedence (plx-precedence-measure.service writes it)
 Environment=PLX_PRECEDENCE_TABLE=/data/plx-state/precedence/measured.json
 # the headless browser plx.build_file shows an interactive page or a drawing with:

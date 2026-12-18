@@ -884,7 +884,7 @@ def check_files(manifest: Manifest, host: str,
 
 # ------------------------------------------------------------------------------ static DDL
 
-_SCHEMAS = ("biz", "ontology", "search", "assist", "memory", "insights", "templates",
+_SCHEMAS = ("biz", "ontology", "search", "assist", "memory", "insights", "templates", "picture",
             "delta_stage", "crypto", "jobq", "plx_meta", "vault")
 # guard-ok: SQL syntax of our own DDL statements (table and column definitions), never meaning
 _CREATE = re.compile(r"CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"

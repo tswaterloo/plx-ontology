@@ -6,6 +6,6 @@ export function judging(n: NotebookNote): { may: boolean; why: string | null } {
     if (n.can_check) return { may: true, why: null };
     return { may: false, why: `This note is about ${n.about_name || "a person"}. Only they or their manager can confirm or dispute it; a check from anyone else is kept but changes nothing.` };
   }
-  if (n.yours) return { may: false, why: "You wrote this note. Your own check is kept but does not count; someone else has to confirm it." };
+  if (n.yours && n.source !== "ask") return { may: false, why: "You wrote this note. Your own check is kept but does not count; someone else has to confirm it." };
   return { may: true, why: null };
 }

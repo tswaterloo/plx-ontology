@@ -505,6 +505,36 @@ class UnknownTest(unittest.TestCase):
                          "disk_capacity:/data:unknown_too_long")
         self.assertNotIn("capture_newest:transcripts", held[unknown.HELD_KEY])
 
+    def test_a_source_too_new_to_judge_waits_for_its_history_then_its_bound(self) -> None:
+        # 12-17: transcripts, first captured 12-16, need two weeks of history to be judged
+        # (``capture_newest``), and the 24 h long-unknown bound paged on day two. The clock
+        # counts from the check's own judged_from; a check unknown for any other reason
+        # (no record at all) keeps the bound from when it became unknown.
+        from operating import ops_alarms_freshness as fresh
+        first = fresh._hour(NOW - timedelta(days=1))
+        got = {"first_hour": first, "stored": {}, "own": {str(first): 3},
+               "newest_own": "2030-01-09T18:01:00Z", "newest_stored": "2030-01-09T18:01:00Z"}
+        young = fresh.judge("transcripts", got, NOW)
+        self.assertEqual(young["state"], "unknown")
+        self.assertEqual(young["judged_from"], fresh._iso(first + fresh.MIN_WEEKS * 168))
+        self.assertIn("judged from", young["detail"])
+        dead = {"name": "capture_newest:teams", "state": "unknown",
+                "detail": "no record captured in 42 days"}
+        held: dict = {}
+        unknown.long_unknowns(held, [young, dead], NOW)
+        later = {c["name"]: c for c in unknown.long_unknowns(
+            held, [young, dead], NOW + timedelta(hours=25))}
+        self.assertEqual(later["capture_newest:transcripts:unknown_too_long"]["state"], "ok")
+        self.assertIn("counted from", later["capture_newest:transcripts:unknown_too_long"]
+                      ["detail"])
+        self.assertEqual(later["capture_newest:teams:unknown_too_long"]["state"], "breach")
+        # still unknown a day past the time it should judge from: it pages
+        end = datetime.fromisoformat(young["judged_from"].replace("Z", "+00:00"))
+        past = {c["name"]: c for c in unknown.long_unknowns(
+            held, [young, dead], end + timedelta(hours=25))}
+        c = past["capture_newest:transcripts:unknown_too_long"]
+        self.assertEqual((c["state"], c["level"]), ("breach", "high"))
+
     def test_the_pass_keeps_unknown_since_across_runs(self) -> None:
         from operating.tests.test_ops_alarms import Fake, no_send, own_interval_table
         from operating.tests.test_ops_health import make_state

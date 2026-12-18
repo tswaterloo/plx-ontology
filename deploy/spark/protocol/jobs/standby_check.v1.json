@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "job_type": "standby_check",
+  "schema_version": 1,
+  "description": "Whether a run on this Spark would read a usable hot standby now (standby_guard.py: in recovery, last replayed commit within max_lag_s).",
+  "inputs": {
+    "type": "object", "required": ["max_lag_s"], "additionalProperties": false,
+    "properties": {"max_lag_s": {"type": "integer", "minimum": 1, "maximum": 86400}}
+  },
+  "result": {
+    "type": "object", "required": ["usable", "why"], "additionalProperties": false,
+    "properties": {"usable": {"type": "boolean"}, "why": {"type": "string", "maxLength": 400}}
+  }
+}

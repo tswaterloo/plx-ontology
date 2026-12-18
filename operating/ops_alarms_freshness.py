@@ -542,9 +542,16 @@ def judge(source: str, got: dict[str, Any], now: datetime,
     weeks = (_hour(now) - start) / 168
     head = f"{source}: {what} {_et(newest, now)} ({_span(age)} ago)"
     if weeks < MIN_WEEKS:
+        # unknown by design until the history is long enough: ``judged_from`` says when, so
+        # the long-unknown clock (``ops_alarms_unknown``) counts from then, never from a new
+        # source's first day (12-17: transcripts, first captured 12-16, "could not judge for
+        # 38.9 h" against a 24 h bound while it needed two weeks)
+        judged_from = _iso(start + int(MIN_WEEKS * 168))
         found = _check(name, round(age, 1), None, None, "h", head + f"; {weeks:.1f} weeks "
-                       f"of history, {MIN_WEEKS} needed to judge")
-        return found | {"level": "high", "source": source, "newest_at": _iso(newest)}
+                       f"of history, {MIN_WEEKS} needed to judge (judged from "
+                       f"{_et(_parse(judged_from), now)})")
+        return found | {"level": "high", "source": source, "newest_at": _iso(newest),
+                        "judged_from": judged_from}
     series = own if has_own else stored
     horizon = newest_stored if has_own and newest_stored is not None else now
     chance, bound = silence(series, start, newest, min(horizon, now))

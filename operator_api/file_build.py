@@ -148,8 +148,28 @@ PAGE_LINE = (
     "inline: its data embedded, images as data: URIs. It is run and used before it is kept: "
     "a script error or a console error it reports is said to you and the page is not kept "
     "until a build of it runs clean; it is refused too if it requests anything else, "
-    "navigates or opens a window. As Claude does, read Anthropic's frontend-design skill "
-    "(plx.skill) before you write a page, and theme-factory where a theme fits.")
+    "navigates or opens a window. A page that shows figures is read for what they say: "
+    "its first screen states the finding the figures support, in words a reader can act "
+    "on; a figure shown for reading is given at the precision the reader needs ($12.8M), "
+    "its exact value a table or a hover away; labels read level; and it is one page that "
+    "scrolls, with a section index when it is long, unless tabs earn their place. "
+    "Anthropic's frontend-design skill, which Claude reads before writing a page, is at the "
+    "end of this description (plx.skill has it and its files; theme-factory where a theme "
+    "fits).")
+# Anthropic's frontend-design skill as vendored (``operating/file_skills``, unchanged): given with
+# every page build's description, so the page is designed with the same guidance Claude reads
+# (12-16: a page made without reading it led with a label, where the 12-15 page and Claude's
+# led with the finding). Guidance offered, never enforced: nothing is checked or held back.
+def _skill_body(skill: str) -> str:
+    from operating.ask_shell import SKILLS_DIR
+    text = (SKILLS_DIR / skill / "SKILL.md").read_text(encoding="utf-8")
+    return re.sub(r"\A---\n.*?\n---\n", "", text, flags=re.S).strip()
+
+
+# at the very end of the description, after every parameter (12-16: given in the middle, before
+# "keep:", it pushed keep out of view and 2 of 2 page builds were never kept)
+PAGE_SKILL = ("\n\n<frontend-design>\n" + _skill_body("frontend-design")
+              + "\n</frontend-design>")
 # Claude's own way of making a file, offered and never enforced (owner 12-08: the model decides;
 # no step is forced and nothing is held back): the skill for the kind of file, a look at what it
 # made as the person will see it, a judgment call carried into the file, the company's logo on
@@ -208,7 +228,7 @@ SPEC: dict[str, Any] = {
         "the original is never changed. " + KEEP_LINE + PAGE_LINE + PAGE_NO_PACKAGES + " keep: the "
         "output names to give the person, once it is right; an HTML page is shown to them "
         "in the app. A file you already made in the plx.shell workspace is given from "
-        "there as it is (plx-give <file>), never built again here."),
+        "there as it is (plx-give <file>), never built again here." + PAGE_SKILL),
     "inputSchema": {
         "type": "object", "additionalProperties": False,
         "properties": {
@@ -1015,6 +1035,12 @@ def call(backend: Any, reader: Any, args: Mapping[str, Any]) -> dict[str, Any]:
                 **({"problems": problems_of[name]} if problems_of[name] else {})})
         if not made:
             out["note"] = "The program wrote nothing to /work/out/."
+        elif not lists["keep"]:
+            # what this call gave the person, said as it is (12-16: 3 of 3 late-PO dashboards
+            # were built and looked at but never kept, while each answer said the page was beside
+            # it): a report, never a hold; the model decides when it is right to keep
+            out["given"] = ("nothing yet: these outputs are only in /work/out; keep: [their "
+                            "names] gives them to the person")
         if lists["keep"]:
             older = dict(given)
             if kept_src is not None:   # kept under its own name: the edited file's next version

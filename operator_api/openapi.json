@@ -2745,6 +2745,19 @@
             "title": "Digest",
             "type": "string"
           },
+          "file_id": {
+            "anyOf": [
+              {
+                "pattern": "^f_[0-9a-f]{24}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The file as it arrived, kept as your own copy: GET /api/instruct/files/{file_id} (none: no copy was kept, e.g. viewing as someone).",
+            "title": "File Id"
+          },
           "kind": {
             "anyOf": [
               {
@@ -13767,7 +13780,8 @@
               "MC",
               "Calendar",
               "Planner",
-              "Query"
+              "Query",
+              "Workbench"
             ],
             "title": "System",
             "type": "string"
@@ -15716,7 +15730,8 @@
               "MC",
               "Calendar",
               "Planner",
-              "Query"
+              "Query",
+              "Workbench"
             ],
             "title": "System",
             "type": "string"
@@ -16997,7 +17012,7 @@
                 "type": "null"
               }
             ],
-            "description": "The parent email in Outlook, through the reader's own copy of it only.",
+            "description": "The file's place in its own system for this reader: a mail attachment's message in Outlook (their own copy only), a SharePoint file where its permissions name them; null where it would not open for them.",
             "title": "External Url"
           },
           "file_url": {
@@ -17876,7 +17891,8 @@
               "MC",
               "Calendar",
               "Planner",
-              "Query"
+              "Query",
+              "Workbench"
             ],
             "title": "System",
             "type": "string"
@@ -17968,6 +17984,62 @@
           "defined"
         ],
         "title": "GapRow",
+        "type": "object"
+      },
+      "GoneFile": {
+        "description": "A file an answer of yours made that is not kept for you to open.",
+        "properties": {
+          "at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "At"
+          },
+          "chat_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chat Title"
+          },
+          "conversation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Id"
+          },
+          "elsewhere": {
+            "default": false,
+            "title": "Elsewhere",
+            "type": "boolean"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "title": "GoneFile",
         "type": "object"
       },
       "GraphRequest": {
@@ -23897,6 +23969,13 @@
       },
       "MadeFiles": {
         "properties": {
+          "gone": {
+            "items": {
+              "$ref": "#/components/schemas/GoneFile"
+            },
+            "title": "Gone",
+            "type": "array"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/MadeFile"
@@ -31257,7 +31336,8 @@
               "MC",
               "Calendar",
               "Planner",
-              "Query"
+              "Query",
+              "Workbench"
             ],
             "title": "System",
             "type": "string"
@@ -36580,7 +36660,8 @@
               "MC",
               "Calendar",
               "Planner",
-              "Query"
+              "Query",
+              "Workbench"
             ],
             "title": "System",
             "type": "string"
@@ -37188,7 +37269,8 @@
               "MC",
               "Calendar",
               "Planner",
-              "Query"
+              "Query",
+              "Workbench"
             ],
             "title": "System",
             "type": "string"
@@ -40032,7 +40114,8 @@
               "MC",
               "Calendar",
               "Planner",
-              "Query"
+              "Query",
+              "Workbench"
             ],
             "title": "System",
             "type": "string"
@@ -40471,7 +40554,8 @@
               "MC",
               "Calendar",
               "Planner",
-              "Query"
+              "Query",
+              "Workbench"
             ],
             "title": "System",
             "type": "string"
@@ -41021,6 +41105,18 @@
                 "type": "null"
               }
             ]
+          },
+          "outlook_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The event in the reader's own Outlook calendar (only their own calendar's copy opens for them).",
+            "title": "Outlook Url"
           },
           "parties": {
             "description": "Customers and suppliers it is linked to.",
@@ -42371,6 +42467,16 @@
             "default": 0,
             "title": "Edits",
             "type": "integer"
+          },
+          "level": {
+            "default": "full",
+            "description": "full: the whole matrix (leadership and its editors); summary: who does (R) and decides (A) each activity and its status, every other staff member (owner 12-17).",
+            "enum": [
+              "full",
+              "summary"
+            ],
+            "title": "Level",
+            "type": "string"
           },
           "loaded_at": {
             "anyOf": [
@@ -61413,7 +61519,7 @@
     },
     "/api/team/who-does-what": {
       "get": {
-        "description": "The company's RACI matrix by area: who does, decides, is asked and is told for each\nactivity (the people each role cell names and how), its status and source, the edits\npeople made, and what the matrix leaves open (questions for its author).",
+        "description": "The company's RACI matrix by area. Leadership and the matrix's editors (``level``\nfull): who does, decides, is asked and is told for each activity (the people each role\ncell names and how), its status and source, the edits people made, and what the matrix\nleaves open (questions for its author). Every other staff reader (``level`` summary,\nowner 12-17): who does and who decides each activity, by name, and its status.",
         "operationId": "who_does_what_api_team_who_does_what_get",
         "responses": {
           "200": {

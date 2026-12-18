@@ -41,9 +41,14 @@ if [ -n "$sha" ] && [ "${DOC_STYLE_FORCE_LOCAL:-0}" != 1 ]; then
   if [ "$bundle_rc" != 0 ]; then
     exit "$bundle_rc"
   fi
+  # The bundle stays on the Spark between runs (no --cleanup-ship): spark_run ships it with
+  # rsync -a --delete, so a blob the Spark already holds (content-addressed: blobs/<sha256>)
+  # is not sent again and one no longer staged (a document now excluded) is removed there.
+  # With --cleanup-ship every run re-sent the whole bundle across AWS: 1.54 GB on 12-16/17 for
+  # ~21,700 documents, nearly all unchanged since the day before.
   SPARK_SKIP_LOGIN_CHECK=1 SPARK_MEM_CAP_GB=${SPARK_MEM_CAP_GB:-8} \
     SPARK_CPU_WEIGHT=${SPARK_CPU_WEIGHT:-40} \
-    "$spark_run" --cleanup-ship --host "$host" --sha "$sha" \
+    "$spark_run" --host "$host" --sha "$sha" \
     --state none --pg standby --name plx-doc-style --ship "$bundle" --out "$back" -- \
     /data/venv/bin/python3 -m operating.doc_style_mine learn-bundle \
     --bundle "$bundle" --out "$back"

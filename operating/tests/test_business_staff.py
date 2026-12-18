@@ -30,6 +30,7 @@ from unittest import mock
 from ontology.types import Actor
 from operating import ontology_tools as ot
 from operating import ontology_tools_policy as otp
+from operating import ontology_tools_search as tss
 from operating import ontology_tools_sql as ts
 from operating import staff_scope
 from operating.pg import business_staff as bs
@@ -575,10 +576,16 @@ class MeetingsThroughTheDoor(unittest.TestCase):
                                 "markings": ["hr", "meeting", "pii"] if n == 0 else ["meeting"]},
                     "extraction": {"status": "read", "model": "test"},
                     "summary_points": [{"text": f"Pallet labels for {subject}.",
-                                        "quote": "pallet labels", "citations": [handle + "#t=1"]}],
+                                        "quote": "pallet labels", "citations": [handle + "#t=1"],
+                                        "sensitive": False}],
                     "actions": [{"id": f"a_{n}", "kind": "action", "text": "Reprint the "
                                  "pallet labels.", "quote": "reprint them",
-                                 "citations": [handle + "#t=2"], "status": "open"}]})
+                                 "citations": [handle + "#t=2"], "status": "open",
+                                 "sensitive": False}],
+                    # matches neither the words nor the meaning asked: given with its meeting
+                    "risks": [{"id": f"r_{n}", "kind": "risk", "text": "The forklift battery "
+                               "is due for service.", "quote": "forklift battery",
+                               "citations": [handle + "#t=3"], "sensitive": False}]})
             first = meeting_notes.publish(pg, records)          # no embedder: said, kept
             self.assertEqual((first["written"], first["not_embedded"]),
                              (len(handles), len(handles)))
@@ -586,7 +593,19 @@ class MeetingsThroughTheDoor(unittest.TestCase):
                              len(handles))                      # embedded at the next one
             again = meeting_notes.publish(pg, records, _Embedder())
             self.assertEqual((again["unchanged"], again["not_embedded"]), (len(handles), 0))
+            # a store that could not read every follow-up removes no meeting's rows
+            held = pg.execute("SELECT count(*) FROM assist.meeting_items").fetchone()[0]
+            kept = meeting_notes.publish(pg, [], _Embedder(), remove_gone=False)
+            self.assertEqual((kept["kept"], kept["removed"]), (len(handles), 0))
+            self.assertEqual(pg.execute("SELECT count(*) FROM assist.meeting_items"
+                                        ).fetchone()[0], held)
             meeting_notes.create_view(pg)
+        # an empty or wrong store never removes every meeting's rows: said, kept
+        held = len(handles) * 3
+        self.assertEqual(meeting_notes.run(self.dsn, []), {"status": "empty_store", "held": held})
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            self.assertEqual(pg.execute("SELECT count(*) FROM assist.meeting_items"
+                                        ).fetchone()[0], held)
         hr_subject = handles[0][1]
         q = "SELECT DISTINCT meeting FROM meeting_notes ORDER BY meeting"
         for actor in (self.ann, self.bob_unit, self.cara, self.dan, self.delegate):
@@ -612,6 +631,16 @@ class MeetingsThroughTheDoor(unittest.TestCase):
                 shown = {json.dumps(h) for h in hits}
                 self.assertEqual({h["title"]["untrusted_text"].split(": ", 1)[1]
                                   for h in hits}, opens)
+                # one hit per meeting holding every matching item: plx.search keeps one
+                # hit per citation, and each item cites its transcript (12-16: 1 of 17)
+                self.assertEqual(len(hits), len({h["citation"] for h in hits}))
+                for h in hits:
+                    lines = h["snippet"]["untrusted_text"].split("\n")
+                    self.assertEqual(sorted(ln.split(":", 1)[0] for ln in lines),
+                                     ["Action", "Risk", "Summary"], lines)
+                merged = tss._merged([{"documents": hits}, {"documents": []}])
+                self.assertEqual(sorted(json.dumps(d) for d in merged["documents"]),
+                                 sorted(shown))
                 # hr-marked meetings are never pointed to; a full reader has nothing elsewhere
                 self.assertEqual(elsewhere, 0 if actor is self.owner
                                  else len(handles) - 1 - len(opens))

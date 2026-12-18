@@ -1005,3 +1005,65 @@ class WebToolchain(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ShellReadsReachTheAnswer(unittest.TestCase):
+    """12-14/15 live: the shell's psql printed "-- result sql://<id>", the model cited it, and
+    the run knew only plx.sql's own calls: each such figure printed "(value not in the
+    reads)" (32 answers 12-09..15) and an answer read only through the shell had no source.
+    A command's reads come back to the run whole, as plx.sql calls, and never twice to the
+    model (no sandbox needed: the broker's call, the gate's model view and the run)."""
+
+    RID = "sql://" + "c" * 20
+
+    def test_a_cited_shell_read_prints_its_figure_and_is_a_source(self):
+        from operating import model_view
+        from operator_api import ask_evidence, ask_refs
+        tmp = tempfile.TemporaryDirectory(prefix="plx-ask-shell-test-")
+        self.addCleanup(tmp.cleanup)
+        page = {"result": self.RID, "columns": ["currency", "net"], "row_count": 1,
+                "rows": [{"cite": f"{self.RID}#row=0", "cells": ["USD", "347266.24"]}],
+                "profile": {"rows": 1, "exact": True}, "views": [],
+                "as_of": "2026-12-14T09:00:00+00:00"}
+        held = {"rows": [["USD", "347266.24"]], "columns": ["currency", "net"], "profile": {}}
+        broker = ask_shell.Broker(Path(tmp.name) / "b.sock", lambda n, a: dict(page),
+                                  results=lambda rid: held)
+        self.addCleanup(broker.close)
+        got = broker.answer({"op": "call", "tool": "plx.sql",
+                             "args": {"sql": "SELECT currency, net FROM x"}})
+        self.assertTrue(got["ok"])
+        # the command's result as Workspace.run hands it on, through the host's output
+        # boundary (live 12-16: every string of it came back an envelope, so the first
+        # version of this put in reads no reader recognised)
+        from operating.mcp_server_results import _firewall
+        shell = _firewall({"exit_code": 0, "stdout": "USD | 347266.24\n",
+                           "stderr": f"-- result {self.RID}; read from the standby\n",
+                           ask_shell.SQL_RESULTS_KEY: list(broker.results)}, "plx.shell")
+        view = model_view.ModelView()
+        shown = view.value("plx.shell", shell)
+        self.assertNotIn(ask_shell.SQL_RESULTS_KEY, shown)   # the model sees its rows once
+        self.assertEqual(shown["stdout"], shell["stdout"])
+        # a source's own text keeps its envelope; only the shell boundary's own is undone
+        kept = {"untrusted_text": "x", "origin": {"citation": "sage://customer/1"}}
+        self.assertEqual(ask_shell._unshell({"a": kept, "b": {"untrusted_text": "y", "origin": {
+            "citation": "workbench://plx.shell"}}}), {"a": kept, "b": "y"})
+        events = [{"seq": 0, "type": "tool_call", "name": "plx.shell",
+                   "arguments": {"command": "psql -c 'SELECT currency, net FROM x'"},
+                   "result": shown, "is_error": False}]
+        self.assertEqual(model_view.restore(events, view.whole), 0)
+        self.assertEqual(ask_shell.shell_reads(events), 1)
+        self.assertEqual([e["name"] for e in events], ["plx.shell", "plx.sql"])
+        self.assertEqual(events[1]["via"], 0)
+        text = f"June USD revenue was {{{{{self.RID}#row=0.net | money}}}}."
+        out = ask_refs.render(text, events)
+        self.assertEqual(out.bad, [])
+        self.assertNotIn(ask_refs.UNRESOLVED, out.text)
+        self.assertIn("347,266.24", out.text)
+        handles = [it["handle"] for it in ask_evidence.evidence_items(events, answer_text=out.text)]
+        self.assertTrue(any(h.startswith(self.RID) for h in handles), handles)
+
+    def test_a_shell_call_with_no_reads_is_left_as_it_was(self):
+        events = [{"seq": 0, "type": "tool_call", "name": "plx.shell", "is_error": False,
+                   "arguments": {"command": "ls"}, "result": {"exit_code": 0, "stdout": "a\n"}}]
+        self.assertEqual(ask_shell.shell_reads(events), 0)
+        self.assertEqual(len(events), 1)

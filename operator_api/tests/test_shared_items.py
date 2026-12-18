@@ -606,9 +606,20 @@ class SharedItemsTests(unittest.TestCase):
         again = {i["file_id"]: i for i in self.ana.get("/api/shared/made").json()["items"]}
         self.assertEqual((again[ids["f_3"]]["decided"], again[ids["f_3"]]["withheld"]),
                          (True, "A source of this answer is no longer open to you."))
+        # 12-16: which ones, each with its chat (still opens); undecided: no name or chat
+        # title, as an undecided card; never Ben's file's name for a file kept for him
+        first = got["gone"]
+        self.assertEqual([(g["conversation_id"], g["elsewhere"]) for g in first],
+                         [("conv_f", False), ("conv_f", True)])
+        for g in first:
+            self.assertEqual(g["name"] is None, g["chat_title"] is None)
+        self.ana.get(f"/api/shared/made/{ids['f_1']}/thumb?answer=ans_f1")   # decides ans_f1
+        later = self.ana.get("/api/shared/made").json()["gone"]
+        self.assertEqual(sorted((g["name"], g["chat_title"], g["elsewhere"]) for g in later),
+                         [("Bens copy.docx", "chat conv_f", True), ("Quote.pdf", "chat conv_f", False)])
         mine = self.ben.get("/api/shared/made").json()
         self.assertEqual(([i["file_id"] for i in mine["items"]], mine["not_kept"],
-                          mine["not_kept_reason"]), ([ids["f_9"]], 0, None))
+                          mine["not_kept_reason"], mine["gone"]), ([ids["f_9"]], 0, None, []))
 
     def test_made_by_me_answers_at_once_and_each_card_is_decided_by_its_own_read(self) -> None:
         """The listing decides nothing (it took 1-2.3 s live deciding every answer): at

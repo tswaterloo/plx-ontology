@@ -1469,7 +1469,20 @@ class EmailsThroughTheDoor(unittest.TestCase):
                                               limit=limit, party_rows=most), \
                                     mock.patch.object(cs, "PARTY_ROWS", most):
                                 self.assertEqual(pages(actor, limit, **dict(ask)), whole)
+                    # the reader's own rows read first (``READER_ROWS``, 12-16: a staff
+                    # reader's search walked every mail through the door for minutes) or,
+                    # past them, the walk: the same pages, for every reader
+                    for most in (0, 1, 3, 100000):
+                        with self.subTest(actor=sorted(actor.principals), ask=ask,
+                                          limit=limit, reader_rows=most), \
+                                mock.patch.object(cs, "READER_ROWS", most), \
+                                mock.patch.object(cs, "WALK_ROWS", 2), \
+                                mock.patch.object(cs, "COMMON_CHUNKS", 0), \
+                                mock.patch.object(cs, "COMMON_MESSAGES", 0):
+                            self.assertEqual(pages(actor, limit, **dict(ask)), whole)
                     walked += sum(map(len, whole)) > 7
+        with psycopg.connect(self.dsn) as pg:   # the reader's own rows are read here
+            self.assertIn("emails", cs.unit_views(pg, list(cs.VIEWS), biz=bv.SCHEMA))
         self.assertTrue(walked, "no search held more rows than the walk: the index read "
                                 "past the walk never ran")
 

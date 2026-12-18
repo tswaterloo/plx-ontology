@@ -655,6 +655,45 @@ class SharedMemoAndStaleViewPgTests(unittest.TestCase):
                 c.execute(f"UPDATE {bv.SCHEMA}.state SET notes = %s::jsonb WHERE view = %s",
                           (json.dumps(notes), reader))
 
+    def test_a_rebuild_that_changed_no_row_keeps_when_its_rows_last_changed(self):
+        """12-16 live: one view or another was rebuilt every 1-4 minutes and each build
+        moved its build time, which the API's pages and the views built on it read as a
+        change (every kept page of every reader went stale). A rebuild whose report says
+        no row changed (``access.changed``) keeps the view's last change time, so the
+        API's per-view marks (``page_views.view_marks``) stay; one that changed rows moves
+        it. Measured on real builds, never declared per view."""
+        import json
+        import psycopg
+        from operating.pg import business_views as bv, business_views_access as access
+        from operating.pg import business_views_parallel as par
+        from operator_api.page_views import view_marks
+        mark = "2026-01-02T03:04:05+00:00"
+        checked = []
+        for n in [n for n, v in bv.VIEWS.items() if v.fill is None][:12]:
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                c.execute(f"UPDATE {bv.SCHEMA}.state SET notes = notes || %s::jsonb "
+                          "WHERE view = %s", (json.dumps({access.CHANGED_AT_NOTE: mark}), n))
+                before = view_marks(c, bv.SCHEMA)
+                built_before = c.execute(f"SELECT built_at FROM {bv.SCHEMA}.state WHERE "
+                                         "view = %s", (n,)).fetchone()
+            got, failed = par._each(self.dsn, [n], self.schema, self.as_of, None)
+            self.assertEqual(failed, {})
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                notes = c.execute(f"SELECT notes FROM {bv.SCHEMA}.state WHERE view = %s",
+                                  (n,)).fetchone()[0]
+                after = view_marks(c, bv.SCHEMA)
+            notes = notes if isinstance(notes, dict) else json.loads(notes or "{}")
+            with self.subTest(view=n):
+                self.assertIsNotNone(built_before)
+                if access.changed(got[-1]):
+                    self.assertNotEqual(notes.get(access.CHANGED_AT_NOTE), mark)
+                else:
+                    self.assertEqual(notes.get(access.CHANGED_AT_NOTE), mark)
+                    self.assertEqual(dict(after)[n], mark)
+                    self.assertEqual(after, before)
+                    checked.append(n)
+        self.assertTrue(checked, "no rebuild without a change among the views built")
+
     def test_a_view_built_before_its_reads_were_measured_is_rebuilt_once(self):
         """After the deploy: a view whose notes say nothing of what it read is never judged
         current by the rules that need them; rebuilt once, then measured."""

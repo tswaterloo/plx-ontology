@@ -570,22 +570,20 @@ class SparkTest(unittest.TestCase):
             self.assertEqual(opened.get("spark_unreachable:sb4ec"), "high")
             self.assertEqual(opened.get("standby:plx_s7d3d"), "critical")
         from operating import spark_worker
+        jobs = []
 
-        class Done:
-            def __init__(self, out, code=0):
-                self.stdout, self.returncode = out, code
-        calls = []
-
-        def run(argv, **kw):
-            calls.append(argv[-1])
-            if argv[-1] == timers.PROBE_SHELL:
-                return Done(snapshot())
-            return Done('{"cpus":20,"load1":1,"mem_avail_kb":60000000,'
-                        '"disk_free_kb":900000000,"tests_ready":true,"gpus":1}\n')
-        found = spark_worker.health(["s7d3d"], "cfg", run=run)
+        def job(host, job_type, inputs, timeout):
+            jobs.append((job_type, inputs))
+            if job_type == "units_probe":
+                return {"status": "ok", "exit_code": 0, "result": {"snapshot": snapshot()}}
+            return {"status": "ok", "exit_code": 0, "result": {
+                "cpus": 20, "load1": 1, "mem_avail_kb": 60000000, "disk_free_kb": 900000000,
+                "tests_ready": True, "gpus": 1, "gpu_free": []}}
+        found = spark_worker.health(["s7d3d"], "cfg", job=job)
         self.assertEqual(found["hosts"]["s7d3d"]["units"], {"system": [], "user": []})
-        cut = spark_worker.read_units("s7d3d", "cfg",
-                                      run=lambda a, **k: Done("@scope system\n"))
+        self.assertIn(("units_probe", {"props": list(timers.PROPS)}), jobs)
+        cut = spark_worker.read_units("s7d3d", lambda *a: {
+            "status": "ok", "exit_code": 0, "result": {"snapshot": "@scope system\n"}})
         self.assertIn("cut off", cut["units_error"])
 
 

@@ -89,6 +89,11 @@ class Attached:
     data: Optional[bytes] = field(default=None, repr=False, compare=False)
     kept: Optional[str] = None
     whole: Optional[str] = field(default=None, repr=False, compare=False)
+    # the file as it arrived (a picture before it was scaled for the model), for the caller to
+    # keep as the person's own copy (never in ``meta``, never shown); ``file_id``: that copy's
+    # id once kept (``/api/instruct/files/<id>``: the turn shows and opens it, reopened too)
+    original: Optional[bytes] = field(default=None, repr=False, compare=False)
+    file_id: Optional[str] = None
     # scanned pages the request's OCR cap left unread, and the scanned pages in all
     ocr_pending: int = 0
     ocr_total: int = 0
@@ -98,7 +103,8 @@ class Attached:
         """What the saved Ask keeps of it: never its content."""
         return {"name": self.name, "kind": self.kind, "size": self.size,
                 "digest": self.digest, "read": self.unread is None, "note": self.unread
-                or ("Read in part: it is longer than the Ask reads." if self.cut else None)}
+                or ("Read in part: it is longer than the Ask reads." if self.cut else None),
+                **({"file_id": self.file_id} if self.file_id else {})}
 
 
 @dataclass
@@ -435,9 +441,10 @@ def decode(items: Iterable[Mapping[str, Any]]) -> Batch:
                                       "(.docx) and PowerPoint (.pptx) files, text and images "
                                       "(PNG, JPEG, GIF, WebP); save it as one of those."))
             continue
+        original = data
         if kind == "image" and len(data) > MAX_IMAGE_BYTES:
             # the model's own image limit: a larger picture is made smaller to fit, never
-            # refused (the original is not kept; the answer says it was scaled down)
+            # refused (the answer says it was scaled down; the person's copy is the original)
             fitted = fit_image(data)
             if fitted is None:
                 batch.files.append(unread("The picture is larger than the model reads "
@@ -448,7 +455,8 @@ def decode(items: Iterable[Mapping[str, Any]]) -> Batch:
         total += len(data)
         if kind == "image":
             batch.files.append(Attached(name, kind, len(data), digest, media_type=media,
-                                        image=base64.b64encode(data).decode("ascii")))
+                                        image=base64.b64encode(data).decode("ascii"),
+                                        original=original))
             continue
         whole: Optional[str] = None
         pending = (0, 0)
@@ -475,7 +483,7 @@ def decode(items: Iterable[Mapping[str, Any]]) -> Batch:
         batch.files.append(Attached(name, kind, len(data), digest, text=text, cut=cut,
                                     media_type=media,
                                     data=data if media in EDITABLE or cut else None,
-                                    whole=whole if cut else None,
+                                    whole=whole if cut else None, original=original,
                                     ocr_pending=pending[0], ocr_total=pending[1]))
     return batch
 

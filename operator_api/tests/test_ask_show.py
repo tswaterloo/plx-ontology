@@ -60,19 +60,27 @@ def render(text, events=(LINES,), **kw):
     return r.render(text, list(events), today=TODAY, **kw)
 
 
+# a text held to a pattern "1" does not match: a value it does (a pattern added later fails
+# loudly here until it has one, never silently as free text)
+PATTERNED = {r"^f_[0-9a-f]{24}$": "f_" + "0" * 24}   # a kept file's id (models.file_id)
+
+
 def _every_text(model, text, depth=0):
     """A valid instance's data of the pydantic ``model`` with every free text field holding
     ``text`` (a choice its first value, a number 1, a list two items; a text held to a
-    pattern is a figure, "1"), so a test sees what a pass does to each text field the model
-    has, one added later included."""
+    pattern is a figure, "1", or its ``PATTERNED`` value), so a test sees what a pass does to
+    each text field the model has, one added later included."""
+    import re
     import types
     import typing
     import pydantic
 
-    def one(ann, figure=False):
+    def one(ann, figure=None):
         origin, args = typing.get_origin(ann), typing.get_args(ann)
         if ann is str:
-            return "1" if figure else text
+            if figure is None:
+                return text
+            return "1" if re.fullmatch(figure, "1") else PATTERNED[figure]
         if origin is typing.Literal:
             return args[0]
         if origin in (typing.Union, types.UnionType):
@@ -88,7 +96,8 @@ def _every_text(model, text, depth=0):
         if ann in (int, float):
             return 1
         return None
-    return {name: one(f.annotation, any(getattr(c, "pattern", None) for c in f.metadata))
+    return {name: one(f.annotation, next((c.pattern for c in f.metadata
+                                          if getattr(c, "pattern", None)), None))
             for name, f in model.model_fields.items()}
 
 

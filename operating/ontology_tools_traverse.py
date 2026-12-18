@@ -1528,6 +1528,15 @@ class TraverseTools:
         # inside ``call_limits.facts_cut`` (a briefing's involvement checks, 4 s) the hop
         # ends at the SQL deadline like a fact read: one cold walk of a root set held a
         # suggestions read 33-38 s with nothing checked
+        # the reached ends bound on the link row (``l.<end>``), never on ``objects``: a long
+        # list on the link's end is bound as an array (``sqlite_compat._bound_lists``), the
+        # same list on ``x.object_id`` became a temporary key set the planner hash-joined
+        # with a sequential scan of every object (12-17 live: PETRA-1's 2,984
+        # RelSageArPjd.customer links, 22M objects read, 956k blocks, 40 s; as an array
+        # the same rows are read by index in under a second). The same rows: ``x`` is
+        # joined on that end. The link types read (``:link_types``: this hop's one) let the
+        # planner read only their partition of the links, not probe every partition for
+        # each link id (13 partitions, 3-6 s of cold index reads for 2,984 ids).
         rows = self._cut_read(lambda: self._link_pages(
             scope,
             f"""l.link_type = :lt AND l.{anchor} IN (SELECT value FROM json_each(:frontier))
@@ -1539,7 +1548,8 @@ class TraverseTools:
                      AND {_live('v')}) AS to_lineage
                 FROM links l JOIN objects x ON x.object_id = l.{other}
                 WHERE l.link_id IN (SELECT value FROM json_each(:link_ids))
-                AND x.object_id IN (SELECT value FROM json_each(:{other.split('_')[0]}_ids))
+                AND l.link_type IN (SELECT value FROM json_each(:link_types))
+                AND l.{other} IN (SELECT value FROM json_each(:{other.split('_')[0]}_ids))
                 AND {_live('l')} AND l.markings IN (SELECT value FROM json_each(:marks))
                 {evidence}
                 AND {_visible_object('x', None if _open else gate)}

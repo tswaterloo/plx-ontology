@@ -216,19 +216,32 @@ PROBE = ("grep -E '^MemAvailable:' /proc/meminfo; df -Pk {disk} | tail -1; "
 
 
 def run_probe(host: Optional[str], disk: str, ssh_config: Optional[str]) -> str:
-    script = PROBE.format(disk=shlex.quote(disk))
+    """The probe's text (``PROBE``'s shape, read by ``parse_probe``): run here, or on a Spark
+    as a ``host_probe`` job of the signed job protocol (docs/spark-protocol.md), whose checked
+    figures are written in the same shape."""
     if host in (None, "", "local", "localhost"):
-        cmd = ["bash", "-c", script]
-    else:
-        cmd = ["ssh", *(["-F", ssh_config] if ssh_config else []), "-o", "BatchMode=yes",
-               "-o", "ConnectTimeout=15", host, script]
+        try:
+            done = subprocess.run(["bash", "-c", PROBE.format(disk=shlex.quote(disk))],
+                                  capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Stop(6, f"host local unreachable ({type(exc).__name__})")
+        if done.returncode != 0 and "MemAvailable" not in done.stdout:
+            raise Stop(6, f"host local unreachable: {done.stderr.strip()[:200]}")
+        return done.stdout
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from integrations.spark_job_client import protocol
+    proto = protocol()
     try:
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise Stop(6, f"host {host or 'local'} unreachable ({type(exc).__name__})")
-    if done.returncode != 0 and "MemAvailable" not in done.stdout:
-        raise Stop(6, f"host {host or 'local'} unreachable: {done.stderr.strip()[:200]}")
-    return done.stdout
+        res = proto.call(host, "host_probe", {"disk": disk},
+                         ssh=proto.ssh_base(ssh_config, ["-o", "ConnectTimeout=15"]), timeout=60)
+    except (proto.JobFailed, OSError, subprocess.TimeoutExpired) as exc:
+        raise Stop(6, f"host {host} unreachable ({str(exc)[:200]})")
+    if res["status"] != "ok":
+        raise Stop(6, f"host {host}: probe failed ({(res.get('error') or '')[:200]})")
+    r = res["result"]
+    return (f"MemAvailable: {r['mem_avail_kb']} kB\n"
+            f"{disk} 0 0 {r['disk_free_kb']} 0% {disk}\n"
+            + "".join(f"{g}\n" for g in r["gpu_free"]) + ("" if r["gpu_free"] else "none\n"))
 
 
 def parse_probe(out: str) -> dict[str, Optional[float]]:

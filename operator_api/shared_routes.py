@@ -259,6 +259,15 @@ class MadeFile(BaseModel):
     removed: bool = False                  # removed from the library (listed only when asked)
 
 
+class GoneFile(BaseModel):
+    """A file an answer of yours made that is not kept for you to open."""
+    at: Optional[str] = None
+    conversation_id: Optional[str] = None
+    name: Optional[str] = None
+    chat_title: Optional[str] = None
+    elsewhere: bool = False          # kept under another account (else: never saved at all)
+
+
 class MadeFiles(BaseModel):
     items: list[MadeFile]
     total: int
@@ -267,6 +276,11 @@ class MadeFiles(BaseModel):
     # card): how many, and one plain line saying why; their chats are still in Ask
     not_kept: int = 0
     not_kept_reason: Optional[str] = None
+    # each of those, to say which they were: when made and in which chat (its chat still opens);
+    # its name only once its answer is decided for the reader, as a card's
+    gone: list[GoneFile] = Field(default_factory=list)
+
+
 
 
 # 12-15: "31 files ... were not kept" said neither what happened nor whether they could come
@@ -898,6 +912,7 @@ def install(app: Any, backend: Any, work: Any, auth: Any, reader: Callable[..., 
         stored = backend.instruct_files_stored(missing) if missing else set()
         lost = sum(1 for f in missing if f not in stored)
         gone = len(missing)
+        gone_rows = [(m, aid) for m, aid in found if m.file_id not in held and not m.removed]
         found = [(m, aid) for m, aid in found if m.file_id in held]
         if gone:
             LOG.info("shared made: %d made file(s) not opened for their reader (%d not stored)",
@@ -911,10 +926,18 @@ def install(app: Any, backend: Any, work: Any, auth: Any, reader: Callable[..., 
                 # nothing of it is said before its answer is decided for them
                 made.name = made.chat_title = made.made_name = None
             items.append(made)
+        gone_list = []
+        for made, aid in gone_rows:
+            decided, withheld = peek(who.key, aid or None)
+            said = decided and not withheld
+            gone_list.append(GoneFile(at=made.at, conversation_id=made.conversation_id,
+                                      name=made.name if said else None,
+                                      chat_title=made.chat_title if said else None,
+                                      elsewhere=made.file_id in stored))
         lap("decided")
         out = _json(MadeFiles(
             items=items, total=len(items), removed=removed, not_kept=gone,
-            not_kept_reason=not_kept_reason(lost, gone - lost)))
+            not_kept_reason=not_kept_reason(lost, gone - lost), gone=gone_list))
         out.headers["Server-Timing"] = ", ".join(f"{k};dur={v}" for k, v in spent.items())
         return out
 

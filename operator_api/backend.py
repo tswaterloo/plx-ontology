@@ -165,6 +165,7 @@ from .briefing_view import (  # noqa: F401 - re-exported
     SUGGESTION_TEST_PASSES, SUGGESTION_TRAIL_SECONDS, SUGGESTION_DRAFTS_READ,
     SUGGESTIONS_NOTE, suggestion_source, suggestion_model, briefing_model, carried_words,
     involvement_state)
+from .page_views import inputs_current
 from .page_parts import (  # noqa: F401 - re-exported
     _delta_layers, overlay_stamp, watcher_stamp, inbox_stamp,
     inbox_state, INBOX_VISIT_TABLES, _INBOX_CONTENT, _INBOX_CONTENT_LOCK, inbox_content,
@@ -305,7 +306,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
             return lambda: None
         futures = []
         for section in sections:
-            if not on_slots(section, self.ask_workers):
+            if not on_slots(section, self._spreaders()):
                 continue   # the full read reads it, spread (``on_slots``)
             slot = pool.slot_for(section, m.PAGE_SECTIONS)
             if slot is not None:
@@ -335,7 +336,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         worker after any first read waiting beside it."""
         from .section_pool import SlotGone
         pool = self.sections
-        spread = not on_slots(section, self.ask_workers)
+        spread = not on_slots(section, self._spreaders())
         applies = _section_applies(section, object_type)
         slot = pool.slot_for(section, m.PAGE_SECTIONS) if pool is not None and not spread \
             and applies else None
@@ -352,20 +353,33 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
             self, view, object_type, object_id, section)),
             timeout=PAGE_TIMEOUT_SECONDS, priority=SECTION_PRIORITY)
 
+    def _spreaders(self) -> Sequence[Any]:
+        """Who a spread read (``_spread``) is read by: the calling worker and every walk
+        worker when there are walk workers, else the Ask pool's workers (``on_slots``:
+        under two, nothing is spread)."""
+        walkers = list(getattr(self, "walk_workers", ()) or ())
+        return [None, *walkers] if walkers else list(self.ask_workers)
+
     def _spread(self, reader: Reader, job: Callable[[Any], Any]) -> Callable[[Any], Any]:
         """``job`` with ``PAGE_SPREAD`` set for its read: a record page's per-order margin
         reads, and its walk's hops, timelines, process and documents
-        (``object_workspace.WORKSPACE_SPREAD``), go to the Ask pool's idle workers as well
-        (``serving.fan_out``, each read as this reader on that worker's own runtime),
-        after any question waiting there; one after another when the pool has under two
-        workers."""
-        if len(self.ask_workers) < 2:
+        (``object_workspace.WORKSPACE_SPREAD``), go to the walk workers as well
+        (``serving.fan_out``, each read as this reader on that worker's own runtime;
+        ``serving.WALK_WORKERS``); without walk workers to the Ask pool's idle workers,
+        after any question waiting there, one after another when it has under two."""
+        walkers = list(getattr(self, "walk_workers", ()) or ())
+        if walkers:
+            # the walk's own workers: the calling read worker and every walk worker, never
+            # behind a question on the Ask pool (``serving.WALK_WORKERS``)
+            jobs, stopped, width = self.walk_jobs, self.walk_stopped, len(walkers) + 1
+        elif len(self.ask_workers) < 2:
             return job
-        width = len(self.ask_workers)
+        else:
+            jobs, stopped, width = self.ask_jobs, self.ask_stopped, len(self.ask_workers)
 
         def spread(call: Callable[[str, dict], Any], tasks: Sequence[Any],
                    late: Callable[[], bool]) -> list:
-            return fan_out(self.ask_jobs, self.ask_stopped, reader, call, list(tasks),
+            return fan_out(jobs, stopped, reader, call, list(tasks),
                            late, width=width, priority=PAGE_SPREAD_PRIORITY,
                            deadline=time.monotonic() + PAGE_TIMEOUT_SECONDS)
 
@@ -1222,7 +1236,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
             kept = value.model_copy(deep=True)
             self._after(lambda: self._keep_good(
                 key, kept, self._state_of(self._access_result(before, ACCESS_WAIT_SECONDS)),
-                self._access_now(reader, key[2]), inputs))
+                self._access_now(reader, key[2]), inputs, getattr(box, "plx_measured", None)))
         return value
 
     def _dropping_stale(self, key: tuple, read: Callable[[], Any]) -> Callable[[], Any]:
@@ -1243,6 +1257,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         with self._lock:
             self._good.pop(key, None)
             self._snap_inputs().pop(key, None)
+            self._snap_views().pop(key, None)
         store = getattr(getattr(self, "page_cache", None), "store", None)
         if store is not None:
             from .page_store import kept_code
@@ -1287,11 +1302,14 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
             return None
         with self._lock:
             read_under = self._snap_inputs().get(key)
+            views = self._snap_views().get(key)
         if read_under is not None and read_under[1] != inputs[1]:
             if miss is not None:   # the reader wrote since (marked seen, asked, acted)
                 miss("kept page not served: %s reader_wrote_since", screen)
             return None
-        current = read_under == inputs and time.time() - held[0] < SNAPSHOT_FRESH_SECONDS
+        # current while the views its read read have not changed (``page_views``)
+        current = read_under is not None and inputs_current(read_under, inputs, views) \
+            and time.time() - held[0] < SNAPSHOT_FRESH_SECONDS
         now = self._access_result(before, ACCESS_WAIT_SECONDS)
         if not serves_kept(now, held[2]):
             if miss is not None:
@@ -1300,6 +1318,10 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                      else "a_source_no_longer_opens" if now[1] is not True
                      else "access_changed")
             return None
+        if current and read_under != inputs and miss is not None:
+            # current over other views' changes (``page_views``): counted from the journal
+            miss("kept page current: %s other views changed (%d read)", screen,
+                 len(views or ()))
         if current:
             # served as read then: a screen that shows other people's decisions or actions
             # says when (``read_at``), as those may have moved since without its inputs
@@ -1428,13 +1450,15 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
     def _bound_good(self) -> None:
         """Make room for one more last good page (API-002): the oldest pages go, and
         their inputs stamps with them. Called under ``_lock``."""
-        inputs = self._snap_inputs()
+        inputs, views = self._snap_inputs(), self._snap_views()
         while len(self._good) >= LAST_GOOD_KEPT:
             gone = next(iter(self._good))
             self._good.pop(gone)
             inputs.pop(gone, None)
         for gone in [k for k in inputs if k not in self._good]:
             inputs.pop(gone)
+        for gone in [k for k in views if k not in inputs]:
+            views.pop(gone)
 
     def _finish_later(self, reader: Reader, key: tuple, box: Future, before: Future,
                       inputs: Any = None) -> bool:
@@ -1453,7 +1477,8 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                 value = box.result(timeout=PAGE_TIMEOUT_SECONDS)
                 self._keep_good(key, value, self._state_of(
                     self._access_result(before, ACCESS_WAIT_SECONDS)),
-                    self._access_now(reader, key[2]), inputs)
+                    self._access_now(reader, key[2]), inputs,
+                    getattr(box, "plx_measured", None))
             except Exception:  # noqa: BLE001 - the next request tries again
                 pass
             finally:
@@ -5519,6 +5544,8 @@ def run(parser: argparse.ArgumentParser, args: argparse.Namespace, mode: str,
                                                       CHECK_WORKERS)))]
             threads.append(start_read_worker(backend, argv, "state", access=True,
                                              checks=True, states=True))
+            threads += [start_read_worker(backend, argv, f"walk-{n}", walk=True)
+                        for n in range(max(0, getattr(args, "walk_workers", 0)))]
         settings = {"data_label": str(label), "state_dir": Path(ctx["state_dir"]),
                     "store_path": ctx.get("ontology_path"),
                     "freshness_bounds": ctx.get("freshness_bounds"),
@@ -5607,7 +5634,8 @@ def start_ask_worker(backend: WorkspaceBackend, argv: list[str], fixtures: Any, 
 
 def start_read_worker(backend: WorkspaceBackend, argv: list[str],
                       number: Any, access: bool = False,
-                      checks: bool = False, states: bool = False) -> threading.Thread:
+                      checks: bool = False, states: bool = False,
+                      walk: bool = False) -> threading.Thread:
     """One more read worker: the console's builder run again on its own thread (its own
     case runtime and stores, every check again), serving reads from the read queue once
     it is up; until then the owner thread serves them all. ``access``: the access worker
@@ -5616,7 +5644,9 @@ def start_read_worker(backend: WorkspaceBackend, argv: list[str],
     from operator_api.workspace import case_console
 
     def serve_reads(ctx: Mapping[str, Any]) -> int:
-        if access:
+        if walk:
+            backend.add_walk_worker(ctx["objects_for"]).loop()
+        elif access:
             backend.add_access_worker(ctx["objects_for"], checks=checks,
                                       states=states).loop()
         else:

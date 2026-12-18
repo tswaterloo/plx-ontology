@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 from datetime import datetime, timedelta, timezone
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -155,7 +156,9 @@ def meeting(mid, title, day, attendees, decision):
                 "organizer": {"address": attendees[0]},
                 "attendees": [{"address": a} for a in attendees], "markings": ["meeting"],
                 "citation": f"meeting-transcript://{mid}@1"},
-            "decisions": [{"id": f"{mid}-d", "text": decision, "citations": []}],
+            # the model's reading: not sensitive (an item without it is restricted)
+            "decisions": [{"id": f"{mid}-d", "text": decision, "citations": [],
+                           "sensitive": False}],
             "actions": [], "questions": [], "risks": []}
 
 
@@ -643,6 +646,12 @@ class InstructApi(Desk):
             "instruction_id": got["instruction_id"], "answer": "x"}).status_code, 404)
 
     def test_a_meeting_is_proposed_by_title_then_used_and_rechecked_at_the_desk(self):
+        # attendees read their meetings only with the one switch on (9dcadfc6a6, 12-16:
+        # default off, the owner only): this is the attendee's flow
+        from operating import meeting_audience
+        switch = mock.patch.dict(os.environ, {meeting_audience.MODE_ENV: "attendees"})
+        switch.start()
+        self.addCleanup(switch.stop)
         model = self.backend.instruct_call = Model(
             "[[QUESTION]]\nUse what was agreed in Tuesday's ops stand-up?\nUse: M1\n[[END]]",
             "[[DRAFT email]]\nSubject: RE: PO 90412\nThe bars ship on 4 November to "

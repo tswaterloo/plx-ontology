@@ -42,6 +42,27 @@ PARENT = "search.chunk_vectors"
 # one fill statement per content_sha range: 256 ranges by the hash's first two hex digits
 RANGES = [f"{i:02x}" for i in range(256)]
 HNSW_WITH = "WITH (m = 16, ef_construction = 64)"
+
+
+def partition_vector_indexes(conn: Any, table: str, part: str) -> list[str]:
+    """The vector indexes a new kind partition needs before ATTACH: one per HNSW index the
+    parent declares (the halfvec one, or the bit one of migration 0153 once the halfvec one
+    is dropped: ``PLX_SEARCH_BQ``), each the parent's own definition on ``table`` under
+    ``<part>_<suffix>``, so ATTACH adopts it instead of building a second. The halfvec
+    index when the parent declares none (a schema before 0052's parent index)."""
+    import re
+    rows = conn.execute(
+        "SELECT c.relname, pg_get_indexdef(i.indexrelid) FROM pg_index i "
+        "JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am a ON a.oid = c.relam "
+        "WHERE i.indrelid = %s::regclass AND a.amname = 'hnsw' ORDER BY c.relname",
+        (PARENT,)).fetchall()
+    out = []
+    for name, definition in rows:
+        suffix = "bq" if "bit_hamming_ops" in definition else "hnsw"
+        body = re.sub(r"^CREATE INDEX \S+ ON (ONLY )?\S+ ", "", definition)
+        out.append(f"CREATE INDEX IF NOT EXISTS {part}_{suffix} ON {table} {body}")
+    return out or [f"CREATE INDEX IF NOT EXISTS {part}_hnsw ON {table} USING hnsw "
+                   f"(embedding halfvec_cosine_ops) {HNSW_WITH}"]
 MODE_SECONDS = 30.0
 LOAD_KEY = 0x504C58_564C  # PLXVL, shared while a load spans multiple transactions
 _load_mode: ContextVar[tuple[Any, str] | None] = ContextVar("vector_load_mode", default=None)
@@ -194,6 +215,10 @@ def store(conn: Any, model: str, dim: int, shas: Sequence[str], texts: Sequence[
     n = conn.execute("SELECT count(*) FROM search.chunks WHERE content_sha = ANY(%s)",
                      (list(shas),)).fetchone()[0]
     conn.commit()
+    # each unit's bit rows of these texts (migration 0157): the insert's trigger wrote those
+    # of the chunks it could see; a chunk committed meanwhile by another writer is added here
+    from operating.pg import chunk_bits
+    chunk_bits.sync(conn, shas)
     return int(n)
 
 
@@ -339,8 +364,8 @@ def build_kind(dsn: str, kind: str, *, budget: Any = None, min_free: int | None 
         budget.wait(max_seconds=longest)
         conn.execute(f"SET maintenance_work_mem = '{maintenance_mem}'")
         conn.execute("SET max_parallel_maintenance_workers = 7")
-        conn.execute(f"CREATE INDEX IF NOT EXISTS {part}_hnsw ON {table} USING hnsw "
-                     f"(embedding halfvec_cosine_ops) {HNSW_WITH}")
+        for statement in partition_vector_indexes(conn, table, part):
+            conn.execute(statement)
         indexed = round(time.monotonic() - started, 1)
         budget.wait(max_seconds=longest)
         with conn.transaction():

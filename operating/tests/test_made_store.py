@@ -165,8 +165,9 @@ class MadeStoreTests(unittest.TestCase):
             with psycopg.connect(self.db.dsn, autocommit=True) as conn:
                 conn.execute("CREATE SCHEMA IF NOT EXISTS assist")
                 conn.execute("DROP TABLE IF EXISTS assist.matters")
-                conn.execute("CREATE TABLE assist.matters (owner_person text, plan jsonb)")
-                # the API's read goes through 0143's function: refused until it exists
+                conn.execute("CREATE TABLE assist.matters (matter_id text, owner_person text, "
+                             "plan jsonb)")
+                # the API's read goes through 0143's and 0154's functions: refused until both exist
                 with self.assertRaises(RuntimeError):
                     mm._assist_owners(self.store)
                 rows = (("oid-ann", {"prepared_documents": [{"artifact_id": "doc_1"},
@@ -175,15 +176,73 @@ class MadeStoreTests(unittest.TestCase):
                         ("oid-cy", {"acts": []}),
                         ("oid-ann", {"prepared_documents": [{"artifact_id": "doc_2"}]}),
                         ("oid-bob", {"prepared_documents": [{"artifact_id": "doc_2"}]}))
-                for owner, plan in rows:
-                    conn.execute("INSERT INTO assist.matters VALUES (%s, %s)",
-                                 (owner, json.dumps(plan)))
+                for n, (owner, plan) in enumerate(rows):
+                    conn.execute("INSERT INTO assist.matters VALUES (%s, %s, %s)",
+                                 (f"m{n}", owner, json.dumps(plan)))
                 conn.execute((MIGRATIONS_DIR / "0143_made_assist_owners.sql").read_text())
+                with self.assertRaises(RuntimeError):
+                    mm._assist_owners(self.store)
+                conn.execute((MIGRATIONS_DIR / "0154_made_assist_sealed_plans.sql").read_text())
             # one listed for two people is nobody's
             self.assertEqual(mm._assist_owners(self.store), {"doc_1": "oid-ann", "doc_2": ""})
         finally:
             with psycopg.connect(self.db.dsn, autocommit=True) as conn:
                 conn.execute("DROP SCHEMA IF EXISTS assist CASCADE")
+                # a SQL function's body is no dependency: dropped by name
+                conn.execute("DROP FUNCTION IF EXISTS made.assist_document_owners(), "
+                             "made.assist_sealed_plans()")
+
+    def test_a_sealed_plans_documents_keep_their_owner_or_the_run_is_refused(self) -> None:
+        # 12-17: with PLX_APP_CRYPTO on a matter's plan is stored sealed (a jsonb string);
+        # 0143's SQL found no document in it, so every Assist document was nobody's, silently
+        import psycopg
+        import shutil
+        from operating.crypto import app_seal, comms_keys
+        from operating.pg.migrate import MIGRATIONS_DIR
+        from operating.tests.test_app_seal import ON, install_keys
+        work = Path(tempfile.mkdtemp(prefix="made-sealed-"))
+        self.addCleanup(shutil.rmtree, work, True)
+        try:
+            with mock.patch.dict(os.environ, ON):
+                install_keys(self.db.dsn, work)
+                self.addCleanup(comms_keys.set_runtime, None)
+                plans = [{"matter_id": f"s{n}", "owner_person": owner,
+                          "plan": {"prepared_documents": [{"artifact_id": doc}]}}
+                         for n, (owner, doc) in enumerate((("oid-dee", "doc_3"),
+                                                           ("oid-eve", "doc_4"),
+                                                           ("oid-fay", "doc_4")))]
+                sealed = app_seal.seal_rows("assist.matters", plans)
+                self.assertTrue(all(app_seal.is_sealed(r["plan"]) for r in sealed))
+                with psycopg.connect(self.db.dsn, autocommit=True) as conn:
+                    conn.execute("CREATE SCHEMA IF NOT EXISTS assist")
+                    conn.execute("DROP TABLE IF EXISTS assist.matters")
+                    conn.execute("CREATE TABLE assist.matters (matter_id text, owner_person "
+                                 "text, plan jsonb)")
+                    rows = [("p0", "oid-ann", json.dumps({"prepared_documents":
+                                                          [{"artifact_id": "doc_1"}]}))]
+                    rows += [(r["matter_id"], r["owner_person"], json.dumps(r["plan"]))
+                             for r in sealed]
+                    for row in rows:
+                        conn.execute("INSERT INTO assist.matters VALUES (%s, %s, %s)", row)
+                    for name in ("0143_made_assist_owners.sql", "0154_made_assist_sealed_plans.sql"):
+                        conn.execute((MIGRATIONS_DIR / name).read_text())
+            # read as the migration runs, the API's login: a reader process (its pool loads no
+            # database key), each sealed plan opened in the process: each document its
+            # matter's owner (doc_4 is two people's: nobody's), the plain plan's as before
+            with mock.patch.dict(os.environ, {**ON, "PLX_COMMS_KEYS": "reader"}):
+                self.assertEqual(mm._assist_owners(self.store),
+                                 {"doc_1": "oid-ann", "doc_3": "oid-dee", "doc_4": ""})
+            # the switch off: a sealed plan cannot open, and the run is refused, never read as
+            # "no owner" for its documents
+            with mock.patch.dict(os.environ, {app_seal.SWITCH: "off"}):
+                with self.assertRaisesRegex(RuntimeError, "did not open"):
+                    mm._assist_owners(self.store)
+        finally:
+            with psycopg.connect(self.db.dsn, autocommit=True) as conn:
+                conn.execute("DROP SCHEMA IF EXISTS assist CASCADE")
+                # a SQL function's body is no dependency: dropped by name
+                conn.execute("DROP FUNCTION IF EXISTS made.assist_document_owners(), "
+                             "made.assist_sealed_plans()")
 
     def test_two_processes_one_store_and_n_items_none_lost(self) -> None:
         # each API process has its own store object over the one database
@@ -283,6 +342,55 @@ class MadeStoreTests(unittest.TestCase):
     def _tree(self, root: Path) -> dict[str, str]:
         return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in sorted(root.rglob("*")) if p.is_file()}
+
+    def test_restore_brings_back_answered_files_from_surviving_copies_only_by_digest(self) -> None:
+        """12-16: the owner's library said 31 made files were gone; 26 survived in test
+        Workbenches' own stores. Restore copies each answered file the store does not hold
+        for its reader from a copy whose content is the file its id names, never a copy that
+        does not match; one found nowhere is listed with its answer; undo takes it back."""
+        kept, lost, forged, mine = b"kept bytes", b"lost bytes", b"forged", b"already held"
+        fk, fl, fm = made.file_id_of(kept), made.file_id_of(lost), made.file_id_of(mine)
+        ff = made.file_id_of(b"the real one")
+        desk = files.UploadDesk(None, self.store)
+        desk.prepare("employee:a", name="Held.docx", kind="docx", data=mine, target=None)
+        log = self.tmp / "work-log.sqlite"
+        db = sqlite3.connect(log)
+        db.execute("CREATE TABLE event (seq INTEGER PRIMARY KEY, at TEXT, reader TEXT, detail TEXT)")
+        for seq, (reader, fid, name) in enumerate([
+                ("employee:a", fk, "Robertet.pdf"), ("employee:a", fl, "Late POs.docx"),
+                ("employee:a", ff, "Forged.pdf"), ("employee:a", fm, "Held.docx"),
+                ("employee:b", fk, "Robertet.pdf")], start=1):
+            db.execute("INSERT INTO event VALUES (?,?,?,?)", (seq, "2026-12-05T17:29:00Z", reader,
+                       json.dumps({"documents": [{"name": name, "kind": name.rsplit(".", 1)[1],
+                                                  "download_url": f"/api/instruct/files/{fid}"}]})))
+        db.commit()
+        db.close()
+        survived = self.tmp / "test-workbench" / "instruct" / "files"
+        survived.mkdir(parents=True)
+        (survived / fk).write_bytes(kept)
+        (survived / ff).write_bytes(forged)          # a file under an id its content is not
+        (survived / f"{fk}.report.json").write_text("{}")
+        code, dry = mm.restore(self.store, log, [self.tmp / "test-workbench"], dry=True)
+        self.assertEqual(desk.held_for(("employee:a",), [fk]), set())     # a dry run writes nothing
+        code, out = mm.restore(self.store, log, [self.tmp / "test-workbench"])
+        self.assertEqual(code, 1, out)                                     # the forged copy is said
+        self.assertEqual(out["problems"], [f"copy_digest:{ff}"])
+        self.assertEqual(sorted(r["file_id"] for r in out["restored"]), [fk, fk])
+        self.assertEqual(sorted(n["file_id"] for n in out["found_nowhere"]), sorted([fl, ff]))
+        self.assertEqual([n["name"] for n in out["found_nowhere"] if n["file_id"] == fl],
+                         ["Late POs.docx"])
+        self.assertEqual(len(dry["restored"]), len(out["restored"]))
+        # each reader gets their own copy, opened through the store's one rule
+        self.assertEqual(desk.held_for(("employee:a",), [fk, fl, ff]), {fk})
+        self.assertEqual(desk.held_for(("employee:b",), [fk]), {fk})
+        self.assertEqual(desk.file_for(("employee:a",), fk), kept)
+        self.assertIsNone(desk.file_for(("employee:c",), fk))
+        # again: nothing more; undo: exactly what it added
+        code, again = mm.restore(self.store, log, [self.tmp / "test-workbench"])
+        self.assertEqual(again["restored"], [])
+        code, undone = mm.undo(self.store, out["run_id"])
+        self.assertEqual((code, undone["items_deleted"]), (0, 2))
+        self.assertEqual(desk.held_for(("employee:a",), [fk, fm]), {fm})
 
     def test_migration_copies_exactly_once_verifies_refuses_unknown_and_undoes(self) -> None:
         state = self._old_dirs()

@@ -43,8 +43,12 @@ import * as Y from "yjs";
 import { docLines, Library, madeClosed, sections } from "./library";
 
 const hour = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString();
+// every made file is made at one moment unless a test says otherwise: each call reading the clock
+// put files made a millisecond apart in a different order (the list is newest first), and tests that
+// take the first card as the first file failed on a loaded runner (12-17)
+const MADE_AT = hour(3);
 const made = (id: string, over: Partial<MadeFile> = {}): MadeFile => ({
-  file_id: `f_${id}`, name: `${id}.xlsx`, kind: "xlsx", at: hour(3), answer_id: `a_${id}`, conversation_id: `c_${id}`, chat_title: "chat", decided: true, ...over,
+  file_id: `f_${id}`, name: `${id}.xlsx`, kind: "xlsx", at: MADE_AT, answer_id: `a_${id}`, conversation_id: `c_${id}`, chat_title: "chat", decided: true, ...over,
 });
 const item = (id: string, over: Partial<SharedItem> = {}): SharedItem => ({
   id: `s_${id}`, kind: "doc", title: `Item ${id}`, role: "view", url: `/shared/s_${id}`, updated_at: hour(1), access: [], seq: 1, ...over,
@@ -196,6 +200,9 @@ describe("Library", () => {
     // no name before the decision, and no words in its place: a quiet line, its type and time kept
     expect(within(cards[1]).getByTestId("library-title-skeleton")).toBeInTheDocument();
     expect(within(cards[1]).getByText("Spreadsheet · Edited 3h ago")).toBeInTheDocument();
+    // the drawn card's own read must have been sent before it is answered (on a loaded runner its
+    // effect could run after this line, and the answer went to no read)
+    await waitFor(() => expect(api.fetchApiFile).toHaveBeenCalledWith(expect.stringContaining("f_drawn"), expect.anything()));
     await act(async () => release(json(202, { status: "pending", reason: null, name: "drawn.xlsx" })));
     await waitFor(() => expect(drawn).toBeEnabled());   // decided, picture still being drawn
     expect(within(cards[1]).getByText("drawn")).toBeInTheDocument();                 // its name, once decided
@@ -228,5 +235,33 @@ describe("Library", () => {
     await waitFor(() => expect(api.markMadeFile).toHaveBeenCalledWith("f_one", { removed: true }));
     fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
     await waitFor(() => expect(api.markMadeFile).toHaveBeenCalledWith("f_one", { removed: false }));
+  });
+
+  it("says which made files are not kept: each with when and its chat, its name only once decided", async () => {
+    api.listMadeFiles.mockResolvedValue({
+      items: [], total: 0, not_kept: 2, not_kept_reason: "2 files made in your chats are gone.",
+      gone: [
+        { at: "2026-11-18T23:44:00Z", conversation_id: "c_late", name: "Late Purchase Orders.docx", chat_title: "late POs" },
+        { at: "2026-11-19T00:10:00Z", conversation_id: "c_two", name: null, chat_title: null },
+      ],
+    });
+    api.listSharedItems.mockResolvedValue({ items: [], total: 0 });
+    render(<Library />);
+    const line = await screen.findByTestId("library-made-not-kept");
+    expect(line).toHaveTextContent("2 files made in your chats are gone.");
+    fireEvent.click(within(line).getByRole("button", { name: "Which ones" }));
+    const rows = within(screen.getByTestId("library-gone")).getAllByRole("listitem");
+    expect(rows[0]).toHaveTextContent('Late Purchase Orders.docx · made Nov 18 in "late POs"');
+    expect(rows[1]).toHaveTextContent(/^A file · made Nov 1[89]/);
+    expect(within(rows[1]).getByRole("link", { name: "Open chat" })).toHaveAttribute("href", "/ask?c=c_two");
+  });
+
+  it("names the file under a card whose title is the document's own first line, so like titles are told apart", async () => {
+    serve([made("q1", { name: "Quotation - Lake Louise MC3055.pdf", kind: "pdf" }), made("q2", { name: "PLX quote Q0612.pdf", kind: "pdf" })]);
+    api.fetchApiFile.mockImplementation(() => Promise.resolve(png({ "x-thumb-title": "QUOTATION" })));
+    render(<Library />);
+    await waitFor(() => expect(screen.getAllByText("QUOTATION")).toHaveLength(2), { timeout: 5000 });
+    expect(screen.getByText("PDF · Quotation - Lake Louise MC3055 · Edited 3h ago")).toBeInTheDocument();
+    expect(screen.getByText("PDF · PLX quote Q0612 · Edited 3h ago")).toBeInTheDocument();
   });
 });

@@ -209,7 +209,7 @@ def kinds_of(pg: Any, s: str, types: Mapping[str, Mapping[str, Any]],
     if not open_ids:
         return {}
     people = _name_words(pg, s)
-    where = "r.type = %s AND r.col_class = 0 AND r.ai_ok AND r.access_class = ANY(%s)"
+    where = "r.type = %s AND r.col_class = 0 AND r.access_class = ANY(%s)"
     out: dict[str, dict[str, list[str]]] = {}
     for t in sorted(held):
         want = kind_fields(types.get(t) or {})
@@ -552,13 +552,13 @@ def make_views(write: Any, biz: str | None = None, *,
                     spec.exprs = {**v.exprs, **exprs}
                     own += more
                 sql_views.put(w, f"{dst}.{v.name}",
-                              door.view_ddl(w, spec, s, dst, ai_only=ai, also=[UNDECIDED, *(a.replace("{s}", s) for a in own)],
+                              door.view_ddl(w, spec, s, dst, also=[UNDECIDED, *(a.replace("{s}", s) for a in own)],
                               join=v.join.replace("{s}", s),
                               extra=[(n, e.replace("{s}", s)) for n, e in v.extra]))
                 _grant(w, role, f"{dst}.{v.name}")
                 if v.hidden_group:   # the count-only view beside it (a person's pages only)
                     sql_views.put(w, f"{dst}.{v.name}_hidden", door.hidden_count_ddl(
-                        v.name, s, dst, group=v.hidden_group, ai_only=ai,
+                        v.name, s, dst, group=v.hidden_group,
                         also=[UNDECIDED, *(a.replace("{s}", s) for a in v.also)]))
                     _grant(w, role, f"{dst}.{v.name}_hidden")
                 return True

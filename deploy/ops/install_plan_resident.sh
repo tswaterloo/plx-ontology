@@ -148,7 +148,11 @@ for phase in "${phases[@]}"; do
   case "$phase" in
   check)
     say "check: release $sha, Spark memory, standby, disk"
-    free_gb=$(ssh -F /data/plx-state/ts-petra/ssh_config s7d3d "awk '/MemAvailable/{printf \"%d\", \$2/1048576}' /proc/meminfo")
+    # the host_probe job (the signed job protocol, docs/spark-protocol.md)
+    free_kb=$(python3 "$here/../spark/spark_protocol.py" call s7d3d host_probe '{}' \
+      --ssh "ssh -F /data/plx-state/ts-petra/ssh_config -o BatchMode=yes" --get mem_avail_kb) \
+      || { echo "check: the Spark probe did not answer"; exit 1; }
+    free_gb=$(( free_kb / 1048576 ))
     need=$(( shards * 3 + 16 ))
     echo "s7d3d MemAvailable ${free_gb} GB; $shards shards need ~$need GB (3 GB each + 16 reserve)"
     [ "$free_gb" -ge "$need" ] || { echo "not enough memory on s7d3d: use fewer --shards or wait"; exit 1; }

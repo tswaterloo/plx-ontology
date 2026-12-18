@@ -30,7 +30,7 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { ApiError, plainError } from "@/lib/errors";
-import { safeHref } from "@/lib/format";
+import { formatDate, safeHref } from "@/lib/format";
 import type { ArtifactBadgeType, GalleryArtifact } from "./artifacts-studio";
 
 const UPLOAD_FORMATS = [
@@ -139,8 +139,8 @@ export function SharePointUploadPopover({
   }, [artifact.title, format]);
 
   // the folder list for where the picker is (a page; "Show more" reaches every row)
-  // the dialog opens on a place a save works: the folders they saved into before, listed
-  // first, else their own OneDrive (12-15: a team-site save needs their own Microsoft
+  // the dialog opens on a place a save works: the folders they saved into before and the ones
+  // they changed files in, listed first, else their own OneDrive (12-15: a team-site save needs their own Microsoft
   // sign-in, still waiting on admin approval); once, and never over a folder they were sent
   // to or one they went to themselves
   const defaulted = useRef(!!initialFolder);
@@ -162,7 +162,8 @@ export function SharePointUploadPopover({
             const libs = got.libraries ?? [];
             if (libs.some((l) => !l.personal && !!l.note)) setTeamSitesClosed(true);
             const own = libs.find((l) => l.personal);
-            if (!defaulted.current && offset === 0 && own && (got.recent ?? []).length === 0) {
+            const offered = (got.recent ?? []).length + (got.suggested ?? []).length > 0 || got.suggested_status === "reading";
+            if (!defaulted.current && offset === 0 && own && !offered) {
               defaulted.current = true;
               setPlace({ kind: "folder", drive_id: own.drive_id, folder_id: own.folder_id });
               return;
@@ -172,7 +173,12 @@ export function SharePointUploadPopover({
           setPage(got);
           const next = (got.kind === "libraries" ? got.libraries : got.folders) ?? [];
           setRows((prev) => (offset === 0 ? next : [...prev, ...next]));
-          if (got.kind === "folder" && got.folder && offset === 0) setChosen(got.folder);
+          // the same folder read again (a refresh, suggestions arriving) is the same choice: its
+          // live check is not run again, so a shown "Use <free name>" never blinks away (12-17)
+          if (got.kind === "folder" && got.folder && offset === 0) {
+            const folder = got.folder;
+            setChosen((cur) => (cur && cur.drive_id === folder.drive_id && cur.folder_id === folder.folder_id ? cur : folder));
+          }
         })
         .catch((err) => {
           if (!signal?.aborted) setBrowseError(plainError(err));
@@ -189,6 +195,19 @@ export function SharePointUploadPopover({
     load(place, 0, ctl.signal);
     return () => ctl.abort();
   }, [place, load]);
+
+  // the server reads who changed files where in the background: the list is read again once
+  // when that read has had time to finish, so its folders join without reopening the dialog
+  const suggestedReading = place.kind === "libraries" && page?.kind === "libraries" && page.suggested_status === "reading";
+  useEffect(() => {
+    if (!suggestedReading) return;
+    const ctl = new AbortController();
+    const t = setTimeout(() => load({ kind: "libraries" }, 0, ctl.signal), 12_000);
+    return () => {
+      clearTimeout(t);
+      ctl.abort();
+    };
+  }, [suggestedReading, load]);
 
   // a typed search runs after a pause; clearing it goes back to where the picker was
   const lastPlace = useRef<Place>({ kind: "libraries" });
@@ -210,7 +229,10 @@ export function SharePointUploadPopover({
   // the chosen folder read live: can this person save this name there now
   const runCheck = useCallback(() => {
     if (!chosen || !name.trim()) {
+      // nothing to check: no check is running (one stopped when the name was emptied said
+      // "Checking" until the next one)
       setCheck(null);
+      setChecking(false);
       return () => undefined;
     }
     const ctl = new AbortController();
@@ -231,8 +253,15 @@ export function SharePointUploadPopover({
   }, [chosen, name]);
 
   useEffect(() => {
-    const t = setTimeout(runCheck, 300);
-    return () => clearTimeout(t);
+    // a check still running for an earlier folder or name is stopped, never left to answer later
+    let stop: () => void = () => undefined;
+    const t = setTimeout(() => {
+      stop = runCheck();
+    }, 300);
+    return () => {
+      clearTimeout(t);
+      stop();
+    };
   }, [runCheck]);
 
   const retryable = !!error && !!check?.retry;
@@ -510,26 +539,45 @@ export function SharePointUploadPopover({
                     {place.kind === "search" ? "No folder matches." : place.kind === "folder" ? "No sub-folders here." : "No SharePoint locations you can browse."}
                   </p>
                 )}
-                {place.kind === "libraries" && (page?.recent?.length ?? 0) > 0 && (
+                {place.kind === "libraries" && ((page?.recent?.length ?? 0) > 0 || (page?.suggested?.length ?? 0) > 0) && (
                   <div className="pb-1" data-testid="sp-upload-recent">
-                    <p className="px-2 pt-0.5 pb-1 text-[11px] font-medium text-faint">Where you saved before</p>
-                    {page!.recent!.map((r) => (
-                      <button
-                        key={`recent:${r.drive_id}:${r.folder_id}`}
-                        type="button"
-                        onClick={() => {
-                          setQuery("");
-                          setPlace({ kind: "folder", drive_id: r.drive_id, folder_id: r.folder_id });
-                        }}
-                        data-testid="sp-upload-recent-place"
-                        className="flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 text-left text-[12px] text-muted transition-colors hover:bg-hover hover:text-fg"
-                      >
-                        <span className="min-w-0 truncate font-mono text-[11.5px]">{r.location}</span>
-                        <ChevronRight className="size-3 shrink-0 text-faint" aria-hidden />
-                      </button>
-                    ))}
+                    {[
+                      { key: "recent", title: "Where you saved before", rows: page?.recent ?? [] },
+                      { key: "suggested", title: "Folders you changed files in", rows: page?.suggested ?? [] },
+                    ]
+                      .filter((g) => g.rows.length > 0)
+                      .map((g) => (
+                        <div key={g.key} data-testid={`sp-upload-${g.key}-group`}>
+                          <p className="px-2 pt-0.5 pb-1 text-[11px] font-medium text-faint">{g.title}</p>
+                          {g.rows.map((r) => (
+                            <button
+                              key={`${g.key}:${r.drive_id}:${r.folder_id}`}
+                              type="button"
+                              onClick={() => {
+                                setQuery("");
+                                setPlace({ kind: "folder", drive_id: r.drive_id, folder_id: r.folder_id });
+                              }}
+                              data-testid={g.key === "recent" ? "sp-upload-recent-place" : "sp-upload-suggested-place"}
+                              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 text-left text-[12px] text-muted transition-colors hover:bg-hover hover:text-fg"
+                            >
+                              <span className="min-w-0 truncate font-mono text-[11.5px]">{r.location}</span>
+                              <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-faint">
+                                {formatDate((r as { at?: string }).at, { short: true })}
+                                <ChevronRight className="size-3" aria-hidden />
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      ))}
                     <p className="border-t border-border/70 px-2 pt-1.5 pb-1 mt-1 text-[11px] font-medium text-faint">All locations</p>
                   </div>
+                )}
+                {place.kind === "libraries" && page?.kind === "libraries" && page.suggested_status && page.suggested_status !== "ok" && (
+                  <p className="px-2 pb-1 text-[11.5px] text-faint" data-testid="sp-upload-suggested-status">
+                    {page.suggested_status === "reading"
+                      ? "Finding the folders you changed files in; they show here in a moment."
+                      : "The folders you changed files in could not be read just now; every location is below."}
+                  </p>
                 )}
                 {rows.map((row) => {
                   const isLibrary = !("location" in row);

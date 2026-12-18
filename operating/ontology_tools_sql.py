@@ -97,12 +97,15 @@ SOURCES_ONLY: "contextvars.ContextVar[bool]" = contextvars.ContextVar("plx_sql_s
                                                                     default=False)
 # the captures and the map a model statement may still name bare under ``SOURCES_ONLY``:
 # each system's capture as rows (mail, Teams, meetings, files, SharePoint lists, Mission
-# Control), never a view that joins, renames or reads meaning into the records
+# Control), never a view that joins, renames or reads meaning into the records; and the
+# company picture (owner Option C 12-17: the Ask reads it as ordinary guarded views, listed by
+# the generated catalogue only; ``operating.pg.picture_views``)
 CAPTURE_VIEWS = frozenset({"emails", "email_copies", "attachments", "teams_messages",
                            "teams_message_files", "meetings", "meeting_copies",
                            "meeting_transcripts", "mail_coverage", "sharepoint_files",
                            "sharepoint_list_items", "mission_control_items", "record_links",
-                           "other_record_links"})
+                           "other_record_links"}) \
+    | frozenset({"picture_claims", "picture_topics", "picture_links"})
 NOT_OFFERED = ("{names}: not offered to the Ask: the cleaned business views and the records "
                "layer are one reading of the systems; read the systems' own rows "
                "(portal.*, filemaker.*, sage.*: {{\"describe\": \"sage\"}} lists a system)")
@@ -1038,7 +1041,8 @@ class SqlTool:
                                       cursor_tier=cur[0] if cur and cur[0] is not None else 0,
                                       side=frozenset(side), direct=direct,
                                       floor_from=rls.dates_views(pg, biz),
-                                      teams_members=tm, header_only=True)
+                                      teams_members=tm, header_only=True,
+                                      own_rows=cs.unit_views(pg, views, biz=biz))
                 h_rows = pg.execute(h_sql, params).fetchall() if h_sql else []
                 if len(h_rows) >= k:
                     return views, who, h_rows
@@ -1048,7 +1052,8 @@ class SqlTool:
                                       cursor=False, cursor_tier=0,
                                       side=frozenset(side), direct=direct,
                                       floor_from=rls.dates_views(pg, biz),
-                                      teams_members=tm, body_only=True)
+                                      teams_members=tm, body_only=True,
+                                      own_rows=cs.unit_views(pg, views, biz=biz))
                 if not b_sql:
                     return views, who, h_rows
                 b_rows: list[Any] = []
@@ -1094,7 +1099,8 @@ class SqlTool:
                                 cursor_tier=cur[0] if cur and cur[0] is not None else 0,
                                 side=frozenset(side), direct=direct,
                                 floor_from=rls.dates_views(pg, biz),
-                                teams_members=tm, header_only=header_only)
+                                teams_members=tm, header_only=header_only,
+                                own_rows=cs.unit_views(pg, views, biz=biz))
             if not sql:
                 return views, who, []
             return views, who, pg.execute(sql, params).fetchall()
@@ -1874,7 +1880,8 @@ class SqlTool:
                                 since=since is not None, until=until is not None,
                                 cursor=False, side=frozenset(side), direct=direct,
                                 teams_members=tm, floor_from=rls.dates_views(pg, bv.SCHEMA),
-                                header_only=sp_only and not (by_text[0] and qq == any_q))
+                                header_only=sp_only and not (by_text[0] and qq == any_q),
+                                own_rows=cs.unit_views(pg, views, biz=bv.SCHEMA))
             _limit(pg, step_ms(), step[0])   # what is left of the step after its plan
             return pg.execute(sql, {
                 "q": qq, "party": who.value if who else None, "since": since,
@@ -2553,6 +2560,15 @@ class SqlTool:
                     "embedding IS NOT NULL ORDER BY embedding OPERATOR(public.<=>) "
                     "%(v)s::public.halfvec LIMIT %(k)s",
                     {"q": query, "m": near[0], "v": near[1], "k": MEANING_EXTRA}).fetchall()]
+            # every other item of each meeting found (No limit on what the model
+            # reads): a meeting that matched is given whole, through the same view
+            found = list(dict.fromkeys(r[9] for r in rows))
+            if found:
+                have = {(r[9], r[0], r[1], r[10]) for r in rows}
+                rows += [(*r, "the rest of a meeting that matched") for r in pg.execute(
+                    f"SELECT {cols} FROM {guarded}.{mn.VIEW} WHERE handle = ANY(%(h)s) "
+                    "ORDER BY meeting_start DESC, kind", {"h": found}).fetchall()
+                    if (r[9], r[0], r[1], r[10]) not in have]
             # no pointer while staff read no meeting (the one switch, off by default)
             hidden = pg.execute(mn.elsewhere_sql(guarded, bv.SCHEMA), {"q": query}
                                 ).fetchone()[0] if meeting_audience.attendees_read() else 0
@@ -2570,7 +2586,12 @@ class SqlTool:
                 {"meeting_notes_failed": type(exc).__name__}))
             failures.append("meetings")
             return [], 0, []
-        hits = []
+        # one hit per meeting, every matching item in it: each item cites the transcript's
+        # own handle (plx.open reads it; a fragment is no handle) and plx.search keeps one
+        # hit per citation (``ontology_tools_search._merged``), so a hit per item reached
+        # the model as one item of the meeting (12-16: 1 of 17 for the owner)
+        hits: list[dict[str, Any]] = []
+        by_handle: dict[str, dict[str, Any]] = {}
         for kind, text, quote, owner, basis, due, status, meeting, day, handle, at, how \
                 in rows:
             said = text + (f' ("{quote}")' if quote else "") + (
@@ -2578,12 +2599,19 @@ class SqlTool:
                 " Owner: unassigned." if kind == "action" else "") + (
                 f" Due {due}." if due else "") + (f" Status: {status}." if status else "") + (
                 f" Said at {at.partition('=')[2]} in the transcript." if at else "")
-            # the transcript's own handle (plx.open reads it; a fragment is no handle)
-            hits.append({"citation": handle, "kind": "record",
-                         "title": {"untrusted_text": f"Meeting {kind}: {meeting}"},
-                         "date": day.isoformat() if day else None,
-                         "snippet": {"untrusted_text": said},
-                         "match": how})
+            hit = by_handle.get(handle)
+            if hit is None:
+                hit = by_handle[handle] = {
+                    "citation": handle, "kind": "record",
+                    "title": {"untrusted_text": f"Meeting notes: {meeting}"},
+                    "date": day.isoformat() if day else None, "lines": [], "matches": []}
+                hits.append(hit)
+            hit["lines"].append(f"{kind.capitalize()}: {said}")
+            if how not in hit["matches"]:
+                hit["matches"].append(how)
+        for hit in hits:
+            hit["snippet"] = {"untrusted_text": "\n".join(hit.pop("lines"))}
+            hit["match"] = "; ".join(hit.pop("matches"))
         if who:   # the switch is on (``meeting_notes.POINTER_NAMES_ENV``): organizers named
             from operating import meeting_audience
             from integrations.capture_org import current_rows

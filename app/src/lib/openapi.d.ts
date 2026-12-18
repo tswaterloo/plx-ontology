@@ -4977,9 +4977,11 @@ export type paths = {
         };
         /**
          * Who Does What
-         * @description The company's RACI matrix by area: who does, decides, is asked and is told for each
-         *     activity (the people each role cell names and how), its status and source, the edits
-         *     people made, and what the matrix leaves open (questions for its author).
+         * @description The company's RACI matrix by area. Leadership and the matrix's editors (``level``
+         *     full): who does, decides, is asked and is told for each activity (the people each role
+         *     cell names and how), its status and source, the edits people made, and what the matrix
+         *     leaves open (questions for its author). Every other staff reader (``level`` summary,
+         *     owner 12-17): who does and who decides each activity, by name, and its status.
          */
         get: operations["who_does_what_api_team_who_does_what_get"];
         put?: never;
@@ -7132,6 +7134,11 @@ export type components = {
         AskAttachmentNote: {
             /** Digest */
             digest: string;
+            /**
+             * File Id
+             * @description The file as it arrived, kept as your own copy: GET /api/instruct/files/{file_id} (none: no copy was kept, e.g. viewing as someone).
+             */
+            file_id?: string | null;
             /**
              * Kind
              * @default null
@@ -12005,7 +12012,7 @@ export type components = {
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query" | "Workbench";
         };
         /**
          * CustomerSummary
@@ -12875,7 +12882,7 @@ export type components = {
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query" | "Workbench";
             /**
              * Thread
              * @description An email's conversation (``emails.thread``, else its message id): the sources list says one thread once (``ask_backs.threads``).
@@ -13362,7 +13369,7 @@ export type components = {
             external_label?: string | null;
             /**
              * External Url
-             * @description The parent email in Outlook, through the reader's own copy of it only.
+             * @description The file's place in its own system for this reader: a mail attachment's message in Outlook (their own copy only), a SharePoint file where its permissions name them; null where it would not open for them.
              */
             external_url?: string | null;
             /** File Url */
@@ -13701,7 +13708,7 @@ export type components = {
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query" | "Workbench";
         };
         /**
          * GapList
@@ -13751,6 +13758,25 @@ export type components = {
             last: string;
             /** Name */
             name: string;
+        };
+        /**
+         * GoneFile
+         * @description A file an answer of yours made that is not kept for you to open.
+         */
+        GoneFile: {
+            /** At */
+            at?: string | null;
+            /** Chat Title */
+            chat_title?: string | null;
+            /** Conversation Id */
+            conversation_id?: string | null;
+            /**
+             * Elsewhere
+             * @default false
+             */
+            elsewhere: boolean;
+            /** Name */
+            name?: string | null;
         };
         /** GraphRequest */
         GraphRequest: {
@@ -16215,6 +16241,8 @@ export type components = {
         };
         /** MadeFiles */
         MadeFiles: {
+            /** Gone */
+            gone?: components["schemas"]["GoneFile"][];
             /** Items */
             items: components["schemas"]["MadeFile"][];
             /**
@@ -19351,7 +19379,7 @@ export type components = {
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query" | "Workbench";
             /** Why */
             why: string;
         };
@@ -21176,7 +21204,7 @@ export type components = {
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query" | "Workbench";
         };
         /**
          * SourceQuery
@@ -21456,7 +21484,7 @@ export type components = {
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query" | "Workbench";
             /** Text */
             text?: string | null;
             /**
@@ -22699,7 +22727,7 @@ export type components = {
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query" | "Workbench";
             /** Title */
             title: string;
         };
@@ -22871,7 +22899,7 @@ export type components = {
              * System
              * @enum {string}
              */
-            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
+            system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query" | "Workbench";
         };
         /**
          * TrustGate
@@ -23124,6 +23152,11 @@ export type components = {
             /** Open Items */
             open_items?: components["schemas"]["MeetingOpenItem"][];
             organizer?: components["schemas"]["MeetingInvitee"] | null;
+            /**
+             * Outlook Url
+             * @description The event in the reader's own Outlook calendar (only their own calendar's copy opens for them).
+             */
+            outlook_url?: string | null;
             /**
              * Parties
              * @description Customers and suppliers it is linked to.
@@ -23687,6 +23720,13 @@ export type components = {
              * @default 0
              */
             edits: number;
+            /**
+             * Level
+             * @description full: the whole matrix (leadership and its editors); summary: who does (R) and decides (A) each activity and its status, every other staff member (owner 12-17).
+             * @default full
+             * @enum {string}
+             */
+            level: "full" | "summary";
             /** Loaded At */
             loaded_at?: string | null;
             /** Loaded By */

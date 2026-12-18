@@ -130,9 +130,12 @@ class QcqaLibraryTests(HostCase):
             return host_module.Host(self.state, config, environ=ENV, sender=self.router,
                                     clock=self.clock, monotonic=lambda: next(ticks))
 
-        # 40 checks a cycle read 2 files in the first cycle (it lists the folders and reads
-        # their permissions) and 8 in each later one (11-14): the 28 files take five cycles.
-        document = host_module.cycles_check(make_host, cycles=6)
+        # 40 checks a cycle read a few files each (the first also lists the folders and reads
+        # their permissions): 2 then 8 a cycle on 11-14, 1 then 4-5 since the walk's own
+        # checkpoint reads the clock per item (bae566623c, 12-17); the fake clock counts
+        # budget checks, so how many files a cycle reads is not the contract: the walk takes
+        # several cycles, each resuming it, and it finishes.
+        document = host_module.cycles_check(make_host, cycles=10)
         sharepoint = [c["sources"]["sharepoint"] for c in document["cycles"]]
         resumed = [s["resumed_from"] for s in sharepoint]
         self.assertEqual(resumed[0], {"new_walk": 1}, sharepoint)

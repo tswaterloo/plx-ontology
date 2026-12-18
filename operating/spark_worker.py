@@ -2,7 +2,8 @@
 suites and embedding passes to the owner's DGX Sparks over the tailnet, with a health
 check and a local fallback (AUDIT3-24).
 
-* **health** (``plx-spark-health.timer``, every 10 minutes): one ``ssh`` call per host
+* **health** (``plx-spark-health.timer``, every 10 minutes): one ``host_probe`` job per host
+  (the signed job protocol, docs/spark-protocol.md; every ask below is a job of its own type)
   (``PLX_SPARK_HOSTS``, default ``s7d3d,sb4ec``; ``PLX_SPARK_SSH_CONFIG``, the tailnet proxy and
   known hosts) reads its CPUs, load, available memory, free disk, whether the test
   sandbox (``~/plx-tests``: Postgres and the venv) is installed, and its GPU. A host is
@@ -11,12 +12,12 @@ check and a local fallback (AUDIT3-24).
   **embed** when it also has a GPU and is near idle (``MAX_EMBED_LOAD``). Written to ``<state>/spark/health.json`` (counts,
   never an address). A probe that cannot be read is unfit (fail closed). Each reachable
   host's **standby** is read the way every ``spark_run --pg standby`` reads it: the repo's
-  ``deploy/spark/standby_guard.py`` runs there (sent on ssh's stdin) and asks the standby the
+  ``deploy/spark/standby_guard.py`` runs there (the ``standby_check`` job) and asks the standby the
   Spark is set to (``~/plx-ai/standby.json``) as ``plx_eval``; ``{"usable", "why", "since"}``
   (``since``: the first reading of the current unusable spell, carried from the last health
   file) feeds the ops alarm ``spark_standby:<host>`` (``ops_alarms_timers.spark_checks``).
   The same pass applies the bounded retention of the folder that standby restores WAL from
-  (``deploy/spark/walarch_prune.py --apply``, sent the same way; a Spark with no standby
+  (``deploy/spark/walarch_prune.py --apply``, the ``walarch_prune`` job; a Spark with no standby
   skips it): ``{"walarch": its JSON line}``, ``walarch_prune:<host>`` when it refused.
 * **test** ``<sha> [-t module|@file]...``: the fit hosts run the commit's modules
   (``deploy/spark/spark_test.sh``: only the commit's git objects go over, run against a
@@ -65,10 +66,8 @@ MAX_EMBED_LOAD = 1.5
 MIN_MEM_GB = 8.0
 MIN_DISK_GB = 20.0
 PROBE_SECONDS = 20
-GUARD = Path(__file__).resolve().parents[1] / "deploy" / "spark" / "standby_guard.py"
 GUARD_MAX_LAG = 600       # the same bound spark_run_remote's guard uses (its default)
 GUARD_SECONDS = 40        # psql connect 5 s + query 20 s + ssh
-PRUNE = GUARD.with_name("walarch_prune.py")
 PRUNE_SECONDS = 60        # pg_controldata + a folder listing; the first pass deletes ~14k files
 MAX_AGE = dt.timedelta(minutes=30)   # an older health file is read as no file
 SETUP_FAILED = range(96, 100)        # spark_test.sh: the host could not run the suite
@@ -79,20 +78,10 @@ _SHA = re.compile(r"^[0-9a-f]{7,40}$")
 # names of variables never handed to a child (the API key, app secrets, tokens)
 _SECRET = re.compile(r"(SECRET|TOKEN|PASSWORD|API_KEY|_KEY$|CREDENTIAL)", re.I)
 
-# One line of JSON from the host: numbers and a flag only. nvidia-smi may be missing (0
-# GPUs); the GB10's unified memory reports no GPU memory total, so GPUs are counted.
-PROBE = (
-    "printf '{\"cpus\":%s,\"load1\":%s,\"mem_avail_kb\":%s,\"disk_free_kb\":%s,"
-    "\"tests_ready\":%s,\"gpus\":%s}\\n' "
-    "\"$(nproc)\" \"$(cut -d' ' -f1 /proc/loadavg)\" "
-    "\"$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)\" "
-    "\"$(df -Pk \"$HOME\" | awk 'NR==2{print $4}')\" "
-    "\"$([ -x \"$HOME/plx-tests/pg/bin/pg_ctl\" ] && [ -d \"$HOME/plx-tests/venv\" ] "
-    "&& echo true || echo false)\" "
-    "\"$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')\""
-)
-
 Runner = Callable[..., subprocess.CompletedProcess]
+# one job on a host: (host, job type, inputs, timeout s) -> its checked result envelope; raises
+# JobFailed (refused, no valid result, ssh failed), OSError or TimeoutExpired
+Job = Callable[[str, str, Mapping[str, Any], float], dict]
 
 
 def hosts_named(value: Optional[str] = None) -> tuple[str, ...]:
@@ -113,16 +102,26 @@ def clean_env(extra: Optional[Mapping[str, str]] = None) -> dict[str, str]:
     return env
 
 
-def _ssh(config: str) -> list[str]:
-    return ["ssh", "-F", config, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+def jobs(config: str) -> Job:
+    """Jobs on the Sparks through the signed job protocol (docs/spark-protocol.md), over the
+    tailnet ssh config, with no credential-shaped variable in ssh's environment."""
+    from integrations.spark_job_client import protocol
+    proto = protocol()
+    ssh = proto.ssh_base(config, ["-o", "ConnectTimeout=8"])
+
+    def job(host: str, job_type: str, inputs: Mapping[str, Any], timeout: float) -> dict:
+        return proto.call(host, job_type, inputs, ssh=ssh, timeout=timeout, env=clean_env())
+    return job
 
 
-def read_probe(text: str) -> Optional[dict[str, Any]]:
-    """The probe's line, its fields typed; None for anything else (fail closed)."""
-    try:
-        raw = json.loads(text.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return None
+def _job_failed() -> tuple[type, ...]:
+    from integrations.spark_job_client import protocol
+    return (protocol().JobFailed, OSError, subprocess.TimeoutExpired)
+
+
+def read_probe(res: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    """The host_probe job's result, its fields typed; None for anything else (fail closed)."""
+    raw = res.get("result") if isinstance(res, Mapping) and res.get("status") == "ok" else None
     if not isinstance(raw, dict) or raw.get("tests_ready") not in (True, False):
         return None
     out: dict[str, Any] = {"tests_ready": raw["tests_ready"]}
@@ -163,66 +162,58 @@ def judge(probe: Optional[Mapping[str, Any]]) -> dict[str, Any]:
             "gpus": int(probe["gpus"])}
 
 
-def health(hosts: Sequence[str], config: str, run: Runner = subprocess.run,
+def health(hosts: Sequence[str], config: str, job: Optional[Job] = None,
            previous: Optional[Mapping[str, Any]] = None, standby: bool = False
            ) -> dict[str, Any]:
-    """Every host probed (one ssh call each, ``PROBE_SECONDS`` at most), then a reachable
+    """Every host probed (one host_probe job each, ``PROBE_SECONDS`` at most), then a reachable
     host's units and, for the health timer (``standby``), its standby (``read_standby``;
     ``previous``: the last health file, for how long an unusable standby has been so)."""
+    job = job or jobs(config)
     now = dt.datetime.now(dt.timezone.utc)
     out = {}
     for host in hosts:
         try:
-            done = run([*_ssh(config), host, PROBE], capture_output=True, text=True,
-                       timeout=PROBE_SECONDS, env=clean_env())
-            probe = read_probe(done.stdout) if done.returncode == 0 else None
-        except (OSError, subprocess.TimeoutExpired):
+            probe = read_probe(job(host, "host_probe", {}, PROBE_SECONDS))
+        except _job_failed():
             probe = None
         out[host] = judge(probe)
         if probe is not None:
-            out[host].update(read_units(host, config, run))
+            out[host].update(read_units(host, job))
         if probe is not None and standby:
             before = (((previous or {}).get("hosts") or {}).get(host) or {}).get("standby")
-            out[host]["standby"] = read_standby(host, config, run, before, now)
-            out[host]["walarch"] = prune_walarch(host, config, run)
+            out[host]["standby"] = read_standby(host, job, before, now)
+            out[host]["walarch"] = prune_walarch(host, job)
     return {"schema": SCHEMA, "checked_at": now.isoformat(timespec="seconds"), "hosts": out}
 
 
-def prune_walarch(host: str, config: str, run: Runner) -> dict[str, Any]:
-    """``walarch_prune.py --apply`` on the host (its JSON line), or ``{"error": why}``."""
+def prune_walarch(host: str, job: Job) -> dict[str, Any]:
+    """``walarch_prune.py --apply`` on the host (the walarch_prune job: its JSON report), or
+    ``{"error": why}``."""
     try:
-        done = run([*_ssh(config), host, "python3 -I - --apply"],
-                   input=PRUNE.read_text(encoding="utf-8"), capture_output=True, text=True,
-                   timeout=PRUNE_SECONDS, env=clean_env())
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"error": f"retention could not run ({type(exc).__name__})"}
-    try:
-        found = json.loads((done.stdout or "").strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        found = None
-    if not isinstance(found, dict):
-        tail = (done.stderr or "").strip().splitlines()[-1:] or ["no output"]
-        return {"error": f"exit {done.returncode}: {tail[0][:200]}"}
-    if done.returncode != 0 and "refused" not in found:
-        found["error"] = f"exit {done.returncode}"
+        res = job(host, "walarch_prune", {"apply": True}, PRUNE_SECONDS)
+    except _job_failed() as exc:
+        return {"error": f"retention could not run ({type(exc).__name__}: {str(exc)[:160]})"}
+    if res["status"] != "ok":
+        return {"error": f"exit {res['exit_code']}: {(res.get('error') or 'no output')[:200]}"}
+    found = dict(res["result"]["report"])
+    if res["exit_code"] != 0 and "refused" not in found:
+        found["error"] = f"exit {res['exit_code']}"
     return found
 
 
-def read_standby(host: str, config: str, run: Runner, before: Optional[Mapping[str, Any]],
+def read_standby(host: str, job: Job, before: Optional[Mapping[str, Any]],
                  now: dt.datetime) -> dict[str, Any]:
     """Whether a ``spark_run --pg standby`` on ``host`` would start now: the guard's own code
     and query on the host (exit 0 usable; anything else, including a guard that could not
     run, is unusable with the reason). ``since`` is when this unusable spell was first seen
     (``before``'s, when it was unusable too), so the alarm can wait out a short stall."""
     try:
-        code = GUARD.read_text(encoding="utf-8")
-        done = run([*_ssh(config), host, f"python3 -I - --max-lag {GUARD_MAX_LAG:.0f}"],
-                   input=code, capture_output=True, text=True, timeout=GUARD_SECONDS,
-                   env=clean_env())
-        lines = [x.strip() for x in (done.stderr or "").splitlines() if x.strip()]
-        usable = done.returncode == 0 and (done.stdout or "").startswith("PGHOST=")
-        why = lines[-1] if lines else f"guard exit {done.returncode}, no message"
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        res = job(host, "standby_check", {"max_lag_s": GUARD_MAX_LAG}, GUARD_SECONDS)
+        if res["status"] == "ok":
+            usable, why = res["result"]["usable"], res["result"]["why"]
+        else:
+            usable, why = False, f"guard could not run ({(res.get('error') or 'failed')[:200]})"
+    except _job_failed() as exc:
         usable, why = False, f"guard could not run ({type(exc).__name__})"
     if usable:
         return {"usable": True, "why": why[:400], "since": None}
@@ -237,20 +228,19 @@ def read_standby(host: str, config: str, run: Runner, before: Optional[Mapping[s
             "since": since or now.isoformat(timespec="seconds")}
 
 
-def read_units(host: str, config: str, run: Runner = subprocess.run) -> dict[str, Any]:
-    """The host's timers and failed units (``ops_alarms_timers.PROBE_SHELL``, read-only):
-    ``{"units": {scope: [properties]}}``, or ``{"units_error": why}`` (the alarm pass says
-    the units were not read; never an empty reading taken for a healthy host)."""
+def read_units(host: str, job: Job) -> dict[str, Any]:
+    """The host's timers and failed units (the units_probe job: ``ops_alarms_timers.PROBE_FILE``,
+    read-only): ``{"units": {scope: [properties]}}``, or ``{"units_error": why}`` (the alarm
+    pass says the units were not read; never an empty reading taken for a healthy host)."""
     from operating import ops_alarms_timers as timers
     try:
-        done = run([*_ssh(config), host, timers.PROBE_SHELL], capture_output=True,
-                   text=True, timeout=PROBE_SECONDS, env=clean_env())
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        res = job(host, "units_probe", {"props": list(timers.PROPS)}, PROBE_SECONDS)
+    except _job_failed() as exc:
         return {"units_error": f"probe failed ({type(exc).__name__})"}
-    if done.returncode != 0:
-        return {"units_error": f"probe exit {done.returncode}"}
+    if res["status"] != "ok":
+        return {"units_error": f"probe exit {res['exit_code']}"}
     try:
-        return {"units": timers.parse_snapshot(done.stdout)}
+        return {"units": timers.parse_snapshot(res["result"]["snapshot"])}
     except ValueError as exc:
         return {"units_error": str(exc)[:120]}
 

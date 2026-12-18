@@ -87,9 +87,12 @@ class PoPriceReads(unittest.TestCase):
         self.line("PurchaseOrderLine:real", "3")
         ids = ["PurchaseOrderLine:" + n for n in
                ("marked", "needs", "finance", "no-ai", "pilot", "real")]
-        # withheld rows are left out; a BC pilot line is read like any other (its class is a column)
+        # withheld rows are left out; a BC pilot line is read like any other (its class is a
+        # column), and so is a row whose ai_ok is false: the owner dropped the Freightcom no-AI
+        # rule on 11-23 and the AI's reads no longer filter on ai_ok (8035e641e7)
         self.assertEqual(sorted(po_price_reads.stated(self.conn, ids)),
-                         ["PurchaseOrderLine:pilot", "PurchaseOrderLine:real"])
+                         ["PurchaseOrderLine:no-ai", "PurchaseOrderLine:pilot",
+                          "PurchaseOrderLine:real"])
 
     def test_two_rows_of_one_line_that_disagree_state_no_price(self):
         self.line("PurchaseOrderLine:clash", "2.50")

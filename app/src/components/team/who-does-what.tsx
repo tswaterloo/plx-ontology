@@ -41,7 +41,7 @@ function Cell({ cell }: { cell: WhoCell }) {
     <div className="min-w-0 space-y-0.5">
       <div className="text-fg">{cell.text}</div>
       {cell.people && cell.people.length > 0 ? (
-        <div className="text-[12.5px] text-muted" title={cell.people.map((p) => `${p.name}: ${p.why}${p.by ? ` (${p.by})` : ""}`).join("\n")}>
+        <div className="text-[12.5px] text-muted" title={cell.people.some((p) => p.why) ? cell.people.map((p) => `${p.name}: ${p.why}${p.by ? ` (${p.by})` : ""}`).join("\n") : undefined}>
           {cell.people.map((p) => p.name).join(", ")}
           {cell.edited ? <span className="text-faint"> · set by a person</span> : null}
         </div>
@@ -114,6 +114,24 @@ function EditRow({ row, onDone }: { row: WhoRow; onDone: () => void }) {
   );
 }
 
+/** One activity as every staff member reads it (``level`` summary, owner 12-17): who does it,
+ *  who decides, and its status. */
+function SummaryActivity({ row }: { row: WhoRow }) {
+  return (
+    <tr className="align-top transition-colors duration-150 hover:bg-row-on" data-testid="who-row">
+      <td className="py-2.5 pr-3">
+        <div className="font-medium text-fg">{row.action}</div>
+        <div className="text-[12px] text-muted">{row.screen}</div>
+      </td>
+      <td className="px-3 py-2.5"><Cell cell={row.R} /></td>
+      <td className="px-3 py-2.5"><Cell cell={row.A} /></td>
+      <td className="px-3 py-2.5">
+        <StatusBadge dot status={statusOf(row.status)} label={row.status || "No status"} />
+      </td>
+    </tr>
+  );
+}
+
 function Activity({ row, canEdit, onEdited }: { row: WhoRow; canEdit: boolean; onEdited: () => void }) {
   const [editing, setEditing] = useState(false);
   const kept = (row.edits ?? []).filter((e) => e.applied);
@@ -160,11 +178,18 @@ export function WhoDoesWhatTables({ data, canEdit, onEdited }: { data: WhoDoesWh
     return <p className="py-2 text-[13.5px] text-muted">{data.said ?? "The RACI matrix is not loaded on this server."}</p>;
   }
   const questions = data.questions ?? [];
+  const summary = data.level === "summary";
   return (
     <div className="space-y-5" data-testid="who-does-what">
-      <p className="text-[13px] text-muted">
-        {data.document}, as of {data.as_of} (version {data.version}, loaded by {data.loaded_by}). R does it, A decides, C is asked before, I is told after. People are matched to each role from the org chart and the directory; hover a name for why.
-      </p>
+      {summary ? (
+        <p className="text-[13px] text-muted">
+          Who does each activity and who decides it, from {data.document} as of {data.as_of}.
+        </p>
+      ) : (
+        <p className="text-[13px] text-muted">
+          {data.document}, as of {data.as_of} (version {data.version}, loaded by {data.loaded_by}). R does it, A decides, C is asked before, I is told after. People are matched to each role from the org chart and the directory; hover a name for why.
+        </p>
+      )}
       {questions.length > 0 ? (
         <details className="rounded-md border border-border/80 p-3" data-testid="who-questions">
           <summary className="cursor-pointer text-[13.5px] font-medium text-fg">
@@ -198,6 +223,14 @@ export function WhoDoesWhatTables({ data, canEdit, onEdited }: { data: WhoDoesWh
                 <div className="overflow-x-auto">
                   <table className="w-full border-collapse text-[13px]">
                     <thead className="border-b border-border/80 text-left text-[12px] text-muted">
+                      {summary ? (
+                        <tr>
+                          <th scope="col" className="py-2 pr-3 font-medium">Activity</th>
+                          <th scope="col" className="px-3 py-2 font-medium">Does it</th>
+                          <th scope="col" className="px-3 py-2 font-medium">Decides</th>
+                          <th scope="col" className="px-3 py-2 font-medium">Status</th>
+                        </tr>
+                      ) : (
                       <tr>
                         <th scope="col" className="py-2 pr-3 font-medium">Activity</th>
                         {LETTERS.map((l) => (
@@ -206,11 +239,12 @@ export function WhoDoesWhatTables({ data, canEdit, onEdited }: { data: WhoDoesWh
                         <th scope="col" className="px-3 py-2 font-medium">Status</th>
                         <th scope="col" className="py-2 pl-3 font-medium">Source</th>
                       </tr>
+                      )}
                     </thead>
                     <tbody className="divide-y divide-border/70">
-                      {rows.map((r) => (
-                        <Activity key={r.key} row={r} canEdit={canEdit} onEdited={onEdited} />
-                      ))}
+                      {rows.map((r) => summary
+                        ? <SummaryActivity key={r.key} row={r} />
+                        : <Activity key={r.key} row={r} canEdit={canEdit} onEdited={onEdited} />)}
                     </tbody>
                   </table>
                 </div>

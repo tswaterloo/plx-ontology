@@ -59,6 +59,7 @@ ROUTES: dict[str, Budget] = {
     "/api/ask/optionality": Budget("local", 20),
     "/api/assist/learning-health": Budget("local", 20),
     "/api/brand-kit": Budget("local", 20),
+    "/api/layouts": Budget("local", 20),   # the kept layouts: one small state file, as the brand kit
     "/api/batch": Budget("local", 60),
     # one read through the door
     "/api/biz/page": Budget("door", 60, None, (38, 412)),
@@ -136,6 +137,7 @@ ROUTES: dict[str, Budget] = {
     "/api/brief/meetings": _c(6, (67, 1763)),
     "/api/late": _c(6, (68, 1294)),
     "/api/team": _c(6, (127, 702)),
+    "/api/team/who-does-what": _c(6),   # the RACI matrix assembled from org.raci_* per request
     "/api/alerts/audience": _c(5),             # the person's alert types (their watch store)
     "/api/notebook": _c(5),                    # the data notebook as the reader may read it
     "/api/tiles": _c(7),                       # the person's tiles with their pinned answers
@@ -163,9 +165,6 @@ ROUTES: dict[str, Budget] = {
     "/api/projects/ledger": _c(6),
     "/api/projects/people": _c(6),
     "/api/projects/{project_id}": _c(6),
-    "/api/quotes": _c(5),
-    "/api/quotes/{draft_id}": _c(5),
-    "/api/quotes/{draft_id}/finish": _c(5),   # the draft and its finish claim, read
     "/api/model-files/{job_id}": _c(5),       # a file the model makes: its state, read
     "/api/ops/status": _c(6, (15, 87)),
     "/api/insights": _c(7, (29, 126)),

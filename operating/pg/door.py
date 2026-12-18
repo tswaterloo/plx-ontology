@@ -712,13 +712,13 @@ def _in(expr: str, held: str, listed: str) -> str:
     return f"({expr} <@ {_held(held)} OR ({_held(held)} IS NULL AND {expr} = ANY({_ids(listed)})))"
 
 
-def view_ddl(write: Any, v: bv.View, src: str, dst: str, *, ai_only: bool = True,
+def view_ddl(write: Any, v: bv.View, src: str, dst: str, *,
              also: Sequence[str] = (), extra: Sequence[tuple[str, str]] = (),
              join: str = "") -> str:
-    """The guarded v2 view; records the columns it masks in ``door_views``. ``ai_only``
-    (the AI's views, ``plx.sql``'s): only ``ai_ok`` rows (no Freightcom). A person's pages
-    (``ai_only=False``, ``sql_views.page_schema``) keep them; every other part of the door is
-    the same. ``also``: conditions over ``t`` every row must meet as well (a table's own
+    """The guarded v2 view; records the columns it masks in ``door_views``. The AI's views
+    (``plx.sql``'s) and a person's pages (``sql_views.page_schema``) are the same door: the owner
+    dropped the Freightcom no-AI rule on 11-23, so no view filters on ``ai_ok`` (12-16: the AI's
+    views still did, and the Ask's pages and its own reads disagreed). ``also``: conditions over ``t`` every row must meet as well (a table's own
     rule, ``generic_views.UNDECIDED``). ``extra``: (name, SQL over ``t``) columns the view
     computes at read time besides the table's own (a row's freshness, which a reader is told of
     rather than refused by). ``join``: a LEFT JOIN of at most one row per row of ``t`` (alias
@@ -767,7 +767,7 @@ def view_ddl(write: Any, v: bv.View, src: str, dst: str, *, ai_only: bool = True
     inner = ("SELECT " + ", ".join(shown) + f", t.handle, {withheld} AS withheld"
              + "".join(f", ({expr}) AS \"{name}\"" for name, expr in extra) + " "
              f"FROM {src}.{table} t{(' ' + join) if join else ''} WHERE "
-             f"{'t.ai_ok AND ' if ai_only else ''}("
+             "(" 
              f"{held_class_sql()})" + "".join(f" AND ({c})" for c in also))
     if v.name == "certificates_of_analysis" and any(c.name == "certificate_key" for c in v.cols):
         from operating.pg import coa_identity
@@ -791,11 +791,11 @@ def held_class_sql(a: str = "t") -> str:
 
 
 def hidden_count_ddl(table: str, src: str, dst: str, *, group: Sequence[str],
-                     ai_only: bool = False, also: Sequence[str] = ()) -> str:
+                     also: Sequence[str] = ()) -> str:
     """A COUNT-ONLY view ``dst.<table>_hidden`` (``group`` columns, ``n``): how many rows of ``src.
     <table>`` the reader's door does not hold, per ``group``. It is the negation of the guarded
     view's class condition (``held_class_sql``) over the rows that pass every other condition of the
-    view (``ai_only``, ``also``: decided against the people exclusion), and it never counts a row no
+    view (``also``: decided against the people exclusion), and it never counts a row no
     reader may read (``blocked``) or one only the owner may read (a class whose audience keys hold
     ``OWNER_KEY``: a person excluded, a partner's): a staff reader's count reveals neither. It
     returns a number and nothing else."""
@@ -803,7 +803,7 @@ def hidden_count_ddl(table: str, src: str, dst: str, *, group: Sequence[str],
     cols = ", ".join(f"t.{c}" for c in group)
     return (f"CREATE VIEW {dst}.{table}_hidden WITH (security_barrier) AS SELECT {cols}, "
             f"count(*)::bigint AS n FROM {src}.{table} t JOIN {src}.{CLASSES} k ON k.id = "
-            f"t.access_class WHERE {'t.ai_ok AND ' if ai_only else ''}NOT k.blocked AND NOT "
+            f"t.access_class WHERE NOT k.blocked AND NOT "
             f"('{OWNER_KEY}' = ANY(k.audience_keys)) AND NOT ({held_class_sql()})"
             + "".join(f" AND ({c})" for c in also) + f" GROUP BY {cols}")
 

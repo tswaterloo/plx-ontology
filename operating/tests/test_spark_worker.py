@@ -20,32 +20,40 @@ GOOD = {"cpus": 20, "load1": 2.0, "mem_avail_kb": 64 * 1048576, "disk_free_kb": 
 
 
 class Runner:
-    """Answers each command by its first words; records every call and its environment."""
+    """Answers each command by its first words (``run``: suites, embedding) and each job of the
+    Spark protocol by its type (``job``: health); records every call."""
 
     def __init__(self, probes=None, codes=None, guards=None, prunes=None):
-        self.probes, self.codes, self.calls = probes or {}, codes or {}, []
-        self.guards = guards or {}   # host -> (exit, stdout, stderr) of the standby guard
-        self.prunes = prunes or {}   # host -> (exit, stdout, stderr) of the WAL retention
+        self.probes, self.codes, self.calls, self.jobs = probes or {}, codes or {}, [], []
+        self.guards = guards or {}   # host -> standby_check's result, or an exception
+        self.prunes = prunes or {}   # host -> (exit, report) | ("failed", why) | exception
+
+    @staticmethod
+    def answer(job_type, result, *, exit_code=0, status="ok", error=None):
+        return {"status": status, "exit_code": exit_code, "result": result, "error": error,
+                "job_type": job_type}
+
+    def job(self, host, job_type, inputs, timeout):
+        self.jobs.append((host, job_type, dict(inputs), timeout))
+        table = {"host_probe": self.probes, "standby_check": self.guards,
+                 "walarch_prune": self.prunes}.get(job_type, {})
+        if job_type == "units_probe":
+            return self.answer(job_type, {"snapshot": "@scope system\n\n@scope user\n\n@end\n"})
+        got = table.get(host)
+        if isinstance(got, Exception):
+            raise got
+        if got is None:
+            raise sw._job_failed()[0]("ssh failed", 255)
+        if job_type == "host_probe":
+            return self.answer(job_type, got if isinstance(got, dict) else None)
+        if job_type == "walarch_prune":
+            if got[0] == "failed":
+                return self.answer(job_type, None, exit_code=1, status="failed", error=got[1])
+            return self.answer(job_type, {"report": got[1]}, exit_code=got[0])
+        return self.answer(job_type, got)
 
     def __call__(self, args, **kw):
         self.calls.append((list(args), kw))
-        if args[0] == "ssh" and args[-1] == "python3 -I - --apply":
-            answer = self.prunes.get(args[-2])
-            if isinstance(answer, Exception):
-                raise answer
-            return subprocess.CompletedProcess(args, *(answer or (0, '{"skipped": "x"}', "")))
-        if args[0] == "ssh" and "--max-lag" in args[-1]:
-            answer = self.guards.get(args[-2])
-            if isinstance(answer, Exception):
-                raise answer
-            return subprocess.CompletedProcess(args, *(answer or (255, "", "")))
-        if args[0] == "ssh":
-            host = args[-2]
-            probe = self.probes.get(host)
-            if isinstance(probe, Exception):
-                raise probe
-            text = probe if isinstance(probe, str) else json.dumps(probe) if probe else ""
-            return subprocess.CompletedProcess(args, 0 if probe else 255, text, "")
         for key, code in self.codes.items():
             if key in " ".join(map(str, args)):
                 return subprocess.CompletedProcess(args, code, "", "")
@@ -61,7 +69,7 @@ class Health(unittest.TestCase):
                       "d": {**GOOD, "tests_ready": False, "gpus": 0},
                       "e": subprocess.TimeoutExpired("ssh", 20),
                       "f": {**GOOD, "cpus": True}})
-        found = sw.health(["a", "b", "c", "d", "e", "f", "g", "h"], "cfg", run=run)
+        found = sw.health(["a", "b", "c", "d", "e", "f", "g", "h"], "cfg", job=run.job)
         hosts = found["hosts"]
         # h runs a suite already (3.8 per CPU): another suite may share it, embedding not
         self.assertEqual(sw.fit_hosts(found, "tests"), ["a", "h"])
@@ -72,15 +80,15 @@ class Health(unittest.TestCase):
         for unfit in ("c", "e", "f", "g"):        # unreadable, timed out, a bool, no answer
             self.assertEqual((hosts[unfit]["reachable"], hosts[unfit]["tests"]), (False, False))
         self.assertEqual(hosts["a"]["gpus"], 1)
-        # every probe is one batch-mode ssh with a timeout, no credential in its environment
-        for args, kw in run.calls:
-            self.assertIn("BatchMode=yes", args)
-            self.assertEqual(kw["timeout"], sw.PROBE_SECONDS)
+        # every probe is one host_probe job with a timeout
+        probes = [j for j in run.jobs if j[1] == "host_probe"]
+        self.assertEqual(len(probes), 8)
+        self.assertTrue(all(j[3] == sw.PROBE_SECONDS for j in probes))
 
     def test_the_health_file_is_written_whole_and_read_only_while_fresh(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
-            found = sw.health(["a"], "cfg", run=Runner({"a": GOOD}))
+            found = sw.health(["a"], "cfg", job=Runner({"a": GOOD}).job)
             sw.write_health(state, found)
             text = (state / sw.HEALTH_FILE).read_text()
             self.assertNotIn("100.", text)                     # no address in it
@@ -94,7 +102,7 @@ class Health(unittest.TestCase):
         # AUDIT3-24: the timer's health file named only s7d3d; with no PLX_SPARK_HOSTS the
         # probe covers both hosts, a down one reads unfit, and an override still narrows it
         self.assertEqual(sw.hosts_named(""), ("s7d3d", "sb4ec"))
-        found = sw.health(sw.hosts_named(""), "cfg", run=Runner({"s7d3d": GOOD}))
+        found = sw.health(sw.hosts_named(""), "cfg", job=Runner({"s7d3d": GOOD}).job)
         self.assertEqual(sorted(found["hosts"]), ["s7d3d", "sb4ec"])
         self.assertTrue(found["hosts"]["s7d3d"]["tests"])
         self.assertFalse(found["hosts"]["sb4ec"]["tests"])
@@ -114,58 +122,54 @@ class Health(unittest.TestCase):
 
 class StandbyWatch(unittest.TestCase):
     """The health timer asks each reachable Spark's standby the way spark_run's start does
-    (the repo's guard, run there) and keeps how long it has been unusable."""
+    (the repo's guard, run there as a standby_check job) and keeps how long it has been
+    unusable."""
 
-    OK = (0, "PGHOST=/home/x/plx-ai/standby-run\n", "standby: standby 40 s behind (at 1/2)\n")
-    FULL = (3, "", "no usable standby: could not read the standby (StandbyUnreadable: psql exit 2: "
-                   'psql: error: FATAL:  too many connections for role "plx_eval")\n')
+    OK = {"usable": True, "why": "standby: standby 40 s behind (at 1/2)"}
+    FULL = {"usable": False, "why": "no usable standby: could not read the standby (StandbyUnreadable: psql "
+                                    'exit 2: psql: error: FATAL:  too many connections for role "plx_eval")'}
 
     def test_usable_unusable_unreadable_and_unreachable_hosts(self):
-        run = Runner({"a": GOOD, "b": GOOD, "c": GOOD, "d": GOOD, "e": GOOD},
-                     guards={"a": self.OK, "b": self.FULL, "c": (0, "not a socket line", ""),
+        run = Runner({"a": GOOD, "b": GOOD, "d": GOOD, "e": GOOD},
+                     guards={"a": self.OK, "b": self.FULL,
                              "d": subprocess.TimeoutExpired("ssh", 40)})
-        found = sw.health(["a", "b", "c", "d", "e", "f"], "cfg", run=run, standby=True)
-        got = {h: found["hosts"][h].get("standby") for h in "abcdef"}
+        found = sw.health(["a", "b", "d", "e", "f"], "cfg", job=run.job, standby=True)
+        got = {h: found["hosts"][h].get("standby") for h in "abdef"}
         self.assertEqual(got["a"], {"usable": True, "since": None,
                                     "why": "standby: standby 40 s behind (at 1/2)"})
         self.assertFalse(got["b"]["usable"])
         self.assertIn('too many connections for role "plx_eval"', got["b"]["why"])
         self.assertEqual(got["b"]["since"], found["checked_at"])
-        self.assertFalse(got["c"]["usable"])          # exit 0 without PGHOST: never taken as usable
         self.assertEqual(got["d"], {"usable": False, "since": found["checked_at"],
                                     "why": "guard could not run (TimeoutExpired)"})
         self.assertFalse(got["e"]["usable"])          # no guard answer (ssh 255)
         self.assertIsNone(got["f"])                   # unreachable: not asked
-        guard_calls = [(a, kw) for a, kw in run.calls if "--max-lag" in a[-1]]
-        self.assertEqual(len(guard_calls), 5)
-        for args, kw in guard_calls:                  # the repo's guard, the run's bound, no secret
-            self.assertEqual(args[-1], "python3 -I - --max-lag 600")
-            self.assertEqual(kw["input"], sw.GUARD.read_text())
-            self.assertIn("BatchMode=yes", args)
-            self.assertFalse([k for k in kw["env"] if "SECRET" in k or "API_KEY" in k])
-        self.assertIn("def pick(", kw["input"])
+        guards = [j for j in run.jobs if j[1] == "standby_check"]
+        self.assertEqual(len(guards), 4)
+        for _h, _t, inputs, timeout in guards:        # the run's bound
+            self.assertEqual((inputs, timeout), ({"max_lag_s": 600}, sw.GUARD_SECONDS))
         # suites and embedding never wait on the standby
         quiet = Runner({"a": GOOD}, guards={"a": self.OK})
-        sw.health(["a"], "cfg", run=quiet)
-        self.assertEqual([a for a, _ in quiet.calls if "--max-lag" in a[-1]], [])
+        sw.health(["a"], "cfg", job=quiet.job)
+        self.assertEqual([j for j in quiet.jobs if j[1] == "standby_check"], [])
 
     def test_the_wal_retention_runs_with_the_standby_reading_and_says_why_it_did_not(self):
-        done = '{"applied": true, "deleted": 14368, "drop": 14368}'
+        done = {"applied": True, "deleted": 14368, "drop": 14368}
         run = Runner({"a": GOOD, "b": GOOD, "c": GOOD, "d": GOOD},
                      guards={h: self.OK for h in "abcd"},
-                     prunes={"a": (0, done + "\n", ""), "b": (3, '{"refused": "manifest unreadable"}', ""),
-                             "c": (1, "", "Traceback\nKeyError: x\n"),
+                     prunes={"a": (0, done), "b": (3, {"refused": "manifest unreadable"}),
+                             "c": ("failed", "retention exit 1: KeyError: x"),
                              "d": subprocess.TimeoutExpired("ssh", 60)})
-        hosts = sw.health(list("abcd"), "cfg", run=run, standby=True)["hosts"]
+        hosts = sw.health(list("abcd"), "cfg", job=run.job, standby=True)["hosts"]
         self.assertEqual(hosts["a"]["walarch"]["deleted"], 14368)
         self.assertEqual(hosts["b"]["walarch"], {"refused": "manifest unreadable"})
-        self.assertEqual(hosts["c"]["walarch"], {"error": "exit 1: KeyError: x"})
+        self.assertEqual(hosts["c"]["walarch"], {"error": "exit 1: retention exit 1: KeyError: x"})
         self.assertIn("TimeoutExpired", hosts["d"]["walarch"]["error"])
-        sent = [kw["input"] for a, kw in run.calls if a[-1] == "python3 -I - --apply"]
-        self.assertEqual(sent, [sw.PRUNE.read_text()] * 4)
+        sent = [j[2] for j in run.jobs if j[1] == "walarch_prune"]
+        self.assertEqual(sent, [{"apply": True}] * 4)
         quiet = Runner({"a": GOOD})
-        sw.health(["a"], "cfg", run=quiet)
-        self.assertEqual([a for a, _ in quiet.calls if a[-1] == "python3 -I - --apply"], [])
+        sw.health(["a"], "cfg", job=quiet.job)
+        self.assertEqual([j for j in quiet.jobs if j[1] == "walarch_prune"], [])
 
     def test_an_unusable_spell_keeps_its_start_and_a_usable_reading_ends_it(self):
         start = "2030-01-01T10:00:00+00:00"
@@ -174,11 +178,11 @@ class StandbyWatch(unittest.TestCase):
                             "c": {"standby": {"usable": False, "since": "garbage", "why": "x"}}}}
         run = Runner({"a": GOOD, "b": GOOD, "c": GOOD},
                      guards={"a": self.FULL, "b": self.FULL, "c": self.FULL})
-        found = sw.health(["a", "b", "c"], "cfg", run=run, previous=before, standby=True)
+        found = sw.health(["a", "b", "c"], "cfg", job=run.job, previous=before, standby=True)
         self.assertEqual(found["hosts"]["b"]["standby"]["since"], start)
         self.assertEqual(found["hosts"]["a"]["standby"]["since"], found["checked_at"])
         self.assertEqual(found["hosts"]["c"]["standby"]["since"], found["checked_at"])
-        again = sw.health(["b"], "cfg", run=Runner({"b": GOOD}, guards={"b": self.OK}),
+        again = sw.health(["b"], "cfg", job=Runner({"b": GOOD}, guards={"b": self.OK}).job,
                           previous=found, standby=True)
         self.assertEqual(again["hosts"]["b"]["standby"]["since"], None)
         self.assertTrue(again["hosts"]["b"]["standby"]["usable"])
@@ -189,7 +193,7 @@ class StandbyWatch(unittest.TestCase):
 
         def probe(*args, **kw):
             seen.append(kw.get("standby"))
-            return real(*args, run=runner, **kw)
+            return real(*args, job=runner.job, **kw)
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sw, "health", probe), \
                 mock.patch("builtins.print"):
             self.assertEqual(sw.main(["health", "--state", tmp, "--hosts", "s7d3d"]), 0)

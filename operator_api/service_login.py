@@ -98,8 +98,6 @@ WALK_INSIDE = frozenset({
     ("POST", "/api/ask/files"), ("DELETE", "/api/ask/files/{upload_id}"),
     ("POST", "/api/ask/optionality/resolve"), ("POST", "/api/ask/runs/{conversation_id}/stop"),
     ("POST", "/api/ask/warm"), ("POST", "/api/mcp"), ("POST", "/api/work/display"),
-    ("POST", "/api/quotes"), ("POST", "/api/quotes/{draft_id}/changes"),
-    ("POST", "/api/quotes/{draft_id}/finish"),   # prepares only; sends and BC writes confirm on the desk
     ("POST", "/api/assist/items/{item_id}/refine"),
     ("POST", "/api/assist/jobs"), ("POST", "/api/assist/jobs/{job_id}/stop"),
     ("POST", "/api/assist/jobs/{job_id}/pieces/{n}/decision"),
@@ -177,6 +175,11 @@ WALK_INSIDE = frozenset({
     ("PUT", "/api/templates/{template_id}"), ("DELETE", "/api/templates/{template_id}"),
     ("POST", "/api/templates/{template_id}/fill"),
     ("PUT", "/api/brand-kit"), ("DELETE", "/api/brand-kit/logo"),
+    # a kept layout for a kind of document (the person's, or the company's default the owner
+    # confirms): in-app state the Ask follows, as the brand kit
+    ("POST", "/api/layouts"),
+    ("PATCH", "/api/shared/made/{file_id}"),   # a made file renamed or removed in the library
+    ("POST", "/api/team/who-does-what/edits"),  # one RACI edit kept under the editor's name
     ("POST", "/api/view-as/{event}"),
     ("POST", "/api/watch/alerts/read"), ("POST", "/api/watch/follow"),
     ("DELETE", "/api/watch/follow/{object_id:path}"), ("POST", "/api/watch/rules"),

@@ -9,7 +9,7 @@ AI, until text exists).
 * ``read``: each planned document not yet read is checked just before its bytes leave
   (``image_ocr_gpu.Gate``: people exclusion, undecided addresses, Freightcom in the name,
   record or text; any doubt refuses, counted), shipped over ssh to
-  ``integrations.spark_doc_worker`` on each host, and its reading stored in ``readings.sqlite``
+  ``integrations.spark_doc_worker`` on each host (a ``doc_worker`` job, docs/spark-protocol.md), and its reading stored in ``readings.sqlite``
   (``attach_fetch.Readings``) and its plan row in ``stored.sqlite`` (kind ``doc``), where
   ingest's ``apply_stored_pass`` applies it as a new text version. Only a reading with text
   (``extracted``) is kept for apply; every other answer is noted and the document stays as it
@@ -21,7 +21,6 @@ import argparse
 import json
 import os
 import queue
-import shlex
 import sqlite3
 import struct
 import subprocess
@@ -92,9 +91,12 @@ def plan(mail: Any, held: set[str], db: sqlite3.Connection) -> dict[str, int]:
 class Worker:
     """One ssh pipe to ``spark_doc_worker`` on a host (its own process)."""
 
-    def __init__(self, argv: Sequence[str]) -> None:
+    def __init__(self, argv: Sequence[str], preamble: bytes = b"") -> None:
         self.proc = subprocess.Popen(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL)
+        if preamble:   # the job's envelope line, before any frame of the worker's own
+            self.proc.stdin.write(preamble)
+            self.proc.stdin.flush()
         hello = self._frame()
         if not hello or "hello" not in json.loads(hello):
             raise RuntimeError("worker_hello")
@@ -211,11 +213,20 @@ def _blob(mail: Any, sha: str) -> bytes | None:
         return None
 
 
-def ssh_argv(host: str, ssh_config: str, code: str, python: str) -> list[str]:
-    # ``python`` is the operator's own setting (it may hold $HOME); ``code`` is quoted
-    remote = (f"cd {shlex.quote(code)} && PYTHONPATH=. exec nice -n 10 {python} "
-              "-m integrations.spark_doc_worker")
-    return ["ssh", "-o", "BatchMode=yes", "-F", ssh_config, host, remote]
+def worker_job(host: str, ssh_config: str, code: str, python: str) -> tuple[list[str], bytes]:
+    """The doc_worker job on ``host`` (docs/spark-protocol.md): ``code`` and ``python`` are
+    folders under the host login's home (a leading ``~/`` or ``$HOME/`` is dropped). The argv
+    and the envelope line to write first."""
+    from integrations.spark_job_client import protocol
+    proto = protocol()
+
+    def rel(path: str) -> str:
+        for head in ("~/", "$HOME/"):
+            if path.startswith(head):
+                path = path[len(head):]
+        return os.path.normpath(path)
+    return proto.prepared(host, "doc_worker", {"code": rel(code), "python": rel(python)},
+                          ssh=proto.ssh_base(ssh_config))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -253,7 +264,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     readings = Readings(root).db
     stored = StoredPlan(root).db
-    workers = [Worker(ssh_argv(h, args.ssh_config, args.code, args.python))
+    workers = [Worker(*worker_job(h, args.ssh_config, args.code, args.python))
                for h in args.host for _ in range(args.per_host)]
     try:
         print(json.dumps(run(mail, gate, db, readings, stored, workers,

@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "job_type": "spool",
+  "schema_version": 1,
+  "description": "operating/pg/plan_sections_pull.py: a resident runner's answer folder on a Spark. names (and touch the runner's lease), read files (each at most max_bytes when given), put_ids (hand record ids to its queue), drop files (or move them to bad/).",
+  "inputs": {
+    "type": "object",
+    "required": [
+      "folder",
+      "action"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "folder": {
+        "type": "string",
+        "pattern": "^(?!.*(^|/)\\.\\.(/|$))[A-Za-z0-9._-][A-Za-z0-9._/-]*$"
+      },
+      "action": {
+        "enum": [
+          "names",
+          "read",
+          "put_ids",
+          "drop"
+        ]
+      },
+      "lease": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._-]+$"
+      },
+      "names": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+\\.jsonl$"
+        }
+      },
+      "max_bytes": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 0
+      },
+      "ids_name": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._-]+\\.ids$"
+      },
+      "ids": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^[^\\n]*$"
+        }
+      },
+      "bad": {
+        "type": "boolean"
+      }
+    }
+  },
+  "result": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "names": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "files": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string"
+        }
+      },
+      "done": {
+        "type": "boolean"
+      }
+    }
+  }
+}

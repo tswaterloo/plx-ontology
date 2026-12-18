@@ -1,0 +1,38 @@
+# The company picture (operating/company_picture.py; owner Option C): every hour the new message readings, meeting items and changes of the
+# records a live topic names are taken in as claims (plumbing), and the model (PLX_PICTURE_MODEL,
+# sonnet) places each in a topic of its own judgement (attach, new, leave, end, merge, split,
+# fade, link), then writes the words of every topic that changed from that topic's own claims.
+# A checker refuses any id the model was not given. Spend: the day's ceiling PLX_PICTURE_DAY_USD
+# ($15) less the nightly review's PLX_PICTURE_REVIEW_USD ($6); each run spends at most its share
+# of what is left of the day (the alert judge's day-share mechanism); a run a share or ceiling
+# stopped is recorded deferred in picture.runs, never ok. Reads only what is stored (never live
+# mail or Teams text); the guarded views biz_sql.picture_* are (re)made by the run.
+# Sends nothing; reads no business system.
+[Unit]
+Description=PLX company picture: fold the new readings, meeting items and record changes
+After=postgresql.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=/etc/plx/workbench-api.env
+EnvironmentFile=@PLX_SECRETS@/plx.env
+EnvironmentFile=-@PLX_SECRETS@/company-picture.env
+UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PGAPPNAME=%N
+Environment=PLX_ONTOLOGY_PG=only
+ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock" 2>/dev/null || exit 0; exec /data/venv/bin/python3 -m ontology.window_lock check delta'
+ExecStart=/data/venv/bin/python3 -m operating.company_picture fold
+Slice=plx-bg.slice
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+IOWeight=20
+MemoryHigh=1500M
+MemoryMax=2G
+TimeoutStartSec=50min
+UMask=0077

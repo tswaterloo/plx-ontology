@@ -163,6 +163,16 @@ _PRECEDENT_SCOPE = ("'app:assist.precedents:' || {t}.person",
 _ACTION_SCOPE = ("'app:assist.actions:' || {t}.person",
                  lambda r: "app:assist.actions:" + str(r["person"]))
 
+# the company picture's own words (``operating.company_picture``): a topic's title and state,
+# a link's relation and reason, a decision's reason. They are written from claims of many
+# sources, so they are sealed under one full-reader label (``SOURCES``); the guarded views show
+# a topic's words only to a reader who may read every claim they were written from, and while
+# sealed only to a full reader (``picture_views``)
+_TOPIC_RK = _rk("topic_id")
+_LINK_RK = _rk("link_id")
+_OP_RK = _rk("op_id")
+PICTURE_SCOPE = "app:picture"
+
 STATE_REPLY_DRAFTS = "state:reply-drafts"
 STATE_EMAIL_DRAFTS = "state:email-drafts"
 
@@ -196,6 +206,11 @@ COLUMNS: tuple[Column, ...] = (
     Column("assist.actions", "fields", "json", "operating.assist_actions", *_ACTION_RK, None,
            *_ACTION_SCOPE),
     Column("assist.po_closures", "reason", "text", "operator_api.po_closing", *_CLOSE_RK),
+    *(Column("picture.topics", c, "text", "operating.company_picture", *_TOPIC_RK)
+      for c in ("title", "state")),
+    *(Column("picture.links", c, "text", "operating.company_picture", *_LINK_RK)
+      for c in ("relation", "reason")),
+    Column("picture.ops", "reason", "text", "operating.company_picture", *_OP_RK),
     # the app's state files (coverage.json "files", form rows): the value inside the store is
     # sealed, the store's own keys (owner, card id, reader) stay plain for the reader's door
     *(Column(STATE_REPLY_DRAFTS, c, "text", "operating.reply_drafts", *_DRAFT_RK)
@@ -207,6 +222,9 @@ BY_NAME = {c.name: c for c in COLUMNS}
 # the scope source (crypto.comms_scopes) of the tables whose rows are not one message's
 SOURCES: Mapping[str, str] = {
     "assist.po_closures": "app:assist.po_closures",
+    "picture.topics": PICTURE_SCOPE,
+    "picture.links": PICTURE_SCOPE,
+    "picture.ops": PICTURE_SCOPE,
     STATE_REPLY_DRAFTS: "app:reply-drafts",
     STATE_EMAIL_DRAFTS: "app:email-drafts",
 }

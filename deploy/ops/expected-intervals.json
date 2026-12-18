@@ -219,6 +219,15 @@
      "skip_h": 7,
      "why": "four times a day (1, 7, 13, 19 h ET): judges the new mail and Teams links on the standby, applies on the primary"
     },
+    "plx-company-picture.timer": {
+     "late_h": 3,
+     "skip_h": 2,
+     "why": "hourly at :43; a run its day share deferred still succeeds (deferred in picture.runs), a model outage fails it"
+    },
+    "plx-company-picture-review.timer": {
+     "late_h": 26,
+     "why": "nightly 00:41 ET"
+    },
     "plx-alert-judge.timer": {
      "late_h": 7,
      "skip_h": 4,
@@ -458,7 +467,7 @@
      "late_h": 26,
      "why": "nightly (03:47 ET); a person whose model call failed is read again the next night",
      "held": {
-      "why": "fixed in fix/jobs-wiring-1215; the timer is installed with that fix",
+      "why": "fixed by the jobs-wiring change; the timer is installed with that fix",
       "until": "2026-12-17"
      }
     },
@@ -474,7 +483,7 @@
    "user": {
     "claude-watchdog.timer": {
      "late_h": 1,
-     "why": ""
+     "why": "every 5 min: restarts the operator's assistant session (assistant tooling; disable at handover)"
     },
     "plx-autopilot-staff-access.timer": {
      "late_h": 2,
@@ -523,6 +532,10 @@
     "plx-worktree-prune.timer": {
      "late_h": 28,
      "why": "daily 5:15 AM ET"
+    },
+    "plx-storage-year-sampler.timer": {
+     "late_h": 2,
+     "why": "every 30 min (*:08,38): the read-only storage size sampler (/data/scratch/storage-year-1216/sample.sh: relation sizes, WAL attribution, folder walks every 3rd hour) into its samples folder; a measurement for the year's storage plan, stopped with its unit when that work ends"
     }
    }
   },

@@ -126,6 +126,7 @@ const SHORT: Record<SourceSystem, string> = {
   Calendar: "Calendar",
   Planner: "Planner",
   Query: "Calculation",
+  Workbench: "Workbench",
 };
 
 /**

@@ -1,8 +1,12 @@
-"""spark_run.sh's run description: one JSON line for spark_run_remote.py (read on its stdin,
-so no variable's value is ever on a command line or in a file on the Spark).
+"""spark_run.sh's run description: the inputs of its ``run`` job (docs/spark-protocol.md),
+one JSON line that travels in the signed envelope on ssh's stdin (so no variable's value is
+ever on a command line or in a file on the Spark); spark_job.py hands ``spec`` to
+spark_run_remote.py on its stdin.
 
 usage: spark_run_spec.py <n ship> <ship>... <n out> <out>... <n env> <name>... <command> [args...]
-       (SPEC_SHA, SPEC_TREE, SPEC_CWD, SPEC_STATE, SPEC_NAME in the environment)
+       (SPEC_SHA, SPEC_TREE, SPEC_CWD, SPEC_STATE, SPEC_NAME in the environment; the run's
+       scope: SCOPE_UNIT, SCOPE_RESERVE_GB, SCOPE_CAP_GB (empty: none), SCOPE_HIGH_PERCENT,
+       SCOPE_CPU_WEIGHT, SCOPE_SWAP_MAX; the --out folders copied back: OUTS_BACK, one per line)
 
 Variables passed: TZ/LANG/LC_ALL and every PLX_* whose name does not look like a secret,
 plus each name given (``--env``), secret or not; nothing else. A name that is not a
@@ -78,9 +82,21 @@ def build(argv: Sequence[str], environ: Mapping[str, str], *,
             "cmd": cmd}
 
 
+def job_inputs(spec: dict, environ: Mapping[str, str]) -> dict:
+    """The ``run`` job's inputs: the run description, its scope, the folders copied back."""
+    cap = environ.get("SCOPE_CAP_GB", "")
+    return {"spec": spec,
+            "scope": {"unit": environ["SCOPE_UNIT"], "mem_reserve_gb": int(environ["SCOPE_RESERVE_GB"]),
+                      "mem_cap_gb": int(cap) if cap else None,
+                      "mem_high_percent": int(environ["SCOPE_HIGH_PERCENT"]),
+                      "cpu_weight": int(environ["SCOPE_CPU_WEIGHT"]),
+                      "swap_max": environ["SCOPE_SWAP_MAX"]},
+            "outs_back": [p for p in environ.get("OUTS_BACK", "").splitlines() if p]}
+
+
 if __name__ == "__main__":
     try:
-        print(json.dumps(build(sys.argv[1:], os.environ)))
+        print(json.dumps(job_inputs(build(sys.argv[1:], os.environ), os.environ)))
     except (ValueError, IndexError, KeyError) as exc:
         print(f"spark_run: {exc}", file=sys.stderr)
         sys.exit(2)

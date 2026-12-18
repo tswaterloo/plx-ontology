@@ -34,6 +34,9 @@ Environment="PGOPTIONS=-c temp_file_limit=4GB -c max_parallel_workers_per_gather
 Environment=PLX_PROACTIVE_WORKERS=6
 # the store the incremental pass reads (plx-proactive-inc.service)
 Environment=PLX_ONTOLOGY_PG=only
+# the writer the box's meeting step publishes to (operating.meeting_followup.publish;
+# unset it says not_configured); the Spark step reads its own standby (spark_run --pg standby)
+Environment=PLX_PG_DSN=postgresql:///plx
 # the engine's budget (each detector also stops at its own window), the vendor checks the rest
 ExecStart=@PLX_CURRENT@/deploy/spark/proactive_whole.sh /data/plx-state \
   @PLX_HOME@/.config/plx/workbench-host-vince/host.json /data/scratch/plx-proactive-whole

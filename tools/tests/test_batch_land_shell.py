@@ -96,7 +96,6 @@ class BatchLanderShellTests(unittest.TestCase):
         self.started = self.tmp / "started"
         self.args = self.tmp / "args"
         (self.tmp / "fake_land.sh").write_text(FAKE_LAND)
-        (self.tmp / "quiet.sh").write_text("exit 0\n")
         self.alarms = self.tmp / "alarms"
         (self.tmp / "alarm.sh").write_text(f'echo "$*" >> {self.alarms}\n')
         (self.tmp / "alarm.sh").chmod(0o755)
@@ -116,7 +115,8 @@ class BatchLanderShellTests(unittest.TestCase):
         sha = git(self.repo, "rev-parse", "HEAD")
         git(self.repo, "checkout", "-q", "--detach")
         if reviewed:
-            reviews_ledger.add(self.ledger, self.repo, sha, "PASS", "reviewer-under-test", human=human)
+            reviews_ledger.add(self.ledger, self.repo, sha, "PASS", "reviewer-under-test", human=human,
+                               quote="yes" if human else "", by="A Person" if human else "")
         return sha
 
     def queue_line(self, name: str, sha: str) -> str:
@@ -126,12 +126,10 @@ class BatchLanderShellTests(unittest.TestCase):
         self.started.unlink(missing_ok=True)
         full = isolated_env()   # the ledger: the lander's own default, $BATCH_LAND_ROOT/reviews-ledger.jsonl
         full.update({"BATCH_LAND_ROOT": str(self.scratch), "BATCH_LAND_REPO": str(self.repo),
-                     "LAND_SCRIPT": str(self.tmp / "fake_land.sh"), "LAND_QUIET": str(self.tmp / "quiet.sh"),
+                     "LAND_SCRIPT": str(self.tmp / "fake_land.sh"),
                      "LAND_DEPLOY": "true", "LAND_ONCE": "1", "FAKE_REPO": str(self.repo),
                      "FAKE_STARTED": str(self.started), "FAKE_ARGS": str(self.args),
-                     "LAND_INFRA_NAP_S": "0", "LAND_ALARM_CMD": str(self.tmp / "alarm.sh"),
-                     # the release gate reads a fixture release (none unless a test makes one), never the live one
-                     "LAND_GATE_RELEASE": str(self.tmp / "gate-release"), **env})
+                     "LAND_INFRA_NAP_S": "0", "LAND_ALARM_CMD": str(self.tmp / "alarm.sh"), **env})
         return subprocess.Popen(["bash", str(LANDER)], env=full, start_new_session=True,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -181,7 +179,8 @@ class BatchLanderShellTests(unittest.TestCase):
     def test_a_lane_adding_a_migration_lands_with_its_prisma_schema_regenerated(self) -> None:
         # 12-15: four landings added migrations 0131-0136 and left prisma/schema.prisma naming the old digest
         env = self.with_prisma()
-        a = self.lane("a", files={"operating/pg/migrations/0002_a.sql": "SELECT 1;\n"})
+        a = self.lane("a", files={"operating/pg/migrations/0002_a.sql": "SELECT 1;\n"},
+                   human=True)   # a migration is a risky path: a person records its PASS
         self.queue.write_text(self.queue_line("a", a) + "\n")
         self.assertEqual(self.start(**env).wait(timeout=120), 0)
         self.assertTrue(self.on_main(a))
@@ -190,7 +189,8 @@ class BatchLanderShellTests(unittest.TestCase):
 
     def test_a_generator_that_fails_on_the_tree_refuses_the_batch_with_its_reason(self) -> None:
         env = self.with_prisma()
-        a = self.lane("a", files={"operating/pg/migrations/0002_a.sql": "SELEC 1;\n"})
+        a = self.lane("a", files={"operating/pg/migrations/0002_a.sql": "SELEC 1;\n"},
+                   human=True)   # a migration is a risky path: a person records its PASS
         self.queue.write_text(self.queue_line("a", a) + "\n")
         self.assertEqual(self.start(STANDIN_PRISMA_FAIL="code", **env).wait(timeout=120), 0)
         self.assertFalse(self.on_main(a))
@@ -203,7 +203,8 @@ class BatchLanderShellTests(unittest.TestCase):
 
     def test_a_generator_that_fails_on_the_host_requeues_alarms_and_never_drops_the_lane(self) -> None:
         env = self.with_prisma()
-        a = self.lane("a", files={"operating/pg/migrations/0002_a.sql": "SELECT 1;\n"})
+        a = self.lane("a", files={"operating/pg/migrations/0002_a.sql": "SELECT 1;\n"},
+                   human=True)   # a migration is a risky path: a person records its PASS
         self.queue.write_text(self.queue_line("a", a) + "\n")
         self.assertEqual(self.start(STANDIN_PRISMA_FAIL="infra", **env).wait(timeout=120), 0)
         self.assertFalse(self.on_main(a))
@@ -407,87 +408,87 @@ class BatchLanderShellTests(unittest.TestCase):
         self.assertNotIn("not on origin/main yet", self.text(self.scratch / "landq-batch.log"))
 
     def test_a_security_path_change_needs_a_human_recorded_pass(self) -> None:
-        s = self.lane("s", files={"deploy/ops/lander/batch_land.sh": "# changed\n"})
+        s = self.lane("s", files={"operator_api/auth.py": "# changed\n"})   # a permission path: needs a person
         self.queue.write_text(self.queue_line("s", s) + "\n")
         self.assertEqual(self.start().wait(timeout=120), 0)
         self.assertFalse(self.on_main(s))
-        self.assertIn("changes security paths (deploy/ops/lander/batch_land.sh)",
+        self.assertIn("changes security paths (operator_api/auth.py)",
                       self.text(self.scratch / "landq-batch.log"))
-        env = isolated_env(LAND_GATE_RELEASE=str(self.tmp / "gate-release"), BATCH_LAND_ROOT=str(self.scratch), REVIEWS_REPO=str(self.repo),
+        env = isolated_env(BATCH_LAND_ROOT=str(self.scratch), REVIEWS_REPO=str(self.repo),
                            REVIEWS_TREE=str(ROOT))
-        done = subprocess.run(["bash", str(REVIEW_ADD), s, "PASS", "a named person", "--human"], env=env,
+        # the flag alone (no quote of the person's own words) is refused and nothing is recorded or released
+        done = subprocess.run(["bash", str(REVIEW_ADD), s, "PASS", "supervisor", "--human"], env=env,
                               capture_output=True, text=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("--human needs --quote", done.stderr)
+        self.assertFalse(self.on_main(s))
+        done = subprocess.run(["bash", str(REVIEW_ADD), s, "PASS", "supervisor", "--human", "--quote", "go ahead",
+                               "--by", "A Person"], env=env, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.start().wait(timeout=120), 0)
         self.assertTrue(self.on_main(s))
 
 
-    def test_a_blocking_release_gate_holds_the_queue_and_says_why_once(self) -> None:
-        """12-13 stability gate: while operating.release_gate says a broken alarm opened within an
-        hour of the live release, no batch is taken (the queue is kept) and the reason is logged
-        once; a gate that crashes holds too (fail closed); an open gate lands as before."""
-        rel = self.tmp / "gate-release"
-        (rel / "operating").mkdir(parents=True)
-        (rel / "operating" / "__init__.py").write_text("")
-        gate = rel / "operating" / "release_gate.py"
-        sha = self.lane("gated")
-        self.queue.write_text(self.queue_line("gated", sha) + "\n")
-        for body, said in (("print('release gate: landings held: 1 broken alarm(s) opened within 60 min')\n"
-                            "raise SystemExit(3)", "release gate: landings held"),
-                           ("raise RuntimeError('boom')", "release gate failed (exit 1): landings held")):
-            gate.write_text("import sys\n" + body + "\n")
-            for _ in range(2):
-                proc = self.start(LAND_GATE_PY=sys.executable)
-                proc.wait(timeout=120)
-            self.assertFalse(self.started.exists(), "a batch was taken past a closed gate")
-            self.assertEqual(self.queue.read_text().strip(), self.queue_line("gated", sha))
-            log = (self.scratch / "landq-batch.log").read_text()
-            self.assertEqual(log.count(said), 1, log)
-        gate.write_text("print('release gate: open (release x)')\n")
-        proc = self.start(LAND_GATE_PY=sys.executable)
-        proc.wait(timeout=300)
-        self.assertIn("release gate: open", (self.scratch / "landq-batch.log").read_text())
-        self.assertTrue(self.started.exists(), "an open gate did not land")
+class UndoWeekTests(unittest.TestCase):
+    """12-16: the old lander is plx-ship's undo for a week: everything it runs must still be shipped."""
 
-    def test_a_holding_gate_takes_only_the_lanes_reviewed_as_the_fix_for_its_alarm(self) -> None:
-        """A
-        pick that fails or names none takes nothing."""
-        rel = self.tmp / "gate-release"
-        (rel / "operating").mkdir(parents=True)
-        (rel / "operating" / "__init__.py").write_text("")
-        picks = self.tmp / "picks"
-        (rel / "operating" / "release_gate.py").write_text(
-            "print('release gate: landings held: 1 broken alarm(s) opened within 60 min')\n"
-            "raise SystemExit(3)\n")
-        (rel / "tools").mkdir()
-        (rel / "tools" / "__init__.py").write_text("")
-        (rel / "tools" / "reviews_ledger.py").write_text(   # the live release's gate-pick
-            "import sys\n"
-            "assert 'gate-pick' in sys.argv, sys.argv\n"
-            f"text = open({str(picks)!r}).read()\n"
-            "if text == 'crash':\n"
-            "    raise RuntimeError('boom')\n"
-            "for line in text.splitlines():\n"
-            "    print(line)\n"
-            "    print('release gate: ' + line.split('|')[0] + ' is the reviewed fix for unit:plx-x.service',"
-            " file=sys.stderr)\n")
-        fix, other = self.lane("fix"), self.lane("other")
-        lines = [self.queue_line("other", other), self.queue_line("fix", fix)]
-        self.queue.write_text("\n".join(lines) + "\n")
-        for body in ("", "crash"):   # none named, or the pick itself broken: nothing is taken
-            picks.write_text(body)
-            self.start(LAND_GATE_PY=sys.executable).wait(timeout=120)
-            self.assertFalse(self.started.exists(), f"a batch was taken past a closed gate ({body!r})")
-            self.assertEqual(self.queue.read_text().splitlines(), lines)
-        self.assertIn("release gate pick failed (exit 1): every lane held",
-                      (self.scratch / "landq-batch.log").read_text())
-        picks.write_text(lines[1] + "\n")
-        self.start(LAND_GATE_PY=sys.executable).wait(timeout=300)
-        self.assertTrue(self.on_main(fix), "the reviewed fix did not land past its alarm")
-        self.assertFalse(self.on_main(other), "an unrelated lane landed past a holding gate")
-        self.assertEqual(self.queue.read_text().splitlines(), [lines[0]])
-        self.assertIn("lane/fix is the reviewed fix for unit:plx-x.service: taken while the gate holds",
-                      (self.scratch / "landq-batch.log").read_text())
+    def test_every_file_the_old_lander_runs_is_in_the_repo(self) -> None:
+        import importlib.util, posixpath, re
+        spec = importlib.util.spec_from_file_location("plx_install", ROOT / "deploy/ops/host/install.py")
+        install = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(install)
+        installed = {rel for _src, rel in install.scripts()}   # /usr/local/lib/plx-ops/<rel>
+        lander = ROOT / "deploy" / "ops" / "lander"
+        for script in ("batch_land.sh", "land-fast.sh"):
+            text = (lander / script).read_text()
+            for ref in sorted(set(re.findall(r"\$here/([A-Za-z0-9_./-]+\.(?:sh|py))", text))):
+                # beside it on the host (install.py's layout), or in the release tree it is run from
+                there = posixpath.normpath(f"lander/{ref}") in installed or (lander / ref).resolve().is_file()
+                self.assertTrue(there, f"{script} runs $here/{ref}, which is gone")
+            self.assertNotIn("land_quiet", text)
+            self.assertNotIn("gate-pick", text)
+
+
+class VitestSplitTests(unittest.TestCase):
+    """deploy/spark/spark_app_remote.sh labels each failing vitest test, and which of them are vitest's own
+    timeouts (plx-ship re-runs a timeout-only failure once on the other Spark)."""
+
+    def test_timeouts_and_failures_are_told_apart_by_name(self) -> None:
+        out = ("\x1b[31m FAIL \x1b[39m src/a.test.tsx > Quotes > margin\n"
+               "Error: Test timed out in 10000ms.\nIf this is a long-running test, pass a timeout value\n"
+               " ❯ src/a.test.tsx:12:3\n\n⎯⎯⎯⎯[1/2]⎯\n\n"
+               " FAIL  src/b.test.tsx > Home > banner\nAssertionError: expected 'x' to be 'y'\n")
+        script = ROOT / "deploy" / "spark" / "spark_app_remote.sh"
+        done = subprocess.run(["bash", "-c", f"PLX_APP_REMOTE_LIB=1; . {script}; "
+                               "sed -E 's/\\x1b\\[[0-9;]*m//g' | vitest_split"],
+                              input=out, capture_output=True, text=True, check=True)
+        self.assertEqual(done.stdout.splitlines(), [
+            "vitest fail: src/a.test.tsx > Quotes > margin", "vitest timeout: src/a.test.tsx > Quotes > margin",
+            "vitest fail: src/b.test.tsx > Home > banner"])
+
+
+class PersonPassTests(unittest.TestCase):
+    def test_a_human_pass_is_the_persons_quoted_words_with_who_recorded_it(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            repo, ledger = Path(d) / "r", Path(d) / "ledger.jsonl"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            git(repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "x")
+            sha = git(repo, "rev-parse", "HEAD")
+            cli = [sys.executable, "-m", "tools.reviews_ledger", "--repo", str(repo), "--ledger", str(ledger),
+                   "add", sha, "PASS", "supervisor", "--human"]
+            for extra in ([], ["--by", "Vince"], ["--quote", "yes"], ["--quote", "  ", "--by", "Vince"]):
+                done = subprocess.run(cli + extra, cwd=ROOT, capture_output=True, text=True)
+                self.assertEqual(done.returncode, 2, (extra, done.stderr))
+                self.assertIn("--human needs --quote", done.stderr)
+            self.assertFalse(ledger.exists())
+            done = subprocess.run(cli + ["--quote", "Yes, land it.", "--by", "Vince"], cwd=ROOT,
+                                  capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            entry = reviews_ledger.read(ledger)[-1]
+            self.assertEqual((entry["quote"], entry["by"], entry["reviewer"]), ("Yes, land it.", "Vince", "supervisor"))
+            self.assertIn(" pid ", entry["recorder"])
+            self.assertTrue(entry["at"])
+
 
 class ReviewsLedgerTests(unittest.TestCase):
     """What carries a PASS from a reviewed commit to a later one: git decides, not the claim."""
@@ -541,49 +542,6 @@ class ReviewsLedgerTests(unittest.TestCase):
         ok, why = reviews_ledger.check(self.ledger, self.repo, merged)
         self.assertFalse(ok)
         self.assertIn("CHANGES_REQUIRED", why)
-
-    def test_fixes_ride_only_on_a_pass_carry_through_equivalence_and_go_with_a_withdrawal(self) -> None:
-        git(self.repo, "checkout", "-q", "-b", "lane/f")
-        reviewed = self.commit("pkg/code.py", "y = 2\n")
-        for bad in (dict(verdict_="FAIL", fixes=["unit:a"]),
-                    dict(verdict_="PASS", fixes=["two words"]), dict(verdict_="PASS", fixes=["a|b"])):
-            with self.assertRaises(reviews_ledger.LedgerError):
-                reviews_ledger.add(self.ledger, self.repo, reviewed, reviewer="rev", **bad)
-        self.assertEqual(reviews_ledger.reviewed_fixes([], reviewed), frozenset())
-        reviews_ledger.add(self.ledger, self.repo, reviewed, "PASS", "rev",
-                           fixes=["unit:plx-a.service", " timer_late:box:system:plx-a.timer ", ""])
-        entries = reviews_ledger.read(self.ledger)
-        self.assertEqual(reviews_ledger.reviewed_fixes(entries, reviewed),
-                         {"unit:plx-a.service", "timer_late:box:system:plx-a.timer"})
-        later = self.commit("pkg/tests/test_code.py", "import unittest\n")
-        reviews_ledger.add(self.ledger, self.repo, later, "PASS", "sup", of=reviewed)
-        entries = reviews_ledger.read(self.ledger)
-        self.assertIn("unit:plx-a.service", reviews_ledger.reviewed_fixes(entries, later))
-        reviews_ledger.add(self.ledger, self.repo, reviewed, "CHANGES_REQUIRED", "rev2")
-        entries = reviews_ledger.read(self.ledger)
-        self.assertEqual(reviews_ledger.reviewed_fixes(entries, later), frozenset())
-        self.assertEqual(reviews_ledger.reviewed_fixes(entries, reviewed), frozenset())
-
-    def test_the_gate_pick_reads_the_ledger_and_a_damaged_one_picks_nothing(self) -> None:
-        from datetime import datetime, timezone
-        from operating import release_gate
-        sha = git(self.repo, "rev-parse", "HEAD")
-        reviews_ledger.add(self.ledger, self.repo, sha, "PASS", "rev", fixes=["unit:plx-x.service"])
-        queue = self.tmp / "queue.txt"
-        queue.write_text(f"lane/a|{sha[:10]}|m|a\nlane/b|0123456789|m|b\n")
-        switched = datetime(2026, 12, 13, 22, 57, tzinfo=timezone.utc)
-        verdict = release_gate.judge(
-            {"running": True, "open": [{"key": "unit:plx-x.service",
-                                        "opened_at": "2026-12-13T23:07:00Z"}]},
-            "r1", switched, [], switched)
-        self.assertTrue(verdict["blocked"])
-        with mock.patch.object(release_gate, "check", return_value=verdict):
-            got = reviews_ledger.gate_pick(self.ledger, self.repo, self.tmp, queue)
-            self.assertEqual(got, [(f"lane/a|{sha[:10]}|m|a", ["unit:plx-x.service"])])
-            with open(self.ledger, "a") as handle:
-                handle.write("{damaged\n")
-            with self.assertRaises(reviews_ledger.LedgerError):
-                reviews_ledger.gate_pick(self.ledger, self.repo, self.tmp, queue)
 
     def test_a_damaged_ledger_or_unknown_commit_is_needs_review_never_a_pass(self) -> None:
         sha = git(self.repo, "rev-parse", "HEAD")

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run.sh <sha> [--set hard20] [--k 1] [--effort E] [--model M] [--host s7d3d] [--judge-host s7d3d]
-#        [--judge reasoned|strict|none] [--ids a,b] [--tag T]
+#        [--judge reasoned|strict|facts|none] [--ids a,b] [--tag T]
 # K runs of one Ask question set against <sha> on a Spark, then one judge call over all K, then the mean pass
 # count with its spread, and seconds, cost and tokens per question. Ask settings are LIVE's (live_env.py);
 # --effort / --model replace live's for this run only (said in each run's settings.txt). Nothing here writes to
@@ -8,6 +8,8 @@
 #   Data: ASK_EVAL_DATA (default /data/plx-state/eval): sets/<set>/{items.json,...}, att/, owner-host/, rekey-cache/.
 #   Results: $ASK_EVAL_DATA/runs/<set>/<sha>-<tag>-<stamp>/{r1..rK, jroot, grade/, run.log, settings}.
 # Concurrency: CONC Ask sessions at once (default 3), JUDGE_CONC graders (default 3).
+# --judge facts: no model; each item's facts (the set's facts.json) read from the standby at grading time
+# (judge/judge_facts.py), printed as n of m items right with what was not checked.
 # --judge none: answers only (a person grades them). One run moves HARD20 by about +/-3.6 items with no code
 # change: quote a mean of k>=3 and compare releases or settings with compare.py A/grade/rg.json B/grade/rg.json.
 # Exit: 0 scored (or answered, --judge none); 1 a run lost answers or the judge failed (no score is printed);
@@ -23,7 +25,7 @@ while [ $# -gt 0 ]; do case "$1" in
   --host) host=$2; shift 2;; --judge-host) jhost=$2; shift 2;; --judge) judge=$2; shift 2;; --ids) ids=$2; shift 2;;
   --tag) tag=$2; shift 2;; *) echo "run.sh: unknown option $1" >&2; exit 2;; esac; done
 [[ "$k" =~ ^[1-9][0-9]?$ ]] || { echo "run.sh: --k is 1..99" >&2; exit 2; }
-case "$judge" in reasoned|strict|none) ;; *) echo "run.sh: --judge is reasoned, strict or none" >&2; exit 2;; esac
+case "$judge" in reasoned|strict|facts|none) ;; *) echo "run.sh: --judge is reasoned, strict, facts or none" >&2; exit 2;; esac
 [ -f "$DATA/sets/$set_name/items.json" ] || { echo "run.sh: no set $DATA/sets/$set_name/items.json" >&2; exit 2; }
 sha=$(git -C "$repo" rev-parse --verify -q "$sha^{commit}") || { echo "run.sh: unknown commit (fetch it first)" >&2; exit 2; }
 short=${sha:0:10}
@@ -84,6 +86,11 @@ print(" ".join(f"{k}x{v}" for k,v in c.items()) or "none")' "$out/r$i/traces/ses
         --name "ask-eval-judge-$name" --ship "$stage/code" --ship "$stage/data" --ship "$out/jroot" --out "$out/grade" \
         -- env PYTHONPATH=/data/OntologyProject JUDGE_CONC="$JUDGE_CONC" python3 "$stage/code/judge/judge_reasoned.py" "$out/jroot" "$set_name" "$stage/data/set" "$out/grade/rg.json"
       jrc=$?; v=$out/grade/rg.json
+    elif [ "$judge" = facts ]; then
+      ionice -c 3 nice -n 10 /data/plx-releases/current/deploy/spark/spark_run.sh --host "$jhost" --pg standby --state none --sha "$jsha" \
+        --name "ask-eval-judge-$name" --ship "$stage/code" --ship "$stage/data" --ship "$out/jroot" --out "$out/grade" \
+        -- env PYTHONPATH=/data/OntologyProject python3 "$stage/code/judge/judge_facts.py" "$out/jroot" "$set_name" "$stage/data/set" "$out/grade/facts.json"
+      jrc=$?; v=$out/grade/facts.json
     else
       cache=$stage/rekey-cache; mkdir -p -m 700 "$cache"; cp -r "$DATA/rekey-cache/$set_name"/. "$cache/"
       ionice -c 3 nice -n 10 /data/plx-releases/current/deploy/spark/spark_run.sh --host "$jhost" --pg standby --state none --sha "$jsha" \
@@ -92,7 +99,8 @@ print(" ".join(f"{k}x{v}" for k,v in c.items()) or "none")' "$out/r$i/traces/ses
            python3 "$stage/code/judge/judge_v2.py" "$out/jroot" "$set_name" "$stage/data/set" "$out/grade/v.json"
       jrc=$?; v=$out/grade/v.json; cp -r "$cache"/. "$DATA/rekey-cache/$set_name/"
     fi
-    if [ "$jrc" = 0 ] && [ -s "$v" ]; then python3 "$stage/code/score.py" "$v" --json "$out/grade/score.json" > "$out/grade/score.txt" || jrc=1
+    if [ "$jrc" = 0 ] && [ -s "$v" ] && [ "$judge" = facts ]; then [ -s "$out/grade/score.txt" ] || jrc=1   # judge_facts writes its own score
+    elif [ "$jrc" = 0 ] && [ -s "$v" ]; then python3 "$stage/code/score.py" "$v" --json "$out/grade/score.json" > "$out/grade/score.txt" || jrc=1
     else jrc=1; fi
   fi
   echo "=== ask_eval $set_name $short FINISHED $(date -u +%FT%TZ) rc=$jrc ==="

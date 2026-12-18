@@ -51,6 +51,10 @@ KEPT_MOST = 2000
 SHORTENED = "shortened"   # the note a shortened result carries (its id, what, how)
 RESTORE_MISSED = "model_view_not_restored"
 
+# a shell command's reads come back to the run whole (``ask_shell.SQL_RESULTS_KEY``, their
+# rows already in its output): the model is shown the command's result without them
+SHELL_TOOL = "plx.shell"
+SHELL_HOW = "its reads' results are kept for the answer's references and sources"
 # the tools whose list items have a whole read, and the call that reads it
 READ_ON: dict[str, str] = {
     "plx.sql": ('a cell shows its first {n} characters when longer ("chars" is its whole '
@@ -169,6 +173,8 @@ class ModelView:
     def value(self, tool: str, value: Any) -> Any:
         """``value`` (one result of ``tool``, as the host sent it) as the model is shown it;
         ``value`` itself when nothing in it is shortened."""
+        if tool == SHELL_TOOL and isinstance(value, dict):
+            return self._shell(value)
         if tool not in READ_ON or not isinstance(value, dict) or "error" in value \
                 or value.get("ok") is False:
             return value   # only the read tools that have a whole read are ever touched
@@ -229,6 +235,22 @@ class ModelView:
         if before:
             note["shown_before"] = before
         out[SHORTENED] = note
+        return out
+
+    def _shell(self, value: dict) -> Any:
+        """A plx.shell result without its reads' whole results (``ask_shell.
+        SQL_RESULTS_KEY``: the rows its output already printed), kept whole for the run."""
+        from operating.ask_shell import SQL_RESULTS_KEY
+        if SQL_RESULTS_KEY not in value:
+            return value
+        out = {k: v for k, v in value.items() if k != SQL_RESULTS_KEY}
+        with self._lock:
+            self._n += 1
+            ident = f"v{self._n}"
+            self.whole[ident] = value
+            while len(self.whole) > self.most:
+                self.whole.popitem(last=False)
+        out[SHORTENED] = {"id": ident, "how": SHELL_HOW}
         return out
 
     def result(self, tool: str, result: Any) -> Any:

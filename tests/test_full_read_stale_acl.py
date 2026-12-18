@@ -278,6 +278,15 @@ class EvalRunJournalTest(unittest.TestCase):
         host.ticket = lambda: "ticket"
         self.assertEqual(host.command("operating.host", "mcp")["env"][JOURNAL_DIR_ENV],
                          str(journal))
+        # the meeting door's switches reach the host that decides it (12-16: they did not,
+        # so turning staff meeting access on reached no Ask); unset, none is passed (off)
+        from unittest import mock
+        from operating.meeting_audience import MODE_ENV
+        self.assertNotIn(MODE_ENV, host.command("operating.host", "mcp")["env"])
+        with mock.patch.dict(os.environ, {MODE_ENV: "department",
+                                          "PLX_MEETING_POINTER_NAMES": "on"}):
+            env = host.command("operating.host", "mcp")["env"]
+        self.assertEqual((env[MODE_ENV], env["PLX_MEETING_POINTER_NAMES"]), ("department", "on"))
         # Relative or empty: refused (OSError, which every journal writer catches), so
         # nothing is written anywhere, the host's state directory included.
         for bad in ("journal", ""):

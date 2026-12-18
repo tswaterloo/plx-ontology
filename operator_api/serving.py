@@ -513,6 +513,13 @@ WARM_PRIORITY = 2
 # section kind: m.PAGE_SECTIONS). None started or up (tests, start-up, a slot gone): the
 # read worker reads them, as before.
 SECTION_WORKERS = 4
+# The walk workers: a record page's walk (its hops, timelines, process and documents) and
+# its margin reads side by side on workers of their own (``WorkspaceBackend._spread``), each
+# its own runtime and thread (~0.5 GB each). On the Ask pool's idle workers instead, a busy
+# pool cancelled every helper and the page read each hop itself, one after another: the
+# biggest customer's page 2+ min under an Ask load against 5-15 s calm (12-16 live, the
+# numbers check's PETRA-1 page never current within its 150 s). 0: on the Ask pool.
+WALK_WORKERS = 2
 # The access workers: the kept pages' access checks and every read through the door
 # (``page_sql``: Home, alerts, late list, record pages) on one queue, each its own runtime
 # and thread (~0.5 GB each). One serialised every reader's checks and door reads: Home

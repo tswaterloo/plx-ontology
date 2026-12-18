@@ -713,14 +713,18 @@ class ServingMixin:
         if pool is None:
             return None
         from operating.pg import business_views as bv
-        with pool.connection() as conn:
+        from operating.pg import business_views_reads
+        from .page_views import ViewMarks, view_marks
+        with pool.connection() as conn, business_views_reads.unseen():
             row = conn.execute("SELECT count(*), max(updated_at) FROM ontology.load_state"
                                ).fetchone()
-            biz_built = None
+            marks = ViewMarks()
             if conn.execute("SELECT to_regclass(%s)", (f"{bv.SCHEMA}.state",)).fetchone()[0]:
-                biz_built = conn.execute(
-                    f"SELECT max(built_at) FROM {bv.SCHEMA}.state").fetchone()[0]
-        return (int(row[0]), str(row[1]), str(biz_built) if biz_built is not None else "")
+                # per view, when its rows last changed (``page_views``): a page is stale only
+                # once a view it read changed (12-16: one view or another rebuilt every 1-4
+                # minutes, and every kept page of every reader went stale each time)
+                marks = view_marks(conn, bv.SCHEMA)
+        return (int(row[0]), str(row[1]), marks)
 
     def _inputs_of(self, reader: Reader, inputs_of: Optional[Callable[[], Any]] = None,
                    screen: Any = None) -> Any:
@@ -781,6 +785,10 @@ class ServingMixin:
     def _snap_inputs(self) -> dict:
         return self.__dict__.setdefault("_good_inputs", {})
 
+    def _snap_views(self) -> dict:
+        """Per kept page: the views its read read (``page_views.views_read``)."""
+        return self.__dict__.setdefault("_good_views", {})
+
     def _snap_reads(self) -> dict:
         return self.__dict__.setdefault("_good_reads", {})
 
@@ -802,10 +810,14 @@ class ServingMixin:
         state the same before and after). The count read."""
         stamp = self.inputs_stamp()
         cut = time.monotonic() - SNAPSHOT_RECENT_SECONDS
+        from .page_views import stamp_current
         with self._lock:
-            under = self._snap_inputs()
+            under, views = self._snap_inputs(), self._snap_views()
+            # read again: those whose kept page is not current under the stamp now (a
+            # view it read changed: ``page_views``; any other input moved)
             recent = sorted(((k, v) for k, v in self._snap_reads().items()
-                             if v[2] >= cut and (under.get(k) or (None,))[0] != stamp),
+                             if v[2] >= cut and not stamp_current(
+                                 (under.get(k) or (None,))[0], stamp, views.get(k))),
                             key=lambda kv: -kv[1][2])[:SNAPSHOT_REFRESH_KEPT]
         done = 0
         for key, (reader, read, *_) in recent:
@@ -914,7 +926,7 @@ class ServingMixin:
             return None
 
     def _keep_good(self, key: tuple, value: Any, before: Optional[tuple],
-                   after: Optional[tuple], inputs: Any = None) -> None:
+                   after: Optional[tuple], inputs: Any = None, measured: Any = None) -> None:
         """Keep a fresh page under the access state it was read under: the same before and
         after the read (a state that changed or could not be read keeps nothing), with the
         inputs stamp taken before its read began (None: never current)."""
@@ -935,6 +947,7 @@ class ServingMixin:
         with self._lock:
             self._good.pop(key, None)
             self._snap_inputs().pop(key, None)
+            self._snap_views().pop(key, None)
         if not kept:   # the page may not match any one access state: never served stale
             if store is not None:   # nor its disk copy, not left there for 12 h
                 from .page_store import kept_code
@@ -945,6 +958,12 @@ class ServingMixin:
             held = self._good[key] = (time.time(), copy, before)
             if inputs is not None:
                 self._snap_inputs()[key] = inputs
+                # the views its read read (``page_views``; None: every view)
+                from .page_views import views_read
+                stamp = inputs[0] if isinstance(inputs, tuple) and inputs else None
+                pg = stamp[1] if isinstance(stamp, tuple) and len(stamp) == 2 else None
+                self._snap_views()[key] = views_read(
+                    measured, pg[2] if isinstance(pg, tuple) and len(pg) == 3 else None)
         if store is not None:   # on disk too: a restart or a deploy starts from it
             from .page_store import kept_code
             store.put(("last-good",) + key,
@@ -989,9 +1008,11 @@ class ServingMixin:
                 own = served[3]
         inputs = self._inputs_of(reader, own, key[2][0] if key[2] else None)
         before = self._access_now(reader, key[2])
-        value = read()
+        from .page_views import measured
+        with measured() as got:
+            value = read()
         after = self._access_now(reader, key[2])
-        self._keep_good(key, value, before, after, inputs)
+        self._keep_good(key, value, before, after, inputs, got)
         return value, before, after, inputs
 
     def _grants_file(self) -> Optional[Path]:
@@ -1045,8 +1066,12 @@ class ServingMixin:
             try:
                 # a read others may join (and that keeps its page for the next request)
                 # is no one request's: the one that started it leaving never cuts it
+                from .page_views import measured
                 with cancel_scope(None if key is not None else current_cancel()):
-                    box.set_result(read())
+                    with measured() as got:
+                        value = read()
+                    box.plx_measured = got   # what it read (``page_views``)
+                    box.set_result(value)
             except BaseException as error:  # noqa: BLE001 - handed to the requests
                 box.set_exception(error)
             finally:

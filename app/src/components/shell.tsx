@@ -319,8 +319,6 @@ export interface NavPlace {
   admin?: boolean;
   /** The owner only (a page whose API refuses everyone else: the Autopilot log). */
   owner?: boolean;
-  /** Only for a reader with a team grant (hasTeamGrant, an ops reader or the owner): Team. */
-  grant?: boolean;
 }
 
 /** A sidebar item: where its own link goes, its tabs (the places drawn as tabs under the
@@ -345,7 +343,8 @@ export interface NavSection extends NavPlace {
  * deep links), Assist, Ask, Insights, Artifacts, Data (every kind of record in one place),
  * Team, then Admin last. Meetings stays reachable via Home's Today schedule card and the
  * command palette, highlighting Home in the sidebar. Memory, Templates and Work log live
- * in the account menu. Team shows only to a reader with a team grant; Admin only to an ops
+ * in the account menu. Team shows to every staff member (its Who does what is everyone's; the
+ * server keeps the rest of the page to leadership); Admin only to an ops
  * reader or a feedback admin, each of its tabs to the readers it serves.
  */
 export const ALERTS_HREF = "/?show=alerts";
@@ -374,7 +373,7 @@ export const NAV_SECTIONS: NavSection[] = [
     holds: ["/orders", "/customers", "/suppliers", "/products", "/more", "/po", "/ao", "/order", "/customer", "/account", "/supplier", "/object", "/source", "/quality", "/files", "/projects"],
     group: "main", children: [],
   },
-  { key: "team", href: "/team", label: "Team", place: "/team", icon: Users, holds: [], group: "main", grant: true, children: [] },
+  { key: "team", href: "/team", label: "Team", place: "/team", icon: Users, holds: [], group: "main", children: [] },
   { key: "memory", href: "/memory", label: "Memory", place: "/memory", icon: BookMarked, holds: [], group: "account", children: [] },
   { key: "templates", href: "/templates", label: "Templates", place: "/templates", icon: FileText, holds: [], group: "account", children: [] },
   {
@@ -413,9 +412,8 @@ function placeFor(p: NavPlace, me: NavReader): boolean {
 export function navSectionsFor(me: NavReader): NavSection[] {
   const out: NavSection[] = [];
   for (const s of NAV_SECTIONS) {
-    // the Team page: leadership only (owner 12-02), and the RACI matrix's editors for its "Who
-    // does what" (owner 12-15); the server refuses every other Team read to anyone else
-    if (s.grant && !me?.team_leader && !me?.raci_editor) continue;
+    // the Team page shows to every staff member (owner 12-17): its "Who does what" is open to
+    // everyone at a summary level; the server keeps every other Team read to leadership
     const children = s.children.filter((c) => placeFor(c, me));
     if (s.children.length && !children.length) continue;
     const gated = s.children.length > 0 && s.children.every((c) => c.ops || c.admin || c.owner);

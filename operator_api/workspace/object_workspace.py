@@ -180,6 +180,7 @@ from datetime import date
 import functools
 import hashlib
 import json
+import os
 import logging
 from pathlib import Path
 import re
@@ -1745,9 +1746,30 @@ class ObjectWorkspace:
             skip_tl = _skip_hop_timeline(root_type, item)
             tasks.append(functools.partial(_hop_with_timeline, object_id, item, skip_timeline=skip_tl))
         tasks.append(lambda call: call("plx.timeline", {"from": object_id, "limit": 50}))
+        names = ((["documents"] if served else []) + ["process"]
+                 + [f"hop {item.get('link_type')} {item.get('direction')}" for item in hops]
+                 + ["timeline"])
         spread = WORKSPACE_SPREAD.get()
-        results = (spread(self._call, tasks, lambda: False) if spread is not None
-                   and len(tasks) > 1 else [task(self._call) for task in tasks])
+        began = time.monotonic()
+        timed: list[tuple[float, float, str] | None] = [None] * len(tasks)
+
+        def clocked(at: int, task: Callable[[Callable[[str, dict], Any]], Any]
+                    ) -> Callable[[Callable[[str, dict], Any]], Any]:
+            def run(call: Callable[[str, dict], Any]) -> Any:
+                start = time.monotonic()
+                try:
+                    return task(call)
+                finally:
+                    timed[at] = (start - began, time.monotonic() - start,
+                                 threading.current_thread().name)
+            return run
+        tasks = [clocked(at, task) for at, task in enumerate(tasks)]
+        try:
+            results = (spread(self._call, tasks, lambda: False) if spread is not None
+                       and len(tasks) > 1 else [task(self._call) for task in tasks])
+        finally:
+            _log_slow_walk(object_id, spread is not None, time.monotonic() - began,
+                           names, timed)
         if len(results) != len(tasks):   # a spread cut short: never a page in part
             raise TimeoutError("workspace_read_cut")
         documents = self._documents_marked(results.pop(0)) if served \
@@ -3971,6 +3993,30 @@ def _skip_hop_timeline(root_type: str, item: Mapping[str, Any]) -> bool:
     ):
         return True
     return False
+
+
+# A record page's walk that took longer than this is logged with each of its tasks: when it
+# started and how long it ran, and on which thread (the calling read worker, a walk worker or
+# an Ask worker: a walk read one task after another on one thread was not spread). 12-17: the
+# biggest customer's first read took ~7 min once while its re-reads took 10-40 s; nothing
+# said where the time went.
+SLOW_WALK_SECONDS = float(os.environ.get("PLX_SLOW_WALK_SECONDS", "60"))
+WALK_LOG = logging.getLogger("operator_api.walk")
+
+
+def _log_slow_walk(object_id: str, spread: bool, seconds: float, names: Sequence[str],
+                   timed: Sequence[tuple[float, float, str] | None]) -> None:
+    """One line for a walk past ``SLOW_WALK_SECONDS`` (names and timings, never a value
+    read): each task's start (seconds after the walk began), run time and thread; a task
+    never started is said as such."""
+    if seconds < SLOW_WALK_SECONDS:
+        return
+    WALK_LOG.info(json.dumps({
+        "slow_walk": object_id, "seconds": round(seconds, 1), "spread": spread,
+        "threads": len({t[2] for t in timed if t is not None}),
+        "tasks": [{"task": name, "not_started": True} if t is None else
+                  {"task": name, "at": round(t[0], 1), "s": round(t[1], 1), "thread": t[2]}
+                  for name, t in zip(names, timed)]}))
 
 
 def _hop_with_timeline(object_id: str, item: Mapping[str, Any],

@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "job_type": "embed_worker",
+  "schema_version": 1,
+  "description": "operating.embed remote: the bundle's remote_worker.py on the Spark GPU, run from its folder (its venv and model cache). A stream: after the envelope line, stdin and stdout carry the worker's own frames (texts in, a hello then vectors out), each checked by the box as it arrives (operating/embed/remote.py: model, dim, count, length).",
+  "inputs": {
+    "type": "object",
+    "required": [
+      "folder",
+      "model",
+      "precision",
+      "batch",
+      "memory_fraction"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "folder": {
+        "type": "string",
+        "pattern": "^(?!.*(^|/)\\.\\.(/|$))[A-Za-z0-9._-][A-Za-z0-9._/-]*$",
+        "description": "under the login's home: holds venv/ and hf/"
+      },
+      "model": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._/-]{1,200}$"
+      },
+      "precision": {
+        "type": "string",
+        "pattern": "^[a-z0-9]{1,16}$"
+      },
+      "batch": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100000
+      },
+      "memory_fraction": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      }
+    }
+  },
+  "result": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

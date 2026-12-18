@@ -141,6 +141,13 @@ BROKERED = ("plx.sql", "plx.search", "plx.open", "plx.source", "plx.live", "plx.
 # the session's reads a notebook call carries (set by the broker only; the sandbox's own is
 # dropped): the plx.sql results this workspace produced, as tool-call events
 READS_KEY = "@reads"
+# what a command's psql/plx.sql reads returned, each as the session's own plx.sql call would
+# have (12-14/15 live: the model cited the shell's "-- result sql://<id>" in its answer, but
+# the run knew only plx.sql's own calls, so every such reference printed "(value not in the
+# reads)" and an answer read only through the shell listed no source). The model sees the
+# rows in the command's output already: ``model_view`` keeps this key from it and the run
+# reads each as a plx.sql call (``shell_reads``)
+SQL_RESULTS_KEY = "sql_results"
 # a result's images: sent to the model as image content beside its text, never in the text
 IMAGES_KEY = "_image_blocks"
 # where plx-look draws in the sandbox (``ask_shell_client/lib/plx_look.LOOK_DIR``): a page's
@@ -656,6 +663,9 @@ class Broker:
         # the plx.sql results this workspace produced, as the session's tool-call events (a
         # notebook note's evidence names them, ``operator_api.notebook``)
         self.reads: list[dict[str, Any]] = []
+        # the same reads whole, as plx.sql returned them (``Workspace.run`` hands each
+        # command's own to the run: ``SQL_RESULTS_KEY``)
+        self.results: list[dict[str, Any]] = []
         # what the workspace's reads read, sticky for the session (a later command can print
         # an earlier read's file): the relations of the reads that were the company's own,
         # and why any other was not (``lineage``)
@@ -794,11 +804,17 @@ class Broker:
                "meta": meta}
         self.calls.append({"tool": name, "result": built["result"], "rows": len(rows),
                            "read_from": route, "withheld": bool(out["withheld"])})
-        self.reads.append({"type": "tool_call", "name": name, "is_error": False,
-                           "arguments": {k: v for k, v in args.items() if k != READS_KEY},
-                           "result": {k: built[k] for k in ("result", "columns", "profile",
-                                                            "views", "withheld", "partial",
-                                                            "measure") if k in built}})
+        read = {"type": "tool_call", "name": name, "is_error": False,
+                "arguments": {k: v for k, v in args.items() if k != READS_KEY},
+                "result": {k: built[k] for k in ("result", "columns", "profile",
+                                                 "views", "withheld", "partial",
+                                                 "measure") if k in built}}
+        self.reads.append(read)
+        # the same read as the session's own plx.sql call would have returned it (its first
+        # page of rows with their cites, its profile): the run reads it as one
+        # (``SQL_RESULTS_KEY``), the model never sees it twice (``model_view``)
+        self.results.append({**read, "result": {k: v for k, v in built.items()
+                                                if k not in ("cells_cut",)}})
         return out
 
     def _kept(self, rid: str) -> Optional[Mapping[str, Any]]:
@@ -926,6 +942,7 @@ class Workspace:
         self._n += 1
         n = self._n
         reads_before = len(self.broker.calls)
+        results_before = len(self.broker.results)
         started = time.monotonic()
         reply, stopped = None, None
         try:
@@ -974,6 +991,9 @@ class Workspace:
         reads = self.broker.calls[reads_before:]
         if reads:
             result["reads"] = reads
+        made = self.broker.results[results_before:]
+        if made:
+            result[SQL_RESULTS_KEY] = made
         if notes:
             result["notes"] = notes
         # what the workspace read so far, sticky for the session (``taint.outside_origin``)
@@ -1152,3 +1172,51 @@ class Workspace:
             return json.loads(line), None
         except ValueError:
             return None, "the workspace's sandbox answered something unreadable"
+
+
+# the origin the output boundary gives the text of a plx.shell result (``mcp_server_results.
+# _firewall``): a read inside it comes back with every bare string so wrapped
+_SHELL_ORIGIN = {"citation": "workbench://plx.shell"}
+
+
+def _unshell(value: Any) -> Any:
+    """A read as plx.sql returned it: each envelope the shell result's own boundary put
+    round one of its bare strings (origin ``workbench://plx.shell``, nothing cut) is its
+    text again; every other envelope (a source's text, a cut) stays as it was. The run
+    reads it; the model never sees it (``model_view``)."""
+    if isinstance(value, list):
+        return [_unshell(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    if set(value) == {"untrusted_text", "origin"} and value["origin"] == _SHELL_ORIGIN \
+            and isinstance(value["untrusted_text"], str):
+        return value["untrusted_text"]
+    return {k: _unshell(v) for k, v in value.items()}
+
+
+def shell_reads(events: list[dict[str, Any]]) -> int:
+    """Each plx.shell call's psql/plx.sql reads (``SQL_RESULTS_KEY``) put into the run as the
+    session's own plx.sql calls, right after the shell call that made them (``via``: the
+    shell call's seq), so every reader of the run (the answer's references, its sources,
+    its cited tables, its checks) reads them as it reads plx.sql's. Returns how many."""
+    out: list[dict[str, Any]] = []
+    added = 0
+    for event in events:
+        out.append(event)
+        result = event.get("result")
+        if event.get("type") != "tool_call" or event.get("name") != "plx.shell" \
+                or not isinstance(result, dict):
+            continue
+        at = len(out) - 1   # the shell call's own place in the run
+        for read in result.pop(SQL_RESULTS_KEY, None) or ():
+            read = _unshell(read)
+            if isinstance(read, dict) and read.get("name") == "plx.sql" \
+                    and isinstance(read.get("result"), dict):
+                out.append({**read, "via": at})
+                added += 1
+    if added:
+        events[:] = out
+        for seq, event in enumerate(events):
+            event["seq"] = seq
+    return added
+

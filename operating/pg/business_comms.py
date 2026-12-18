@@ -1786,6 +1786,16 @@ def _literal_text(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
+def reader_units_from(src: str) -> str:
+    """``FROM`` ... of the units the session's reader holds (``plx.reader_audience``,
+    ``plx.reader_marks``), as ``u.unit``: the one definition the communications views' unit
+    clause (``_where``) and a search's own-rows read (``comms_search.search_sql``) use."""
+    from operating.pg.sql_views import _setting
+    aud, marks = _setting("plx.reader_audience"), _setting("plx.reader_marks")
+    return (f"FROM {src}.comms_units u WHERE u.audience_key = ANY({aud}) AND "
+            f"u.marks <@ {marks}")
+
+
 def _where(v: Any, src: str, dst: str, *, ai: bool, a: str = "t", base: bool = False
            ) -> tuple[list[str], str]:
     """The conditions of a communications view over the row alias ``a`` (the first is the unit
@@ -1803,8 +1813,7 @@ def _where(v: Any, src: str, dst: str, *, ai: bool, a: str = "t", base: bool = F
     # a staff reader's own few mailboxes newest first (12-03 Spark copy, a staff reader's
     # unfiltered reads: 0.02-0.48 s that way, 0.08-1.1 s by ``UNIT_OP``), while the Ask's
     # statements carry their own conditions (44 of 44 staff replays the same or faster).
-    held = (f"FROM {src}.comms_units u WHERE u.audience_key = ANY({aud}) AND "
-            f"u.marks <@ {marks})")
+    held = reader_units_from(src) + ")"
     unit_rule = (f"{a}.unit {UNIT_OP} (SELECT coalesce(range_agg(int4range(u.unit, u.unit, "
                  f"'[]')), '{{}}'::int4multirange) {held}" if ai
                  else f"{a}.unit = ANY(ARRAY(SELECT u.unit {held})")
@@ -1820,9 +1829,6 @@ def _where(v: Any, src: str, dst: str, *, ai: bool, a: str = "t", base: bool = F
     hidden = (f"{a}.object_ids[1] NOT IN (SELECT json_array_elements_text(current_setting("
               "'plx.reader_hidden', true)::json)) AND NOT EXISTS (SELECT 1 FROM "
               f"ontology.own_issued_documents oi WHERE oi.object_id = {a}.object_ids[1])")
-    # ``ai_ok`` is false for no row any more (Freightcom is read like any other data);
-    # the predicate stays so the AI's views and the person's keep their one layout
-    fc = f"{a}.ai_ok IS NOT FALSE"
     # the people set: the owner's alone (The owner's audience
     # holds ``OWNER_KEY``, no other reader's does); for every other reader a row of the set
     # is out, and so is one the set has not decided yet (fail closed)
@@ -1831,7 +1837,7 @@ def _where(v: Any, src: str, dst: str, *, ai: bool, a: str = "t", base: bool = F
     people = (f"({a}.excluded IS FALSE AND {a}.ver <= {covered} AND (coalesce({current}, false) "
               "OR NOT EXISTS (SELECT 1 FROM ontology.people_excluded_objects peo WHERE "
               f"peo.object_id = {a}.object_ids[1])))")
-    where = [unit_rule, *([fc] if ai else []), f"({owner} OR {people})",
+    where = [unit_rule, f"({owner} OR {people})",
              f"{a}.handle IS NOT NULL", hidden,
              # each setting checked once per statement (an InitPlan): bare, the check ran on
              # every rescan of the view, copying the setting each time (the hidden ids are

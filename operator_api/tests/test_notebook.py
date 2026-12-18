@@ -272,15 +272,18 @@ class Notebook(unittest.TestCase):
             {"action": "check", "id": nid, "holds": False, "evidence": ["sql://r7"],
              "said": "two BC invoices are real"}, [sql_read("sql://r7")])["note"]["status"],
             "disputed")
-        # a person: the writer's own word changes nothing, another person's agreement confirms
+        # a person: an Ask note's writer is its session, so the person it ran for checking it
+        # against the data counts (owner 12-17); another person's agreement confirms as before
         ana_c, ben_c = client_for(self.backend, "staff:ana"), client_for(self.backend, "staff:ben")
         mine = self.store.add(text="Sage keeps one rate per invoice.", source="ask",
                               author=key_of("staff:ana"), run="run-x",
                               evidence=[{"kind": "sql", "query": SQL}], markings=[])
-        own = ana_c.post(f"/api/notebook/{mine['id']}/check", json={"holds": True})
+        self.assertTrue(ana_c.get("/api/notebook").json()["notes"][0]["can_check"])
+        own = ana_c.post(f"/api/notebook/{mine['id']}/check",
+                         json={"holds": False, "said": "two rates on IN00000361"})
         self.assertEqual(own.status_code, 200, own.text)
-        self.assertEqual((own.json()["status"], own.json()["yours"], own.json()["can_check"]),
-                         ("candidate", True, False))
+        self.assertEqual((own.json()["status"], own.json()["yours"], own.json()["counted"]),
+                         ("disputed", True, True))
         agreed = ben_c.post(f"/api/notebook/{mine['id']}/check",
                             json={"holds": True, "said": "matches the Sage screen"})
         self.assertEqual(agreed.json()["status"], "confirmed")

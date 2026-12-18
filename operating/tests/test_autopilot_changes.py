@@ -213,23 +213,28 @@ class ChangeList(unittest.TestCase):
                                   "completed_at": "2026-06-10T15:30:00Z"})
         db.record("PlannerTask", {**task, "title": "Created later",
                                   "created_at": "2026-06-10T12:00:00Z"})
-        db.record("PlannerTask", {**task, "title": "Hidden"}, ai_ok=False)
+        # ai_ok false is read like any other row since the owner dropped the Freightcom
+        # no-AI rule (11-23); a marked one stays out
+        db.record("PlannerTask", {**task, "title": "Not AI-ok"}, ai_ok=False)
         db.record("PlannerTask", {**task, "title": "Marked"}, access=2)
-        got = self.changes()("p-stefan", DAY_START)
-        self.assertEqual(got, [{"record": "Monthly water testing", "stage": "task_due",
+        got = sorted(self.changes()("p-stefan", DAY_START), key=lambda r: r["record"])
+        self.assertEqual(got, [{"record": "Done later", "stage": "task_due",
+                                "line": "Planner task Done later: due 2026-06-10, "
+                                        "not completed yet"},
+                               {"record": "Monthly water testing", "stage": "task_due",
                                 "line": "Planner task Monthly water testing: due 2026-06-10, "
                                         "not completed yet"},
-                               {"record": "Done later", "stage": "task_due",
-                                "line": "Planner task Done later: due 2026-06-10, "
+                               {"record": "Not AI-ok", "stage": "task_due",
+                                "line": "Planner task Not AI-ok: due 2026-06-10, "
                                         "not completed yet"}])
-        self.assertEqual(len(self.changes()("p-ross", DAY_START)), 2)
+        self.assertEqual(len(self.changes()("p-ross", DAY_START)), 3)
         self.assertEqual(self.changes()("p-oleg", DAY_START), [])
         # the day before its due day: nothing; overdue: listed again at the next day's start
         # (with the one created after its due day began)
         self.assertEqual(self.changes()("p-stefan", DAY_START - timedelta(days=1)), [])
         self.assertEqual(sorted(r["record"] for r in
                                 self.changes()("p-stefan", DAY_START + timedelta(days=1))),
-                         ["Created later", "Monthly water testing"])
+                         ["Created later", "Monthly water testing", "Not AI-ok"])
 
     def test_whose_step_is_read_once_a_day_and_kept(self):
         db = self.db
@@ -257,7 +262,10 @@ class ChangeList(unittest.TestCase):
         for i, (access, ai_ok) in enumerate(((1, False), (2, True), (3, True), (4, True), (1, True))):
             db.row("batches", f"Batch:{i}", (f"BC-{i}", "", ""), access=access, ai_ok=ai_ok)
             db.event("Batch.tested", TESTED, f"Batch:{i}", "batch")
-        self.assertEqual([r["record"] for r in self.changes()("p-stefan", DAY_START)], ["BC-4"])
+        # 11-23: Freightcom is read like any other data (no ai_ok filter): a row with
+        # ai_ok false is read as any other row (12-16, view_reads.READABLE)
+        self.assertEqual(sorted(r["record"] for r in self.changes()("p-stefan", DAY_START)),
+                         ["BC-0", "BC-4"])
 
     def test_a_late_purchase_order_is_its_purchasers_alone(self):
         db = self.db

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "job_type": "scope_stop",
+  "schema_version": 1,
+  "description": "Stop one named run or test scope (a caller that ended first; a test run past its bound). Only plx-run-* and plx-test-* scopes.",
+  "inputs": {
+    "type": "object", "required": ["unit", "forget_end"], "additionalProperties": false,
+    "properties": {
+      "unit": {"type": "string", "pattern": "^plx-(run|test)-[A-Za-z0-9_.-]{1,160}\\.scope$"},
+      "forget_end": {"type": "boolean", "description": "also remove ~/plx-tests/out/<unit>.end"}
+    }
+  },
+  "result": {
+    "type": "object", "required": ["stopped"], "additionalProperties": false,
+    "properties": {"stopped": {"type": "boolean"}}
+  }
+}

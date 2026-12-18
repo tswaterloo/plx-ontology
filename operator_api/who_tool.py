@@ -5,8 +5,8 @@
   and is told, the people matched to each role cell and how, its status and source) and the
   org chart's notes (role cards, open seats, the chart's framing; and the access workbook's
   notes the reader may read, under the notebook's own rules: ``notebook.readable``, their
-  markings kept). The Ask's prompt holds only the compact index (``org_raci.prompt_index``);
-  the model reads the rest here when it decides to. ``plx.notes`` no longer returns these
+  markings kept). The Ask's prompt holds no index of it (owner 12-17);
+  the model reads it here when it decides to. ``plx.notes`` no longer returns these
   notes: it counts them and points here (``notebook.tool``), so a question about revenue is
   not handed the org chart because a word matched.
 * ``view``: the matrix by area with people, status, source, the edits and the open questions
@@ -35,6 +35,15 @@ from .auth import Reader
 
 LOG = logging.getLogger("operator_api.who_tool")
 TOOL = "plx.who"
+# an answer's source that is an activity of the matrix (``ask_evidence._who_items``): company
+# knowledge plx.who reads for every Ask reader, so a kept answer citing it is decided open
+# (``open_to``), never left undecided by a door that keeps no such record
+HANDLE_SCHEME = "raci://"
+
+
+def open_to(_reader: Any, handle: str) -> bool:
+    """Whether ``handle`` is a matrix activity (open to every reader plx.who serves)."""
+    return isinstance(handle, str) and handle.startswith(HANDLE_SCHEME)
 
 SPEC = {
     "name": TOOL,
@@ -89,14 +98,80 @@ def _words(row: org_raci.Row) -> str:
                      cells]).casefold()
 
 
+def whole(backend: Any, reader: Any) -> bool:
+    """Whether ``reader`` reads the whole matrix (leadership and the matrix's editors) or its
+    staff summary (``summary``, owner 12-17): the one rule for the Team page and plx.who."""
+    from . import team_access
+    return team_access.is_leader(backend, reader) or team_access.may_edit_raci(backend, reader)
+
+
+def _summary_words(row: Mapping[str, Any]) -> str:
+    """What a summary row is matched on: only what the summary shows (a word that is only in
+    a cell it leaves out never finds the row)."""
+    cells = " ".join(str(row[f].get("text") or "") + " "
+                     + " ".join(str(h.get("name") or "") for h in row[f].get("people") or ())
+                     for f in ("R", "A"))
+    return " ".join([row["area"], row["screen"], row["action"], row["status"], cells]).casefold()
+
+
+def _read_summary(backend: Any, reader: Any, query: str, found: Optional[org_raci.Matrix],
+                  said: str, area: str, words: list[str], args: Mapping[str, Any]
+                  ) -> dict[str, Any]:
+    """``plx.who`` for a staff reader: the matching activities of the matrix's staff summary
+    (``summary``: who does it, who decides, its status), never C or I, sources, notes, the
+    matcher's reasons or anyone's status; the org chart's notes as the notebook's own rules
+    give them to this reader (the same notes the notebook page shows them)."""
+    from . import notebook
+    brief = summary(view_of(found, said))
+    out: dict[str, Any] = {"level": "summary"}
+    if brief.get("state") != "ready":
+        out["matrix"] = {"unavailable": brief.get("said") or said}
+        items: list[dict[str, Any]] = []
+    else:
+        scored = []
+        n = 0
+        for a in brief["areas"]:
+            for row in a["rows"]:
+                n += 1
+                if area and row["area"].casefold() != area:
+                    continue
+                hay = _summary_words(row)
+                hits = sum(1 for w in words if w in hay) if words else 0
+                if words and not hits:
+                    continue
+                scored.append((-hits, n, row))
+        items = [{"kind": "activity", "key": r["key"], "area": r["area"], "screen": r["screen"],
+                  "action": r["action"], "status": r["status"], "R": r["R"], "A": r["A"],
+                  "document": brief.get("document"), "version": brief.get("version"),
+                  "as_of": brief.get("as_of")}
+                 for _, _, r in sorted(scored, key=lambda t: (t[0], t[1]))]
+        out["matrix"] = {"document": brief.get("document"), "as_of": brief.get("as_of"),
+                         "version": brief.get("version"), "meaning": brief.get("meaning"),
+                         "level": "summary",
+                         "left_out": "who is asked and told, sources, notes and how each "
+                                     "person was matched are for leadership"}
+    if not area:
+        items += [{"kind": "org_note", **n} for n in notebook.readable(
+            backend, reader, query or None, ask_read=True, org=True)]
+    page = notebook._page(items, args.get("offset"))
+    out["items"] = page.pop("notes")
+    out.update(page)
+    if out.get("next"):
+        out["next"].pop("action", None)
+    return out
+
+
 def read(backend: Any, reader: Any, args: Mapping[str, Any]) -> dict[str, Any]:
     """``plx.who``: the matching activities (most words first, then the matrix's order) and
-    the matching org-document notes the reader may read, as one paged list."""
+    the matching org-document notes the reader may read, as one paged list. A staff reader
+    (not ``whole``) reads the staff summary only (``_read_summary``), as on the Team page."""
     from . import notebook
     query = str(args.get("query") or "")
     area = str(args.get("area") or "").strip().casefold()
     words = [w for w in query.casefold().split() if w]
     found, said = matrix(backend)
+    if not whole(backend, reader):
+        return _read_summary(backend, reader, query, found, said, area, words, args)
     items: list[dict[str, Any]] = []
     out: dict[str, Any] = {}
     if found is not None:
@@ -137,6 +212,11 @@ def tool(backend: Any, reader: Any) -> Any:
 def view(backend: Any) -> dict[str, Any]:
     """The Team page's "Who does what": the matrix by area, the open questions, the edits."""
     found, said = matrix(backend)
+    return view_of(found, said)
+
+
+def view_of(found: Optional[org_raci.Matrix], said: str = "") -> dict[str, Any]:
+    """``view`` of a matrix already read (``matrix``)."""
     if found is None:
         return {"state": "not_loaded" if said == "no RACI matrix is loaded" else "unavailable",
                 "said": said}
@@ -149,6 +229,34 @@ def view(backend: Any) -> dict[str, Any]:
             "meaning": {org_raci.LETTER[f]: org_raci.MEANING[f] for f in org_raci.ROLES},
             "areas": [{"area": a, "rows": rows} for a, rows in areas.items()],
             "questions": found.questions()}
+
+
+def summary(full: Mapping[str, Any]) -> dict[str, Any]:
+    """The Team page's "Who does what" as every staff member reads it (owner 12-17: the whole
+    company sees who does what, "not too detailed"): each activity of each area with who does
+    it (R) and who decides (A), by name, and its status. Who is asked (C) and told (I), the
+    sources, notes, how each person was matched, the edit history and the open questions stay
+    with leadership and the matrix's editors (``view``, ``level`` full)."""
+    if full.get("state") != "ready":
+        return {**full, "level": "summary"}
+
+    def cell(c: Mapping[str, Any]) -> dict[str, Any]:
+        # why nobody holds it is the matching's reasoning (it can name a person and their
+        # status): only the matrix's own "open" or "?" is said here
+        return {"text": c.get("text") or "",
+                "unknown": c.get("unknown") if c.get("unsettled") else None,
+                "unsettled": bool(c.get("unsettled")),
+                "people": [{"name": h.get("name") or "", "basis": h.get("basis") or "model",
+                            "why": ""} for h in c.get("people") or ()]}
+    blank = {"text": "", "people": []}
+    return {"state": "ready", "level": "summary", "document": full.get("document"),
+            "as_of": full.get("as_of"), "version": full.get("version"),
+            "meaning": {k: v for k, v in (full.get("meaning") or {}).items() if k in ("R", "A")},
+            "areas": [{"area": a["area"], "rows": [
+                {"key": r["key"], "row_no": r["row_no"], "area": r["area"], "screen": r["screen"],
+                 "action": r["action"], "status": r["status"], "source": "", "notes": "",
+                 "R": cell(r["R"]), "A": cell(r["A"]), "C": dict(blank), "I": dict(blank),
+                 "edits": []} for r in a["rows"]]} for a in full.get("areas") or ()]}
 
 
 def edit(backend: Any, reader: Any, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -187,7 +295,8 @@ def person_summary(backend: Any, person_ids: Any) -> dict[str, str]:
 
 # --------------------------------------------------------------------------- routes
 def install(app: Any, backend: Any, reader: Any) -> None:
-    """``GET /api/team/who-does-what`` (the view: the Team page's readers and the editors) and
+    """``GET /api/team/who-does-what`` (the whole view: the Team page's readers and the
+    editors; every other staff reader its summary, owner 12-17) and
     ``POST /api/team/who-does-what/edits`` (one edit: ``team_access.may_edit_raci``, owner call
     12-15: full readers, Luis and Vince); 403 otherwise."""
     from fastapi import Depends
@@ -195,12 +304,6 @@ def install(app: Any, backend: Any, reader: Any) -> None:
     from .errors import UserFacing
     errors = {401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse},
               422: {"model": m.ErrorResponse}}
-
-    def leader(who: Reader) -> None:
-        # the view: the Team page's readers and everyone who may edit the matrix
-        if not (team_access.is_leader(backend, who) or team_access.may_edit_raci(backend, who)):
-            raise UserFacing("team_leadership_only",
-                             "The Team page is open to the company's leadership only.", 403)
 
     def editor(who: Reader) -> None:
         if not team_access.may_edit_raci(backend, who):
@@ -210,11 +313,16 @@ def install(app: Any, backend: Any, reader: Any) -> None:
     @app.get("/api/team/who-does-what", response_model=m.WhoDoesWhat, tags=["actions"],
              responses=errors)
     def who_does_what(who: Reader = Depends(reader)) -> m.WhoDoesWhat:
-        """The company's RACI matrix by area: who does, decides, is asked and is told for each
-        activity (the people each role cell names and how), its status and source, the edits
-        people made, and what the matrix leaves open (questions for its author)."""
-        leader(who)
-        return m.WhoDoesWhat(**view(backend), can_edit=team_access.may_edit_raci(backend, who))
+        """The company's RACI matrix by area. Leadership and the matrix's editors (``level``
+        full): who does, decides, is asked and is told for each activity (the people each role
+        cell names and how), its status and source, the edits people made, and what the matrix
+        leaves open (questions for its author). Every other staff reader (``level`` summary,
+        owner 12-17): who does and who decides each activity, by name, and its status."""
+        got = view(backend)
+        if not whole(backend, who):
+            return m.WhoDoesWhat(**summary(got), can_edit=False)
+        return m.WhoDoesWhat(**got, level="full",
+                             can_edit=team_access.may_edit_raci(backend, who))
 
     @app.post("/api/team/who-does-what/edits", response_model=m.WhoEditDone, tags=["actions"],
               responses=errors)

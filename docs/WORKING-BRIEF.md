@@ -63,9 +63,9 @@ Trim per employee on every view.
 `Plx-mechanic` for mechanical work.
 
 ## Commands
-- Land through the batch lander: queue `branch|sha|modules|message`.
-  Without one it waits in
-  `landq-batch.needs-review` with a "needs review" line in `landq-batch.log`.
+- Land through plx-ship (`deploy/ops/lander/plx_ship.py`, Vince's page `deploy/ops/lander/SHIP.md`): queue
+  `branch|sha|modules|message` with `deploy/ops/lander/landq_add.sh`. One log: `/data/scratch/ship.log`. Other modules need no
+  review record. `/data/scratch/ship.pause` stops deploys and keeps landing.
   Mock demo `tools/demo.sh` (demo data, prints the URL, Ctrl-C stops it). Load flakes: `tools/FLAKY.md`.
 - Spark runs: `deploy/spark/spark_test.sh <sha> --affected <base> [-t <module>]...` (selection computed once per
   tree; an id that passed on the same tree is not re-run; no smoke set unless `SPARK_SMOKE=1`); `--status` shows

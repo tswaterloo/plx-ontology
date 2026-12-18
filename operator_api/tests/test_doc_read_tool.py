@@ -610,9 +610,47 @@ class Attachments(Base):
         read = self.tools(self.ana)["plx.read_document"]
         last = read.call({"citation": cite.group(1), "find": "IT-03999"})
         self.assertEqual(len(last["matches"]), 1)
-        self.assertNotIn("f_", json.dumps(kept.meta))
+        # what the saved Ask keeps names the person's own copy by id only (it opens for
+        # them alone, below), never its content
+        self.assertEqual(kept.meta["file_id"], cite.group(1)[len("file:"):])
+        self.assertNotIn("IT-03999", json.dumps(kept.meta))
         self.assertEqual(self.tools(self.sam)["plx.read_document"].call(
             {"citation": cite.group(1)})["error"]["code"], "not_found")
+
+    def test_a_pasted_image_is_kept_as_the_persons_own_copy_by_its_id(self):
+        """12-16: a pasted chat image had no stored copy, so a reopened chat could not show or
+        open it. Every attachment is kept as the reader's own copy as it arrived (a picture
+        before it is scaled for the model), named by ``file_id`` in what the saved Ask keeps;
+        it opens for its reader only, and nothing is kept for a session viewing as someone."""
+        import base64
+        import types
+        import zlib
+        from operator_api import models as m
+        from operator_api.backend_ask import AskMixin
+        b = self.b
+        for name in ("_attached", "_keep_attached"):
+            setattr(b, name, types.MethodType(getattr(AskMixin, name), b))
+
+        def chunk(kind, data):
+            return (len(data).to_bytes(4, "big") + kind + data
+                    + zlib.crc32(kind + data).to_bytes(4, "big"))
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", (1).to_bytes(4, "big") * 2 + b"\x08\x02\x00\x00\x00")
+               + chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00")) + chunk(b"IEND", b""))
+
+        def ask(reader):
+            return b._attached(m.AskRequest(question="what is this", attachments=[
+                {"name": "Pasted image 1.png", "data": base64.b64encode(png).decode()}]), reader)
+        [img] = ask(self.ana).files
+        self.assertEqual((img.kind, img.unread), ("image", None))
+        self.assertIsNone(img.original)                    # the bytes do not outlive the call
+        fid = img.meta["file_id"]
+        desk = b._uploads()
+        self.assertEqual(desk.served((self.ana.key,), fid), (png, "png", "Pasted image 1.png"))
+        self.assertIsNone(desk.served((self.sam.key,), fid))
+        self.assertEqual(m.AskAttachmentNote(**img.meta).file_id, fid)
+        viewing = types.SimpleNamespace(key=self.ana.key, session=types.SimpleNamespace(view_as=True))
+        [seen] = ask(viewing).files
+        self.assertNotIn("file_id", seen.meta)
 
 
 def scan_pdf(pages: int) -> bytes:

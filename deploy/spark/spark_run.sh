@@ -40,7 +40,9 @@
 #   --no-sandbox forces that mode; --sandbox fails instead of running without one.
 # --fallback-host H (or SPARK_FALLBACK_HOST): a job that may run on either Spark runs on H when --host cannot
 #   be reached (after spark_ssh.sh's tries); without it the run ends 96.
-# Output streams back; exit code = the job's (94 = no usable standby, 96 = no Spark reachable, 97 = setup failed).
+# Output streams back; exit code = the job's (94 = no usable standby, 96 = no Spark reachable, 97 = setup failed,
+#   no valid result came back, or an --out folder came back unlike the Spark wrote it; 93 = the Spark refused the
+#   job: its envelope's signature, schema, version or start deadline; docs/spark-protocol.md).
 # Example (an Ask bench as the owner, 4 workers):
 #   deploy/spark/spark_run.sh --sha HEAD --ship /data/scratch/my-job/bench.py --out /data/scratch/my-job/out \
 #     --env PLX_WORKBENCH_SESSION_SECRET --env PLX_EVAL_READER -- python3 /data/scratch/my-job/bench.py ...
@@ -113,6 +115,11 @@ if ! spark_ssh_open "$host"; then
 fi
 mem_reserve=$(mem_reserve_of "$host")   # again for the host the run lands on (its fallback)
 R="ssh -F $ssh_cfg -o BatchMode=yes -o ConnectTimeout=15 $spark_ssh_mux $host"
+# every job on the Spark goes through the signed job protocol (docs/spark-protocol.md): this ssh
+# command (before the host) carries each one; spark_protocol.py stages the handler bundle, signs
+# the envelope and checks the result
+J="ssh -F $ssh_cfg -o BatchMode=yes -o ConnectTimeout=15 $spark_ssh_mux"
+proto="$here/spark_protocol.py"
 # The Spark's Claude login (spark_cred_sync.sh's copy) must be present and not about to run
 # out, else every Claude call of the job answers "Not logged in": stop here, loudly, instead of
 # producing those results. SPARK_SKIP_LOGIN_CHECK=1 for a job that makes no Claude call.
@@ -148,33 +155,14 @@ if [ "${SPARK_SKIP_LOGIN_CHECK:-0}" != 1 ] && [ "$oauth_passed" != 1 ]; then
     both|autopilot|plx-workbench) ;;
     *) echo "spark_run: unknown login profile" >&2; exit 2 ;;
   esac
-  login_msg=$($R python3 - "$profile" 2>&1 <<'PY'
-import json, os, sys, time
-bad = []
-profiles = ("plx-workbench", "autopilot") if sys.argv[1] == "both" else (sys.argv[1],)
-for d in profiles:
-    p = os.path.expanduser("~/plx-ai/home/%s/.claude/.credentials.json" % d)
-    try:
-        left = json.load(open(p))["claudeAiOauth"]["expiresAt"] / 1000 - time.time()
-    except Exception as e:
-        bad.append("%s: unreadable (%s)" % (d, type(e).__name__))
-        continue
-    if left < 120:
-        bad.append("%s: login expired or expiring (%d s left)" % (d, left))
-print("; ".join(bad))
-sys.exit(1 if bad else 0)
-PY
-  ) || { echo "spark_run: the Claude login on $host is not valid ($login_msg); run the login sync (systemctl start plx-spark-cred-sync) or set SPARK_SKIP_LOGIN_CHECK=1 for a job without Claude calls (exit 95)" >&2; exit 95; }
+  case "$profile" in both) profiles='["plx-workbench","autopilot"]' ;; *) profiles="[\"$profile\"]" ;; esac
+  login_bad=$(python3 "$proto" call "$host" run_login_check "{\"profiles\": $profiles}" --ssh "$J" --get bad) \
+    || { echo "spark_run: the Claude login check on $host did not run (exit 97)" >&2; exit 97; }
+  [ "$login_bad" = "[]" ] || { echo "spark_run: the Claude login on $host is not valid ($login_bad); run the login sync (systemctl start plx-spark-cred-sync) or set SPARK_SKIP_LOGIN_CHECK=1 for a job without Claude calls (exit 95)" >&2; exit 95; }
 fi
 # the commit's objects only (as spark_test.sh): no data, no secrets
 GIT_SSH_COMMAND="ssh -F $ssh_cfg $spark_ssh_mux" git -C "$top" push -q "$host:plx-tests/repo.git" "$sha:refs/plx/$sha" \
   || { echo "spark_run: push to $host failed" >&2; exit 97; }
-rh=$(cat "$here/spark_run_remote.py" "$here/standby_guard.py" "$here/pathmap.c" | sha256sum | cut -c1-12)
-$R "test -s ~/plx-run/r-$rh/spark_run_remote.py" 2>/dev/null || {
-  $R "mkdir -p ~/plx-run/r-$rh" && scp -q -F "$ssh_cfg" $spark_ssh_mux "$here/standby_guard.py" "$host:plx-run/r-$rh/.guard.$$" \
-    && scp -q -F "$ssh_cfg" $spark_ssh_mux "$here/pathmap.c" "$host:plx-run/r-$rh/.pathmap.$$" \
-    && scp -q -F "$ssh_cfg" $spark_ssh_mux "$here/spark_run_remote.py" "$host:plx-run/r-$rh/.remote.$$" \
-    && $R "mv -f ~/plx-run/r-$rh/.pathmap.$$ ~/plx-run/r-$rh/pathmap.c && mv -f ~/plx-run/r-$rh/.guard.$$ ~/plx-run/r-$rh/standby_guard.py && mv -f ~/plx-run/r-$rh/.remote.$$ ~/plx-run/r-$rh/spark_run_remote.py"; } || { echo "spark_run: copy to $host failed" >&2; exit 97; }
 shipped_clean=()
 errlog=""
 # The run's scope on the Spark is named, and a caller ended before the run returns (its unit's
@@ -185,17 +173,15 @@ scope="plx-run-$(printf '%s' "${name:-run}" | tr -c 'A-Za-z0-9_-' '-' | cut -c1-
 remote_running=0
 cleanup() {
   if [ "$remote_running" = 1 ]; then
-    timeout 30 $R "systemctl --user stop $scope.scope" >/dev/null 2>&1 \
+    [ "$(timeout 30 python3 "$proto" call "$host" scope_stop "{\"unit\": \"$scope.scope\", \"forget_end\": false}" --ssh "$J" --get stopped 2>/dev/null)" = 1 ] \
       && echo "spark_run: stopped $scope on $host (the caller ended first)" >&2 \
       || echo "spark_run: could not stop $scope on $host" >&2
   fi
   [ -n "$errlog" ] && rm -f "$errlog"
   if [ "$cleanup_ship" = 1 ] && [ "${#shipped_clean[@]}" -gt 0 ]; then
-    local q="" r
-    for r in "${shipped_clean[@]}"; do
-      q="$q ~/plx-run/files$r"
-    done
-    $R "rm -rf --$q" 2>/dev/null || true
+    python3 "$proto" call "$host" files_remove \
+      "$(python3 -c 'import json, sys; print(json.dumps({"paths": sys.argv[1:]}))' "${shipped_clean[@]}")" \
+      --ssh "$J" >/dev/null 2>&1 || true
   fi
   spark_ssh_close
 }
@@ -212,28 +198,24 @@ for r in "${paths[@]+"${paths[@]}"}"; do
   rsync -a --delete -e "ssh -F $ssh_cfg -o BatchMode=yes $spark_ssh_mux" "$r" "$host:plx-run/files$(dirname "$r")/" \
     || { echo "spark_run: shipping $r failed" >&2; exit 97; }
 done
-for r in "${spark_out_paths[@]+"${spark_out_paths[@]}"}"; do
-  $R "mkdir -p -m 700 ~/plx-run/files$r" || { echo "spark_run: creating $r on $host failed" >&2; exit 97; }
-done
-# the run description, one JSON line on stdin (variable values never on a command line)
-spec=$(SPEC_SHA=$sha SPEC_TREE=$top SPEC_CWD=$cwd SPEC_STATE=$state SPEC_STALE_OK=$stale_ok SPEC_PG=$pg SPEC_PG_SESSIONS=$pg_sessions SPEC_NAME=${name:-$(basename "$top")} SPEC_SANDBOX=$sandbox \
+# the run job's inputs (docs/spark-protocol.md): the run description, its scope and the --out folders
+# that come back; one JSON line on stdin, signed into the job's envelope (variable values never on a
+# command line). The memory guard (as spark_test.sh) is applied on the Spark by the job: the run's
+# scope holds MemoryMax = min(MemAvailable - reserve, mem_cap), MemoryHigh 85% of it (90% when the
+# caller asked and the full cap fits), MemorySwapMax bounded so Sparks never thrash swap, and the
+# run is the kernel's first choice under memory pressure (oom_score_adj 800: 11-22 an eval beside
+# the s7d3d standby got the standby OOM-killed; a user scope cannot protect the standby itself, so
+# the runs volunteer first)
+inputs=$(SPEC_SHA=$sha SPEC_TREE=$top SPEC_CWD=$cwd SPEC_STATE=$state SPEC_STALE_OK=$stale_ok SPEC_PG=$pg SPEC_PG_SESSIONS=$pg_sessions SPEC_NAME=${name:-$(basename "$top")} SPEC_SANDBOX=$sandbox \
+  SCOPE_UNIT=$scope SCOPE_RESERVE_GB=$mem_reserve SCOPE_CAP_GB=$mem_cap SCOPE_HIGH_PERCENT=$mem_high_percent \
+  SCOPE_CPU_WEIGHT=$cpu_weight SCOPE_SWAP_MAX=$swap_max OUTS_BACK="$(printf '%s\n' "${out_paths[@]+"${out_paths[@]}"}")" \
   python3 "$here/spark_run_spec.py" "${#ship_paths[@]}" "${ship_paths[@]+"${ship_paths[@]}"}" \
   "$(( ${#out_paths[@]} + ${#spark_out_paths[@]} ))" "${out_paths[@]+"${out_paths[@]}"}" "${spark_out_paths[@]+"${spark_out_paths[@]}"}" "${#envs[@]}" "${envs[@]+"${envs[@]}"}" "$@") || exit 2
-# memory guard (as spark_test.sh): the run's scope holds MemoryMax = min(MemAvailable - reserve,
-# mem_cap). Use 85% unless the caller requested 90% and the full requested cap fits.
-# Keep MemorySwapMax bounded so Sparks never thrash swap, and
-# the run is the kernel's first choice under memory pressure (oom_score_adj 800: 11-22 an eval
-# beside the s7d3d standby got the standby OOM-killed; a user scope cannot protect the standby
-# itself, so the runs volunteer first)
 started=$(date +%s)
 errlog=$(mktemp)
+resf=$(mktemp)
 remote_running=1
-printf '%s\n' "$spec" | $R "mem=\$(awk '/MemAvailable/ {print int(\$2/1048576)}' /proc/meminfo); cap=\$((mem-${mem_reserve}));
-  [ -z '${mem_cap}' ] || [ \$cap -le ${mem_cap:-9999} ] || cap=${mem_cap:-9999};
-  [ \$cap -ge 4 ] || cap=4;
-  pct=85; if [ \"\$cap\" = '${mem_cap}' ]; then pct=$mem_high_percent; fi;
-  high=\$((cap * pct / 100)); [ \$high -ge 3 ] || high=3;
-  exec systemd-run --user --scope -q --unit=$scope -p CPUWeight=${cpu_weight} -p MemoryHigh=\${high}G -p MemoryMax=\${cap}G -p MemorySwapMax=${swap_max} -- choom -n 800 -- python3 ~/plx-run/r-$rh/spark_run_remote.py" \
+printf '%s\n' "$inputs" | python3 "$proto" stream "$host" run - --ssh "$J" --result-file "$resf" \
   2> >(tee "$errlog" >&2)
 rc=$?
 remote_running=0
@@ -246,5 +228,9 @@ for o in "${outs[@]+"${outs[@]}"}"; do
   r=$(norm "$o")
   mkdir -p "$r" && rsync -a -e "ssh -F $ssh_cfg -o BatchMode=yes $spark_ssh_mux" "$host:plx-run/files$r/" "$r/" || { echo "spark_run: copying $r back failed" >&2; [ $rc != 0 ] || rc=97; }
 done
+# what came back is what the run wrote: each --out folder against the manifest its result names
+# (a file missing, cut short or changed on the way is exit 97, never taken for the run's output)
+if [ -s "$resf" ] && ! python3 "$proto" check-outs "$resf"; then [ $rc != 0 ] || rc=97; fi
+rm -f "$resf"
 echo "spark_run ${sha:0:10} on $host exit $rc ($(( $(date +%s) - started )) s)" >&2
 exit $rc

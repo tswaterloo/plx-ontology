@@ -1,6 +1,6 @@
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkbookGridData } from "@/lib/api";
 
 const api = vi.hoisted(() => ({
@@ -82,6 +82,13 @@ const DOC_ARTIFACT: CanvasArtifact = {
   ],
 };
 
+// The panel's SharePoint save dialog and Excel export are lazy modules (loaded on first use).
+// Their import and transform is load time, not the panel's behaviour: on a loaded runner the first
+// test to open the save dialog spent its whole 10 s on it (12-17). Loaded once here.
+beforeAll(async () => {
+  await Promise.all([import("@/components/artifacts/sharepoint-upload-popover"), import("@/components/excel-export-button")]);
+});
+
 describe("AskSidePanelContent lightbox, 2-row header, and clipboard safety", () => {
   beforeEach(() => {
     document.body.style.overflow = "";
@@ -159,8 +166,10 @@ describe("AskSidePanelContent lightbox, 2-row header, and clipboard safety", () 
     await user.click(expandBtn);
 
     const lightbox = await screen.findByTestId("side-panel-lightbox");
-    expect(scrollLocked()).toBe(true);
-    expect(lightbox.contains(document.activeElement)).toBe(true);
+    // the dialog locks scroll and moves focus in its own effects after it mounts: waited for, not
+    // assumed at the instant it shows (12-17: a loaded runner checked before they ran)
+    await waitFor(() => expect(scrollLocked()).toBe(true));
+    await waitFor(() => expect(lightbox.contains(document.activeElement)).toBe(true));
 
     // Open ··· More inside the lightbox -> Escape closes ONLY the menu, NOT the lightbox
     await user.click(within(lightbox).getByTestId("side-panel-more-btn"));
@@ -182,7 +191,7 @@ describe("AskSidePanelContent lightbox, 2-row header, and clipboard safety", () 
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByTestId("side-panel-lightbox")).toBeNull());
     await waitFor(() => expect(scrollLocked()).toBe(false));
-    expect(document.activeElement).toBe(expandBtn);
+    await waitFor(() => expect(document.activeElement).toBe(expandBtn));
   });
 
   it("keeps a made file as the layout to follow from now on, by the kind the person names", async () => {

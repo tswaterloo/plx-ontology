@@ -4,6 +4,14 @@ verified by count and digest, and undo a copy exactly. The old directories are o
     python3 -m operating.made_migrate migrate --state-dir /data/plx-state [--dry-run]
     python3 -m operating.made_migrate verify --run <run_id> --state-dir /data/plx-state
     python3 -m operating.made_migrate undo --run <run_id>
+    python3 -m operating.made_migrate restore --work-log <work-log.sqlite> --from DIR [--from DIR]... [--dry-run]
+
+``restore`` (12-16: 31 of the owner's 41 made files were "gone"): every file an answer in the
+work log lists (``/api/instruct/files/<id>``) that the store does not hold for that answer's
+reader, copied from a directory where a copy of it survived (a test Workbench's own
+``instruct/files``, a backup unpacked), only when the copy's content is the file its id names
+(the id is its digest), as the reader's own item. Each one found nowhere is listed with its
+answer, never guessed. Undone like a migration (``undo --run``).
 
 On the box, from the release being cut over to, each source as the user who can read it
 (measured 12-15: ``instruct``, ``ask_docs`` and ``shared-items`` are the API user's, 0600;
@@ -380,19 +388,40 @@ def _assist_owners(store: made.MadeStore) -> dict[str, str]:
     ``made.assist_document_owners()`` (migration 0143: the API's login reads only these
     pairs). One listed by matters of two people is nobody's (conservative: shown to no one).
     No assist.matters here: none. assist.matters without the function (0143 not applied):
-    refused, never read as "no owners"."""
+    refused, never read as "no owners".
+
+    A plan stored sealed (``PLX_APP_CRYPTO``: a jsonb string 0143's SQL cannot look into)
+    comes through ``made.assist_sealed_plans()`` (migration 0154) as its ciphertext and is
+    opened here (``app_seal.open_values``, the matter's row key and scope). Without that
+    function, or a sealed plan that does not open (switch off, no key: ``SealedUnreadable``),
+    the run is refused, never read as "no owner" for that plan's documents."""
     if not getattr(store.engine, "pg", False):
         return {}
     with store.engine.tx() as tx:
         if tx.one("SELECT to_regclass('assist.matters') AS t")["t"] is None:  # type: ignore[index]
             return {}
-        if tx.one("SELECT to_regprocedure('made.assist_document_owners()') AS f"
-                  )["f"] is None:  # type: ignore[index]
-            raise RuntimeError("made.assist_document_owners() is missing: apply migration 0143")
+        for fn, number in (("assist_document_owners", "0143"), ("assist_sealed_plans", "0154")):
+            if tx.one(f"SELECT to_regprocedure('made.{fn}()') AS f")["f"] is None:  # type: ignore[index]
+                raise RuntimeError(f"made.{fn}() is missing: apply migration {number}")
         rows = tx.q("SELECT artifact_id, owner_person FROM made.assist_document_owners()")
+        sealed = tx.q("SELECT matter_id, owner_person, plan FROM made.assist_sealed_plans()")
+    pairs = [(str(r["artifact_id"]), r["owner_person"]) for r in rows]
+    if sealed:
+        from operating.crypto import app_seal
+        plans = app_seal.open_values("assist.matters", "plan",
+                                     [(str(r["matter_id"]), r["plan"]) for r in sealed])
+        for r, plan in zip(sealed, plans):
+            if not isinstance(plan, dict):   # still sealed (switch off) or not a plan at all
+                raise RuntimeError(f"assist.matters {r['matter_id']}: its plan is stored as a "
+                                   "string that did not open to a plan (PLX_APP_CRYPTO off, or "
+                                   "not a sealed plan): refused, not read as no owner")
+            docs = plan.get("prepared_documents")
+            for d in docs if isinstance(docs, list) else ():
+                if isinstance(d, dict) and d.get("artifact_id") is not None:
+                    pairs.append((str(d["artifact_id"]), r["owner_person"]))
     owners: dict[str, set[str]] = {}
-    for r in rows:
-        owners.setdefault(r["artifact_id"], set()).add(str(r["owner_person"] or ""))
+    for artifact, person in pairs:
+        owners.setdefault(artifact, set()).add(str(person or ""))
     return {a: (next(iter(o)) if len(o) == 1 else "") for a, o in owners.items()}
 
 
@@ -576,9 +605,87 @@ def undo(store: made.MadeStore, run_id: str) -> tuple[int, dict]:
                "versions_made_since": later}
 
 
+RESTORED = "restored_file"
+_MADE_URL = re.compile(r"/api/instruct/files/(f_[0-9a-f]{24})")
+
+
+def answered_files(work_log: Path) -> list[dict[str, Any]]:
+    """Every (reader, file) an answer in the work log lists, its first answer's name, kind and
+    time (the work log read only)."""
+    db = sqlite3.connect(f"file:{work_log}?mode=ro", uri=True)
+    try:
+        rows = db.execute("SELECT seq, at, reader, detail FROM event WHERE detail LIKE ? "
+                          "ORDER BY seq", ("%/api/instruct/files/%",)).fetchall()
+    finally:
+        db.close()
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for seq, at, reader, detail in rows:
+        try:
+            got = json.loads(detail or "null")
+        except ValueError:
+            continue
+        for d in (got.get("documents") or ()) if isinstance(got, dict) else ():
+            m = _MADE_URL.search(str(d.get("download_url") or "")) if isinstance(d, dict) else None
+            if m and (reader, m.group(1)) not in out:
+                out[(reader, m.group(1))] = {"reader": reader, "file_id": m.group(1),
+                                             "name": str(d.get("name") or m.group(1)),
+                                             "kind": str(d.get("kind") or ""), "at": at,
+                                             "seq": seq}
+    return list(out.values())
+
+
+def restore(store: made.MadeStore, work_log: Path, sources: Iterable[Path], *,
+            dry: bool = False) -> tuple[int, dict]:
+    """``restore`` (module doc). Exit 0: every copy found was restored (some may be found
+    nowhere: listed); 1: a copy did not match its id, or a restored item reads back wrong."""
+    wanted = answered_files(work_log)
+    held = {(v["owner_key"], v["file_id"]) for v in store.file_versions(
+        sorted({w["file_id"] for w in wanted}))}
+    missing = [w for w in wanted if (w["reader"], w["file_id"]) not in held]
+    copies: dict[str, list[Path]] = {}
+    for root in sources:
+        for path in sorted(Path(root).rglob("f_*")):
+            if path.is_file() and re.fullmatch(r"f_[0-9a-f]{24}", path.name):
+                copies.setdefault(path.name, []).append(path)
+    run = Run(store, work_log, dry)
+    run.start()
+    restored, nowhere, mismatched = [], [], []
+    for w in missing:
+        fid = w["file_id"]
+        data, origin = None, ""
+        for path in copies.get(fid, ()):
+            got = path.read_bytes()
+            if made.file_id_of(got) == fid:
+                data, origin = got, str(path)
+                break
+            mismatched.append({"file_id": fid, "path": str(path)})
+        if data is None:
+            nowhere.append({k: w[k] for k in ("file_id", "name", "kind", "at", "seq")})
+            continue
+        item = _file_item(run, w["reader"], fid, data, w["name"], w["kind"], "ask",
+                          _epoch(w["at"]), RESTORED, f"file:{w['reader']}:{fid}",
+                          meta={"restored_from": origin})
+        restored.append({"file_id": fid, "name": w["name"], "item_id": item, "from": origin})
+    run.finish()
+    problems = [f"copy_digest:{m['file_id']}" for m in mismatched]
+    if not dry:
+        back = {(v["owner_key"], v["file_id"]) for v in store.file_versions(
+            [r["file_id"] for r in restored])}
+        problems += [f"not_held_after:{w['file_id']}" for w in missing
+                     if any(r["file_id"] == w["file_id"] for r in restored)
+                     and (w["reader"], w["file_id"]) not in back]
+    out = {"run_id": None if dry else run.run_id, "dry_run": dry, "answered_files": len(wanted),
+           "missing": len(missing), "restored": restored, "found_nowhere": nowhere,
+           "copy_mismatched": mismatched, "problems": problems}
+    return (1 if problems else 0), out
+
+
 def main(argv: Optional[Iterable[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="python3 -m operating.made_migrate")
-    p.add_argument("command", choices=("migrate", "verify", "undo"))
+    p.add_argument("command", choices=("migrate", "verify", "undo", "restore"))
+    p.add_argument("--work-log", help="restore: the work log (read only)")
+    p.add_argument("--from", dest="sources_from", action="append", default=[],
+                   help="restore: a directory holding surviving copies (repeatable)")
     p.add_argument("--state-dir", default=os.environ.get("PLX_STATE_DIR", "/data/plx-state"))
     p.add_argument("--run")
     p.add_argument("--dry-run", action="store_true")
@@ -596,6 +703,12 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     state = Path(args.state_dir)
     if args.command == "migrate":
         code, out = migrate(store, state, dry=args.dry_run, sources=sources)
+    elif args.command == "restore":
+        if not args.work_log or not args.sources_from:
+            code, out = 2, {"refused": "restore needs --work-log and at least one --from"}
+        else:
+            code, out = restore(store, Path(args.work_log),
+                                [Path(x) for x in args.sources_from], dry=args.dry_run)
     elif not args.run:
         code, out = 2, {"refused": "--run is required"}
     elif args.command == "verify":

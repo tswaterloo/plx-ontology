@@ -15,6 +15,9 @@ User=@PLX_USER@
 Group=@PLX_GROUP@
 WorkingDirectory=@PLX_CURRENT@
 EnvironmentFile=/etc/plx/ingest.env
+# the meeting access switch, its one place (operating.meeting_audience.SETTINGS_ENV):
+# plain settings, no credential
+EnvironmentFile=-@PLX_SETTINGS@/meetings.env
 EnvironmentFile=-@PLX_SETTINGS@/proactive.env
 UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin

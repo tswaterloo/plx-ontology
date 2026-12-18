@@ -33,15 +33,25 @@ ssh_cfg=${PLX_SPARK_SSH_CONFIG:-/data/plx-state/ts-petra/ssh_config}
 # needs (SEARCH_FOLLOW_MIN_FREE_GB, the floor operating.embed.follow_transport checks again
 # before it starts the worker): 12-15 five runs died in CUDA set-up on a full s7d3d.
 min_free_gb=${SEARCH_FOLLOW_MIN_FREE_GB_SPARK:-8}
-if [ -z "${SEARCH_FOLLOW_NO_HOST_PICK:-}" ] && [ -f "$here/standby_guard.py" ]; then
+# Both asks are jobs of the signed job protocol (docs/spark-protocol.md): standby_check (the repo's
+# standby_guard.py on the Spark, its usual 600 s bound) and host_probe (its available memory).
+# SEARCH_FOLLOW_JOB: a stand-in for the protocol's call, same arguments (tests).
+proto="$here/spark_protocol.py"
+J="ssh -F $ssh_cfg -o BatchMode=yes -o ConnectTimeout=8"
+sjob() {
+  if [ -n "${SEARCH_FOLLOW_JOB:-}" ]; then "$SEARCH_FOLLOW_JOB" "$@"
+  else python3 "$proto" call "$1" "$2" "$3" --ssh "$J" "${@:4}"; fi
+}
+if [ -z "${SEARCH_FOLLOW_NO_HOST_PICK:-}" ] && { [ -f "$proto" ] || [ -n "${SEARCH_FOLLOW_JOB:-}" ]; }; then
   why=$(mktemp)
   other=s7d3d; [ "$host" = s7d3d ] && other=sb4ec
   picked=
   for cand in "$host" "$other"; do
-    if "${SEARCH_FOLLOW_SSH:-ssh}" -F "$ssh_cfg" -o BatchMode=yes -o ConnectTimeout=8 "$cand" python3 - < "$here/standby_guard.py" \
-        >/dev/null 2>"$why"; then
-      free=$("${SEARCH_FOLLOW_SSH:-ssh}" -F "$ssh_cfg" -o BatchMode=yes -o ConnectTimeout=8 "$cand" \
-        "awk '/^MemAvailable:/ {print int(\$2/1048576)}' /proc/meminfo" 2>/dev/null)
+    got=$(sjob "$cand" standby_check '{"max_lag_s": 600}' --get usable why 2>"$why")
+    [ -z "$got" ] || echo "${got#* }" >> "$why"
+    if [ "${got%% *}" = 1 ]; then
+      kb=$(sjob "$cand" host_probe '{}' --get mem_avail_kb 2>/dev/null); free=
+      [[ "$kb" =~ ^[0-9]+$ ]] && free=$(( kb / 1048576 ))
       if [ -n "$free" ] && [ "$free" -lt "$min_free_gb" ]; then
         echo "search_follow: $cand has ${free} GB available, under ${min_free_gb} GB" >&2
         [ -n "$picked" ] || picked=$cand

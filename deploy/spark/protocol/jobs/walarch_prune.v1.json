@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "job_type": "walarch_prune",
+  "schema_version": 1,
+  "description": "The bounded retention of the folder this Spark's standby restores WAL from (walarch_prune.py): its JSON report.",
+  "inputs": {
+    "type": "object", "required": ["apply"], "additionalProperties": false,
+    "properties": {"apply": {"type": "boolean"}}
+  },
+  "result": {
+    "type": "object", "required": ["report"], "additionalProperties": false,
+    "properties": {"report": {"type": "object"}}
+  }
+}

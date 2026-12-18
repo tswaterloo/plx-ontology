@@ -155,11 +155,11 @@
    "kind": "pg",
    "target": "biz.source_checked",
    "group_by": "source",
-   "group_where": "checked_by <> 'not_stated'",
+   "group_where": "checked_by <> 'not_stated' AND offered IS NOT FALSE",
    "time_col": "checked_at",
-   "where": "checked_by <> 'not_stated'",
+   "where": "checked_by <> 'not_stated' AND offered IS NOT FALSE",
    "late_h": 168,
-   "why": "per binding, when the source last confirmed which records exist (deletions). The mirror states no rotation period; 7 days is the bound the 12-09 finding (Portal relations unchecked since Oct 28-30) needed. Bindings whose capture states nothing (not_stated, said in the table) are not judged."
+   "why": "per binding, when the source last confirmed which records exist (deletions). The mirror states no rotation period; 7 days is the bound the 12-09 finding (Portal relations unchecked since Oct 28-30) needed. Bindings whose capture states nothing (not_stated, said in the table) are not judged, nor a Portal table the newest catalog no longer offers (offered false, said in the table: it cannot be confirmed again; 12-16 public.app_agent_access, 11 rows, out of the catalog since 12-05)."
   },
   {
    "producer": "portal_absence_rotation",
@@ -251,6 +251,44 @@
    "time_col": "run_at",
    "late_h": 6,
    "why": "Assist message readings' runs: longest gap over 14 days 2.4 h (timer every 15 min)."
+  },
+  {
+   "producer": "company_picture_runs",
+   "kind": "pg",
+   "target": "picture.runs",
+   "time_col": "started_at",
+   "late_h": 3,
+   "why": "the company picture's runs (operating/company_picture.py, migration 0155): the hourly fold (plx-company-picture.timer) writes one row per run, deferred included; none for 3 h is a stopped fold."
+  },
+  {
+   "kind": "pg",
+   "target": "picture.claims",
+   "watch": false,
+   "why": "taken in by the hourly fold only when new readings, meeting items or record changes arrive; the fold's own run row (picture.runs) is the watched output."
+  },
+  {
+   "kind": "pg",
+   "target": "picture.topics",
+   "watch": false,
+   "why": "changed by the fold only when a claim is placed; watched through picture.runs."
+  },
+  {
+   "kind": "pg",
+   "target": "picture.links",
+   "watch": false,
+   "why": "written only when the model links a topic; watched through picture.runs."
+  },
+  {
+   "kind": "pg",
+   "target": "picture.ops",
+   "watch": false,
+   "why": "the model's decisions, written only when a fold or review asks it; watched through picture.runs."
+  },
+  {
+   "kind": "pg",
+   "target": "picture.marks",
+   "watch": false,
+   "why": "the input streams' positions, moved only when new inputs arrive; watched through picture.runs."
   },
   {
    "producer": "assist_worker_runs",
@@ -360,6 +398,19 @@
    "target": "assist.matters",
    "watch": false,
    "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
+  },
+  {
+   "producer": "meeting_items",
+   "kind": "pg",
+   "target": "assist.meeting_items",
+   "time_col": "read_at",
+   "late_h": 72,
+   "upstream": {
+    "target": "biz.meeting_transcripts",
+    "time_col": "created_at",
+    "min_rows": 1
+   },
+   "why": "what recorded meetings settled (migration 0150): the host cycle's meeting step (operating.meeting_followup.cycle, run by plx-proactive-whole every 4 h) reads each new Teams transcript once with a model and publishes its items (operating.pg.meeting_notes.publish). Late only after a transcript was made in the window and no item was published for 3 days. 12-17: main's box unit ran publish with no database (not_configured, 0 rows); fix/meeting-publish-1216 resolves the host's database, so this alarm is open until it lands."
   },
   {
    "kind": "pg",

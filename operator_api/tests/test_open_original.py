@@ -186,6 +186,44 @@ class BusinessCentralAndMissionControl(unittest.TestCase):
         self.assertNotIn(f"sharepoint-list://{site}/L4/2@v1", got)
 
 
+class GoneFromSource(unittest.TestCase):
+    """12-16 measure: 3 of 59 Outlook calendar links did not open: recurring-meeting
+    occurrences Outlook no longer holds, which the capture had marked missing from source
+    since 12-07 while the resolver still linked them. An item the capture marks gone gets no
+    link (it opens here as captured, said), in the calendar, Teams and list stores alike."""
+
+    def test_an_item_its_source_no_longer_holds_gets_no_link(self) -> None:
+        stores = {
+            "meetings-capture": ("calendar_event", "calendar-event://", "web_link",
+                                 "https://outlook.office365.com/owa/?itemid=AAMk{n}&exvsurl=1&path=/calendar/item"),
+            "teams-capture": ("teams_chat", "teams-chat://", "original_url",
+                              "https://teams.microsoft.com/l/message/19%3Aa%40thread.v2/{n}"),
+            "sharepoint-list-capture": ("sharepoint_list", "sharepoint-list://", "webUrl",
+                                        "https://t.sharepoint.com/sites/RD/Docs/{n}.docx"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            handles = {}
+            for store, (kind, scheme, col, url) in stores.items():
+                (Path(tmp) / store).mkdir()
+                db = sqlite3.connect(Path(tmp) / store / "capture.db")
+                db.execute("CREATE TABLE versions (capture_id INTEGER PRIMARY KEY, kind TEXT, path TEXT, "
+                           "payload TEXT, superseded_at TEXT, missing_from_source_since TEXT)")
+                for n, gone in ((1, None), (2, "2026-12-07T14:24:40Z")):
+                    path = f"site/list/{n}" if kind == "sharepoint_list" else f"box/{n}"
+                    db.execute("INSERT INTO versions (kind, path, payload, missing_from_source_since) "
+                               "VALUES (?,?,?,?)", (kind, path, json.dumps({"row": {
+                                   "id": str(n), col: url.format(n=n)}}), gone))
+                    handles[(store, n)] = f"{scheme}{path}@v1"
+                db.commit()
+                db.close()
+            got = source_links.resolve_external_links_batch(
+                [{"handle": h} for h in handles.values()], state_dir=Path(tmp))
+        for store in stores:
+            self.assertIn(handles[(store, 1)], got, store)
+            self.assertNotIn(handles[(store, 2)], got, store)
+        self.assertIn("cancelled", source_links.no_link_reason(handles[("meetings-capture", 2)]))
+
+
 INVOICE = "api://sage.oe_invoice_header/%7B%22invuniq%22%3A%221635099%22%7D@v1"
 D1, D2, D3 = "a" * 64, "b" * 64, "c" * 64
 

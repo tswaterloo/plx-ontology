@@ -1,0 +1,11 @@
+[Unit]
+Description=PLX company picture fold, every hour
+
+[Timer]
+OnBootSec=15min
+OnCalendar=*-*-* *:43:00
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

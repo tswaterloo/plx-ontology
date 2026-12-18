@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "job_type": "file_probe",
+  "schema_version": 1,
+  "description": "operating/crypto/plaintext_meter.py: for each path, whether it exists, is a regular file, and its first 4 bytes (hex). Nothing else of a file is read.",
+  "inputs": {
+    "type": "object", "required": ["paths"], "additionalProperties": false,
+    "properties": {"paths": {"type": "array", "items": {"type": "string", "pattern": "^(~/|/)[^\\n]*$"}}}
+  },
+  "result": {
+    "type": "object", "required": ["files"], "additionalProperties": false,
+    "properties": {"files": {"type": "object", "additionalProperties": {
+      "type": "object", "required": ["kind", "head"], "additionalProperties": false,
+      "properties": {"kind": {"enum": ["missing", "other", "file", "unreadable"]}, "head": {"type": "string", "pattern": "^([0-9a-f]{2}){0,4}$"}}}}}
+  }
+}

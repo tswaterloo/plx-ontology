@@ -86,6 +86,51 @@ class UpcomingWiring(unittest.TestCase):
         self.assertEqual(ob.upcoming_model(NoGrant(), Reader(), "/state").meetings, [])
 
 
+class EventLinks(unittest.TestCase):
+    """12-16 measure: the Meetings list read a Teams join link only out of the location's text
+    (the Postgres row has no other), so 2 of 2 of the owner's upcoming Teams meetings showed no
+    Join; and no meeting opened in Outlook. Each now carries the join link Graph gave the
+    capture, and an Outlook link only for the reader's own calendar's copy."""
+
+    ME = "2fa886e4-3afa-47bc-8b5e-f8b9764281d5"
+    OTHER = "11111111-2222-4333-8444-555555555555"
+
+    def test_stored_join_link_and_own_calendar_outlook_link(self):
+        import json
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        join = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0"
+        web = "https://outlook.office365.com/owa/?itemid=AAMkEV{n}&exvsurl=1&path=/calendar/item"
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "meetings-capture").mkdir()
+            db = sqlite3.connect(Path(d) / "meetings-capture" / "capture.db")
+            db.execute("CREATE TABLE versions (capture_id INTEGER PRIMARY KEY, kind TEXT, path TEXT, "
+                       "payload TEXT, superseded_at TEXT)")
+            rows = [(self.ME, "AAMkEV1", True), (self.ME, "AAMkEV2", False), (self.OTHER, "AAMkEV3", True)]
+            for i, (box, ev, online) in enumerate(rows, 1):
+                db.execute("INSERT INTO versions VALUES (?, 'calendar_event', ?, ?, NULL)", (
+                    i, f"{box}/{ev}", json.dumps({"row": {
+                        "web_link": web.format(n=i), "is_online_meeting": online,
+                        "online_meeting": {"join_url": join} if online else None}})))
+            db.commit()
+            db.close()
+            raw = [{"object_id": f"CalendarEvent:x:{i}", "online": online, "join_url": None,
+                    "private": priv, "sources": [{"handle": f"calendar-event://{box}/{ev}@ck"}]}
+                   for i, ((box, ev, online), priv) in enumerate(zip(rows, (False, False, False)), 1)]
+            raw.append({**raw[0], "object_id": "CalendarEvent:x:4", "private": True})
+            who = SimpleNamespace(session=SimpleNamespace(principals=frozenset({f"employee:{self.ME}"}),
+                                                          subject_oid=None, identities=(), email=None),
+                                  email=None)
+            got = ob.with_event_links(raw, who, d)
+        self.assertEqual([e.get("join_url") for e in got], [join, None, join, None])
+        self.assertEqual([e.get("outlook_url") for e in got],
+                         [web.format(n=1), web.format(n=2), None, None])   # never another's calendar
+        entry = ob.upcoming_entry({**got[0], "label": "Ops", "start": None})
+        self.assertEqual((entry.join_url, entry.outlook_url), (join, web.format(n=1)))
+
+
 class CalendarNotReadTests(unittest.TestCase):
     """Owner walk 11-17 P4: the Meetings page said "No meetings today or in the next two
     weeks" while 195 events were captured for those days. A calendar search that fails, or

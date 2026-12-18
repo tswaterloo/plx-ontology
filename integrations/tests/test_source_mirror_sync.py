@@ -967,6 +967,83 @@ class AbsenceTests(SyncTestCase):
             mirror.absence_rotation(OPS, budget_seconds=60, workers=5)
         self.assertEqual(caught.exception.code, "invalid_workers")
 
+    def test_a_scan_left_to_close_closes_beside_the_refreshes_and_counts_each_key_once(self):
+        # 12-16: scans 40/41 read their 24,544 and 58,702 Portal keys in seconds and then
+        # had 9M and 31.7M mirror rows to close, in only the rotation's 360 s a cycle
+        # (~40 h). A close reads no Portal page: it now runs for the sync's whole budget,
+        # during the refreshes, and the rotation leaves it to that closer.
+        import time
+        import integrations.source_mirror_absence as sm
+        for n in (1, 10, 60):
+            with self.subTest(n=n), patch.object(sm, "SCAN_FINISH_KEYS", 7):
+                self.path = Path(self.directory.name) / f"close-{n}.sqlite"
+                big, other = f"public.big{n}", f"public.other{n}"
+                generated_relation(self.fake, big, n + 20)
+                generated_relation(self.fake, other, 6, start=1000)
+                mirror = self.mirror()
+                mirror.sync(OPS, relations=[big, other])
+                gone = {r["id"] for r in self.fake.tables[big][:n]}
+                self.fake.tables[big] = [r for r in self.fake.tables[big]
+                                         if r["id"] not in gone]
+                self.fake.tables[other].pop()
+                self.clock.advance(5)
+                calls = []
+                with patch.object(mirror, "_past", side_effect=lambda d: (
+                        calls.append(d) or len(calls) > 1) if d is not None else False):
+                    with self.assertRaises(MirrorError):   # keys read, close cut short
+                        mirror._scan_absence(big, "plx", deadline=1e18)
+                row = self.db().execute("SELECT state, cursor, pages FROM absence_scan "
+                                        "WHERE relation = ?", (big,)).fetchone()
+                self.assertEqual((row[0], row[1]), ("in_progress", None))
+                self.assertGreater(row[2], 0)
+                self.clock.advance(60)
+                real, closed_during = mirror._sync_one, []
+
+                def refresh_waiting_for_the_close(name, **step):
+                    # the refresh does not return until the closer has closed the scan
+                    # (or 10 s): only a closer beside the refreshes can close it by then
+                    probe = sqlite3.connect(str(self.path))
+                    try:
+                        for _ in range(200):
+                            state = probe.execute(
+                                "SELECT state FROM absence_scan WHERE relation = ? "
+                                "ORDER BY scan_id DESC LIMIT 1", (big,)).fetchone()[0]
+                            if state == "complete":
+                                closed_during.append(name)
+                                break
+                            time.sleep(0.05)
+                    finally:
+                        probe.close()
+                    return real(name, **step)
+                with patch.object(mirror, "_sync_one",
+                                  side_effect=refresh_waiting_for_the_close):
+                    report = mirror.sync(OPS, relations=[big, other], budget_seconds=3600,
+                                         absence_rotation_seconds=300)
+                self.assertTrue(closed_during, "the close waited for the rotation")
+                closes = report["absence_closes"]
+                self.assertEqual(closes["relations"], [big])
+                self.assertEqual([(s["relation"], s["outcome"], s["keys_missing"])
+                                  for s in closes["scans"]], [(big, "complete", n)])
+                self.assertEqual((report["close_scans_complete"],
+                                  report["close_scans_failed"]), (1, 0))
+                rotation = report["absence_rotation"]
+                self.assertEqual(rotation["closed_beside"], [big])
+                self.assertNotIn(big, [s["relation"] for s in rotation["scans"]])
+                self.assertEqual({s["relation"]: s["keys_missing"] for s in rotation["scans"]},
+                                 {other: 1})
+                # every gone key marked once, its removal opened once; nothing else
+                self.assertEqual(set(self.by_id(mirror.rows(OPS, big, max_staleness=3600))),
+                                 {r["id"] for r in self.fake.tables[big]})
+                db = self.db()
+                self.assertEqual(db.execute(
+                    "SELECT COUNT(*), COUNT(DISTINCT key_json) FROM row_removal "
+                    "WHERE relation = ? AND until IS NULL", (big,)).fetchone(), (n, n))
+                self.assertEqual(db.execute(
+                    "SELECT row_count, absent_count FROM relation_state WHERE relation = ?",
+                    (big,)).fetchone(), (20, n))
+                self.assertTrue(mirror._absences_indexed(big))
+                mirror.close()
+
     def test_every_committed_step_of_a_scan_is_its_progress(self):
         # A stalled rotation must show within hours (output_late:portal_absence_rotation
         # reads absence_scan.progress_at), not only once a relation is a week unconfirmed.

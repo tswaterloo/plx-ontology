@@ -40,29 +40,31 @@ class PromptStructureTest(unittest.TestCase):
 
     def test_the_system_prompt_does_not_balloon(self):
         # A cost guard on what every turn re-sends (generated catalogues can grow), never a
-        # limit on what the Ask reads or writes. Measured need, 12-15: 25.1k without the
-        # who-does-what index (~26k at the 12-05 reset), 39.9k with Luis's 148-row matrix in
-        # its full R/A/I form (14.8k; the index's budget, org_raci.INDEX_BUDGET, is 16k).
-        # Guard: the rest plus the index budget (41.1k) and a ~10% margin for catalogue growth.
-        # Why that size is cheap: the system prompt is cached; on 5 real Asks of 12-15 (Opus
-        # 5.5, high) cache reads were 5,449,695 of 5,952,218 input tokens (91.6%) over 93
-        # turns, so 2k more characters (~500 tokens) is ~10k cached tokens an Ask.
+        # limit on what the Ask reads or writes. Measured 12-17: 25.3k (25.1k on 12-15 without
+        # the who-does-what index; ~26k at the 12-05 reset). Guard: that and a ~10% margin
+        # for catalogue growth. The Ask's own prompt holds no who-does-what index (owner
+        # 12-17: it reads the matrix through plx.who when it decides to), so the matrix's
+        # size never moves it; a draft, job or assistant session has no plx.who and keeps
+        # the index (R and A only since 12-17: 12.8k on Luis's 148 rows), within its budget.
         # Measured with a fixture matrix of real size and of twice it, never with whatever the
-        # test host's Postgres holds; past the budget the index says less and plx.who reads it.
+        # test host's Postgres holds.
         from operating import org_raci
         from operating.tests import org_raci_fixture as fx
-        guard = 45_000
+        guard = 28_000
         real = fx.matrix_of()
-        self.assertGreaterEqual(len(real.index_text(10 ** 6)), fx.REAL_FULL_INDEX)
-        self.assertIn("Every activity with R, A and I", real.index_text())   # today: in full
+        # the background index is the R-and-A form for every reader (owner 12-17)
+        self.assertGreaterEqual(len(real.index_text(10 ** 6)), fx.REAL_COMPACT_INDEX)
+        self.assertIn("Every activity with R and A", real.index_text())   # today: in full
         for rows in (fx.REAL_ROWS, 2 * fx.REAL_ROWS):
             with self.subTest(rows=rows), mock.patch.object(
                     org_raci, "cached_matrix", lambda dsn=None, m=fx.matrix_of(rows): (m, "")):
-                prompt = sa.system_prompt()
+                prompt, background = sa.system_prompt(), sa.system_prompt(blocks=False)
                 index = fx.matrix_of(rows).index_text()
-                self.assertIn(index, prompt)
-                self.assertLessEqual(len(index), org_raci.INDEX_BUDGET)
+                self.assertNotIn(index, prompt)
+                self.assertNotIn("who does what is below", prompt)
                 self.assertLess(len(prompt), guard)
+                self.assertIn(index, background)
+                self.assertLessEqual(len(index), org_raci.INDEX_BUDGET)
 
     def test_the_prompt_carries_the_data_account_and_the_safety_rules(self):
         """Owner 12-08: the prompt says what data exists and where, never how to think: no

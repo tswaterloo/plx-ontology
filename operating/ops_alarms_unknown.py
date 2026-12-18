@@ -4,6 +4,12 @@ record in 42 days, unknown since). ``<check>:unknown_too_long`` (high) opens onc
 been unknown longer than its bound: ``BOUNDS`` (first matching name prefix), else
 ``DEFAULT_HOURS``. ``unknown_since`` per check is held in the alarm state (``HELD_KEY``); it
 is cleared when the check judges again and forgotten after ``FORGET_DAYS`` of absence.
+
+A check that says when it can first judge (``judged_from``: the history its rule needs, e.g.
+``capture_newest`` of a source captured for under two weeks) is unknown by design until
+then: its bound counts from that time, and its line says so. A check unknown for any other
+reason (a store that cannot be read, no record at all) says no such time and keeps the bound
+from when it became unknown.
 """
 
 from __future__ import annotations
@@ -83,10 +89,16 @@ def long_unknowns(held: Optional[dict[str, Any]], checks: Sequence[Mapping[str, 
             continue
         began = _parse(since[name].get("since")) or now
         age = (now - began).total_seconds() / 3600
-        detail = next((str(c.get("detail") or "") for c in checks if c.get("name") == name), "")
-        found = _check(name + SUFFIX, round(age, 2), hours, age > hours, "h",
+        check = next((c for c in checks if c.get("name") == name), {})
+        detail = str(check.get("detail") or "")
+        # unknown by design until the check's own ``judged_from``: the bound counts from then
+        start = _parse(check.get("judged_from"))
+        limit = hours + max(0.0, (start - began).total_seconds() / 3600) if start else hours
+        found = _check(name + SUFFIX, round(age, 2), round(limit, 2), age > limit, "h",
                        f"{name} could not judge for {age:.1f} h (bound {hours:g} h"
-                       + ("" if why == "default" else f": {why}") + ")"
+                       + ("" if why == "default" else f": {why}")
+                       + (f", counted from {check.get('judged_from')}, when its history is "
+                          "long enough to judge" if start and start > began else "") + ")"
                        + (f"; last said: {detail[:200]}" if detail else ""))
         found["level"] = "high"
         out.append(found)

@@ -107,6 +107,24 @@ class ModelFailed(RuntimeError):
     """The model gave no usable reply; the person's notes are left as they were."""
 
 
+class NoJsonObject(ModelFailed):
+    """The reply was text with no JSON object in it (the one failure worth asking again)."""
+
+
+# The run fails when MORE THAN HALF of the people it asked about failed. One person's bad
+# reply is that person's problem (their notes and read-through mark stay as they were, and the
+# next night asks again); a majority failing means the model, the account or the evidence is
+# broken for everyone, which only a failed run reports. Half is the natural line between
+# "some" and "most"; it names no person and no count.
+FAIL_RUN_SHARE = 0.5
+
+
+def run_failed(result: Mapping[str, Any]) -> bool:
+    """True when the failures are a majority of the people asked (``asked`` + ``failed``)."""
+    tried = int(result.get("asked") or 0) + int(result.get("failed") or 0)
+    return tried > 0 and int(result.get("failed") or 0) > FAIL_RUN_SHARE * tried
+
+
 # ---------------------------------------------------------------------------- the model
 
 class ClaudeCall:
@@ -130,6 +148,16 @@ class ClaudeCall:
         return done.stdout
 
     def __call__(self, prompt: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """One person's call. A reply that holds no JSON object is asked for once more (a
+        model reply is not deterministic: the same prompt usually answers well the second
+        time); a second such reply, or any other failure, is raised."""
+        try:
+            return self._once(prompt)
+        except NoJsonObject:
+            LOG.warning("people map: the reply held no JSON object; asking once more")
+            return self._once(prompt)
+
+    def _once(self, prompt: str) -> tuple[dict[str, Any], dict[str, Any]]:
         from operating import model_ledger
         from operating.agent_environment import agent_environment
         argv = [self.binary, "-p", "--output-format", "json", "--setting-sources", "",
@@ -162,7 +190,7 @@ class ClaudeCall:
         except ValueError:
             parsed = None
         if not isinstance(parsed, Mapping):
-            raise ModelFailed("the model's reply held no JSON object")
+            raise NoJsonObject("the model's reply held no JSON object")
         return dict(parsed), info
 
 
@@ -419,7 +447,7 @@ def study(store: nb.NotebookStore, conn: Any, people: Sequence[pe.Person], *,
     now = now or datetime.now(timezone.utc)
     chars = chars or int(os.environ.get(CHARS_ENV) or DEFAULT_CHARS)
     result: dict[str, Any] = {"people": len(people), "asked": 0, "unchanged": 0, "failed": 0,
-                              "cost_usd": 0.0, "by_person": {},
+                              "cost_usd": 0.0, "by_person": {}, "failed_people": [],
                               "aliases": with_aliases(store, people)}
     # who has read through when: those read before are read from there
     marks = {p.oid: (store.person(p.oid) or {}).get("read_through") for p in people}
@@ -459,6 +487,8 @@ def study(store: nb.NotebookStore, conn: Any, people: Sequence[pe.Person], *,
         except ModelFailed as failed:
             result["failed"] += 1
             row["failed"] = str(failed)
+            result["failed_people"].append({"person": p.oid, "name": p.name,
+                                            "reason": str(failed)})
             LOG.warning("people map: %s not updated: %s", p.oid, failed)
         row["faded"] = len(store.fade_stale(p.oid, fade_before))
         result["by_person"][p.oid] = row
@@ -572,8 +602,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             store.close()
         print(json.dumps({**{k: ran[k] for k in ("people", "asked", "unchanged", "failed",
-                                                 "cost_usd", "aliases")}, "left_out": skipped}))
-        return 0 if not ran["failed"] else 1
+                                                 "cost_usd", "aliases", "failed_people")},
+                          "left_out": skipped}))
+        return 1 if run_failed(ran) else 0
     except pe.EvidenceUnavailable as unavailable:
         print(json.dumps({"status": "blocked", "reason": str(unavailable)}))
         return 2

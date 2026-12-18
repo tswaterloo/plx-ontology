@@ -241,6 +241,10 @@ class WarmMixin:
         self.ask_jobs: "queue.PriorityQueue" = queue.PriorityQueue()
         self.ask_stopped = threading.Event()
         self.ask_workers: list[Worker] = []
+        # a record page's walk on workers of its own (``add_walk_worker``, ``_spread``)
+        self.walk_jobs: "queue.PriorityQueue" = queue.PriorityQueue()
+        self.walk_stopped = threading.Event()
+        self.walk_workers: list[Worker] = []
         self.sections: Any = None   # the section pool (``section_pool.SectionPool``)
         self._answers: dict[str, dict[str, Any]] = {}
         self._recent: dict[str, list[m.RecentQuestion]] = {}
@@ -426,6 +430,15 @@ class WarmMixin:
         self.ask_workers.append(worker)
         return worker
 
+    def add_walk_worker(self, objects_for: Callable[[Any], Any]) -> Worker:
+        """A walk worker (``serving.WALK_WORKERS``); the caller runs its ``loop`` on the
+        thread that built ``objects_for``'s runtime."""
+        worker = Worker(objects_for, self.walk_jobs)
+        worker.stopped = self.walk_stopped
+        worker.scope = page_scope
+        self.walk_workers.append(worker)
+        return worker
+
     def _sections_ahead(self, reader: Reader, object_type: str, object_id: str) -> None:
         """Start every applicable section of the page on its slot of the section pool (for
         this reader, as their own request would; what it reads is kept in that slot for the
@@ -436,11 +449,12 @@ class WarmMixin:
         from .backend import _section_applies
         from .backend_pages import on_slots
         for section in m.PAGE_SECTIONS:
-            if not _section_applies(section, object_type) or not on_slots(section, self.ask_workers):
+            if not _section_applies(section, object_type) or not on_slots(section, self._spreaders()):
                 continue   # a spread section is read when the app asks it (``_run_section``)
             slot = pool.slot_for(section, m.PAGE_SECTIONS)
             if slot is not None:
-                pool.submit(slot, reader.key, (reader, object_type, object_id, section))
+                pool.submit(slot, reader.key, (reader, object_type, object_id, section),
+                            ahead=True)
 
     def add_warm_worker(self, objects_for: Callable[[Any], Any]) -> Worker:
         """The warm worker: its own runtime and queue; the caller runs its ``loop`` on the
@@ -1071,6 +1085,10 @@ class WarmMixin:
             self.warm_process.stop()
         self.ask_stopped.set()
         self.ask_jobs.put((-1, 0, None))
+        walk = self.__dict__.get("walk_stopped")
+        if walk is not None:
+            walk.set()
+            self.walk_jobs.put((-1, 0, None))
         if self.sections is not None:
             self.sections.stop()
         if self._pool is not None:

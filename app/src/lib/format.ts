@@ -282,6 +282,7 @@ export const SYSTEM_LABEL: Record<SourceSystem, string> = {
   Calendar: "Calendar",
   Planner: "Planner",
   Query: "Calculation",
+  Workbench: "Workbench",
 };
 
 const TYPE_LABELS: Record<string, string> = {

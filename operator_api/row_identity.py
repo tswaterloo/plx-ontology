@@ -27,12 +27,23 @@ NUMBER_COLUMNS = ("po_number", "so_number", "order_number", "invoice_number", "q
 
 # The kind of record a number column names, where that is not its view's own kind (a batch
 # row's ``item_code`` is a product's): (record type, kind label, the views holding that kind).
+# A row of a source system's own table (``sage.ar_ibh``: the Ask's raw reads since 12-10)
+# reads no business view, so its number is looked for in its kind's views: without them
+# every such row was a ``record://records/<number>`` source titled "Records" that never
+# opened (12-10..16: 455 sources in 57 answers, e.g. a customer code from an AR read).
 NUMBER_KINDS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "item_code": ("Product", "Product", ("products", "stock")),
     "sku": ("Product", "Product", ("products", "stock")),
     "po_number": ("PurchaseOrder", "Purchase order", ("purchase_orders", "purchase_order_lines")),
     "batch_code": ("Batch", "Production batch", ("batches", "production_batches")),
     "batch_number": ("Batch", "Production batch", ("batches", "production_batches")),
+    "so_number": ("SalesOrder", "Sales order", ("sales_orders", "sales_order_lines")),
+    "order_number": ("SalesOrder", "Sales order", ("sales_orders", "sales_order_lines")),
+    "invoice_number": ("Invoice", "Invoice", ("sales_invoices", "purchase_invoices")),
+    "document_number": ("Document", "Document", ("receivable_documents", "supplier_invoices")),
+    "customer_code": ("Customer", "Customer", ("customers",)),
+    "vendor_code": ("Supplier", "Supplier", ("suppliers",)),
+    "supplier_code": ("Supplier", "Supplier", ("suppliers",)),
 }
 
 
@@ -129,6 +140,11 @@ def resolve_rows(items: list[dict[str, Any]], find: Any) -> int:
             continue
         got = _one(find, [str(view), *[str(v) for v in it.get("_views") or ()]], [str(col)],
                    str(num), party=it.get("who"))
+        if not got and it.get("_kind_views"):
+            # the number's own kind (``NUMBER_KINDS``): the statement's views first, so a
+            # view's own pairing is never outvoted by a second view
+            got = _one(find, [str(v) for v in it["_kind_views"]], [str(col)], str(num),
+                       party=it.get("who"))
         if got:
             it["handle"] = got
             it["open_url"] = source_open_url(got)
@@ -145,7 +161,18 @@ def row_record(find: Any, handle: str) -> Optional[str]:
     if parts is None:
         return None
     view, number, party = parts
-    return _one(find, [view], NUMBER_COLUMNS, number, party=party)
+    got = _one(find, [view], NUMBER_COLUMNS, number, party=party)
+    if got is not None:
+        return got
+    # a row of a source table (``record://records/<number>``) or of a view that does not hold
+    # the number: each number column's own kind, one record or none (``NUMBER_KINDS``)
+    for column in NUMBER_COLUMNS:
+        kind = NUMBER_KINDS.get(column)
+        if kind and view not in kind[2]:
+            got = _one(find, kind[2], [column], number, party=party)
+            if got is not None:
+                return got
+    return None
 
 
 

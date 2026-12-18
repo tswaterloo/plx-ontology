@@ -1,0 +1,28 @@
+{
+  "about": "What plx-ship (deploy/ops/lander/plx_ship.py) deploys main with. Read from the very commit it deploys, so a landing that changes this file takes effect in its own deploy. overlays: files a release takes from an older commit instead of main (plx-release build --overlay <commit>:<path>); each says why and what ends it. ingest_paths: path prefixes of the capture code; plx-ingest restarts (a drain restart, plx-release restart --with-ingest) only when the files that differ from the release it runs start with one of them.",
+  "overlays": [
+    {
+      "commit": "df54bb131484",
+      "path": "integrations/captured_text.py",
+      "why": "Pinned since 12-05: main's copy (PermissionError raised, not read as missing) moved the step-code digest (document_fields, with_owners: 0947e4 in code, 1bb833 served) through a direct push; a release without it is refused by the deploy gate (migration_pending)."
+    },
+    {
+      "commit": "df54bb131484",
+      "path": "integrations/people_exclusion.py",
+      "why": "Pinned since 12-05 with captured_text.py: main's copy (PLX_EXCLUDED_PEOPLE_CLEAR) moves the same step-code digest."
+    }
+  ],
+  "ingest_paths": [
+    "integrations/",
+    "operating/host",
+    "operating/capture",
+    "operating/source",
+    "operating/mail",
+    "operating/portal",
+    "operating/sharepoint",
+    "operating/teams",
+    "operating/meeting",
+    "ontology/delta",
+    "ontology/follow"
+  ]
+}

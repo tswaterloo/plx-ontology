@@ -245,8 +245,58 @@ def _identity_about() -> dict[str, tuple[str, dict[str, str]]]:
 
 
 COMMS_DERIVED_ABOUT.update(_identity_about())
+# the company picture (``operating.company_picture``, owner Option C 12-17): read with the
+# communications settings, as each claim is shown only where its source's own view shows it
+PICTURE_ABOUT = {
+    "picture_claims": (
+        "The company picture's evidence: one row per message reading, meeting item or record "
+        "change the picture was built from, each in the topic a model placed it in. A row shows "
+        "only when this reader may read its source (open the handle with plx.open to read it; "
+        "the text is a model's one-line reading of it, or a record's fields that moved).", {
+            "claim_id": "text: the claim's id (picture_links.claims, picture_topics)",
+            "topic_id": "text: the topic it was placed in (picture_topics.topic_id); NULL: "
+                        "the model left it out of every topic",
+            "source": "text: email, teams, meeting or record",
+            "said_at": "timestamptz: when its source said it", "said_date": "date",
+            "text": "text: what it says (NULL: restricted, read only by id)",
+            "people": "text[]: staff person ids it names (staff.person_id)",
+            "records": "text[]: record ids it names (records.record_id)",
+            "ended_by": "text: the later claim that ended it (NULL: none)",
+            "ended_at": "timestamptz: when it was judged no longer to hold (NULL: it holds)",
+            "handle": "text: its source's handle (open it with plx.open)",
+            "handles": "text[]: every copy's handle",
+            "restricted": "boolean: an hr, pii or legal source, linked by id only",
+            "markings": "text[]: its source's markings"}),
+    "picture_topics": (
+        "The company picture: what a model judged belongs together across mail, Teams, "
+        "meetings, tasks and records (a project, a task, a lease, a problem, a conversation: "
+        "whatever it is). One row per topic of which this reader may read at least one claim. "
+        "title and state are the model's words, shown only when this reader may read every "
+        "claim they were written from (else NULL and named in withheld: read its claims in "
+        "picture_claims).", {
+            "topic_id": "text", "opened_at": "timestamptz",
+            "last_evidence_at": "timestamptz: its newest claim",
+            "faded_at": "timestamptz: when the model judged it over (NULL: live)",
+            "state_at": "timestamptz: when its words were written",
+            "title": "text: the model's title", "state": "text: the model's account of it",
+            "claims_seen": "bigint: its claims this reader may read",
+            "live_seen": "bigint: of those, the ones still holding",
+            "people": "text[]: staff person ids its claims name (join staff ON person_id)",
+            "records": "text[]: record ids its claims name",
+            "withheld": "text[]: title and state when this reader may not read them"}),
+    "picture_links": (
+        "How company-picture topics relate to each other, to people and to records, as the "
+        "model judged it. A row shows when this reader may read every claim it cites.", {
+            "topic_id": "text", "target_kind": "text: topic, person or record",
+            "target": "text: a topic_id, a staff person id or a record id",
+            "relation": "text: the model's words for how they relate",
+            "reason": "text: why", "claims": "text[]: the claims it cites",
+            "made_at": "timestamptz",
+            "withheld": "text[]: relation and reason (read by full readers only)"}),
+}
+COMMS_DERIVED_ABOUT.update(PICTURE_ABOUT)
 # derived views no business table carries the name of: served when the guarded schema has them
-_GUARDED_ONLY = tuple(_identity_about()) + (_orr.NAME, _orr.LINKS)
+_GUARDED_ONLY = tuple(_identity_about()) + (_orr.NAME, _orr.LINKS) + tuple(PICTURE_ABOUT)
 COMMS_DERIVED = tuple(COMMS_DERIVED_ABOUT)
 SNAPSHOT_ABOUT = {
     "ar_daily_snapshots": (

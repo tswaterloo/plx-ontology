@@ -271,6 +271,8 @@ describe("record page parity across all business record kinds", () => {
     vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(json(cust))));
     render(<ObjectView type="Customer" id="Customer:portal.sage_ar_customer:ALLS11USD" door={door} />);
     expect(await screen.findByTestId("object-title")).toHaveTextContent("ALL STAR CAR WASH");
-    expect(screen.getByTestId("customer-account-tag")).toHaveTextContent("ALLS11USD · USD");
+    // the title can show from the record's door before its own read has come back; the tag
+    // needs that read (12-17: asserted at once, a loaded runner found it not drawn yet)
+    expect(await screen.findByTestId("customer-account-tag")).toHaveTextContent("ALLS11USD · USD");
   });
 });

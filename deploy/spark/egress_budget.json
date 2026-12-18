@@ -65,9 +65,16 @@
       "what": "checks of the physical backup on the Sparks"
     },
     "plx-spark-state-sync.service": {
-      "budget_gb_day": 10,
+      "budget_gb_day": 3.4,
       "kill": false,
-      "what": "the Sparks' copy of the capture stores (changed pages only), twice a day; Spark runs need it fresh, so a kill would only delay the same bytes: alarm only"
+      "what": "the Sparks' copy of the capture stores (changed pages only; since 12-17 through spark_state_sync's own zlib pipe, not ssh -C: the same pages cross at ~0.12-0.15 of their size instead of ~0.63, measured 12-17 on 568 MB of real bc/mc/meetings pages = 65.7 MB, and 0.139 vs 0.65 on 12.3 MB of source-mirror pages to s7d3d; the summary line's wire_bytes is the pipe's own count), twice a day (07:20 and 19:20 UTC, one run per Spark each), each run a burst of up to ~13 GB in its hour, so its hour read as a pace (12-16: $15/day) is no measure of its day. Spark runs need it fresh, so a kill would only delay the same bytes: alarm only. Budget = the largest measured whole day of the steady state x 1.3 (2.6 x 1.3 = 3.4 GB/day). 12-16 sent 20.3 GB: 18.8 and 9.9 GB of each run were case-runtime/source-mirror.sqlite pages the Portal absence closes of app_production_task / app_manufacturing_order_line rewrote (~40M rows marked gone once); that day is over its budget and alarms, as it really cost that",
+      "judge": "day",
+      "measured": [
+        {"run": "2026-12-06..2026-12-15 (10 days)", "gb": 2.6, "how": "meter hourly tally (/data/scratch/egress-meter.tsv), whole ET days: 0.3-2.6 GB/day, largest 12-15"}
+      ],
+      "not_steady": [
+        {"run": "2026-12-16", "gb": 20.3, "how": "meter hourly tally; journal sent_top: source-mirror.sqlite 18.8 GB (08:26 UTC run) and 9.9 GB (20:15 UTC run) of 21.8 and 12.2 GB sent per Spark: the one-time absence closes (see what); over budget and alarmed, never budgeted"}
+      ]
     },
     "plx-spark-cred-sync.service": {
       "budget_gb_day": 0.01,
@@ -104,6 +111,11 @@
       "kill": false,
       "what": "the lander's test shards on the Sparks (spark_test.sh: a git push of the merged commit)"
     },
+    "plx-ship.service": {
+      "budget_gb_day": 2,
+      "kill": false,
+      "what": "plx-ship's test shards and app checks on the Sparks (spark_test.sh: a git push of the merged commit; a failing module's re-run on main before the batch); replaces plx-batch-land.service"
+    },
     "plx-suite.service": {
       "budget_gb_day": 2,
       "kill": false,
@@ -122,7 +134,7 @@
     "plx-doc-style.service": {
       "budget_gb_day": 0.66,
       "kill": false,
-      "what": "spark_run job, once a day (05:00 ET): ships its inputs in one burst, so its hour read as a pace (12-15: 0.51 GB in the hour = 12.2 GB/day) is no measure of its day. Budget = the largest measured run x 1.3 (0.51 x 1.3 = 0.66 GB/day)",
+      "what": "spark_run job, once a day (05:00 ET): ships its inputs (a bundle of ~21,700 content-addressed sent documents) in one burst; since 12-17 the bundle stays on the Spark between runs (no --cleanup-ship), so rsync sends only new blobs (12-16/17: 1.54 GB/day re-sent whole), so its hour read as a pace (12-15: 0.51 GB in the hour = 12.2 GB/day) is no measure of its day. Budget = the largest measured run x 1.3 (0.51 x 1.3 = 0.66 GB/day)",
       "judge": "day",
       "measured": [
         {"run": "2026-12-14 06:00 ET", "gb": 0.30, "how": "meter hourly row $0.65/day"},

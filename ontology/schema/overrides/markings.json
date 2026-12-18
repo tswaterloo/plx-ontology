@@ -6864,6 +6864,10 @@
      "property": "duties_cost_estimate"
     },
     {
+     "object_type": "PurchaseOrder",
+     "property": "tax_amount"
+    },
+    {
      "object_type": "Receipt",
      "property": "freight_cost_actual"
     },

@@ -164,7 +164,14 @@ class StatePlan(unittest.TestCase):
         got = sync.sent_summary([{"rel": "a.db", "sent": 5}, {"rel": "<files>", "sent": 7},
                                  {"rel": "b.db", "state": "failed", "sent": None}])
         self.assertEqual(got, {"sent_bytes": 12, "sent_top": [["<files>", 7], ["a.db", 5]],
-                               "sent_unknown": 1})
+                               "sent_unknown": 1, "wire_bytes": 12, "wire_unknown": 1})
+        # a store through the zlib pipe counts what the pipe wrote, not its raw pages; a store
+        # over plain ssh -C has no count of what crossed (never its raw pages taken for it)
+        got = sync.sent_summary([{"rel": "m.db", "kind": "wal", "sent": 1000, "wire": 150},
+                                 {"rel": "n.db", "kind": "wal", "sent": 400},
+                                 {"rel": "<files>", "sent": 7}])
+        self.assertEqual((got["sent_bytes"], got["wire_bytes"], got["wire_unknown"]),
+                         (1407, 157, 1))
         self.assertEqual(sync._rsync_sent("Number of files: 3\nTotal bytes sent: 1,234,567\n"),
                          1234567)
 
@@ -504,24 +511,19 @@ class LoginPreflight(unittest.TestCase):
     def run_with(self, expires_in, skip=False, *, profile=None, missing=None):
         import json
         import time
-        home = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(home)]))
+        from tests.spark_fake import FakeSpark
+        spark = FakeSpark()
+        self.addCleanup(spark.close)
         for d in ("plx-workbench", "autopilot"):
-            cred = home / "plx-ai/home" / d / ".claude/.credentials.json"
+            cred = spark.home / "plx-ai/home" / d / ".claude/.credentials.json"
             cred.parent.mkdir(parents=True)
             if expires_in is not None and d != missing:
                 cred.write_text(json.dumps({"claudeAiOauth": {
                     "accessToken": "x", "expiresAt": (time.time() + expires_in) * 1000}}))
-        # a stand-in ssh that runs the remote python here (HOME = the fake Spark home) and
-        # fails everything else (the push after the check)
-        bin_ = home / "bin"
-        bin_.mkdir()
-        (bin_ / "ssh").write_text(
-            '#!/bin/sh\nwhile [ "$#" -gt 0 ]; do case "$1" in true|-N) exit 0;; python3) exec "$@";; esac; shift; '
-            'done\nexit 1\n')
-        (bin_ / "ssh").chmod(0o755)
-        env = {k: v for k, v in os.environ.items() if not spec.SECRET.search(k)}
-        env.update(PATH=f"{bin_}:{env['PATH']}", HOME=str(home), PLX_SPARK_SSH_CONFIG="/dev/null")
+        # the check is a run_login_check job on the stand-in Spark; the push after it fails
+        # there (no repository), exit 97
+        env = spark.env(PLX_SPARK_SSH_CONFIG="/dev/null")
+        env = {k: v for k, v in env.items() if not spec.SECRET.search(k) or k == "PLX_SPARK_PROTOCOL_CONFIG"}
         env.pop("SPARK_LOGIN_PROFILE", None)
         env.pop("SPARK_SKIP_LOGIN_CHECK", None)
         if profile:
@@ -529,7 +531,7 @@ class LoginPreflight(unittest.TestCase):
         if skip:
             env["SPARK_SKIP_LOGIN_CHECK"] = "1"
         return subprocess.run(["bash", str(ROOT / "deploy/spark/spark_run.sh"), "--", "true"],
-                              cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+                              cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
 
     def test_single_profile_preflight_ignores_only_the_unused_profile(self):
         from operating import chat_ask_model as cam
@@ -972,78 +974,82 @@ if __name__ == "__main__":
 class CallerEndsFirst(unittest.TestCase):
     """12-14: plx-document-readings timed out on the box at 8 h while its export on sb4ec ran
     on for 14 h beside the next run, reading and paying for the same documents. A caller
-    ended before the run returns stops the run's named scope on the Spark."""
+    ended before the run returns stops the run's named scope on the Spark (a scope_stop job)."""
+
+    def spark(self, systemd_run):
+        from tests.spark_fake import FakeSpark
+        spark = FakeSpark(systemd_run=systemd_run)
+        self.addCleanup(spark.close)
+        real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True,
+                                  text=True).stdout.strip()
+        (spark.bin / "git").write_text(
+            f'#!/bin/bash\nfor a in "$@"; do [ "$a" = push ] && exit 0; done\nexec {real_git} "$@"\n')
+        (spark.bin / "git").chmod(0o755)
+        env = spark.env(PLX_SPARK_SSH_CONFIG="/dev/null", SPARK_SKIP_LOGIN_CHECK="1")
+        env.pop("PLX_MODEL_ACCOUNT_REQUIRED", None)
+        return spark, env
 
     def test_a_terminated_caller_stops_its_scope_on_the_spark(self):
         import signal
         import time
-        work = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(work)]))
-        bin_ = work / "bin"
-        bin_.mkdir()
-        log = work / "ssh.log"
-        # a stand-in Spark: the run itself (systemd-run) waits; everything else succeeds
-        (bin_ / "ssh").write_text(
-            '#!/bin/bash\nprintf "%s\\n" "$*" >> "' + str(log) + '"\n'
-            'case "$*" in *systemd-run*) cat > /dev/null; touch "' + str(work / "started") + '"; '
-            'exec sleep 60;; esac\nexit 0\n')
-        real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True,
-                                  text=True).stdout.strip()
-        (bin_ / "git").write_text(
-            f'#!/bin/bash\nfor a in "$@"; do [ "$a" = push ] && exit 0; done\nexec {real_git} "$@"\n')
-        for f in ("ssh", "git"):
-            (bin_ / f).chmod(0o755)
-        env = {k: v for k, v in os.environ.items() if not spec.SECRET.search(k)}
-        env.update(PATH=f"{bin_}:{env['PATH']}", PLX_SPARK_SSH_CONFIG="/dev/null",
-                   SPARK_SKIP_LOGIN_CHECK="1")
-        env.pop("PLX_MODEL_ACCOUNT_REQUIRED", None)
+        started = Path(tempfile.mkdtemp()) / "started"
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(started.parent)]))
+        # the run itself (systemd-run, inside the run job) waits
+        spark, env = self.spark(f'cat > /dev/null; touch "{started}"; exec sleep 60\n')
         proc = subprocess.Popen(
             ["bash", str(ROOT / "deploy/spark/spark_run.sh"), "--host", "sb4ec", "--state", "none",
              "--name", "plx-document-readings", "--", "true"],
             cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True)
         try:
-            for _ in range(300):
-                if (work / "started").exists() or proc.poll() is not None:
+            for _ in range(600):
+                if started.exists() or proc.poll() is not None:
                     break
                 time.sleep(0.1)
-            self.assertTrue((work / "started").exists(), proc.stderr.read() if proc.poll() else "")
+            self.assertTrue(started.exists(), proc.stderr.read() if proc.poll() is not None else "")
             os.killpg(proc.pid, signal.SIGTERM)       # a unit's stop: the whole group
-            _out, err = proc.communicate(timeout=60)
+            _out, err = proc.communicate(timeout=120)
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
-        lines = log.read_text().splitlines()
-        run = next(l for l in lines if "systemd-run" in l)
+        lines = spark.calls.read_text().splitlines()
+        run = next(l for l in lines if l.startswith("systemd-run"))
         unit = run.split("--unit=")[1].split()[0]
         self.assertTrue(unit.startswith(f"plx-run-plx-document-readings-{proc.pid}-"), unit)
-        self.assertIn(f"sb4ec systemctl --user stop {unit}.scope", lines[-1])
+        self.assertIn(f"systemctl --user stop {unit}.scope", lines[-1])
         self.assertIn("stopped", err)
         self.assertEqual(proc.returncode, 143)
 
-    def test_a_run_that_returns_stops_nothing(self):
-        work = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(work)]))
-        bin_ = work / "bin"
-        bin_.mkdir()
-        log = work / "ssh.log"
-        (bin_ / "ssh").write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "' + str(log) + '"\n'
-                                  'case "$*" in *systemd-run*) cat > /dev/null;; esac\nexit 0\n')
-        real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True,
-                                  text=True).stdout.strip()
-        (bin_ / "git").write_text(
-            f'#!/bin/bash\nfor a in "$@"; do [ "$a" = push ] && exit 0; done\nexec {real_git} "$@"\n')
-        for f in ("ssh", "git"):
-            (bin_ / f).chmod(0o755)
-        env = {k: v for k, v in os.environ.items() if not spec.SECRET.search(k)}
-        env.update(PATH=f"{bin_}:{env['PATH']}", PLX_SPARK_SSH_CONFIG="/dev/null",
-                   SPARK_SKIP_LOGIN_CHECK="1")
-        env.pop("PLX_MODEL_ACCOUNT_REQUIRED", None)
-        got = subprocess.run(
-            ["bash", str(ROOT / "deploy/spark/spark_run.sh"), "--host", "sb4ec", "--state", "none",
-             "--", "true"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+    def test_a_run_that_returns_stops_nothing_and_its_outputs_are_checked(self):
+        out = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(out)]))
+        # the run writes one file in its --out folder (as the Spark's copy of it)
+        spark, env = self.spark('cat > /dev/null; mkdir -p "$HOME/plx-run/files' + str(out)
+                                + '"; echo answer > "$HOME/plx-run/files' + str(out) + '/a.json"\n')
+        real_rsync = subprocess.run(["bash", "-c", "command -v rsync"], capture_output=True,
+                                    text=True).stdout.strip()
+        # rsync to and from the stand-in Spark: its home's copy of the path
+        (spark.bin / "rsync").write_text(
+            '#!/bin/bash\na=(); for x in "$@"; do case "$x" in -e) skip=1; continue;; esac\n'
+            '  [ "${skip:-}" = 1 ] && { skip=; continue; }\n'
+            '  case "$x" in *:*) x="' + str(spark.home) + '/${x#*:}";; esac; a+=("$x"); done\n'
+            f'exec {real_rsync} "${{a[@]}}"\n')
+        (spark.bin / "rsync").chmod(0o755)
+        args = ["bash", str(ROOT / "deploy/spark/spark_run.sh"), "--host", "sb4ec", "--state", "none",
+                "--out", str(out), "--", "true"]
+        got = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
         self.assertEqual(got.returncode, 0, got.stderr)
-        self.assertFalse([l for l in log.read_text().splitlines() if "systemctl --user stop" in l])
+        self.assertEqual((out / "a.json").read_text(), "answer\n")
+        self.assertEqual([p.name for p in out.iterdir()], ["a.json"])     # the manifest is removed
+        self.assertFalse([l for l in spark.calls.read_text().splitlines() if "systemctl --user stop" in l])
+        # a file changed on its way back is not the run's output: exit 97
+        (spark.bin / "rsync").write_text(
+            (spark.bin / "rsync").read_text().replace(f'exec {real_rsync} "${{a[@]}}"',
+                                                     f'{real_rsync} "${{a[@]}}"; rc=$?; '
+                                                     f'[ -f "{out}/a.json" ] && echo changed > "{out}/a.json"; exit $rc'))
+        got = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(got.returncode, 97, got.stderr)
+        self.assertIn("differs from what the Spark wrote", got.stderr)
 
 
 class SparkReach(unittest.TestCase):
@@ -1054,34 +1060,18 @@ class SparkReach(unittest.TestCase):
     may run on either Spark runs on its fallback when its own cannot be reached."""
 
     def launch(self, *args, down=(), fail_first=0, tries=None):
-        work = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(work)]))
-        bin_ = work / "bin"
-        bin_.mkdir()
-        log = work / "ssh.log"
-        count = work / "opens"
-        # a stand-in ssh: the shared connection's open (-N) fails for a host that is down and
-        # for the first FAIL_FIRST opens; every other call succeeds (the run itself reads stdin)
-        (bin_ / "ssh").write_text(
-            '#!/bin/bash\n{ printf "%q " "$@"; echo; } >> "' + str(log) + '"\n'
-            'host="${@: -1}"\n'
-            'case " $* " in *" -N "*)\n'
-            '  n=$(( $(cat "' + str(count) + '" 2>/dev/null || echo 0) + 1 )); echo $n > "' + str(count) + '"\n'
-            '  for d in ' + " ".join(down) + '; do [ "$host" = "$d" ] && { echo "Connection timed out during banner exchange" >&2; exit 255; }; done\n'
-            '  [ $n -le ' + str(fail_first) + ' ] && { echo "Connection timed out during banner exchange" >&2; exit 255; }\n'
-            '  exit 0;;\n'
-            'esac\n'
-            'case "$*" in *systemd-run*) cat > /dev/null;; esac\nexit 0\n')
+        from tests.spark_fake import FakeSpark
+        spark = FakeSpark(systemd_run="cat > /dev/null\n", fail_first=fail_first, down=down)
+        self.addCleanup(spark.close)
+        work = spark.dir
+        log = spark.log
         real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True,
                                   text=True).stdout.strip()
-        (bin_ / "git").write_text(
+        (spark.bin / "git").write_text(
             '#!/bin/bash\nfor a in "$@"; do [ "$a" = push ] && { printf "git %s\\n" "$GIT_SSH_COMMAND" >> "'
             + str(log) + f'"; exit 0; }}; done\nexec {real_git} "$@"\n')
-        for f in ("ssh", "git"):
-            (bin_ / f).chmod(0o755)
-        env = {k: v for k, v in os.environ.items() if not spec.SECRET.search(k)}
-        env.update(PATH=f"{bin_}:{env['PATH']}", PLX_SPARK_SSH_CONFIG="/dev/null",
-                   SPARK_SKIP_LOGIN_CHECK="1", TMPDIR=str(work))
+        (spark.bin / "git").chmod(0o755)
+        env = spark.env(PLX_SPARK_SSH_CONFIG="/dev/null", SPARK_SKIP_LOGIN_CHECK="1", TMPDIR=str(work))
         env.pop("PLX_MODEL_ACCOUNT_REQUIRED", None)
         env.pop("SPARK_FALLBACK_HOST", None)
         if tries:
@@ -1100,17 +1090,18 @@ class SparkReach(unittest.TestCase):
         self.assertTrue(later and all("ControlPath=" in l for l in later), later)
         self.assertTrue(any(l.startswith("git ") for l in later))           # the push too
         self.assertFalse([p for p in work.iterdir() if p.name.startswith("plx-ssh.")])   # cleaned
+        self.assertTrue(any(l.rstrip().endswith("spark_job.py") for l in later))  # the run: a job
 
     def test_an_unreached_spark_ends_96_or_runs_on_the_jobs_fallback(self):
         got, lines, _ = self.launch("--host", "sb4ec", down=("sb4ec",), tries=2)
         self.assertEqual(got.returncode, 96, got.stderr)
         self.assertIn("not reached after 2 tries", got.stderr)
-        self.assertFalse([l for l in lines if "systemd-run" in l])
+        self.assertFalse([l for l in lines if "spark_job.py" in l])
         got, lines, _ = self.launch("--host", "sb4ec", "--fallback-host", "s7d3d",
                                     down=("sb4ec",), tries=2)
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertIn("running on s7d3d", got.stderr)
-        run = next(l for l in lines if "systemd-run" in l)
+        run = next(l for l in lines if l.rstrip().endswith("spark_job.py"))
         self.assertIn(" s7d3d ", f" {run} ")
         self.assertIn("on s7d3d exit 0", got.stderr)
         got, _, _ = self.launch("--host", "sb4ec", "--fallback-host", "s7d3d",
@@ -1118,3 +1109,118 @@ class SparkReach(unittest.TestCase):
         self.assertEqual(got.returncode, 96, got.stderr)
         got, _, _ = self.launch("--host", "sb4ec", "--fallback-host", "box")
         self.assertEqual(got.returncode, 2)
+
+
+class ZlibPipe(unittest.TestCase):
+    """The transport the box runs ``sqlite3_rsync`` over (``--zpipe``): ssh without -C, one zlib
+    stream per direction. 12-17: ssh -C packed source-mirror pages to 0.65 of their size, this
+    pipe to 0.14. Checked end to end through a stand-in ssh that runs the far end locally, as
+    sshd would (``sh -c`` of the joined words)."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.root)]))
+        bin_ = self.root / "bin"
+        bin_.mkdir()
+        self.fake = bin_ / "ssh"
+        self.write_fake("")
+        self.env = {**os.environ, "PATH": f"{bin_}:{os.environ.get('PATH', '')}",
+                    sync.STATS_ENV: str(self.root / "stats.jsonl")}
+
+    def write_fake(self, through: str) -> None:
+        """``through``: a filter the far end's output passes on its way back (a cut link)."""
+        tail = f' | {through}' if through else ""
+        self.fake.write_text(
+            '#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -F|-o|-e|-p) shift 2;; -*) shift;; '
+            '*) break;; esac; done\nshift\n'
+            + (f'sh -c "$*"{tail}\n' if through else 'exec sh -c "$*"\n'))
+        self.fake.chmod(0o755)
+
+    def pipe(self, *words: str, **kw) -> subprocess.Popen:
+        return subprocess.Popen([sys.executable, "-I", str(ROOT / "deploy/spark/spark_state_sync.py"),
+                                 "--zpipe", "-e", "none", "s7d3d", *words], env=self.env, **kw)
+
+    def stats(self) -> list[dict]:
+        return [json.loads(x) for x in (self.root / "stats.jsonl").read_text().splitlines()]
+
+    def test_bytes_cross_whole_and_packed_and_the_far_exit_code_comes_back(self):
+        rows = b"".join(b'{"relation":"public.app_production_task","key":%d,"status":"gone"}\n' % i
+                        for i in range(60000)) + os.urandom(200_000)
+        p = self.pipe("cat; exit 7", stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        out, _ = p.communicate(rows, timeout=120)
+        self.assertEqual(p.returncode, 7)
+        self.assertEqual(out, rows)
+        st, = self.stats()
+        self.assertEqual(st["raw_out"], len(rows))
+        self.assertLess(st["wire_out"], len(rows) * 0.3)   # the text packs; the random tail cannot
+        self.assertGreater(st["wire_out"], 200_000)
+
+    def test_a_round_trip_protocol_never_waits_on_a_buffer(self):
+        # sqlite3_rsync's protocol answers message by message: a pipe that held bytes until a
+        # block filled would hang the sync. Each line must come back before the next is sent.
+        echo = "python3 -u -c 'import sys\nfor l in sys.stdin: sys.stdout.write(l.upper()); sys.stdout.flush()'"
+        p = self.pipe(echo, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        try:
+            for i in range(50):
+                p.stdin.write(b"page %d\n" % i)
+                p.stdin.flush()
+                self.assertEqual(p.stdout.readline(), b"PAGE %d\n" % i)
+        finally:
+            p.stdin.close()
+            p.wait(timeout=30)
+        self.assertEqual(p.returncode, 0)
+
+    def test_a_cut_stream_fails_and_an_unknown_ssh_option_is_refused(self):
+        self.write_fake("head -c 40")   # the link drops the far end's packed reply part-way
+        p = self.pipe("head -c 100000 /dev/zero", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        out, _ = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 255)
+        self.assertLess(len(out), 100000)
+        self.assertTrue(self.stats()[0]["failed"])
+        got = subprocess.run([sys.executable, "-I", str(ROOT / "deploy/spark/spark_state_sync.py"),
+                              "--zpipe", "-L", "1:x:2", "s7d3d", "true"], env=self.env,
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(got.returncode, 255)
+        self.assertIn("unknown ssh option", got.stderr)
+
+    def test_a_store_synced_through_the_pipe_is_an_exact_copy(self):
+        rsync = next((p for p in (sync.RSYNC_BIN, str(Path.home() / sync.REMOTE_RSYNC_BIN))
+                      if os.access(p, os.X_OK)), None)
+        if rsync is None:
+            self.skipTest("no sqlite3_rsync on this host (deploy/spark/build_sqlite3_rsync.sh)")
+        origin, replica = self.root / "o.db", self.root / "r.db"
+        c = sqlite3.connect(origin)
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        c.executemany("INSERT INTO t (v) VALUES (?)", [(f"row {i} open",) for i in range(30000)])
+        c.commit()
+        wrapper = self.root / "zw"
+        wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} -I "
+                           f"{ROOT / 'deploy/spark/spark_state_sync.py'} --zpipe \"$@\"\n")
+        wrapper.chmod(0o755)
+
+        def run():
+            return subprocess.run([rsync, str(origin), f"h:{replica}", "--exe", rsync,
+                                   "--ssh", str(wrapper), "--wal-only", "-v"], env=self.env,
+                                  capture_output=True, text=True, timeout=120)
+        self.assertEqual(run().returncode, 0)
+        c.execute("UPDATE t SET v = 'row gone' WHERE id % 97 = 0")
+        c.commit()
+        got = run()
+        self.assertEqual(got.returncode, 0, got.stderr)
+        r = sqlite3.connect(replica)
+        self.assertEqual(list(r.execute("SELECT id, v FROM t ORDER BY id")),
+                         list(c.execute("SELECT id, v FROM t ORDER BY id")))
+        self.assertEqual(r.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+        r.close()
+        c.close()
+        self.assertTrue(all(s["code"] == 0 and not s["failed"] for s in self.stats()))
+
+    def test_the_box_end_uses_the_pipe_and_the_lan_relay_keeps_plain_ssh(self):
+        cmd = sync.relay_command(sync.argparse.Namespace(
+            host="sb4ec", via="s7d3d", dest="plx-state-copy", jobs=2, blobs=False,
+            text_blobs=True, only=[]))
+        self.assertIn("--transport ssh", cmd)
+        far = sync._far_source()
+        compile(far, "<far end>", "exec")    # stands alone: nothing else from this file
+        self.assertNotIn("spark_state_sync", far)

@@ -4040,6 +4040,21 @@ def _window_skip(job: str, state_dir, unguard: bool = False) -> dict | None:
         return None
 
 
+# What a cycle's record in ``cycles.jsonl`` keeps of its report (one definition: the alarms,
+# ``operating.ops_alarms_holds`` and ``ops_alarms_delta``, read these). ``discover_seconds``
+# (each source's scan and each discovery step) and ``subsets`` (each source's mirror subset)
+# say where a slow cycle's time went: 12-17, discovery took 1,000-4,000 s of 1,300-6,300 s
+# cycles and the record said only the total, though the report had the split since 12-15.
+CYCLE_RECORD_KEYS = (
+    "started_at", "layer", "changed", "new_changes", "records", "owned",
+    "projected", "seconds", "discover_seconds", "subsets", "mail_skipped", "closure",
+    "postgres", "bare_mentions", "documents", "swept", "status", "resumed", "resumed_since",
+    "preflight", "followed", "deferred", "held_queue", "released",
+    "workers", "workers_sized", "worker_peak_measured", "build_slow",
+    "pruned", "reproject", "awaited",
+    "portal_unmarked")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m ontology.delta")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -4094,14 +4109,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         if getattr(args, "base", None) else None,
                         publish=not getattr(args, "no_publish", False),
                         workers=args.workers, compact_only=folding)
-                    line = {k: report.get(k) for k in (
-                        "started_at", "layer", "changed", "new_changes", "records", "owned",
-                        "projected", "seconds", "mail_skipped", "closure", "postgres", "bare_mentions",
-                        "documents", "swept", "status", "resumed", "resumed_since",
-                        "preflight", "followed", "deferred", "held_queue", "released",
-                        "workers", "workers_sized", "worker_peak_measured", "build_slow",
-                        "pruned", "reproject", "awaited",
-                        "portal_unmarked")}
+                    line = {k: report.get(k) for k in CYCLE_RECORD_KEYS}
                     line["command"] = args.command
                     purged = exclusion_journal(state_dir, os.environ)
                     if purged is not None:

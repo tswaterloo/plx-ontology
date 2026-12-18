@@ -678,8 +678,11 @@ def summarize_portal(report: Mapping[str, Any]) -> dict[str, Any]:
     # the deletion rotation (``absence_rotation_seconds``): a scan that failed is an
     # incomplete unit with its code, so the source reads partial and says why; one its time
     # stopped resumes next cycle (complete for this run)
+    # and the closes the sync ran beside its refreshes (``absence_closes``), alike
     rotation = report.get("absence_rotation")
-    for scan in _rows(rotation.get("scans") if isinstance(rotation, Mapping) else None):
+    closes = report.get("absence_closes")
+    for scan in [*_rows(rotation.get("scans") if isinstance(rotation, Mapping) else None),
+                 *_rows(closes.get("scans") if isinstance(closes, Mapping) else None)]:
         if scan.get("outcome") == "failed":
             units.append({"complete": False, "resumed": False, "resumable": False,
                           "reason": "absence_scan_" + (code(scan.get("error_code"))

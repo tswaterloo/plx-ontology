@@ -58,6 +58,7 @@ CONSUMERS: dict[str, tuple[str, bool]] = {
     "operator_api/page_parts.py": (NAME_ONLY, False),
     "operator_api/page_sql.py": (RECORD, False),
     "operator_api/record_summary.py": (RECORD, False),
+    "operator_api/row_identity.py": (RECORD + " (names the view an invoice number is found in; reads no figure)", False),
     "operator_api/source_links.py": (NAME_ONLY, False),
     # readers added since: each decision read from the file (12-09 red-on-main triage)
     "operating/numbers_invariants.py": ("per row checks of remaining; the sums over invoices read document_kind = 'invoice'", True),

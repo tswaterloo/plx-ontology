@@ -324,9 +324,10 @@ class CliAndDeploymentWiringTests(unittest.TestCase):
         self.assertIn("plx-storage-hygiene.timer", box_sys)
         self.assertEqual(box_sys["plx-storage-hygiene.timer"]["late_h"], 28)
 
-        auto_deploy = (ROOT / "deploy/ops/lander/auto_deploy.sh").read_text()
-        self.assertIn("prune --keep 2", auto_deploy)
-        self.assertNotIn("prune --keep 8", auto_deploy)
+        # every healthy restart prunes to current, previous and the newest 2 (plx-ship deploys through it)
+        release = (ROOT / "deploy/release/plx-release").read_text()
+        self.assertIn('prune --keep "${PLX_RELEASE_KEEP:-2}"', release)
+        self.assertNotIn("prune --keep 8", release)
 
 
 class OffloadTests(unittest.TestCase):

@@ -28,7 +28,9 @@ from typing import Any, Iterable, Iterator, Optional
 LINK_SQL = re.compile(r"\b(?:link_rows|links)\b", re.IGNORECASE)
 # a statement naming a table of the business views' schema: another view read as an input
 # (``business_views.SCHEMA``; set by ``hook``)
-VIEW_SQL = re.compile(r"\bbiz\.\"?([a-z_][a-z0-9_]*)", re.IGNORECASE)
+# (bare ``biz.view``, ``biz."view"`` or quoted whole as ``psycopg.sql.Identifier("biz", view)``
+# renders it: ``"biz"."view"``)
+VIEW_SQL = re.compile(r'(?:\bbiz|"biz")\."?([a-z_][a-z0-9_]*)', re.IGNORECASE)
 ALL = "*"
 
 
@@ -42,11 +44,15 @@ class Reads:
     tables: set[str] = field(default_factory=set)
     # the first statements read as every link type (said: what to type next)
     untyped: list[str] = field(default_factory=list)
+    # part of what it measured was read by another process (``elsewhere``): its tables are
+    # not all known
+    elsewhere: bool = False
 
     def merge(self, other: "Reads") -> None:
         self.link_types |= other.link_types
         self.every_link = self.every_link or other.every_link
         self.tables |= other.tables
+        self.elsewhere = self.elsewhere or other.elsewhere
         self.untyped.extend(other.untyped[:max(0, 3 - len(self.untyped))])
 
     def views(self, known: Any, own: str) -> list[str]:
@@ -76,7 +82,7 @@ def seen(sql: Any) -> None:
     """A statement run by this process: a link table read attributed to the typed read in
     progress, or else to every link type, in every open measure."""
     stack = _open()
-    if not stack:
+    if not stack or getattr(_LOCAL, "unseen", False):
         return
     text = sql if isinstance(sql, str) else str(sql)
     named = {m.lower() for m in VIEW_SQL.findall(text)}
@@ -106,6 +112,25 @@ def measure() -> Iterator[Reads]:
     finally:
         with _LOCK:
             _OPEN.remove(reads)
+
+
+@contextmanager
+def unseen() -> Iterator[None]:
+    """The statements this thread runs inside are no measure's: a reader's own bookkeeping
+    of the views (the inputs stamp the measured reads are judged by), never what is read."""
+    before = getattr(_LOCAL, "unseen", False)
+    _LOCAL.unseen = True
+    try:
+        yield
+    finally:
+        _LOCAL.unseen = before
+
+
+def elsewhere() -> None:
+    """Work handed to another process (its statements are not seen here): every open
+    measure is marked as not knowing all it read."""
+    for open_reads in _open():
+        open_reads.elsewhere = True
 
 
 @contextmanager
@@ -149,7 +174,8 @@ def hook() -> None:
     per process (a no-op outside a measure)."""
     global _HOOKED, VIEW_SQL
     from operating.pg import business_views as bv
-    VIEW_SQL = re.compile(rf"\b{re.escape(bv.SCHEMA)}\.\"?([a-z_][a-z0-9_]*)", re.IGNORECASE)
+    schema = re.escape(bv.SCHEMA)
+    VIEW_SQL = re.compile(rf'(?:\b{schema}|"{schema}")\."?([a-z_][a-z0-9_]*)', re.IGNORECASE)
     if _HOOKED:
         return
     import psycopg

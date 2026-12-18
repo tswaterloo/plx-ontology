@@ -2,7 +2,7 @@
 // Source: the production structure (a structure-only dump restored into a
 // throwaway cluster), which equals operating/pg/migrations plus
 // PRODUCTION_ONLY_INDEXES in tools/gen_prisma.py.
-// Migrations: sha256 26f934b75cd4edc05069e20b8309295ea0730a29e1fc72c963f5c060e23bb786 (operating/pg/migrations).
+// Migrations: sha256 4c70369b1e15175acd3575fd266e230a445d1b0c0dec42b6a6acb14b2800f7e9 (operating/pg/migrations).
 // The Workbench does not use Prisma Client: this file describes the database for
 // readers who know Prisma. Reads go through operating/ (docs/data-model.md).
 //
@@ -47,6 +47,9 @@
 //   ontology.sq_words(t text) -> tsvector
 //   search.alias_text(text[]) -> text
 //   search.bump_write_generation() -> trigger
+//   search.chunk_bits_empty() -> trigger
+//   search.chunk_bits_from_chunk() -> trigger
+//   search.chunk_bits_from_vector() -> trigger
 //   search.reader_bits_sync() -> trigger
 //   search.reader_bits_truncate() -> trigger
 // Sequences:
@@ -783,6 +786,29 @@ model audience_units {
   @@schema("search")
 }
 
+model chunk_bits {
+  kind         String
+  audience_key String
+  content_sha  String
+  embed_model  String
+  /// bit(1024)
+  bits         Unsupported("bit")
+
+  @@id([kind, audience_key, content_sha, embed_model], map: "chunk_bits_slice")
+  @@schema("search")
+}
+
+model chunk_bits_kinds {
+  kind       String    @id
+  part_oid   BigInt?
+  ready      Boolean   @default(false)
+  fill_after String?
+  filled_at  DateTime? @db.Timestamptz(6)
+  changed_at DateTime  @default(now()) @db.Timestamptz(6)
+
+  @@schema("search")
+}
+
 model chunk_groups {
   chunk_id    String @id
   dup_group   String
@@ -792,7 +818,11 @@ model chunk_groups {
   @@schema("search")
 }
 
+/// This model contains an expression index which requires additional setup for migrations. Visit https://pris.ly/d/expression-indexes for more info.
+/// index not expressible in Prisma: CREATE INDEX chunk_vectors_bq ON ONLY search.chunk_vectors USING hnsw (((binary_quantize(embedding))::bit(1024)) bit_hamming_ops) WITH (m='16', ef_construction='64')
 /// index chunk_vectors_hnsw: method hnsw; embedding halfvec_cosine_ops (not expressible in Prisma)
+/// trigger: CREATE TRIGGER chunk_bits_vector_truncate AFTER TRUNCATE ON search.chunk_vectors FOR EACH STATEMENT EXECUTE FUNCTION search.chunk_bits_empty()
+/// trigger: CREATE TRIGGER chunk_bits_vector_write AFTER INSERT ON search.chunk_vectors FOR EACH ROW EXECUTE FUNCTION search.chunk_bits_from_vector()
 model chunk_vectors {
   kind        String
   content_sha String
@@ -805,7 +835,10 @@ model chunk_vectors {
   @@schema("search")
 }
 
+/// This model contains an expression index which requires additional setup for migrations. Visit https://pris.ly/d/expression-indexes for more info.
+/// index not expressible in Prisma: CREATE INDEX chunk_vectors_other_binary_quantize_idx ON search.chunk_vectors_other USING hnsw (((binary_quantize(embedding))::bit(1024)) bit_hamming_ops) WITH (m='16', ef_construction='64')
 /// index chunk_vectors_other_embedding_idx: method hnsw; embedding halfvec_cosine_ops (not expressible in Prisma)
+/// trigger: CREATE TRIGGER chunk_bits_vector_write AFTER INSERT ON search.chunk_vectors_other FOR EACH ROW EXECUTE FUNCTION search.chunk_bits_from_vector()
 model chunk_vectors_other {
   kind        String
   content_sha String
@@ -847,6 +880,11 @@ model chunk_vectors_other {
 /// index not expressible in Prisma: CREATE INDEX chunks_embedding_k_teams ON search.chunks USING hnsw (embedding halfvec_cosine_ops) WITH (m='16', ef_construction='64') WHERE (kind = 'teams'::text)
 /// index not expressible in Prisma: CREATE INDEX chunks_kind_occurred_at ON search.chunks USING btree (kind, occurred_at DESC) WHERE (occurred_at IS NOT NULL)
 /// index not expressible in Prisma: CREATE INDEX chunks_marked ON search.chunks USING btree (object_id) INCLUDE (source_handle, markings, kind) WHERE (markings <> '{}'::text[])
+/// index chunks_sha_perm: INCLUDE (audience_key, markings, chunk_id) (not expressible in Prisma)
+/// trigger: CREATE TRIGGER chunk_bits_chunk_drop AFTER DELETE ON search.chunks FOR EACH ROW EXECUTE FUNCTION search.chunk_bits_from_chunk()
+/// trigger: CREATE TRIGGER chunk_bits_chunk_move AFTER UPDATE ON search.chunks FOR EACH ROW WHEN (((old.kind IS DISTINCT FROM new.kind) OR (old.audience_key IS DISTINCT FROM new.audience_key) OR (old.content_sha IS DISTINCT FROM new.content_sha))) EXECUTE FUNCTION search.chunk_bits_from_chunk()
+/// trigger: CREATE TRIGGER chunk_bits_chunk_truncate AFTER TRUNCATE ON search.chunks FOR EACH STATEMENT EXECUTE FUNCTION search.chunk_bits_empty()
+/// trigger: CREATE TRIGGER chunk_bits_chunk_write AFTER INSERT ON search.chunks FOR EACH ROW EXECUTE FUNCTION search.chunk_bits_from_chunk()
 /// trigger: CREATE TRIGGER chunks_truncate_generation AFTER TRUNCATE ON search.chunks FOR EACH STATEMENT EXECUTE FUNCTION search.bump_write_generation()
 /// trigger: CREATE TRIGGER chunks_write_generation AFTER INSERT OR DELETE OR UPDATE OF audience_key ON search.chunks FOR EACH STATEMENT EXECUTE FUNCTION search.bump_write_generation()
 /// trigger: CREATE TRIGGER reader_bits_drop AFTER DELETE ON search.chunks FOR EACH ROW EXECUTE FUNCTION search.reader_bits_sync()
@@ -879,8 +917,10 @@ model chunks {
   @@index([embedding], map: "chunks_embedding_hnsw")
   @@index([header(ops: raw("gin_trgm_ops"))], map: "chunks_header_trgm", type: Gin)
   @@index([kind], map: "chunks_kind")
+  @@index([kind, audience_key], map: "chunks_kind_audience")
   @@index([linked_ids], map: "chunks_linked_ids_gin", type: Gin)
   @@index([object_id], map: "chunks_object_id")
+  @@index([content_sha, kind], map: "chunks_sha_perm")
   @@index([tsv], map: "chunks_tsv_gin", type: Gin)
   @@schema("search")
 }
