@@ -19,7 +19,10 @@ def isolated_env(root: Path, ops: Path | None = None) -> Path:
         f"PLX_HOST_OPS={ops or root / 'var'}", f"PLX_CONTROL_DIRS={root}/control",
         f"PLX_CADDYFILE_FUNNEL={root}/etc-plx/Caddyfile-funnel",
         f"PLX_CADDY_ENV={root}/etc-plx/workbench-caddy.env",
-        f"PLX_CADDY_BAK_DIR={root}/etc-plx/bak", ""]))
+        f"PLX_CADDY_BAK_DIR={root}/etc-plx/bak",
+        # the Spark signers' homes (deploy/spark/protocol-signers.json) under the test's root
+        f"PLX_SPARK_SIGNER_HOMES=someone={root}/home,plx-spark-ops={root}/spark-ops-home,"
+        f"root={root}/root-home", ""]))
     return env
 
 
@@ -43,3 +46,19 @@ def lay_down(install: Any, values: Any, layout: Any) -> None:
         (layout.lib / rel).write_bytes(source.read_bytes())
     layout.funnel.parent.mkdir(parents=True, exist_ok=True)
     layout.funnel.write_text(install.funnel_wanted())
+    lay_down_signing(install, values)
+
+
+def lay_down_signing(install: Any, values: Any, key: bytes = b"box key\n") -> None:
+    """The deploy user's own signing config and key (what ``spark_protocol.py keygen`` makes)
+    and each signer's rendered copy, every file mode 600 in a 700 folder."""
+    import json
+    import os
+    signer = "plx-box"
+    for s in install.signers(values):
+        s.dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(s.dir, 0o700)
+        s.key.write_bytes(key)
+        os.chmod(s.key, 0o600)
+        s.config.write_text(json.dumps({"signing_key": str(s.key), "signer": signer}))
+        os.chmod(s.config, 0o600)

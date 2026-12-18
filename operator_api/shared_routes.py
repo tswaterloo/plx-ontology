@@ -259,6 +259,22 @@ class MadeFile(BaseModel):
     removed: bool = False                  # removed from the library (listed only when asked)
 
 
+DECIDE_MAX = 40      # files decided in one request (the app asks in batches of this size)
+
+
+class MadeDecided(BaseModel):
+    """One made file decided for the person: its name, or why it is closed to them now."""
+    file_id: str
+    name: Optional[str] = None             # None while withheld: nothing of it is said
+    withheld: Optional[str] = None
+
+
+class MadeDecisions(BaseModel):
+    """``items``: one per asked file that is one of the person's, held for them; a file
+    asked for and not in ``items`` is not theirs to open (said so, never guessed)."""
+    items: list[MadeDecided]
+
+
 class GoneFile(BaseModel):
     """A file an answer of yours made that is not kept for you to open."""
     at: Optional[str] = None
@@ -998,6 +1014,55 @@ def install(app: Any, backend: Any, work: Any, auth: Any, reader: Callable[..., 
                              **({"name": label} if label else {})}, status_code=202 if
                             state == "pending" else 200, headers={"Cache-Control": "no-store"})
 
+    def _file_withheld(who: Reader, withheld: Callable[..., Optional[str]],
+                       index: list[dict[str, Any]], file_id: str,
+                       first: Optional[str] = None) -> Optional[str]:
+        """Why a made file is closed to them now, None when open: every answer of theirs
+        that made these bytes is decided (a file's id is its content's digest, so two answers
+        can name one file) and one withheld answer hides it. ``first``: the answer the
+        caller named, decided first (never instead of the others)."""
+        answers = [str(a["answer_id"]) for a in index if a.get("answer_id")
+                   and any(d["fid"] == file_id for d in a["files"])]
+        if first and first in answers:
+            answers.remove(first)
+            answers.insert(0, first)
+        for aid in dict.fromkeys(answers):
+            why = withheld(who.key, aid)
+            if why:
+                return why
+        return None
+
+    @app.get("/api/shared/made/decided", response_model=MadeDecisions, tags=["shared"])
+    def shared_made_decided(file: list[str] = Query(default=[]),
+                            who: Reader = Depends(reader)) -> JSONResponse:
+        """The decision of many made files at once, with no picture: for each file asked
+        that is one of yours, its name (your own name for it when you renamed it here) or
+        ``withheld`` when a source it was made from is closed to you now, the same decision
+        as the file's ``/thumb`` read. The door state is read once for the whole request,
+        where a thumbnail read per file read it again each time it aged out (seconds each:
+        the sidebar's names took 25 s). A file you do not hold is left out."""
+        guard = _guard(work)
+        asked = list(dict.fromkeys(f for f in file if f))
+        if len(asked) > DECIDE_MAX:     # refused whole: never cut to the first ones unsaid
+            raise UserFacing("too_many", f"Ask for at most {DECIDE_MAX} files at a time.", 422)
+        if wl._actor_excluded(guard, who):
+            return _json(MadeDecisions(items=[]))
+        held = backend.instruct_files_held(who, asked) if asked else set()
+        index = _made_index(who)
+        called = {d["fid"]: d["name"] for a in index for d in a["files"] if d["fid"] in held}
+        marks = store.library(_reader_keys(who), [f for f in asked if f in held])
+        out: list[MadeDecided] = []
+        with shared.decisions.one_reading(who) as withheld:
+            for fid in asked:
+                if fid not in held:
+                    continue
+                why = _file_withheld(who, withheld, index, fid)
+                out.append(MadeDecided(
+                    file_id=fid, withheld=why,
+                    name=None if why else str((marks.get(fid) or {}).get("title")
+                                              or called.get(fid) or fid)))
+        return _json(MadeDecisions(items=out))
+
     @app.get("/api/shared/made/{file_id}/thumb", tags=["shared"])
     def shared_made_thumb(file_id: str, answer: Optional[str] = Query(None),
                           who: Reader = Depends(reader)) -> Response:
@@ -1014,17 +1079,11 @@ def install(app: Any, backend: Any, work: Any, auth: Any, reader: Callable[..., 
         # first, never instead of the others)
         # the listing's own scan of their answers (kept between calls while nothing changed),
         # only the records naming this file parsed
-        answers = [str(a["answer_id"]) for a in _made_index(who) if a.get("answer_id")
-                   and any(d["fid"] == file_id for d in a["files"])]
-        if answer and answer in answers:
-            answers.remove(answer)
-            answers.insert(0, answer)
         with shared.decisions.one_reading(who) as withheld:
-            for aid in dict.fromkeys(answers):
-                why = withheld(who.key, aid)
-                if why:
-                    return JSONResponse({"status": "withheld", "reason": why},
-                                        headers={"Cache-Control": "no-store"})
+            why = _file_withheld(who, withheld, _made_index(who), file_id, answer)
+        if why:
+            return JSONResponse({"status": "withheld", "reason": why},
+                                headers={"Cache-Control": "no-store"})
         mark = store.library(_reader_keys(who), [file_id]).get(file_id) or {}
         return _thumb(name or file_id, kind, data, label=str(mark.get("title") or name or file_id))
 

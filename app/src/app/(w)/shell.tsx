@@ -3,7 +3,6 @@
 // The shell: a crystal-clear refractive Liquid Glass sidebar (@zakisheriff/liquid-glass Snell's-law
 // squircle bevel + baked specular rim), calm work canvas, and unified Cmd+K search.
 import { ChevronDown, ChevronRight, ChevronsLeft, ChevronsRight, Mail, MessageSquareText, MessageSquareWarning, PanelLeft, Pin, Search, Server, Workflow, X } from "@/lib/icons";
-import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { createContext, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -35,10 +34,13 @@ const SearchSheet = fastLazy(() => import("./search-sheet").then((m) => m.Search
 const RecordSheet = fastLazy(() => import("./record-sheet").then((m) => m.RecordSheet));
 const loadSearchSheet = () => SearchSheet.preload();
 const loadRecordSheet = () => RecordSheet.preload();
-const LazyDesktopBridge = dynamic(() => import("@/components/desktop-bridge").then((m) => m.DesktopBridge), { ssr: false });
-const LazyViewAsBar = dynamic(() => import("@/components/view-as").then((m) => m.ViewAsBar), { ssr: false });
-const LazyShellAdminAlarm = dynamic(() => import("./shell-admin-alarm").then((m) => m.ShellAdminAlarm), { ssr: false });
+const LazyDesktopBridge = fastLazy(() => import("@/components/desktop-bridge").then((m) => m.DesktopBridge));
+const LazyViewAsBar = fastLazy(() => import("@/components/view-as").then((m) => m.ViewAsBar));
+const LazyShellAdminAlarm = fastLazy(() => import("./shell-admin-alarm").then((m) => m.ShellAdminAlarm));
 const AccountMenuPopup = fastLazy(() => import("./shell-account-menu").then((m) => m.AccountMenuPopup));
+const SidebarArtifacts = fastLazy(() => import("./sidebar-artifacts").then((m) => m.SidebarArtifacts));
+/** Where the sidebar keeps whether the list of the person's artifacts under Artifacts is open. */
+const ARTIFACTS_OPEN_KEY = "w.side.artifacts.open";
 const ViewAsGateActive = fastLazy(() => import("./shell-view-as-gate").then((m) => m.ViewAsGateActive));
 
 function DesktopBridgeGate() {
@@ -444,6 +446,28 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
   const currentHref = q.toString() ? `${path}?${q.toString()}` : path;
   const on = (p: Place) => (p.match ? p.match(path, q) : path === p.href || path.startsWith(p.href + "/"));
   const effectiveRail = rail && !mobileOpen;
+  // the artifacts list: expanded, signed in, not viewing as someone (Artifacts is not served then)
+  const [artifactsShape, setArtifactsShape] = useState("");
+  // the list of the person's artifacts under Artifacts (SidebarArtifacts): open unless they closed it
+  const [artifactsOpen, setArtifactsOpen] = useState(true);
+  useEffect(() => {
+    try {
+      if (window.localStorage.getItem(ARTIFACTS_OPEN_KEY) === "0") setArtifactsOpen(false);
+    } catch {
+      // storage refused (a private window): the list stays open
+    }
+  }, []);
+  const toggleArtifacts = useCallback(() => {
+    setArtifactsOpen((v) => {
+      try {
+        window.localStorage.setItem(ARTIFACTS_OPEN_KEY, v ? "0" : "1");
+      } catch {
+        // not kept: this session only
+      }
+      return !v;
+    });
+  }, []);
+  const artifactsListed = !effectiveRail && hydrated && !va && !!authMe && visibleGroups.some((g) => g.items.some((p) => p.href === "/artifacts"));
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const toggleGroup = useCallback((key: string) => {
     setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -514,7 +538,7 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
           variant="sidebar"
           stiffness={520}
           damping={38}
-          activeKey={`${currentHref}|${effectiveRail ? "1" : "0"}|${visibleGroups.map((g) => g.items.length).join(",")}|${shownPins.length}|${collapsedKey}`}
+          activeKey={`${currentHref}|${effectiveRail ? "1" : "0"}|${artifactsListed ? `a${artifactsShape}${artifactsOpen ? 1 : 0}` : ""}|${visibleGroups.map((g) => g.items.length).join(",")}|${shownPins.length}|${collapsedKey}`}
         />
         {visibleGroups.map((g) => {
           const groupKey = (g.label ?? "main").toLowerCase();
@@ -546,7 +570,7 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
                 const n = p.count ? count[p.count] : undefined;
                 const tipText = `${p.label}${n ? ` (${n})` : ""}`;
                 return (
-                  <li key={p.href}>
+                  <li key={p.href} className={p.href === "/artifacts" && artifactsListed ? "relative" : undefined}>
                     <Link
                       // Ask clicked while on Ask starts a new chat, as a chat app's "New chat"
                       // does (owner 12-09); from any other page it opens Ask as it was left
@@ -577,6 +601,22 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
                       {!effectiveRail && <span className="flex-1 truncate">{p.label}</span>}
                       {n ? (effectiveRail ? <span className="nav-dot absolute top-1.5 right-1.5" aria-hidden /> : <span className="nav-n" data-testid={`nav-count-${p.count}`} title={p.count === "home" ? `${n} open in Needs you on Home` : `${n} ready for you to review in Assist`}><span className="nav-dot" aria-hidden />{n}</span>) : null}
                     </Link>
+                    {p.href === "/artifacts" && artifactsListed && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={toggleArtifacts}
+                          aria-expanded={artifactsOpen}
+                          aria-label={artifactsOpen ? "Hide your artifacts" : "Show your artifacts"}
+                          title={artifactsOpen ? "Hide your artifacts" : "Show your artifacts"}
+                          data-testid="sidebar-artifacts-toggle"
+                          className="absolute top-[5px] right-1.5 inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-[var(--w-ink-3)] hover:bg-[var(--w-glass-hover)] hover:text-[var(--w-ink)]"
+                        >
+                          {artifactsOpen ? <ChevronDown className="size-3.5" aria-hidden /> : <ChevronRight className="size-3.5" aria-hidden />}
+                        </button>
+                        <SidebarArtifacts path={path} open={artifactsOpen} onNavigate={() => { hideTip(); onCloseMobile(); }} onLayout={setArtifactsShape} />
+                      </>
+                    )}
                   </li>
                 );
               })}

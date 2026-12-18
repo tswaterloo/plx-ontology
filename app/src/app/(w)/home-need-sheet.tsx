@@ -15,7 +15,6 @@ import {
   Workflow,
   X,
 } from "@/lib/icons";
-import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";

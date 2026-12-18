@@ -531,6 +531,33 @@ class DataOffloadTests(unittest.TestCase):
         self.assertEqual([m["entry"] for m in out["moved"]], [str(old)])
         self.assertFalse(locked.is_symlink())
 
+    def test_an_entry_holding_a_folder_this_user_cannot_write_stays_whole(self) -> None:
+        """12-18 on the box: box-isolation-1210 held a root-owned folder; the copy and the
+        symlink succeeded, removing the original failed, the original stayed beside the
+        symlink as .offloading and the run failed. Such an entry is now skipped before any
+        copy, said why; an original left by an earlier run is said every run."""
+        if os.geteuid() == 0:
+            self.skipTest("root writes every folder")
+        held = self._tree("scratch/box-isolation", 30)
+        devices = held / "devices"
+        devices.mkdir()
+        (devices / "nvme.json").write_text("{}")
+        for p in (devices / "nvme.json", devices, held):
+            _set_age(p, 30)
+        devices.chmod(0o555)                          # readable, not this user's to write
+        self.addCleanup(devices.chmod, 0o755)
+        left = self._tree("scratch/old-run.offloading", 30)
+        old = self._tree("scratch/old-eval", 30)
+        out = self._run(self._named(""))
+        self.assertEqual(out["errors"], [])
+        self.assertEqual([m["entry"] for m in out["moved"]], [str(old)])
+        self.assertFalse(held.is_symlink())
+        self.assertFalse((self.dest / "scratch" / "box-isolation").exists())   # never copied
+        why = {d["entry"]: d["why"] for d in out["skipped"]}
+        self.assertIn(f"{devices} is not this user's to write", why[str(held)])
+        self.assertIn("a person removes it", why[str(left)])
+        self.assertTrue(left.is_dir())
+
     def test_a_run_writes_the_status_the_output_alarm_reads(self) -> None:
         status = Path(self._tmp.name) / "status"
         buf = io.StringIO()

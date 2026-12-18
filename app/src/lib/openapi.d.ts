@@ -2401,6 +2401,72 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/files/doc": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Doc Open
+         * @description A document your access opens, ready to edit in place: its newest version you saved
+         *     (or the file itself) as the editor draws it, with every version. Not one you may open
+         *     reads as not found; a kind this does not edit is said (422).
+         */
+        get: operations["doc_open_api_files_doc_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/files/doc/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Doc Restore
+         * @description Make an earlier version of the document the newest again (a new version; none is
+         *     removed).
+         */
+        post: operations["doc_restore_api_files_doc_restore_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/files/doc/save": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Doc Save
+         * @description Save the editor's edits: a new version of the document kept for you only (the
+         *     version you edited is kept too). Refused when another save came first (409), the edit
+         *     is not one this saves (422) or it changes nothing (422 ``unchanged``), with nothing
+         *     written.
+         */
+        post: operations["doc_save_api_files_doc_save_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/files/grid": {
         parameters: {
             query?: never;
@@ -2572,6 +2638,28 @@ export type paths = {
          *     once you are signed in (``SAVE_BODY_MAX``, a memory bound, said when hit).
          */
         post: operations["sheet_save_api_files_sheet_save_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/files/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * File Versions
+         * @description The newest version of a file you saved in the grid or the document editor, and
+         *     every version (the file itself first): what a viewer shows once you saved one. Not one
+         *     you may open reads as not found.
+         */
+        get: operations["file_versions_api_files_versions_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4717,6 +4805,31 @@ export type paths = {
          *     read decides it before anything of it is shown.
          */
         get: operations["shared_made_api_shared_made_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/shared/made/decided": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shared Made Decided
+         * @description The decision of many made files at once, with no picture: for each file asked
+         *     that is one of yours, its name (your own name for it when you renamed it here) or
+         *     ``withheld`` when a source it was made from is closed to you now, the same decision
+         *     as the file's ``/thumb`` read. The door state is read once for the whole request,
+         *     where a thumbnail read per file read it again each time it aged out (seconds each:
+         *     the sidebar's names took 25 s). A file you do not hold is left out.
+         */
+        get: operations["shared_made_decided_api_shared_made_decided_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -12301,11 +12414,6 @@ export type components = {
             /** Title */
             title?: string | null;
         };
-        /** DocRestore */
-        DocRestore: {
-            /** Rev */
-            rev: number;
-        };
         /**
          * DocRow
          * @description One row of a document list (``operating.business_documents``), read as this reader:
@@ -12358,6 +12466,30 @@ export type components = {
             rev: number;
             /** Title */
             title?: string | null;
+        };
+        /**
+         * DocSaved
+         * @description A save's result: the newest version's handle and download, and every version.
+         */
+        DocSaved: {
+            /** Download Url */
+            download_url: string;
+            /** File Id */
+            file_id: string;
+            /** Handle */
+            handle: string;
+            /**
+             * Notes
+             * @default []
+             */
+            notes: string[];
+            /**
+             * Versions
+             * @default []
+             */
+            versions: {
+                [key: string]: unknown;
+            }[];
         };
         /**
          * DocumentsEvent
@@ -12474,6 +12606,34 @@ export type components = {
             note?: string | null;
             /** @description The cited value it rests on, opened for this reader. */
             source: components["schemas"]["Source"];
+        };
+        /**
+         * EditableDoc
+         * @description A document opened for editing (``operating.office_edit.editable``) at its newest version
+         *     for this reader (``head``), with every version.
+         */
+        EditableDoc: {
+            /** Download Url */
+            download_url?: string | null;
+            /** Editable */
+            editable: boolean;
+            /** Handle */
+            handle: string;
+            /** Head */
+            head: string;
+            /** Kind */
+            kind: string;
+            /** Name */
+            name: string;
+            /**
+             * Versions
+             * @default []
+             */
+            versions: {
+                [key: string]: unknown;
+            }[];
+        } & {
+            [key: string]: unknown;
         };
         /**
          * EditableWorkbook
@@ -13478,6 +13638,23 @@ export type components = {
             pages: number;
             /** Width Pt */
             width_pt?: number | null;
+        };
+        /**
+         * FileVersions
+         * @description A file's newest version for this reader and every version.
+         */
+        FileVersions: {
+            /** Handle */
+            handle: string;
+            /** Head */
+            head: string;
+            /**
+             * Versions
+             * @default []
+             */
+            versions: {
+                [key: string]: unknown;
+            }[];
         };
         /**
          * FillCitation
@@ -16198,6 +16375,27 @@ export type components = {
         LogoutResponse: {
             /** Ok */
             ok: boolean;
+        };
+        /**
+         * MadeDecided
+         * @description One made file decided for the person: its name, or why it is closed to them now.
+         */
+        MadeDecided: {
+            /** File Id */
+            file_id: string;
+            /** Name */
+            name?: string | null;
+            /** Withheld */
+            withheld?: string | null;
+        };
+        /**
+         * MadeDecisions
+         * @description ``items``: one per asked file that is one of the person's, held for them; a file
+         *     asked for and not in ``items`` is not theirs to open (said so, never guessed).
+         */
+        MadeDecisions: {
+            /** Items */
+            items: components["schemas"]["MadeDecided"][];
         };
         /**
          * MadeFile
@@ -24481,6 +24679,23 @@ export type components = {
             /** Text */
             text: string;
         };
+        /**
+         * DocRestore
+         * @description An earlier version made the newest again.
+         */
+        operator_api__doc_api__DocRestore: {
+            /** Base */
+            base: string;
+            /** Handle */
+            handle: string;
+            /** Version */
+            version: string;
+        };
+        /** DocRestore */
+        operator_api__living_docs__DocRestore: {
+            /** Rev */
+            rev: number;
+        };
     };
     responses: never;
     parameters: never;
@@ -25687,7 +25902,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["DocRestore"];
+                "application/json": components["schemas"]["operator_api__living_docs__DocRestore"];
             };
         };
         responses: {
@@ -30689,6 +30904,103 @@ export interface operations {
             };
         };
     };
+    doc_open_api_files_doc_get: {
+        parameters: {
+            query: {
+                handle: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EditableDoc"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    doc_restore_api_files_doc_restore_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["operator_api__doc_api__DocRestore"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    doc_save_api_files_doc_save_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Base */
+                    base: string;
+                    /** Edit */
+                    edit: {
+                        [key: string]: unknown;
+                    };
+                    /** Handle */
+                    handle: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocSaved"];
+                };
+            };
+        };
+    };
     file_grid_api_files_grid_get: {
         parameters: {
             query: {
@@ -31057,6 +31369,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SheetSaved"];
+                };
+            };
+        };
+    };
+    file_versions_api_files_versions_get: {
+        parameters: {
+            query: {
+                handle: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileVersions"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -36517,6 +36860,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MadeFiles"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    shared_made_decided_api_shared_made_decided_get: {
+        parameters: {
+            query?: {
+                file?: string[];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MadeDecisions"];
                 };
             };
             /** @description Validation Error */

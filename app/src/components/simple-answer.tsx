@@ -1,5 +1,6 @@
 "use client";
 
+import { fastLazy } from "@/lib/fast-lazy";
 import { ShareAnswerItems } from "@/components/shared/share-from-answer";
 import { BarChart3, Bookmark, Brain, Check, Copy, CornerDownRight, Download, Ellipsis, FileText, ListChecks, Mail, Pin, RotateCw, ShieldAlert, ShieldCheck, StickyNote, Workflow } from "@/lib/icons";
 import { pinToHome } from "@/lib/home-pins";
@@ -15,7 +16,6 @@ import { CiteScope, splitCites, CiteMarks, type FigureClick } from "@/lib/citati
 import { parseStructuredOptions, StructuredOptionsCards } from "./answer-parts";
 import { amountColumns, groupAmountCell, colLabel, formatCellValue, isIdColumn, isMonthStartColumn, isRecordNumber, RecordCell } from "@/components/answer-format";
 import Link from "next/link";
-import dynamic from "next/dynamic";
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { plural} from "@/lib/format";
 import { useReveal } from "@/lib/reveal";
@@ -45,7 +45,7 @@ import { useAuth } from "@/components/auth";
 import { wordFileId } from "./living-doc/origin";
 
 // the living document (TipTap) loads only when an answer has one open
-const LivingDoc = dynamic(() => import("./living-doc/living-doc").then((m) => m.LivingDoc), { ssr: false });
+const LivingDoc = fastLazy(() => import("./living-doc/living-doc").then((m) => m.LivingDoc));
 import { isOpsReader } from "@/components/shell-access";
 import { cn } from "@/lib/cn";
 import { inlines, splitTables, type Segment } from "@/lib/markdown";

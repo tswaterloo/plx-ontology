@@ -70,6 +70,7 @@ import sqlite3
 import sys
 import time
 from contextlib import closing, contextmanager
+import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
@@ -601,6 +602,15 @@ class Source:
     # the mirror's key log as read after the change counters (``sources``): None for a
     # capture group or a mirror without the log
     log: Optional["KeyLog"] = None
+    # rows the mirror holds labelled absent (``relation_state.absent_count``): a whole merge
+    # reads them beside the present ``rows``
+    absent: int = 0
+
+    @property
+    def merge_rows(self) -> int:
+        """The rows a whole merge reads from the mirror: present and absent (one definition,
+        ``_mirror_count`` and ``_log_window`` both)."""
+        return self.rows + self.absent
 
     @property
     def capture(self) -> bool:
@@ -656,16 +666,16 @@ def sources(conn: sqlite3.Connection) -> list[Source]:
     changes = {r[0]: int(r[1]) for r in conn.execute("SELECT relation, n FROM relation_change")}
     log = key_log(conn)
     out = []
-    for r in conn.execute("SELECT relation, columns_json, key_columns_json, "
-                          "catalog_entry_json, last_refresh_at, row_count FROM relation_state "
-                          "ORDER BY relation"):
+    for r in conn.execute("SELECT * FROM relation_state ORDER BY relation"):
         entry = json.loads(r["catalog_entry_json"] or "{}")
         since = (entry.get("since") or {}).get("column") if isinstance(entry, dict) else None
         out.append(Source(r["relation"], tuple(json.loads(r["columns_json"])),
                           tuple(json.loads(r["key_columns_json"])),
                           since if isinstance(since, str) else None,
                           changes.get(r["relation"]), r["last_refresh_at"],
-                          int(r["row_count"]), log=log))
+                          int(r["row_count"]), log=log,
+                          absent=int(r["absent_count"] or 0) if "absent_count" in r.keys()
+                          else 0))
     return out
 
 
@@ -1367,7 +1377,8 @@ def _mirror_count(mirror: sqlite3.Connection, source: Source) -> int:
             or tuple(json.loads(row["columns_json"])) != source.columns
             or tuple(json.loads(row["key_columns_json"])) != source.key_columns):
         raise _Deferred("mirror_changed")
-    return source.rows + (int(row["absent_count"]) if "absent_count" in row.keys() else 0)
+    absent = int(row["absent_count"] or 0) if "absent_count" in row.keys() else 0
+    return dataclasses.replace(source, absent=absent).merge_rows
 
 
 @dataclass
@@ -1651,9 +1662,13 @@ def _apply_staged(pg: Any, source: Source, marks: Marks, part: Part, deletes: bo
                        (masked, source.relation))
 
 
-# A copy whose log window names more keys than this share of its rows is merged whole: one
-# keyed read a key costs a few random page reads of the mirror and of the copy, where the
-# whole merge reads both in order.
+# A copy whose log window names more keys than this share of the rows a whole merge reads
+# (present and absent: ``Source.merge_rows``) is merged whole: one keyed read a key costs a
+# few random page reads of the mirror and of the copy, where the whole merge reads both in
+# order. 12-18: the share was taken of the
+# present rows only, so public.app_production_task (24,594 present, 9.05M absent: the Portal
+# ETL re-inserts every row under a fresh id) was merged whole every run, 9.08M rows in 4 h,
+# and plx-raw-sources ran into its 6 h timeout three runs of four.
 KEYS_SHARE = 0.1
 # keys one read of the mirror and of the copy names
 KEY_BATCH = 500
@@ -1694,7 +1709,7 @@ def _log_window(pg: Any, mirror: sqlite3.Connection, source: Source
                            ).fetchone()
     if floor is not None and since < int(floor[0]):
         return None, "cursor_pruned"
-    if len(keys) > max(1, int(source.rows * KEYS_SHARE)):
+    if len(keys) > max(1, int(source.merge_rows * KEYS_SHARE)):
         return None, f"keys_over_share:{len(keys)}"
     return keys, f"keys:{len(keys)}"
 

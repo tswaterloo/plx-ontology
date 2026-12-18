@@ -28,7 +28,6 @@ import {
   TrendingUp,
   X,
 } from "@/lib/icons";
-import dynamic from "next/dynamic";
 import Link from "next/link";
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useAuth } from "@/components/auth";

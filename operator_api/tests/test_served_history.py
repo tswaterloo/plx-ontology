@@ -138,6 +138,28 @@ class ServedHistory(tsr.Fixture, unittest.TestCase):
         self.assertTrue(all(v != "not_found" and v[0] for v in full))
         self.assertTrue(any(v == "not_found" for (n, _), v in seen.items() if n == "NOBODY"))
 
+    def test_a_record_built_twice_before_a_fetch_is_loaded_once(self):
+        """12-17..18: two builds of one record in the files of one fetch were both staged;
+        each of its items joined its key twice ("21933 history items read, 41717 staged"),
+        so every batch was refused. The last line of a record is the one loaded, and the
+        tab still reads as the old one for every reader."""
+        self.load()
+        tools, keys = self.base(), self.keys()[:3]
+        paths = []
+        for _ in range(2):   # the same records in two files, as two builds before one fetch
+            with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
+                for k in keys:
+                    fh.write(json.dumps(line_of(tools, k), default=str) + "\n")
+            self.addCleanup(os.unlink, fh.name)
+            paths.append(fh.name)
+        got = rh.load(self.dsn, paths)
+        self.assertEqual((got["failed"], got["refused"], got["records"]), (0, {}, len(keys)))
+        self.decided()
+        for actor in (FULL, OPS, NOBODY):
+            door = self.door(actor)
+            for key in keys:
+                self.assertEqual(self.new(door, key), self.old(actor, key), key)
+
     def test_a_change_marked_beyond_the_reader_is_withheld_then_and_since(self):
         """A value marked finance on a later capture: the earlier change of that property is
         withheld from OPS too, and OPS's tab says some are not shown."""

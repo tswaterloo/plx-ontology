@@ -116,6 +116,7 @@ ROUTES: dict[str, Budget] = {
     # shared items: a store read plus the viewer's source decision (``shared_items.Decisions``)
     "/api/shared/items": _c(5),
     "/api/shared/made": _c(5),
+    "/api/shared/made/decided": _c(5),
     "/api/shared/items/{item_id}": _c(5),
     "/api/shared/items/{item_id}/comments": _c(5),
     "/api/shared/items/{item_id}/figures/{figure_id}": _c(5),
@@ -208,6 +209,8 @@ ROUTES: dict[str, Budget] = {
     "/api/files/grid": Budget("file", None),
     "/api/files/grid/rows": Budget("file", None),
     "/api/files/sheet": Budget("file", None),
+    "/api/files/doc": Budget("file", None),
+    "/api/files/versions": Budget("file", None),
     "/api/instruct/uploads/{upload_id}": Budget("file", None),
     # a living document: one file of the reader's own through its acl (``living_docs``)
     "/api/ask-docs/{doc_id}": Budget("served", 50),

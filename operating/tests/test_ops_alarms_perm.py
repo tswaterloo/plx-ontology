@@ -141,7 +141,9 @@ class PassTest(unittest.TestCase):
             # used space swings (a copy comes and goes) but the usage directory grows 2 GB/day
             p.disk_usage = lambda path: ((780 + (30 if n % 3 == 0 else 0)) * gb
                                          + n / 4 * 2 * gb, (100 - n / 4 * 2) * gb)
-            p.pg_size = lambda dsn: int((500 + n / 4 * 6) * gb)
+            p.pg_disk = lambda dsn, env: {"used": int((300 + n / 4 * 2) * gb),
+                                          "free": int((400 - n / 4 * 2) * gb),
+                                          "floor": 128 * gb, "where": "ZFS plx/pg (pool plx)"}
             p.pg_tables = lambda dsn: {"biz.records": int((25 + n / 4 * 4) * gb),
                                        "biz.small": gb}
             p.dir_sizes = lambda: {"/data/plx-state/usage": int((5 + n / 4 * 2) * gb),
@@ -156,7 +158,11 @@ class PassTest(unittest.TestCase):
                                          environ={}, probes=probes(), dsn="dbname=x",
                                          notify_config=self.cfg)
         checks = {c["name"]: c for c in status["checks"]}
-        self.assertIn("growing most: biz.records +4.0 GB/day", checks["disk_forecast:postgres"]["detail"])
+        pg = checks["disk_forecast:postgres"]["detail"]
+        self.assertIn("growing most: biz.records +4.0 GB/day", pg)
+        self.assertIn("the Postgres database's disk (ZFS plx/pg (pool plx))", pg)
+        # the pool is in the year plan too: 2 GB/day with 272 GB above its floor
+        self.assertIn("365 days allow", checks["disk_capacity:postgres"]["detail"])
         data = checks["disk_forecast:/data"]["detail"]
         self.assertIn("growing most: /data/plx-state/usage +2.0 GB/day", data)
         self.assertIn("daily lows", data)
@@ -459,6 +465,18 @@ class ForecastTest(unittest.TestCase):
                       pg["detail"])
         # under a day of samples: no growers named; a failed read is said, adds nothing
         self.assertEqual(ops_alarms.top_growers(held["table_sizes"][:3], NOW), [])
+        # one that arrived whole inside the window and kept its size is no grower (12-18: the
+        # Postgres pool's 600 GB file, written once, read as "/data/zfs +218.1 GB/day"); one
+        # that arrived and grows is measured from its first sample, never from 0
+        dirs = [[last - 3 * day + h * 3600, {"/data/plx-state/usage": 5 * gb + h / 24 * gb,
+                                             **({"/data/zfs": 600 * gb,
+                                                 "/data/new-fill": 10 * gb + (h - 24) / 24 * 3 * gb}
+                                                if h >= 24 else {})}]
+                for h in range(0, 72, 6)]
+        got = dict(ops_alarms.top_growers(dirs, datetime.fromtimestamp(dirs[-1][0], timezone.utc)))
+        self.assertNotIn("/data/zfs", got)
+        self.assertAlmostEqual(got["/data/new-fill"] / gb, 3.0, places=3)
+        self.assertAlmostEqual(got["/data/plx-state/usage"] / gb, 1.0, places=3)
 
         def broken():
             raise OSError("no database")
@@ -472,21 +490,24 @@ class ForecastTest(unittest.TestCase):
         floors = ops_alarms_slow.growth_floors(env)
         self.assertEqual(floors["/"], 7 * 1024 ** 3)
         self.assertEqual(floors["/data"], disk_floor.disk_floor_bytes("/data", env))
-        self.assertEqual(floors["postgres"], disk_floor.disk_floor_bytes("/data/pg", env))
+        self.assertNotIn("postgres", floors)        # no disk reading yet: no guessed floor
+        floors = ops_alarms_slow.growth_floors(env, {"where": "ZFS plx/pg", "floor": 5})
+        self.assertEqual(floors["postgres"], 5.0)
 
     def test_samples_are_added_hourly_and_kept_two_weeks(self):
         class P:
             def disk_usage(self, path):
                 return (10, 90)
 
-            def pg_size(self, dsn):
-                return 5
+            def pg_disk(self, dsn, environ):
+                return {"used": 5, "free": 80, "floor": 3, "where": "ZFS plx/pg (pool plx)"}
         held = {"growth": {"/data": [[NOW.timestamp() - 20 * 86400, 1, 1],
                                      [NOW.timestamp() - 600, 1, 1]]}}
         grown = ops_alarms.growth_sample(held, NOW, P(), {}, "dbname=x")
         self.assertEqual(len(grown["/data"]), 1)          # old one dropped, none added
         self.assertEqual(grown["/"], [[NOW.timestamp(), 10.0, 90.0]])
-        self.assertEqual(grown["postgres"], [[NOW.timestamp(), 5.0, 90.0]])
+        self.assertEqual(grown["postgres"], [[NOW.timestamp(), 5.0, 80.0]])
+        self.assertEqual(held["pg_disk"], {"where": "ZFS plx/pg (pool plx)", "floor": 3})
 
     def test_cold_forecast_uses_only_mounted_volume_samples_and_its_own_floor(self):
         from operating import ops_alarms_slow as slow
@@ -510,6 +531,106 @@ class ForecastTest(unittest.TestCase):
             self.assertNotIn("/data2", slow.growth_sample({}, NOW, Probe(), {}, None))
             later = slow.growth_sample(held, NOW + timedelta(hours=2), Probe(), {}, None)
         self.assertEqual(later["/data2"], held["growth"]["/data2"])
+
+
+# the box's mounts on 12-18: the data directory is a ZFS dataset mounted below /data/pg
+MOUNTINFO = (
+    "29 1 259:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+    "95 29 259:6 / /data rw,relatime shared:50 - ext4 /dev/nvme2n1 rw\n"
+    "96 29 259:5 / /data2 rw,relatime shared:51 - ext4 /dev/nvme1n1 rw\n"
+    "812 95 0:61 / /data/pg/17/main rw,noatime shared:420 - zfs plx/pg rw,xattr\n"
+    "813 95 0:62 / /data/plx\\040state rw,noatime shared:421 - zfs plx/state rw\n")
+
+
+def zfs_run(avail, size, alloc):
+    calls = []
+
+    def run(argv):
+        calls.append(list(argv))
+        return f"{avail}\n" if argv[0] == "zfs" else f"{size}\t{alloc}\n"
+    return run, calls
+
+
+class PgDiskTest(unittest.TestCase):
+    """12-18: the Postgres forecast read the logical database size against /data's free
+    space ("11 GB/day, 5 days left") while the data directory was a ZFS dataset with 311 GB
+    available, growing ~1.3 GB/day on disk."""
+    gb = 1024 ** 3
+
+    def test_the_data_directory_is_read_on_its_own_zfs_pool_not_on_data(self):
+        from operating import ops_alarms_slow as slow
+        self.assertEqual(slow.mount_entry("/data/pg/17/main", MOUNTINFO),
+                         ("/data/pg/17/main", "zfs", "plx/pg"))
+        self.assertEqual(slow.mount_entry("/data/pg/17/main/base/16384", MOUNTINFO)[2],
+                         "plx/pg")
+        self.assertEqual(slow.mount_entry("/data/pg", MOUNTINFO)[0], "/data")
+        self.assertEqual(slow.mount_entry("/data/plx state/x", MOUNTINFO)[2], "plx/state")
+        run, calls = zfs_run(311 * self.gb, 640 * self.gb, 286 * self.gb)
+        env = {"PLX_OPS_PG_DATA_DIR": "/data/pg/17/main"}
+        got = slow.pg_disk("dbname=x", env, run=run, mountinfo=MOUNTINFO)
+        self.assertEqual(got, {"used": 286 * self.gb, "free": 311 * self.gb,
+                               "floor": 128 * self.gb, "where": "ZFS plx/pg (pool plx)"})
+        self.assertEqual(calls, [["zfs", "list", "-Hp", "-o", "available", "plx/pg"],
+                                 ["zpool", "list", "-Hp", "-o", "size,allocated", "plx"]])
+        got = slow.pg_disk("dbname=x", dict(env, PLX_DISK_FLOOR_GB_ZFS_PLX="50"), run=run,
+                           mountinfo=MOUNTINFO)
+        self.assertEqual(got["floor"], 50 * self.gb)
+        # not on ZFS: the mount's own figures and its floor from the one table
+        got = slow.pg_disk("dbname=x", {"PLX_OPS_PG_DATA_DIR": "/srv/pg"}, run=run,
+                           mountinfo=MOUNTINFO)
+        self.assertEqual((got["where"], got["floor"]), ("/", 10 * self.gb))
+
+    def test_a_reading_that_fails_is_said_and_adds_no_sample(self):
+        from operating import ops_alarms_slow as slow
+        with self.assertRaises(LookupError):
+            slow.mount_entry("relative/dir", MOUNTINFO)
+        with patch.object(slow.shutil, "which", return_value=None):
+            with self.assertRaises(FileNotFoundError):
+                slow.pg_disk("dbname=x", {"PLX_OPS_PG_DATA_DIR": "/data/pg/17/main"},
+                             mountinfo=MOUNTINFO)
+
+        class P:
+            def disk_usage(self, path):
+                return (10, 90)
+
+            def pg_disk(self, dsn, environ):
+                raise PermissionError("[Errno 13] Permission denied: '/data/pg'")
+        held = {}
+        held["growth"] = slow.growth_sample(held, NOW, P(), {}, "dbname=x")
+        self.assertEqual(held["growth"]["postgres"], [])
+        got = {c["name"]: c for c in slow.forecast_checks(
+            held["growth"], NOW, T, slow.growth_floors({}, held["pg_disk"]), (), (),
+            held["pg_disk"])}["disk_forecast:postgres"]
+        self.assertEqual(got["state"], "unknown")
+        self.assertIn("unreadable (PermissionError: [Errno 13] Permission denied",
+                      got["detail"])
+
+    def test_a_move_to_another_disk_starts_the_series_and_its_lows_again(self):
+        from operating import ops_alarms_slow as slow
+        gb, start = self.gb, NOW.timestamp() - 2 * 86400
+        # held before this change: logical database size against /data's free space
+        held = {"growth": {"postgres": [[start + h * 3600, (660 + h * 11 / 24) * gb, 117 * gb]
+                                        for h in range(47)]},
+                "capacity_lows": {"postgres": [[start // 86400 * 86400, 117 * gb]]}}
+        where = {"now": "ZFS plx/pg (pool plx)"}
+
+        class P:
+            def disk_usage(self, path):
+                return (10, 90)
+
+            def pg_disk(self, dsn, environ):
+                return {"used": 286 * gb, "free": 334 * gb, "floor": 128 * gb,
+                        "where": where["now"]}
+        held["growth"] = slow.growth_sample(held, NOW, P(), {}, "dbname=x")
+        self.assertEqual(held["growth"]["postgres"], [[NOW.timestamp(), 286.0 * gb, 334.0 * gb]])
+        self.assertNotIn("postgres", held["capacity_lows"])
+        later = NOW + timedelta(hours=1)
+        held["growth"] = slow.growth_sample(held, later, P(), {}, "dbname=x")
+        self.assertEqual(len(held["growth"]["postgres"]), 2)      # same disk: kept
+        where["now"] = "ZFS big/pg (pool big)"
+        held["growth"] = slow.growth_sample(held, later + timedelta(hours=1), P(), {},
+                                            "dbname=x")
+        self.assertEqual(len(held["growth"]["postgres"]), 1)      # moved: starts again
 
 
 class DirSizesTest(unittest.TestCase):

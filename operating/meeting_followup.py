@@ -1444,7 +1444,11 @@ def commitments(store: "FollowUps", writer: Any) -> dict[str, Any]:
                             "label": f"{title} ({day})"}],
                 records=[lk["object_id"] for lk in action.get("records") or ()
                          if lk.get("status") == "linked"],
-                people=[owner["address"]] if owner.get("address") else [])
+                # the person by the object id the meeting resolved them to: every people
+                # guard decides an id, while a staff address is decided only by a guard
+                # holding the directory (12-18: the learning job's guard holds none, so all
+                # 19 owned items since 11-25 were refused as "undecidable", none kept)
+                people=[owner["oid"]])
             if got is None:
                 counts["refused"] += 1
                 continue

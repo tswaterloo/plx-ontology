@@ -544,6 +544,27 @@ class PublishTest(Base):
         self.assertEqual((counts["kept"], counts["no_owner_id"]), (len(sams), actions - len(sams)))
         self.assertEqual({(p, i["kind"], i["source"]) for p, i in writer.kept},
                          {("11111111-2222-3333-4444-555555555555", "commitment", "meeting")})
+        # the person the item is about is named by their object id, which the people
+        # exclusion decides, never by an address a guard without the directory cannot
+        # (12-18: every owned item since 11-25 refused as undecidable)
+        self.assertEqual({tuple(i["people"]) for _p, i in writer.kept},
+                         {("11111111-2222-3333-4444-555555555555",)})
+        from operator_api import work_log as wl
+
+        class IdsOnly:   # the learning job's guard: object ids and the tenant's mail domain
+            unavailable = None
+
+            def is_excluded(self, value):
+                return value == "99999999-2222-3333-4444-555555555555"
+
+            def decides(self, address):
+                return False
+
+            def known_domains(self):
+                return frozenset({SAM.rsplit("@", 1)[1]})
+        self.assertTrue(wl._person_excluded(IdsOnly(), SAM))     # an address: undecidable
+        self.assertFalse(wl._person_excluded(IdsOnly(), "11111111-2222-3333-4444-555555555555"))
+        self.assertTrue(wl._person_excluded(IdsOnly(), "99999999-2222-3333-4444-555555555555"))
         ops = next(i for _p, i in writer.kept if i["citations"][0]["label"].startswith("Ops"))
         self.assertEqual(ops["citations"][0]["handle"], "meeting-transcript://o/m/t@gen-7")
         self.assertEqual(mf.commitments(self.store, writer)["unchanged"], len(sams))  # once

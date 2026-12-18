@@ -102,8 +102,10 @@ class Fixture(unittest.TestCase):
 
             def execute(sql, *args, **kw):
                 got = real(sql, *args, **kw)
-                if isinstance(sql, str) and "search.chunk_vectors" in sql:
+                if isinstance(sql, str) and ("search.chunk_vectors" in sql
+                                             or "search.chunk_bits" in sql):
                     mode = ("slice" if "search.chunk_bits" in sql else
+                            "rerank" if "%(shas)s" in sql else
                             "exact" if "+ 0" in sql else "walk")
                     self.settings.append((mode, real("SHOW enable_sort").fetchone()[0]))
                 return got
@@ -189,14 +191,14 @@ class KindReads(Fixture):
 @unittest.skipIf(psycopg is None, "no psycopg")
 class Slices(Fixture):
     """A reader's rows of a kind ranked over those rows only (``search.chunk_bits``, migration
-    0157, ``retrievers._kind_slice``). 12-17 live, EXPLAIN ANALYZE: a staff walk of the mail and
+    0157, ``retrievers._slice_part``). 12-17 live, EXPLAIN ANALYZE: a staff walk of the mail and
     attachment partitions visited ~23,500 candidates each to find the reader's (21-28 s cold,
     35 of 46 staff questions past the 8 s limit); the slice reads only their rows."""
 
     def filled(self, n: int) -> None:
         self.reset(n)
         self.assertEqual(chunk_bits.ready_kinds(self.conn), frozenset())   # not filled yet
-        out = chunk_bits.fill(self.dsn, min_free=0, batch=7)
+        out = self.fill_out = chunk_bits.fill(self.dsn, min_free=0, batch=7)
         self.assertEqual({k: v["ready"] for k, v in out["kinds"].items()},
                          {"mail": True, "teams": True})
         chunk_bits.clear_cache()
@@ -219,9 +221,9 @@ class Slices(Fixture):
                 self.assertEqual(bits, (n + 5, n + 5))              # one row per unit and text
                 for allowed in ([TEAMS], [BUYER], [BUYER, TEAMS], [CEO, BUYER, TEAMS]):
                     self.check(allowed, q)
-                    self.assertEqual(self.modes() - {"walk"}, {"slice"}, allowed)
-                    self.assertEqual([m for m in self.settings if m[0] == "slice"],
-                                     [m for m in self.settings if m == ("slice", "on")])
+                    self.assertEqual(self.modes() - {"walk"}, {"slice", "rerank"}, allowed)
+                    self.assertEqual([m for m in self.settings if m[0] != "walk"],
+                                     [m for m in self.settings if m[1] == "on"])
                 # a chunk marked beyond what the reader holds is never read through the slice
                 first = self.conn.execute("SELECT chunk_id FROM search.chunks WHERE "
                                           "audience_key = %s ORDER BY chunk_id LIMIT 1",
@@ -231,6 +233,45 @@ class Slices(Fixture):
                                       "WHERE chunk_id = %s", first)
                     self.assertNotIn(first[0], self.check([BUYER], q))
                     self.assertIn(first[0], self.check([BUYER], q, held=("purchasing_prices",)))
+
+    def test_a_slice_read_in_parts_is_the_same_list(self):
+        """12-18 live: one statement over a staff reader's ~1M rows of a kind took 7.2 s of
+        the list's 8 s (beside three more such kinds); the slice is read in text hash ranges
+        at once and its candidates checked again in groups at once. Every part count, from
+        one row a part to more parts than rows, gives the reader's nearest visible rows, each
+        once, never another's."""
+        from unittest import mock
+        q = [1.0] + [0.2] * (DIM - 1)
+        for n in (1, 10, 60):
+            self.filled(n)
+            for allowed in ([BUYER], [BUYER, TEAMS], [CEO, BUYER, TEAMS]):
+                whole = self.check(allowed, q)
+                for part_rows, group in ((1, 1), (3, 4), (7, 1000)):
+                    with self.subTest(n=n, allowed=allowed, part_rows=part_rows, group=group), \
+                            mock.patch.object(retrievers, "SLICE_PART_ROWS", part_rows), \
+                            mock.patch.object(retrievers, "RERANK_PART", group):
+                        got = [c for c, _ in self.walks(allowed, q)]
+                        self.assertEqual(got, whole)
+                        self.assertEqual(len(got), len(set(got)))
+                        held = {r[0] for r in self.conn.execute(
+                            "SELECT chunk_id FROM search.chunks WHERE audience_key = ANY(%s)",
+                            (allowed,)).fetchall()}
+                        self.assertTrue(set(got) <= held)
+                        mail = int(self.conn.execute(
+                            "SELECT count(*) FROM search.chunks WHERE kind = 'mail' "
+                            "AND audience_key = ANY(%s)", (allowed,)).fetchone()[0])
+                        teams = int(TEAMS in allowed) * 5
+                        parts = sum(1 for m, _ in self.settings if m == "slice")
+                        self.assertEqual(parts, sum(
+                            len(retrievers._slice_bounds(k)) for k in (mail, teams) if k))
+        # the ranges hold every hash once, whatever its form
+        for rows in (0, 1, 200_000, 200_001, 10**9):
+            bounds = retrievers._slice_bounds(rows)
+            self.assertEqual(bounds[0][0], None)
+            self.assertEqual(bounds[-1][1], None)
+            self.assertEqual([lo for lo, _ in bounds[1:]], [hi for _, hi in bounds[:-1]])
+            self.assertEqual(bounds, sorted(bounds, key=lambda b: b[0] or ""))
+        self.assertEqual(len(retrievers._slice_bounds(1_150_672)), 6)
 
     def test_the_triggers_keep_each_units_rows_current(self):
         q = [1.0] + [0.2] * (DIM - 1)
@@ -273,17 +314,46 @@ class Slices(Fixture):
         self.vectors["late"] = v
         self.assertIn("late", self.check([BUYER], q))
 
+    def test_a_filled_kind_is_read_from_the_index_alone(self):
+        """12-18 live: a slice read before any vacuum of the rows the fill wrote fetched every
+        one of its 989,434 rows from the table (the visibility map unset), 8 s cold; the fill
+        vacuums before a kind is read, and 0158 keeps autovacuum after every 10,000 inserts
+        on both tables the reader's index-only reads use."""
+        self.filled(60)
+        self.assertEqual(self.fill_out["kinds"]["mail"]["pages_all_visible"], 1.0)
+        q = [1.0] + [0.2] * (DIM - 1)
+        with self.conn.transaction():
+            self.conn.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off")
+            plan = self.conn.execute(
+                "EXPLAIN (ANALYZE, FORMAT JSON) "
+                + retrievers._slice_part("mail", DIM, False, False),
+                retrievers._params({"allowed": [BUYER], "held": [], "kinds": None},
+                                   v=vec(q), model="m", cand=40)).fetchone()[0]
+
+        def nodes(n):
+            yield n
+            for child in n.get("Plans", ()):
+                yield from nodes(child)
+        scans = [n for n in nodes(plan[0]["Plan"]) if n.get("Relation Name") == "chunk_bits"]
+        self.assertEqual([(n["Node Type"], n["Heap Fetches"], n["Actual Rows"]) for n in scans],
+                         [("Index Only Scan", 0, 20)])          # the buyer's 20 mail rows
+        for table in ("chunks", "chunk_bits"):
+            opts = self.conn.execute("SELECT reloptions FROM pg_class WHERE oid = %s::regclass",
+                                     (f"search.{table}",)).fetchone()[0]
+            self.assertIn("autovacuum_vacuum_insert_threshold=10000", opts, table)
+            self.assertIn("autovacuum_vacuum_insert_scale_factor=0", opts, table)
+
     def test_a_kind_not_filled_for_its_partition_now_is_walked(self):
         q = [1.0] + [0.2] * (DIM - 1)
         self.filled(30)
         want = [c for c, _ in self.walks([BUYER, TEAMS], q)]
-        self.assertEqual(self.modes(), {"slice", "walk"})
+        self.assertEqual(self.modes(), {"slice", "rerank", "walk"})
         # the mail partition rebuilt since its fill (another oid): mail is walked again
         self.conn.execute("UPDATE search.chunk_bits_kinds SET part_oid = 1 WHERE kind = 'mail'")
         chunk_bits.clear_cache()
         self.assertEqual(chunk_bits.ready_kinds(self.conn), {"teams"})
         self.assertEqual([c for c, _ in self.walks([BUYER, TEAMS], q)], want)
-        self.assertEqual(self.modes(), {"exact", "slice", "walk"})
+        self.assertEqual(self.modes(), {"exact", "slice", "rerank", "walk"})
         self.assertEqual(retrievers._kind_reads(
             self.conn, {"allowed": [BUYER], "held": []}, ["mail"],
             slices=chunk_bits.ready_kinds(self.conn), want=40), {"mail": "exact"})

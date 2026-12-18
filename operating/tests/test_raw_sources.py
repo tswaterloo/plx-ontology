@@ -959,6 +959,43 @@ class RawSourcesThroughTheDoor(Fixture, unittest.TestCase):
             m.db.close()
             rs.sync(self.dsn, self.state, only=[AR], workers=1, pressure=0, force=True)
 
+    def test_a_copy_mostly_labelled_absent_is_still_read_by_key(self):
+        """12-18: the share a log window is judged by is of the rows a whole merge reads,
+        present and absent. public.app_production_task held 24,594 present rows and 9.05M
+        labelled absent (the Portal ETL re-inserts every row under a fresh id): its window
+        was judged against the present rows only, so every run merged all 9.08M rows (4 h)
+        and plx-raw-sources ran into its 6 h timeout. Here 10 of 60 rows are present: a
+        window of 3 keys is over a tenth of the present rows, under a tenth of the 60 the
+        merge reads, so it is read by key, and the copy is the one a whole copy makes."""
+        state = Path(self.tmp.name) / "absent"
+        rows = [dict(r) for r in AR_ROWS]
+        m = LoggedMirror(state / rs.MIRROR, rows)
+
+        def counts():   # as the mirror's writer keeps them: present and absent apart
+            m.db.execute(
+                "UPDATE relation_state SET row_count = (SELECT count(*) FROM row_current WHERE "
+                "relation = ?1 AND missing_from_source_since IS NULL), absent_count = (SELECT "
+                "count(*) FROM row_current WHERE relation = ?1 AND missing_from_source_since "
+                "IS NOT NULL) WHERE relation = ?1", (AR,))
+            m.db.execute("UPDATE relation_change SET n = n + 1 WHERE relation = ?", (AR,))
+        try:
+            for row in rows[10:]:
+                m.label(row, "missing_from_source_since", "2026-12-14T00:00:00Z")
+            counts()
+            self._whole(state)
+            with closing(rs._connect_mirror(state / rs.MIRROR)) as conn:
+                source = next(x for x in rs.sources(conn) if x.relation == AR)
+            self.assertEqual((source.rows, source.absent, source.merge_rows), (10, 50, 60))
+            for n in range(3):
+                m.put(dict(rows[n], qtyinvc=str(200 + n)))
+            counts()
+            got = self._sync(state)
+            self.assertEqual((got.mode, got.note), ("keys", "keys:3"))
+            self.assertEqual(self._copy()[:2], self._whole(state)[:2])
+        finally:
+            m.db.close()
+            rs.sync(self.dsn, self.state, only=[AR], workers=1, pressure=0, force=True)
+
     def test_a_change_logged_past_the_head_a_run_read_is_copied_by_the_next(self):
         """A key committed after the head a run read (as by a capture writing while the run
         lists the counters) is never taken as copied: the cursor stops at the head read."""

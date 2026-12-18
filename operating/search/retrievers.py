@@ -413,17 +413,19 @@ KIND_AUDIENCE_INDEX = "chunks_kind_audience"
 def _kind_reads(conn: Any, scope: dict[str, Any], kinds: Sequence[str], *,
                 slices: Any = frozenset(), want: int = 0,
                 lend: Callable[[], Any] | None = None,
-                slots: "WalkSlots | None" = None) -> dict[str, str]:
+                slots: "WalkSlots | None" = None,
+                rows: dict[str, int] | None = None) -> dict[str, str]:
     """Per kind partition: "none" (no row of it is in the reader's audience units: none they
     may read), "slice" (a kind of ``slices``, ``chunk_bits.ready_kinds``, where the reader's
-    rows are few against the kind: ranked over those rows only, ``_kind_slice``; at most
+    rows are few against the kind: ranked over those rows only, ``_slice_part``; at most
     ``_slice_rows`` of them), "exact" (no slice; at most ``dense.NARROW_ROWS`` such rows: every
     one compared under the full permission predicate, ``_kind_exact``) or "walk" (the HNSW
     walk). Counted through ``KIND_AUDIENCE_INDEX`` (index only, stopped past the bound; the
     markings are left to the read, so the count is never below what the reader may read);
     without that index every partition is walked, as before. ``want``: the candidates one
     walk must find visible. ``lend``: each kind counted on a lent connection, all at once
-    (holding one of the host-wide ``slots``), else one after another on ``conn``."""
+    (holding one of the host-wide ``slots``), else one after another on ``conn``. ``rows``:
+    given, each kind's count is put in it (at most the kind's bound plus one)."""
     from operating.pg import dense as pgd
     if not kinds or not _has_kind_audience_index(conn):
         return {}
@@ -443,6 +445,8 @@ def _kind_reads(conn: Any, scope: dict[str, Any], kinds: Sequence[str], *,
             "SELECT count(*) FROM (SELECT 1 FROM search.chunks c WHERE c.kind = %(k)s "
             "AND c.audience_key = ANY(%(allowed)s::text[]) LIMIT %(n)s) x",
             {"k": kind, "allowed": list(scope["allowed"]), "n": most + 1}).fetchone()[0])
+        if rows is not None:
+            rows[kind] = n
         if n == 0:
             return "none"
         if n <= most:
@@ -474,22 +478,66 @@ def _slice_rows(size: float, want: int) -> int:
     return int(math.sqrt(float(want) * float(size) * pgd.SLICE_COST_RATIO))
 
 
-def _kind_slice(kind: str, dim: int) -> str:
-    """The reader's rows of one kind (``search.chunk_bits``, migration 0157: their audience
-    units' rows, read from the index alone) in Hamming order of the sign bits, the best
-    ``%(cand)s`` text hashes checked again on the chunk rows holding them under the full
-    permission predicate and ordered by the stored vector's exact cosine: the same
-    ``chunk_id, s`` nearest first as ``_narrow_inner``. A hash in two of the reader's units is
-    one candidate. ``kind`` is one of the catalog's partitions (checked against
-    ``chunk_vectors.KIND`` by the caller)."""
+# A reader's slice of a kind is read in parts, each its own range of text hashes on a
+# connection of its own, all at once; then the best candidates are checked again in groups,
+# also at once (``_narrow_walks``). 12-18 live, EXPLAIN (ANALYZE, BUFFERS), box load ~47: one
+# statement over a staff reader's 1,150,672 sharepoint rows took 7.2 s (the index read 5.3 s,
+# ~220,000 rows a second, then 1,000 candidates checked one after another on the chunk and
+# vector rows, 1.9 s: ~4.6 random reads each, the vector stored out of line), against the
+# dense list's 8 s limit, beside three more kinds of ~1M rows read the same way. A part holds
+# about ``SLICE_PART_ROWS`` of the reader's rows and a group ``RERANK_PART`` candidates, each
+# about a second's read at those rates.
+SLICE_PART_ROWS = 200_000
+RERANK_PART = 250
+# hex digits of the text hash prefixes that bound the parts
+_HASH_DIGITS = 4
+
+
+def _slice_bounds(rows: int) -> list[tuple[str | None, str | None]]:
+    """The ranges of text hashes a slice of ``rows`` rows is read in, one per
+    ``SLICE_PART_ROWS`` (low inclusive, high exclusive): the first open below and the last
+    open above, so every hash is in exactly one whatever its form (hex hashes: even parts)."""
+    parts = max(1, min(16 ** _HASH_DIGITS, math.ceil(max(int(rows), 0) / SLICE_PART_ROWS)))
+    cuts = [format(i * 16 ** _HASH_DIGITS // parts, f"0{_HASH_DIGITS}x")
+            for i in range(1, parts)]
+    lows: list[str | None] = [None, *cuts]
+    highs: list[str | None] = [*cuts, None]
+    return list(zip(lows, highs))
+
+
+def _slice_part(kind: str, dim: int, low: bool, high: bool) -> str:
+    """One part of the reader's rows of one kind (``search.chunk_bits``, migration 0157: their
+    audience units' rows, read from the index alone; ``low``/``high``: the part's text hash
+    range is bounded below by ``%(lo)s``/above by ``%(hi)s``): its ``%(cand)s`` rows nearest
+    in Hamming distance of the sign bits, ``content_sha, d`` in (d, content_sha) order.
+    ``kind`` is one of the catalog's partitions (checked against ``chunk_vectors.KIND`` by the
+    caller)."""
+    bounds = (" AND b.content_sha >= %(lo)s" if low else "") + (
+        " AND b.content_sha < %(hi)s" if high else "")
+    near = f"b.bits <~> binary_quantize(%(v)s::halfvec)::bit({int(dim)})"
+    return f"""SELECT b.content_sha, {near} AS d
+                FROM search.chunk_bits b
+                WHERE b.kind = '{kind}' AND b.audience_key = ANY(%(allowed)s::text[])
+                  AND b.embed_model = %(model)s{bounds}
+                ORDER BY {near}, b.content_sha
+                LIMIT %(cand)s"""
+
+
+def _slice_best(parts: Sequence[Sequence[tuple[str, Any]]], cand: int) -> list[str]:
+    """The text hashes of the ``cand`` rows nearest in Hamming distance over every part (each
+    part's own nearest ``cand``: the nearest of all are among them), each hash once: the
+    candidates one statement over the whole slice takes."""
+    merged = sorted((float(d), str(sha)) for rows in parts for sha, d in rows)[:cand]
+    return list(dict.fromkeys(sha for _, sha in merged))
+
+
+def _slice_rerank(kind: str) -> str:
+    """The chunk rows holding the text hashes ``%(shas)s`` of one kind under the full
+    permission predicate, ordered by the stored vector's exact cosine: the same ``chunk_id, s``
+    nearest first as ``_narrow_inner``, at most ``%(deep)s``. ``kind`` is one of the
+    catalog's partitions (checked against ``chunk_vectors.KIND`` by the caller)."""
     return f"""SELECT c.chunk_id, 1 - (v.embedding <=> %(v)s::halfvec) AS s
-                FROM (SELECT DISTINCT b.content_sha FROM (
-                        SELECT b.content_sha FROM search.chunk_bits b
-                        WHERE b.kind = '{kind}' AND b.audience_key = ANY(%(allowed)s::text[])
-                          AND b.embed_model = %(model)s
-                        ORDER BY b.bits <~> binary_quantize(%(v)s::halfvec)::bit({int(dim)}),
-                                 b.content_sha
-                        LIMIT %(cand)s) b) b
+                FROM unnest(%(shas)s::text[]) AS b(content_sha)
                 JOIN search.chunks c ON c.content_sha = b.content_sha AND c.kind = '{kind}'
                 JOIN search.chunk_vectors v ON v.kind = '{kind}'
                      AND v.content_sha = b.content_sha AND v.embed_model = %(model)s
@@ -655,10 +703,13 @@ def _narrow_walks(conn: Any, lend: Callable[[], Any], scope: dict[str, Any],
     ``slots`` (``WalkSlots``) while its connection is open: past them it waits, never fails.
 
     A kind where the reader's rows are few against its size is read as their slice instead
-    (``_kind_reads``, ``_kind_slice``): the walk filters the reader's rows out of the whole
+    (``_kind_reads``, ``_slice_part``): the walk filters the reader's rows out of the whole
     kind after reading each candidate's vector row, ~``want / share`` random reads (12-17
     live, a staff reader: 23,574 attachment candidates read for 1,000 visible, 21.5 s), where
-    the slice reads only the reader's rows, from one index."""
+    the slice reads only the reader's rows, from one index: in parts of text hash ranges at
+    once (``_slice_bounds``), the parts' nearest merged (``_slice_best``: the candidates one
+    statement over the slice takes), those checked again in groups at once
+    (``_slice_rerank``), within the list's limit together."""
     from operating.pg import chunk_vectors
     slots = WALK_SLOTS if slots is None else slots
     slots._count(conn)   # read here, on this thread's own connection
@@ -679,23 +730,27 @@ def _narrow_walks(conn: Any, lend: Callable[[], Any], scope: dict[str, Any],
     ef = _narrow_ef(ef_search, deep, cand)
     # a kind whose unit rows are filled (``chunk_bits``) may be read as the reader's slice
     slices = chunk_bits.ready_kinds(conn) if dim is not None else frozenset()
+    counts: dict[str, int] = {}
     how = _kind_reads(conn, scope, kinds, slices=slices, want=cand or deep, lend=lend,
-                      slots=slots)
+                      slots=slots, rows=counts)
     walks = [(f"AND v.kind = '{k}'", how.get(k, "walk"), k) for k in kinds
              if how.get(k, "walk") != "none"]
     # the default partition: every kind no partition is attached for
     walks.append(("AND v.kind <> ALL(ARRAY[" + ",".join(f"'{k}'" for k in sorted(parts))
                   + "]::text[])" if parts else "", "walk", None))
     slice_cand = pgd.narrow_bq_candidates(deep)
+    sliced = [k for _c, mode, k in walks if mode == "slice" and k is not None and dim is not None]
 
-    def walk(part: tuple[str, str, str | None], vector: str) -> list[tuple[str, float]]:
-        cond, mode, kind = part
+    def run(sql: str, params: dict[str, Any], *, walking: bool,
+            limit_ms: float | None) -> tuple[list[Any], float]:
+        """``sql`` on a lent connection (holding a slot) under the list's settings: its rows
+        and the seconds the statement took (the slot's wait not counted, as for the limit)."""
         with slots.hold(conn), lend() as c:
             with c.transaction():
                 # the merged statement's settings, sent in one round trip
                 c.execute("; ".join(filter(None, (
-                    f"SET LOCAL statement_timeout = {max(int(timeout_ms), 1)}"
-                    if timeout_ms is not None else "",
+                    f"SET LOCAL statement_timeout = {max(int(limit_ms), 1)}"
+                    if limit_ms is not None else "",
                     "SET LOCAL hnsw.iterative_scan = strict_order",
                     f"SET LOCAL hnsw.ef_search = {ef}",
                     f"SET LOCAL hnsw.max_scan_tuples = {MAX_SCAN_TUPLES}",
@@ -705,22 +760,63 @@ def _narrow_walks(conn: Any, lend: Callable[[], Any], scope: dict[str, Any],
                     # took a restricted reader's audience list for a few rows and read every
                     # visible row of the kind by it, then sorted them (12-17 live, a staff
                     # reader's portal_text: 197,193 rows, 15.5 s, against 0.4 s walked)
-                    "SET LOCAL enable_sort = off" if mode == "walk" else ""))))
-                if mode == "slice" and kind is not None and dim is not None:
-                    sql, n = _kind_slice(kind, dim), slice_cand
-                elif mode == "exact" and kind is not None:
-                    sql, n = _kind_exact(kind), cand
-                else:
-                    sql, n = _narrow_inner(cond, bq_dim), cand
-                rows = c.execute(sql, _params(
-                    scope, v=vector, model=model, deep=deep, cand=n)).fetchall()
-            return [(str(cid), float(s)) for cid, s in rows if s is not None]
+                    "SET LOCAL enable_sort = off" if walking else ""))))
+                began = time.monotonic()
+                rows = c.execute(sql, params).fetchall()
+                return rows, time.monotonic() - began
+
+    def walk(part: tuple[str, str, str | None], vector: str) -> list[tuple[str, float]]:
+        cond, mode, kind = part
+        if mode == "exact" and kind is not None:
+            sql = _kind_exact(kind)
+        else:
+            sql = _narrow_inner(cond, bq_dim)
+        rows, _ = run(sql, _params(scope, v=vector, model=model, deep=deep, cand=cand),
+                      walking=mode == "walk", limit_ms=timeout_ms)
+        return [(str(cid), float(s)) for cid, s in rows if s is not None]
+
+    def slice_part(kind: str, vector: str, low: str | None, high: str | None
+                   ) -> tuple[list[Any], float]:
+        return run(_slice_part(kind, dim, low is not None, high is not None),
+                   _params(scope, v=vector, model=model, cand=slice_cand, lo=low, hi=high),
+                   walking=False, limit_ms=timeout_ms)
+
+    def slice_rerank(kind: str, vector: str, shas: list[str], spent: float
+                     ) -> list[tuple[str, float]]:
+        # the slice's statements together stay within the list's limit: its parts (read at
+        # once) took ``spent`` of it
+        rows, _ = run(_slice_rerank(kind),
+                      _params(scope, v=vector, model=model, deep=deep, shas=shas),
+                      walking=False,
+                      limit_ms=None if timeout_ms is None else timeout_ms - spent * 1000)
+        return [(str(cid), float(s)) for cid, s in rows if s is not None]
 
     pool = _walk_pool()
     literal = [_vector(v, dim) for v in vectors]
-    futures = [[pool.submit(walk, part, vec) for part in walks] for vec in literal]
-    best: dict[str, float] = {}
+    futures = [[pool.submit(walk, part, vec) for part in walks
+                if not (part[1] == "slice" and part[2] in sliced)] for vec in literal]
+    # each slice: its parts at once (``_slice_bounds``), then its best candidates checked
+    # again in groups of ``RERANK_PART``, at once; the parts' futures are waited for here,
+    # never in a pool thread (a pool thread waiting on the pool can wait on itself)
+    firsts = [(i, kind, [pool.submit(slice_part, kind, vec, low, high)
+                         for low, high in _slice_bounds(counts.get(kind, 0))])
+              for i, vec in enumerate(literal) for kind in sliced]
     error: BaseException | None = None
+    for i, kind, pending in firsts:
+        read: list[tuple[list[Any], float]] = []
+        for future in pending:
+            try:
+                read.append(future.result())
+            except BaseException as exc:  # noqa: BLE001 - the first failure fails the list
+                error = error or exc
+        if error is not None:
+            continue
+        shas = _slice_best([rows for rows, _ in read], slice_cand)
+        spent = max((seconds for _, seconds in read), default=0.0)
+        futures[i] += [pool.submit(slice_rerank, kind, literal[i],
+                                   shas[j:j + RERANK_PART], spent)
+                       for j in range(0, len(shas), RERANK_PART)]
+    best: dict[str, float] = {}
     for per_vector in futures:
         found: list[tuple[str, float]] = []
         for future in per_vector:

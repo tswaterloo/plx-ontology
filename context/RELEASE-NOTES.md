@@ -478,6 +478,16 @@ Changed:
 - a kept page goes stale only when a view it read changed
 - a staff reader's comms search reads their own rows first
 
+## Update 2026-12-18
+Changed:
+- Artifacts in the sidebar, one inline editor for Word/PowerPoint/PDF/Markdown/text with versions, quote layout first, local Inter + lazy panels
+- Staff meaning search: slice read in parallel parts + parallel re-check, autovacuum on the search tables, fill vacuums before ready (46/46 staff searches within 8 s on the replay)
+- Artifacts named by their file name everywhere (sidebar + library), one batched decide call instead of per-row thumbnails, one Download in the viewer
+- Disk alarm reads the pool Postgres sits on
+- class counts rewrite only changed rows
+- chunk_bits tables in the outputs registry
+- Editor polish: decks draw tables/charts/groups, Word table styles, links/fields/tracked changes editable around kept pieces, formatted Markdown editor, unsaved-close prompt
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

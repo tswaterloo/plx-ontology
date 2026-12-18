@@ -4,7 +4,7 @@
 (kind, unit, text hash, model) of the narrow vector table (``operating.pg.chunk_vectors``),
 the sign bits of the text's vector, its primary key in the reader's slice order with the bits
 in the index. A reader whose rows of a kind are few against the kind's size is ranked over
-those rows only (``operating.search.retrievers._kind_slice``): read from the index alone in
+those rows only (``operating.search.retrievers._slice_part``): read from the index alone in
 Hamming order, the best re-checked with the full vector and the reader's predicate on the
 chunk row. Kept current by the 0157 triggers on ``search.chunks`` and ``search.chunk_vectors``
 and by ``sync`` after each vector write (``chunk_vectors.store``).
@@ -17,7 +17,8 @@ before, by its walk.
   python3 -m operating.pg.chunk_bits status
   python3 -m operating.pg.chunk_bits fill [--kind K]...   each attached kind (the largest
       last), one transaction per ``--batch`` text hashes in hash order, under the WAL budget
-      and the disk floor; resumes after the last hash done; marks the kind ready at the end
+      and the disk floor; resumes after the last hash done; vacuums the table (its pages
+      marked all-visible, for the index-only slice read) and marks the kind ready at the end
   python3 -m operating.pg.chunk_bits switch off [--kind K]...   read every (or K) kind by its
       walk again; a fill marks it ready again
 
@@ -161,6 +162,24 @@ def _kinds(conn: Any, wanted: Sequence[str] | None) -> list[tuple[str, str]]:
     return sorted(todo, key=lambda kn: (sizes.get(kn[0], 0.0), kn[0]))
 
 
+def _vacuum(conn: Any, kind: str) -> float | None:
+    """``VACUUM (ANALYZE)`` of the table (outside a transaction; it reads only the pages not
+    yet marked); the share of its pages marked all-visible after it (below 1 while a
+    transaction older than the rows written is still open: autovacuum marks them later,
+    0158), None for an empty table. First a synchronous commit, which flushes the write-ahead
+    log through every commit before it: a page is marked only once each row's commit is on
+    disk (a session committing asynchronously, ``synchronous_commit = off``, leaves its rows
+    unmarkable until the log writer's next flush)."""
+    with conn.transaction():
+        conn.execute("SET LOCAL synchronous_commit = on")
+        conn.execute(f"UPDATE {KINDS_TABLE} SET changed_at = now() WHERE kind = %s", (kind,))
+    conn.execute(f"VACUUM (ANALYZE) {TABLE}")
+    pages, seen = conn.execute(
+        f"SELECT relpages, relallvisible FROM pg_class WHERE oid = '{TABLE}'::regclass"
+    ).fetchone()
+    return round(int(seen) / int(pages), 4) if pages else None
+
+
 def fill(dsn: str, *, kinds: Sequence[str] | None = None, batch: int = BATCH,
          budget: Any = None, min_free: int | None = None) -> dict[str, Any]:
     """Each kind's rows from its attached partition, ``batch`` text hashes per transaction in
@@ -214,6 +233,11 @@ def fill(dsn: str, *, kinds: Sequence[str] | None = None, batch: int = BATCH,
                     conn.execute(f"UPDATE {KINDS_TABLE} SET fill_after = %s, changed_at = now() "
                                  "WHERE kind = %s", (upto, kind))
                 after, batches = upto, batches + 1
+            # the rows just written are read index-only only once their pages are marked
+            # all-visible (12-18 live: a slice read before any vacuum fetched every one of
+            # its 989,434 rows from the table, past the dense list's limit): marked before
+            # the kind is read from here
+            visible = _vacuum(conn, kind)
             with conn.transaction():
                 # ready only for the partition filled, and only with the triggers on
                 still = conn.execute("SELECT to_regclass(%s)::oid", (f"search.{name}",)
@@ -222,7 +246,8 @@ def fill(dsn: str, *, kinds: Sequence[str] | None = None, batch: int = BATCH,
                 conn.execute(f"UPDATE {KINDS_TABLE} SET ready = %s, fill_after = NULL, "
                              "filled_at = CASE WHEN %s THEN now() END, changed_at = now() "
                              "WHERE kind = %s", (ok, ok, kind))
-            out["kinds"][kind] = {"inserted": rows, "batches": batches, "ready": ok}
+            out["kinds"][kind] = {"inserted": rows, "batches": batches, "ready": ok,
+                                  "pages_all_visible": visible}
         clear_cache()
     out["seconds"] = round(time.monotonic() - t, 1)
     out.update(budget.report())

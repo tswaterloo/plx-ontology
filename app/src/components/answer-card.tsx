@@ -1,6 +1,5 @@
 "use client";
 
-import dynamic from "next/dynamic";
 import { ArrowRight, ArrowUpRight, Bookmark, Check, ChevronRight, CornerDownRight, Loader2, RotateCw, Square } from "@/lib/icons";
 import Link from "next/link";
 import { useEffect, useState } from "react";

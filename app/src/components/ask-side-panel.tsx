@@ -22,6 +22,9 @@ import { formatDate, plural, safeHref } from "@/lib/format";
 import { BarChart3, Check, Download, Ellipsis, FileSpreadsheet, FileText, FolderUp, Maximize2, Pencil, Pin, Table2, X } from "@/lib/icons";
 import { SheetEditor } from "./sheet-editor/sheet-editor";
 import { editableSheets } from "./sheet-editor/inline-sheets";
+import { docEditable, FILE_SAVED_EVENT, getFileVersions } from "./doc-editor/model";
+
+const DocEditor = fastLazy(() => import("./doc-editor/doc-editor").then((m) => m.DocEditor));
 
 const ExcelExportButton = fastLazy(() => import("@/components/excel-export-button").then((m) => m.ExcelExportButton));
 const SharePointUploadPopover = fastLazy(() =>
@@ -47,6 +50,13 @@ function docBadgeType(name: string, kind?: string): GalleryArtifact["type"] {
   if (k === "xlsx" || k === "csv" || /\.(xlsx|csv)$/i.test(name || "")) return "Sheet";
   if (k === "pptx" || /\.pptx$/i.test(name || "")) return "Slides";
   return "Doc";
+}
+
+/** Whether the person may leave an editor here: yes when no editor holds unsaved changes
+ * (`data-unsaved` on the document or grid editor), else when they say so. */
+function leaveUnsaved(): boolean {
+  if (typeof document === "undefined" || !document.querySelector('[data-unsaved="true"]')) return true;
+  return window.confirm("Your unsaved changes in this file will be lost. Close it anyway?");
 }
 
 /** The format a made file is saved in: its own kind (a page stays a page, never `.html.docx`);
@@ -290,9 +300,46 @@ function Deliverable({
   const primaryDocFileId = primaryDoc ? extractFileId(primaryDoc.download_url) : null;
   const primaryIsSpreadsheet = Boolean(primaryDoc && primaryDocFileId && isSpreadsheetDoc(primaryDoc.name, primaryDoc.kind));
   // a workbook the editor opens (the latest version of it: an earlier one is only viewed)
-  const editable = Boolean(primaryDoc && latestDoc && primaryDoc.download_url === latestDoc.download_url
+  const sheetEditable = Boolean(primaryDoc && latestDoc && primaryDoc.download_url === latestDoc.download_url
     && editableSheets([primaryDoc]).length > 0);
-  const primaryDownloadHref = primaryDoc ? safeHref(primaryDoc.download_url) : null;
+  // every other kind the one document editor opens (Word, PowerPoint, a PDF, Markdown, text)
+  const docEditableHere = Boolean(!sheetEditable && primaryDoc && latestDoc && primaryDocFileId
+    && primaryDoc.download_url === latestDoc.download_url && docEditable(primaryDoc.name, primaryDoc.kind));
+  const editable = sheetEditable || docEditableHere;
+  // the newest version the person saved of the latest file (grid or document editor): what is
+  // shown and downloaded once they saved one; the file itself until then
+  const rootHandle = latestDoc && editable ? `file:${extractFileId(latestDoc.download_url) ?? ""}` : null;
+  const [saves, setSaves] = useState<{ root: string; head: string; count: number; download_url: string | null } | null>(null);
+  const [savesProblem, setSavesProblem] = useState<string | null>(null);
+  useEffect(() => {
+    if (!rootHandle) return;
+    const ctl = new AbortController();
+    const read = () =>
+      getFileVersions(rootHandle, ctl.signal).then(
+        (got) => {
+          const last = got.versions[got.versions.length - 1];
+          setSaves({ root: rootHandle, head: got.head, count: got.versions.filter((v) => v.saved).length, download_url: last?.download_url ?? null });
+          setSavesProblem(null);
+        },
+        // not known: the file itself is shown, and said (the editor still opens the newest)
+        (e) => !ctl.signal.aborted && setSavesProblem(`Your saved versions of it could not be checked (${plainError(e)}); this is the file as it was made.`),
+      );
+    void read();
+    const onSaved = (e: Event) => {
+      if ((e as CustomEvent<{ root?: string }>).detail?.root === rootHandle) void read();
+    };
+    window.addEventListener(FILE_SAVED_EVENT, onSaved);
+    return () => {
+      ctl.abort();
+      window.removeEventListener(FILE_SAVED_EVENT, onSaved);
+    };
+  }, [rootHandle]);
+  const savedHere = saves && saves.root === rootHandle && saves.count > 0 && primaryDoc === latestDoc ? saves : null;
+  const viewHandle = savedHere ? savedHere.head : `file:${primaryDocFileId}`;
+  const primaryDownloadHref = savedHere?.download_url ? safeHref(savedHere.download_url) : primaryDoc ? safeHref(primaryDoc.download_url) : null;
+  const tellSaved = useCallback((head: string) => {
+    if (rootHandle) window.dispatchEvent(new CustomEvent(FILE_SAVED_EVENT, { detail: { root: rootHandle, head } }));
+  }, [rootHandle]);
 
   const meta = KIND_META[artifact.kind === "context" ? "document" : artifact.kind];
   const Icon = primaryIsSpreadsheet ? FileSpreadsheet : meta.icon;
@@ -374,6 +421,8 @@ function Deliverable({
 
   // an interactive page made in this chat: only its own artifact route, never another address
   const primaryArtifactSrc = primaryDoc?.artifact_url && ARTIFACT_RE.test(primaryDoc.artifact_url) ? primaryDoc.artifact_url : null;
+  // the editor carries its own Download (the newest saved version): one Download, not two
+  const editorShown = !!(editing && editable && primaryDoc && primaryDocFileId && !primaryArtifactSrc);
   // one made file fills the panel, shown as it is (a workbook's grid, a document's pages)
   const fullHeightFile = Boolean(
     primaryDoc && primaryDocFileId && !primaryDoc.artifact_url && viewOf(primaryDoc.name, primaryDoc.kind),
@@ -542,7 +591,10 @@ function Deliverable({
         {primaryDoc && onOpenFile && threadFiles.length > 1 && (
           <ThreadFiles files={threadFiles} current={latestDoc?.download_url ?? primaryDoc.download_url} onOpen={onOpenFile} />
         )}
-        {primaryDoc && versions.length > 1 && (
+        {savesProblem && primaryDoc === latestDoc && (
+          <p className="mt-1.5 text-[12px] text-muted" role="status" data-testid="file-saves-unknown">{savesProblem}</p>
+        )}
+        {primaryDoc && (versions.length > 1 || savedHere) && (
           <nav aria-label="Versions of this file" data-testid="file-versions" className="mt-2 flex items-center gap-1 text-[12px]">
             <span className="shrink-0 pr-1 text-muted">Version</span>
             {versions.map((v, i) => {
@@ -564,6 +616,7 @@ function Deliverable({
               );
             })}
             {primaryDoc.download_url !== latestDoc?.download_url && <span className="pl-1 text-muted">an earlier version</span>}
+            {savedHere && <span className="pl-1 text-muted" data-testid="file-saved-edits">with your edits ({savedHere.count} {savedHere.count === 1 ? "save" : "saves"})</span>}
           </nav>
         )}
         {primaryDoc && (
@@ -598,7 +651,7 @@ function Deliverable({
               <FolderUp className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
               <span>Save to SharePoint</span>
             </button>
-            {primaryDownloadHref && (
+            {primaryDownloadHref && !editorShown && (
               <a
                 href={primaryDownloadHref}
                 download={primaryDoc.name}
@@ -627,19 +680,30 @@ function Deliverable({
         // with no same-origin access, no parent and no network (the API serves it under
         // file_build.artifact_csp; the frame's sandbox says the same here)
         <ArtifactFrame key={primaryArtifactSrc} title={primaryDoc.name} src={primaryArtifactSrc} />
-      ) : editing && editable && primaryDoc && primaryDocFileId ? (
+      ) : editorShown ? (
         <div className="flex min-h-0 flex-1 flex-col p-3" data-testid="side-panel-editor">
-          <SheetEditor
-            handle={`file:${primaryDocFileId}`}
-            name={primaryDoc.name}
-            showName={false}
-            height={Math.max(360, Math.round((typeof window !== "undefined" ? window.innerHeight : 900) * 0.9) - 170)}
-          />
+          {sheetEditable ? (
+            <SheetEditor
+              handle={`file:${primaryDocFileId}`}
+              name={primaryDoc.name}
+              showName={false}
+              onSaved={tellSaved}
+              height={Math.max(360, Math.round((typeof window !== "undefined" ? window.innerHeight : 900) * 0.9) - 170)}
+            />
+          ) : (
+            <DocEditor
+              handle={`file:${primaryDocFileId}`}
+              name={primaryDoc.name}
+              showName={false}
+              onSaved={tellSaved}
+              height={Math.max(360, Math.round((typeof window !== "undefined" ? window.innerHeight : 900) * 0.9) - 170)}
+            />
+          )}
         </div>
       ) : fullHeightFile && primaryDoc && primaryDocFileId ? (
         <div className="flex min-h-0 flex-1 flex-col">
           <FileViewer
-            handle={`file:${primaryDocFileId}`}
+            handle={viewHandle}
             name={primaryDoc.name}
             kind={primaryDoc.kind}
             onSheets={setSheetCount}
@@ -864,6 +928,7 @@ function Deliverable({
         // (a bare portal under <body> inherited the outer dialog's pointer-events: none:
         // nothing in it scrolled or clicked, 12-15) and Esc or X close only this layer.
         <Dialog.Root open={expanded} onOpenChange={(open) => {
+          if (!open && !leaveUnsaved()) return;
           setExpanded(open);
           if (!open) setEditOpen(false);
         }}>
@@ -891,7 +956,7 @@ function Deliverable({
               className="fixed left-1/2 top-1/2 z-[60] flex h-[90vh] w-[90vw] max-w-[1440px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-border-strong bg-bg shadow-2xl outline-none"
             >
               <Dialog.Title className="sr-only">{headerTitle || "Expanded preview"}</Dialog.Title>
-              <AskSidePanelContent artifact={artifact} onClose={() => { setExpanded(false); setEditOpen(false); }} inLightbox editing={editOpen} />
+              <AskSidePanelContent artifact={artifact} onClose={() => { if (!leaveUnsaved()) return; setExpanded(false); setEditOpen(false); }} inLightbox editing={editOpen} />
             </Dialog.Content>
           </Dialog.Portal>
         </Dialog.Root>

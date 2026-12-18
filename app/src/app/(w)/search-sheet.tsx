@@ -14,7 +14,6 @@ import {
   Zap,
   type LucideIcon,
 } from "@/lib/icons";
-import dynamic from "next/dynamic";
 import * as nextNavigation from "next/navigation";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";

@@ -58,7 +58,7 @@ ROUTES = frozenset({
     "/api/schedule/overview", "/api/finance/currency-audit",
     # Files (read-only through the viewed person's host item gate)
     "/api/files", "/api/files/original",
-    "/api/files/pages", "/api/files/grid", "/api/files/grid/rows", "/api/files/sheet",
+    "/api/files/pages", "/api/files/grid", "/api/files/grid/rows", "/api/files/sheet", "/api/files/doc", "/api/files/versions",
     # Assist / Autopilot / Memory / Work Log / Switches
     "/api/autopilot", "/api/autopilot/drafts", "/api/autopilot/schedules", "/api/autopilot/audit",
     "/api/autopilot/catalog", "/api/autopilot/colleagues",

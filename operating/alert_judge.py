@@ -1087,10 +1087,24 @@ def claude_call(model: str, *, seconds: float = TIMEOUT_S,
         model_ledger.record(feature, prompt=masked, ok=good, turns=turns, tokens=tokens,
                             seconds=time.monotonic() - started)
         if not good:
-            raise ModelFailed(str(reply.get("subtype") or "error") if isinstance(reply, dict)
-                              else "error")
+            raise ModelFailed(failure_reason(reply))
         return reply
     return call
+
+
+def failure_reason(reply: Any) -> str:
+    """Why a reply is no answer, in words: its subtype and, for an error reply, the CLI's own
+    error line (an error reply's ``result`` is that line, never model text). 12-17/18 three
+    runs failed as "ModelFailed: success" (an error reply's subtype), the CLI's reason lost,
+    and the judge backed off 21 h with nobody able to tell why."""
+    if not isinstance(reply, dict):
+        return "error: no JSON object came back"
+    kind = str(reply.get("subtype") or "error")
+    if reply.get("is_error") and isinstance(reply.get("result"), str):
+        return f"{kind}: {' '.join(reply['result'].split())[:160]}"
+    if not isinstance(reply.get("result"), str):
+        return f"{kind}: no result text"
+    return kind
 
 
 class ModelFailed(RuntimeError):

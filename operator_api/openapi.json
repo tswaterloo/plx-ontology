@@ -14419,21 +14419,6 @@
         "title": "DocOpen",
         "type": "object"
       },
-      "DocRestore": {
-        "additionalProperties": false,
-        "properties": {
-          "rev": {
-            "minimum": 0.0,
-            "title": "Rev",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "rev"
-        ],
-        "title": "DocRestore",
-        "type": "object"
-      },
       "DocRow": {
         "additionalProperties": false,
         "description": "One row of a document list (``operating.business_documents``), read as this reader:\nshown only when the reader may read every record it cites and holds its markings.",
@@ -14586,6 +14571,47 @@
           "content"
         ],
         "title": "DocSave",
+        "type": "object"
+      },
+      "DocSaved": {
+        "description": "A save's result: the newest version's handle and download, and every version.",
+        "properties": {
+          "download_url": {
+            "title": "Download Url",
+            "type": "string"
+          },
+          "file_id": {
+            "title": "File Id",
+            "type": "string"
+          },
+          "handle": {
+            "title": "Handle",
+            "type": "string"
+          },
+          "notes": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "versions": {
+            "default": [],
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Versions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "handle",
+          "file_id",
+          "download_url"
+        ],
+        "title": "DocSaved",
         "type": "object"
       },
       "DocumentsEvent": {
@@ -14832,6 +14858,61 @@
           "source"
         ],
         "title": "DueDate",
+        "type": "object"
+      },
+      "EditableDoc": {
+        "additionalProperties": true,
+        "description": "A document opened for editing (``operating.office_edit.editable``) at its newest version\nfor this reader (``head``), with every version.",
+        "properties": {
+          "download_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Download Url"
+          },
+          "editable": {
+            "title": "Editable",
+            "type": "boolean"
+          },
+          "handle": {
+            "title": "Handle",
+            "type": "string"
+          },
+          "head": {
+            "title": "Head",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "versions": {
+            "default": [],
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Versions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "handle",
+          "head",
+          "name",
+          "kind",
+          "editable"
+        ],
+        "title": "EditableDoc",
         "type": "object"
       },
       "EditableWorkbook": {
@@ -17266,6 +17347,34 @@
           "pages"
         ],
         "title": "FilePages",
+        "type": "object"
+      },
+      "FileVersions": {
+        "description": "A file's newest version for this reader and every version.",
+        "properties": {
+          "handle": {
+            "title": "Handle",
+            "type": "string"
+          },
+          "head": {
+            "title": "Head",
+            "type": "string"
+          },
+          "versions": {
+            "default": [],
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Versions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "handle",
+          "head"
+        ],
+        "title": "FileVersions",
         "type": "object"
       },
       "FillCitation": {
@@ -23826,6 +23935,59 @@
           "ok"
         ],
         "title": "LogoutResponse",
+        "type": "object"
+      },
+      "MadeDecided": {
+        "description": "One made file decided for the person: its name, or why it is closed to them now.",
+        "properties": {
+          "file_id": {
+            "title": "File Id",
+            "type": "string"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "withheld": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Withheld"
+          }
+        },
+        "required": [
+          "file_id"
+        ],
+        "title": "MadeDecided",
+        "type": "object"
+      },
+      "MadeDecisions": {
+        "description": "``items``: one per asked file that is one of the person's, held for them; a file\nasked for and not in ``items`` is not theirs to open (said so, never guessed).",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MadeDecided"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "MadeDecisions",
         "type": "object"
       },
       "MadeFile": {
@@ -44352,6 +44514,52 @@
         ],
         "title": "WriteWarning",
         "type": "object"
+      },
+      "operator_api__doc_api__DocRestore": {
+        "additionalProperties": false,
+        "description": "An earlier version made the newest again.",
+        "properties": {
+          "base": {
+            "maxLength": 2000,
+            "minLength": 3,
+            "title": "Base",
+            "type": "string"
+          },
+          "handle": {
+            "maxLength": 2000,
+            "minLength": 3,
+            "title": "Handle",
+            "type": "string"
+          },
+          "version": {
+            "maxLength": 2000,
+            "minLength": 3,
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "handle",
+          "base",
+          "version"
+        ],
+        "title": "DocRestore",
+        "type": "object"
+      },
+      "operator_api__living_docs__DocRestore": {
+        "additionalProperties": false,
+        "properties": {
+          "rev": {
+            "minimum": 0.0,
+            "title": "Rev",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rev"
+        ],
+        "title": "DocRestore",
+        "type": "object"
       }
     }
   },
@@ -45726,7 +45934,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/DocRestore"
+                "$ref": "#/components/schemas/operator_api__living_docs__DocRestore"
               }
             }
           },
@@ -52684,6 +52892,152 @@
         ]
       }
     },
+    "/api/files/doc": {
+      "get": {
+        "description": "A document your access opens, ready to edit in place: its newest version you saved\n(or the file itself) as the editor draws it, with every version. Not one you may open\nreads as not found; a kind this does not edit is said (422).",
+        "operationId": "doc_open_api_files_doc_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "handle",
+            "required": true,
+            "schema": {
+              "maxLength": 2000,
+              "minLength": 3,
+              "title": "Handle",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EditableDoc"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Doc Open",
+        "tags": [
+          "search"
+        ]
+      }
+    },
+    "/api/files/doc/restore": {
+      "post": {
+        "description": "Make an earlier version of the document the newest again (a new version; none is\nremoved).",
+        "operationId": "doc_restore_api_files_doc_restore_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/operator_api__doc_api__DocRestore"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocSaved"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Doc Restore",
+        "tags": [
+          "search"
+        ]
+      }
+    },
+    "/api/files/doc/save": {
+      "post": {
+        "description": "Save the editor's edits: a new version of the document kept for you only (the\nversion you edited is kept too). Refused when another save came first (409), the edit\nis not one this saves (422) or it changes nothing (422 ``unchanged``), with nothing\nwritten.",
+        "operationId": "doc_save_api_files_doc_save_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "description": "A save of the editor: the document first opened (``handle``), the version the edits were\nmade on (``base``) and the edit (``operating.office_edit.save``).",
+                "properties": {
+                  "base": {
+                    "maxLength": 2000,
+                    "minLength": 3,
+                    "title": "Base",
+                    "type": "string"
+                  },
+                  "edit": {
+                    "additionalProperties": true,
+                    "title": "Edit",
+                    "type": "object"
+                  },
+                  "handle": {
+                    "maxLength": 2000,
+                    "minLength": 3,
+                    "title": "Handle",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "handle",
+                  "base",
+                  "edit"
+                ],
+                "title": "DocEdit",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocSaved"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Doc Save",
+        "tags": [
+          "search"
+        ]
+      }
+    },
     "/api/files/grid": {
       "get": {
         "description": "A workbook your access opens now laid out as Excel shows it (every sheet, cell,\nformat, fill, border, merged cell, frozen pane and chart; ``operating.xlsx_grid``).\nNot one you may open reads as not found.",
@@ -53230,6 +53584,51 @@
           }
         },
         "summary": "Sheet Save",
+        "tags": [
+          "search"
+        ]
+      }
+    },
+    "/api/files/versions": {
+      "get": {
+        "description": "The newest version of a file you saved in the grid or the document editor, and\nevery version (the file itself first): what a viewer shows once you saved one. Not one\nyou may open reads as not found.",
+        "operationId": "file_versions_api_files_versions_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "handle",
+            "required": true,
+            "schema": {
+              "maxLength": 2000,
+              "minLength": 3,
+              "title": "Handle",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileVersions"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "File Versions",
         "tags": [
           "search"
         ]
@@ -60922,6 +61321,53 @@
           }
         },
         "summary": "Shared Made",
+        "tags": [
+          "shared"
+        ]
+      }
+    },
+    "/api/shared/made/decided": {
+      "get": {
+        "description": "The decision of many made files at once, with no picture: for each file asked\nthat is one of yours, its name (your own name for it when you renamed it here) or\n``withheld`` when a source it was made from is closed to you now, the same decision\nas the file's ``/thumb`` read. The door state is read once for the whole request,\nwhere a thumbnail read per file read it again each time it aged out (seconds each:\nthe sidebar's names took 25 s). A file you do not hold is left out.",
+        "operationId": "shared_made_decided_api_shared_made_decided_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "file",
+            "required": false,
+            "schema": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "File",
+              "type": "array"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MadeDecisions"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Shared Made Decided",
         "tags": [
           "shared"
         ]

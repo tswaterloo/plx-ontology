@@ -1,6 +1,5 @@
 "use client";
 
-import dynamic from "next/dynamic";
 import { ArrowLeft, ArrowUpRight, Bookmark, CalendarClock, ChevronDown, ChevronRight, Ellipsis, FolderOpen, Loader2, Mail } from "@/lib/icons";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";

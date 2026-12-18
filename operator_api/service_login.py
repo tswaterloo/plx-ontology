@@ -139,6 +139,7 @@ WALK_INSIDE = frozenset({
     ("DELETE", "/api/ask-docs/{doc_id}/comments/{cid}"),
     ("POST", "/api/ask-docs/{doc_id}/file"),
     ("POST", "/api/files/sheet/save"), ("POST", "/api/files/sheet/restore"),   # a new file kept for the saver only
+    ("POST", "/api/files/doc/save"), ("POST", "/api/files/doc/restore"),       # the same, a document
     ("POST", "/api/entries/{entry_id}/confirm"),
     ("POST", "/api/feedback"), ("POST", "/api/feedback/item"), ("POST", "/api/feedback/note"),
     ("POST", "/api/feedback/{feedback_id}/status"),

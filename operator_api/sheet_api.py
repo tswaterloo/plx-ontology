@@ -145,17 +145,22 @@ CHANGED = ("This workbook was saved from somewhere else since you opened it. Reo
 
 
 def _keep(backend: Any, reader: Any, root: str, base: str, name: str, data: bytes,
-          restored: Optional[str] = None) -> dict[str, Any]:
+          restored: Optional[str] = None, *, kind: Optional[str] = None,
+          source: str = "grid_edit", changed: str = CHANGED,
+          text: Optional[str] = None) -> dict[str, Any]:
     """The new version kept for ``reader`` and recorded as the newest, only while ``base`` is
     still the newest: a save another one overtook keeps no file (409)."""
     from .feedback import _ADDRESS
-    people = sorted({a.lower() for a in _ADDRESS.findall(data.decode("utf-8", "ignore"))})
+    # the addresses the file names (``text``: its words when its bytes are not text, a
+    # packaged Word or PowerPoint file)
+    said = text if text is not None else data.decode("utf-8", "ignore")
+    people = sorted({a.lower() for a in _ADDRESS.findall(said)})
 
     def make(version_of: Optional[str]) -> dict[str, Any]:
         kept = backend._uploads().prepare(
-            reader.key, name=name, kind=xlsx_edit.kind(name), data=data, target=None,
+            reader.key, name=name, kind=kind or xlsx_edit.kind(name), data=data, target=None,
             people=people, version_of=version_of, strict_version=version_of is not None,
-            source="restore" if restored else "grid_edit",
+            source="restore" if restored else source,
             label=restored or None)
         row = {"reader": reader.key, "root": root, "file_id": kept["file_id"], "from": base,
                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
@@ -164,7 +169,7 @@ def _keep(backend: Any, reader: Any, root: str, base: str, name: str, data: byte
         return row
     row = _saves(backend).commit(_keys(backend, reader), root, base, make)
     if row is None:
-        raise UserFacing("changed", CHANGED, 409)
+        raise UserFacing("changed", changed, 409)
     return {"handle": f"file:{row['file_id']}", "file_id": row["file_id"],
             "download_url": f"/api/instruct/files/{row['file_id']}"}
 

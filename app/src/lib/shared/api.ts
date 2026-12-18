@@ -176,6 +176,19 @@ export type GoneFile = { at?: string | null; conversation_id?: string | null; na
 export type MadeFiles = { items: MadeFile[]; total: number; removed?: number; not_kept?: number; not_kept_reason?: string | null; gone?: GoneFile[] };
 export const listMadeFiles = (signal?: AbortSignal, withRemoved = false) =>
   json<MadeFiles>(`${base}/made${withRemoved ? "?removed=true" : ""}`, { signal });
+/** One made file decided for you with no picture: its name, or why it is closed to you now. */
+export type MadeDecided = { file_id: string; name?: string | null; withheld?: string | null };
+/** Most files asked in one request (the address stays short); a longer list is asked in several. */
+export const DECIDE_BATCH = 40;
+/** Decide many made files at once (GET /api/shared/made/decided): a file you do not hold is left out of the answer. */
+export async function decideMadeFiles(fileIds: string[], signal?: AbortSignal): Promise<MadeDecided[]> {
+  const out: MadeDecided[] = [];
+  for (let i = 0; i < fileIds.length; i += DECIDE_BATCH) {
+    const q = fileIds.slice(i, i + DECIDE_BATCH).map((f) => `file=${encodeURIComponent(f)}`).join("&");
+    out.push(...(await json<{ items: MadeDecided[] }>(`${base}/made/decided?${q}`, { signal })).items);
+  }
+  return out;
+}
 /** Rename a made file in your library ("" = its made name again), or remove / bring it back. */
 export const markMadeFile = (fileId: string, body: { name?: string; removed?: boolean }) =>
   json<{ file_id: string; name: string; made_name: string; removed: boolean }>(`${base}/made/${encodeURIComponent(fileId)}`, { method: "PATCH", json: body });

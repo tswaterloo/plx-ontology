@@ -1,6 +1,5 @@
 "use client";
 
-import dynamic from "next/dynamic";
 import { Fragment, useState, type ReactNode } from "react";
 import { Check, Copy, Workflow } from "@/lib/icons";
 import { inlines, type Block, type Inline } from "@/lib/markdown";

@@ -1,0 +1,8 @@
+{
+  "note": "Box users whose jobs sign Spark job envelopes (docs/spark-protocol.md): each needs ~/.config/plx/spark-protocol.json naming its own copy of the box key (mode 600, owned by that user, in a 700 folder). deploy/ops/host/install.py renders both from the deploy user's own config and key and alarms when one is missing or differs (host-drift:spark-signing). @PLX_USER@ is the deploy user (spark_test, the lander, the nightly suite); plx-spark-ops runs plx-spark-health and the replica tunnel (deploy/service-users.json); root runs Spark jobs started under sudo or by a system unit without a User=. 12-17: the protocol landed with only the deploy user's config, so the other two refused every job until it was copied by hand.",
+  "signers": [
+    "@PLX_USER@",
+    "plx-spark-ops",
+    "root"
+  ]
+}

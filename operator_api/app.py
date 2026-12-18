@@ -44,6 +44,7 @@ from starlette.requests import cookie_parser
 from . import feedback as fb
 from . import notebook
 from . import sheet_api
+from . import doc_api
 from . import view_as as va
 from .door_value import DOOR_HEADER, SESSION_HEADER, SESSION_REFUSED, door_value
 from .events import EventCenter
@@ -323,7 +324,8 @@ BODY_MAX = 1024 * 1024
 # a question's JSON body: its text and history (a file is sent by upload, or inline when small)
 ASK_JSON_MAX = 64 * 1024 * 1024   # a transport guard on memory, not a read limit
 STREAMED = frozenset({"/api/ask/files",
-                      "/api/files/sheet/save"})   # reads its own body after sign-in (sheet_api)
+                      "/api/files/sheet/save",    # reads its own body after sign-in (sheet_api)
+                      "/api/files/doc/save"})     # the same, for the document editor (doc_api)
 # Threads for the synchronous routes at once (AnyIO's default is 40). A screen route's
 # thread waits on the read workers (up to its read limit), so at 40 such waits every other
 # route queued behind them, the ones that read nothing too (11-16 walk: /api/auth/config
@@ -4851,6 +4853,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                             headers={"Cache-Control": "private, no-store"})
 
     sheet_api.register(app, backend, reader)   # the editable grid (/api/files/sheet)
+    doc_api.register(app, backend, reader)     # the document editor (/api/files/doc)
 
     @app.post("/api/feedback", response_model=m.FeedbackResponse, tags=["feedback"],
               responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})

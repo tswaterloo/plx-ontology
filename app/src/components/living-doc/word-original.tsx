@@ -3,10 +3,10 @@
 // A Word original the person may open (a SharePoint file, a mail attachment) offered as a living
 // document: "Edit as document" opens it in the editor (the server reads its bytes through the
 // person's own door and refuses anything that is not a Word file); the viewer stays otherwise.
-import dynamic from "next/dynamic";
+import { fastLazy } from "@/lib/fast-lazy";
 import { useState, type ReactNode } from "react";
 
-const LivingDoc = dynamic(() => import("./living-doc").then((m) => m.LivingDoc), { ssr: false });
+const LivingDoc = fastLazy(() => import("./living-doc").then((m) => m.LivingDoc));
 
 /** The file's own name says it is a Word file (the same rule the viewer uses for every kind). */
 export function isWordName(name: string | null | undefined): boolean {

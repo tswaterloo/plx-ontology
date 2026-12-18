@@ -188,7 +188,8 @@ def title_of(doc: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------- Markdown in
 
 _INLINE = re.compile(
-    r"(?P<code>`+)(?P<codetext>.+?)(?P=code)"
+    r"\\(?P<esc>[!-/:-@\[-`{-~])"
+    r"|(?P<code>`+)(?P<codetext>.+?)(?P=code)"
     r"|\[(?P<ltext>[^\]]+)\]\((?P<href>[^)\s]+)(?:\s+\"[^\"]*\")?\)"
     r"|<(?P<auto>https?://[^>\s]+)>"
     r"|(?P<bi>\*\*\*|___)(?P<bitext>.+?)(?P=bi)"
@@ -216,7 +217,9 @@ def inline_markdown(text: str, marks: Sequence[Mapping[str, Any]] = ()) -> list[
         if m.start() > pos:
             out.append(_text(text[pos:m.start()], marks))
         g = m.groupdict()
-        if g["code"]:
+        if g["esc"] is not None:
+            out.append(_text(g["esc"], marks))
+        elif g["code"]:
             out.append(_text(g["codetext"], [*marks, {"type": "code"}]))
         elif g["ltext"] is not None:
             href = g["href"]
@@ -239,7 +242,7 @@ def inline_markdown(text: str, marks: Sequence[Mapping[str, Any]] = ()) -> list[
         pos = m.end()
     if pos < len(text):
         out.append(_text(text[pos:], marks))
-    return [n for n in out if n.get("type") != "text" or n["text"]]
+    return _merge([n for n in out if n.get("type") != "text" or n["text"]])
 
 
 _LIST = re.compile(r"^(?P<ind>[ \t]*)(?P<mark>[-*+]|\d{1,9}[.)])[ \t]+(?P<rest>.*)$")
@@ -273,73 +276,82 @@ def _md_blocks(lines: list[str]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     i, n = 0, len(lines)
     while i < n:
-        line = lines[i]
-        if not line.strip():
+        if not lines[i].strip():
             i += 1
             continue
-        fence = _FENCE.match(line)
-        if fence:
-            f = fence.group("f")
-            body: list[str] = []
-            i += 1
-            while i < n and not lines[i].strip().startswith(f):
-                body.append(lines[i])
-                i += 1
-            i += 1
-            node: dict[str, Any] = {"type": "codeBlock", "attrs": {"language": fence.group("lang") or None}}
-            if "\n".join(body):
-                node["content"] = [_text("\n".join(body))]
-            out.append(node)
-            continue
-        head = _HEAD.match(line)
-        if head:
-            out.append({"type": "heading", "attrs": {"level": len(head.group("h"))},
-                        **({"content": c} if (c := inline_markdown(head.group("t"))) else {})})
-            i += 1
-            continue
-        if _HR.match(line):
-            out.append({"type": "horizontalRule"})
-            i += 1
-            continue
-        if "|" in line and i + 1 < n and _TABLE_SEP.match(lines[i + 1]):
-            rows = [_cells(line)]
-            i += 2
-            while i < n and lines[i].strip() and "|" in lines[i]:
-                rows.append(_cells(lines[i]))
-                i += 1
-            width = max(len(r) for r in rows)
-            trs = []
-            for ri, r in enumerate(rows):
-                cell = "tableHeader" if ri == 0 else "tableCell"
-                trs.append({"type": "tableRow", "content": [
-                    {"type": cell, "content": [_para(inline_markdown(c))]}
-                    for c in r + [""] * (width - len(r))]})
-            out.append({"type": "table", "content": trs})
-            continue
-        if line.lstrip().startswith(">"):
-            body = []
-            while i < n and lines[i].lstrip().startswith(">"):
-                body.append(re.sub(r"^[ \t]*>[ \t]?", "", lines[i]))
-                i += 1
-            out.append({"type": "blockquote", "content": _md_blocks(body) or [_para([])]})
-            continue
-        if _LIST.match(line):
-            node, i = _md_list(lines, i)
-            out.append(node)
-            continue
-        para = [line.strip()]
-        i += 1
-        while i < n and lines[i].strip() and not (
-                _HEAD.match(lines[i]) or _FENCE.match(lines[i]) or _LIST.match(lines[i])
-                or lines[i].lstrip().startswith(">") or _HR.match(lines[i])
-                or ("|" in lines[i] and i + 1 < n and _TABLE_SEP.match(lines[i + 1]))):
-            para.append(lines[i].strip())
-            i += 1
-        out.append(_para(inline_markdown("\n".join(para))))
+        node, i = markdown_block(lines, i)
+        out.append(node)
     return out
 
 
-def _md_list(lines: list[str], i: int) -> tuple[dict[str, Any], int]:
+_SETEXT = re.compile(r"^ {0,3}(?P<u>=+|-+)[ \t]*$")
+
+
+def markdown_block(lines: list[str], i: int, item_spans: Optional[list[tuple[int, int]]] = None) -> tuple[dict[str, Any], int]:
+    """The block starting at line ``i`` (not blank) and the line after it; a list's items' own
+    lines go in ``item_spans`` when given."""
+    n = len(lines)
+    line = lines[i]
+    fence = _FENCE.match(line)
+    if fence:
+        f = fence.group("f")
+        body: list[str] = []
+        i += 1
+        while i < n and not lines[i].strip().startswith(f):
+            body.append(lines[i])
+            i += 1
+        i += 1
+        node: dict[str, Any] = {"type": "codeBlock", "attrs": {"language": fence.group("lang") or None}}
+        if "\n".join(body):
+            node["content"] = [_text("\n".join(body))]
+        return node, min(i, n)
+    head = _HEAD.match(line)
+    if head:
+        return {"type": "heading", "attrs": {"level": len(head.group("h"))},
+                **({"content": c} if (c := inline_markdown(head.group("t"))) else {})}, i + 1
+    if _HR.match(line):
+        return {"type": "horizontalRule"}, i + 1
+    if "|" in line and i + 1 < n and _TABLE_SEP.match(lines[i + 1]):
+        rows = [_cells(line)]
+        i += 2
+        while i < n and lines[i].strip() and "|" in lines[i]:
+            rows.append(_cells(lines[i]))
+            i += 1
+        width = max(len(r) for r in rows)
+        trs = []
+        for ri, r in enumerate(rows):
+            cell = "tableHeader" if ri == 0 else "tableCell"
+            trs.append({"type": "tableRow", "content": [
+                {"type": cell, "content": [_para(inline_markdown(c))]}
+                for c in r + [""] * (width - len(r))]})
+        return {"type": "table", "content": trs}, i
+    if line.lstrip().startswith(">"):
+        quoted = []
+        while i < n and lines[i].lstrip().startswith(">"):
+            quoted.append(re.sub(r"^[ \t]*>[ \t]?", "", lines[i]))
+            i += 1
+        return {"type": "blockquote", "content": _md_blocks(quoted) or [_para([])]}, i
+    if _LIST.match(line):
+        return _md_list(lines, i, item_spans)
+    para = [line.strip()]
+    i += 1
+    while i < n and lines[i].strip() and not (
+            _HEAD.match(lines[i]) or _FENCE.match(lines[i]) or _LIST.match(lines[i])
+            or lines[i].lstrip().startswith(">") or _HR.match(lines[i])
+            or ("|" in lines[i] and i + 1 < n and _TABLE_SEP.match(lines[i + 1]))):
+        if _SETEXT.match(lines[i]):
+            break
+        para.append(lines[i].strip())
+        i += 1
+    # a paragraph underlined with === or --- is a heading (CommonMark's setext heading)
+    if i < n and (setext := _SETEXT.match(lines[i])):
+        return {"type": "heading", "attrs": {"level": 1 if setext.group("u")[0] == "=" else 2},
+                **({"content": c} if (c := inline_markdown("\n".join(para))) else {})}, i + 1
+    return _para(inline_markdown("\n".join(para))), i
+
+
+def _md_list(lines: list[str], i: int, item_spans: Optional[list[tuple[int, int]]] = None) -> tuple[dict[str, Any], int]:
+    """A list from line ``i``; ``item_spans`` (when given) gets each item's own lines (start, end)."""
     first = _LIST.match(lines[i])
     assert first is not None
     base = _indent(first.group("ind"))
@@ -351,6 +363,7 @@ def _md_list(lines: list[str], i: int) -> tuple[dict[str, Any], int]:
         m = _LIST.match(lines[i])
         if not m or _indent(m.group("ind")) != base or m.group("mark")[0].isdigit() != ordered:
             break
+        item_start = i
         rest = m.group("rest")
         tm = _TASK.match(rest) if task else None
         if task and not tm:
@@ -369,7 +382,11 @@ def _md_list(lines: list[str], i: int) -> tuple[dict[str, Any], int]:
                 break
             ind = _indent(re.match(r"^[ \t]*", nxt).group(0))
             if ind > base:
-                child.append(nxt[min(len(nxt) - len(nxt.lstrip()), base + 2):] if not child and not _LIST.match(nxt) else nxt)
+                if not child and not (_LIST.match(nxt) or _HEAD.match(nxt.strip()) or _FENCE.match(nxt)
+                                      or nxt.lstrip().startswith(">") or _HR.match(nxt)):
+                    text_lines.append(nxt.strip())   # the item's own paragraph, continued
+                else:
+                    child.append(nxt)
                 i += 1
             elif not _LIST.match(nxt) and not child and not _HEAD.match(nxt):
                 text_lines.append(nxt.strip())   # a lazy continuation line
@@ -383,6 +400,8 @@ def _md_list(lines: list[str], i: int) -> tuple[dict[str, Any], int]:
             items.append({"type": "taskItem", "attrs": {"checked": tm.group("x").lower() == "x"}, "content": content})
         else:
             items.append({"type": "listItem", "content": content})
+        if item_spans is not None:
+            item_spans.append((item_start, i))
         while i < n and not lines[i].strip() and i + 1 < n and (m2 := _LIST.match(lines[i + 1])) \
                 and _indent(m2.group("ind")) == base:
             i += 1   # a loose list: the blank line between items
@@ -420,16 +439,24 @@ def _md_inline(nodes: Iterable[Mapping[str, Any]]) -> str:
             t = f"`{t}`"
         else:
             t = re.sub(r"([\\`*_\[\]])", r"\\\1", t)
+            # a literal ~~ or == would read back as strikethrough or highlight
+            t = t.replace("~~", "\\~\\~").replace("==", "\\=\\=")
         if "bold" in kinds:
             t = f"**{t}**"
         if "italic" in kinds:
             t = f"*{t}*"
         if "strike" in kinds:
             t = f"~~{t}~~"
+        if "highlight" in kinds:
+            t = f"=={t}=="
         if "link" in kinds:
             t = f"[{t}]({(kinds['link'].get('attrs') or {}).get('href', '')})"
         out.append(t)
     return "".join(out)
+
+
+# a paragraph's first characters that Markdown reads as a block of another kind
+_BLOCK_START = re.compile(r"^(#{1,6}[ \t]|>|[-+*][ \t]|\d{1,9}[.)][ \t]|[-*_]([ \t]*[-*_]){2,}[ \t]*$|=+[ \t]*$|`{3,}|~{3,})")
 
 
 def to_markdown(doc: Mapping[str, Any]) -> str:
@@ -441,7 +468,11 @@ def _md_block(node: Mapping[str, Any], ind: str) -> Optional[str]:
     kind = node.get("type")
     content = node.get("content") or []
     if kind == "paragraph":
-        return ind + _md_inline(content)
+        text = _md_inline(content)
+        if _BLOCK_START.match(text):
+            # an ordered list's mark is escaped at its dot (a digit is no escape)
+            text = re.sub(r"^(\d+)([.)])", r"\1\\\2", text) if text[:1].isdigit() else "\\" + text
+        return ind + text
     if kind == "heading":
         return "#" * int((node.get("attrs") or {}).get("level") or 1) + " " + _md_inline(content)
     if kind == "codeBlock":
@@ -465,10 +496,12 @@ def _md_block(node: Mapping[str, Any], ind: str) -> Optional[str]:
                 mark = "- [x] " if (item.get("attrs") or {}).get("checked") else "- [ ] "
             else:
                 mark = "- "
-            parts = [b for b in (_md_block(c, "") for c in item.get("content") or []) if b is not None]
-            body = "\n".join(parts).split("\n")
+            kids = [(c.get("type"), b) for c in item.get("content") or [] if (b := _md_block(c, "")) is not None]
+            # a later paragraph of the item is its own paragraph: a blank line before it
+            body = "".join(("\n\n" if t == "paragraph" else "\n") + b if k else b
+                           for k, (t, b) in enumerate(kids)).split("\n")
             pad = " " * len(mark)
-            lines.append(ind + mark + body[0] + "".join("\n" + ind + pad + ln for ln in body[1:]))
+            lines.append(ind + mark + body[0] + "".join("\n" + (ind + pad + ln if ln else "") for ln in body[1:]))
         return "\n".join(lines)
     if kind == "table":
         rows = [[_md_inline_cell(c) for c in r.get("content") or []] for r in content]

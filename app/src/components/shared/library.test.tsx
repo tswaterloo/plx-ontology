@@ -5,11 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MadeFile, SharedItem } from "@/lib/shared/api";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn(), replace: vi.fn() }) }));
-vi.mock("next/dynamic", () => ({
-  default: () =>
-    function Panel({ artifact }: { artifact: { title: string; documents: { artifact_url?: string; download_url: string }[] } }) {
-      return <div data-testid="side-panel">{`${artifact.title}|${artifact.documents[0].artifact_url ?? artifact.documents[0].download_url}`}</div>;
-    },
+vi.mock("@/components/ask-side-panel", () => ({
+  AskSidePanelContent: function Panel({ artifact }: { artifact: { title: string; documents: { artifact_url?: string; download_url: string }[] } }) {
+    return <div data-testid="side-panel">{`${artifact.title}|${artifact.documents[0].artifact_url ?? artifact.documents[0].download_url}`}</div>;
+  },
 }));
 
 const api = vi.hoisted(() => ({
@@ -78,7 +77,7 @@ const visibleCards = (el: HTMLElement) => within(el).getAllByTestId("library-car
 describe("Library", () => {
   // 12-15 walk: "robertet" found nothing while four "Robertet Sage" cards showed (the search read
   // only the listing's name, which a file whose access is checked by its card does not have yet)
-  it("search matches what each card shows, any case: its own title, file name and type word", async () => {
+  it("search matches what each card shows, any case: its name, file name and type word", async () => {
     serve([
       made("rb", { decided: false, name: null, chat_title: null }),
       made("pg", { name: "growth.html", kind: "html" }),
@@ -90,15 +89,15 @@ describe("Library", () => {
     );
     render(<Library />);
     const created = await screen.findByTestId("library-created");
-    await waitFor(() => expect(within(created).getByText("Robertet Sage costs 2025")).toBeInTheDocument(), { timeout: 5000 });
+    await waitFor(() => expect(within(created).getByText("q3-costs")).toBeInTheDocument(), { timeout: 5000 });
     const search = screen.getByTestId("library-search");
     const shownTitles = () => visibleCards(created).map((c) => c.textContent ?? "");
-    for (const [q, want] of [["robertet", 1], ["ROBERTET sage", 1], ["q3-costs", 1], ["spreadsheet", 1], ["page", 1], ["robertet page", 0]] as const) {
+    for (const [q, want] of [["Q3-COSTS", 1], ["q3-costs.xlsx", 1], ["spreadsheet", 1], ["page", 1], ["q3 page", 0]] as const) {
       fireEvent.change(search, { target: { value: q } });
       expect(shownTitles().length, q).toBe(want);
     }
-    fireEvent.change(search, { target: { value: "robertet" } });
-    expect(shownTitles()[0]).toContain("Robertet Sage costs 2025");
+    fireEvent.change(search, { target: { value: "q3-costs" } });
+    expect(shownTitles()[0]).toContain("q3-costs");
     expect(within(screen.getByTestId("library-referenced")).getByText("Nothing here matches that.")).toBeInTheDocument();
     fireEvent.change(search, { target: { value: "croda" } });
     expect(visibleCards(screen.getByTestId("library-referenced"))).toHaveLength(1);
@@ -256,12 +255,13 @@ describe("Library", () => {
     expect(within(rows[1]).getByRole("link", { name: "Open chat" })).toHaveAttribute("href", "/ask?c=c_two");
   });
 
-  it("names the file under a card whose title is the document's own first line, so like titles are told apart", async () => {
-    serve([made("q1", { name: "Quotation - Lake Louise MC3055.pdf", kind: "pdf" }), made("q2", { name: "PLX quote Q0612.pdf", kind: "pdf" })]);
+  it("calls a file the same everywhere: its own file name less the extension, never the title written inside it", async () => {
+    serve([made("q1", { name: "Quotation - Lake Louise MC3055.pdf", kind: "pdf" }), made("q2", { name: "PLX quote Q0612.pdf", kind: "pdf" }), made("q3", { name: "Plan v1.2", made_name: "old.docx" })]);
     api.fetchApiFile.mockImplementation(() => Promise.resolve(png({ "x-thumb-title": "QUOTATION" })));
     render(<Library />);
-    await waitFor(() => expect(screen.getAllByText("QUOTATION")).toHaveLength(2), { timeout: 5000 });
-    expect(screen.getByText("PDF · Quotation - Lake Louise MC3055 · Edited 3h ago")).toBeInTheDocument();
-    expect(screen.getByText("PDF · PLX quote Q0612 · Edited 3h ago")).toBeInTheDocument();
+    expect(await screen.findByText("Quotation - Lake Louise MC3055")).toBeInTheDocument();
+    expect(screen.getByText("PLX quote Q0612")).toBeInTheDocument();
+    expect(screen.getByText("Plan v1.2")).toBeInTheDocument();
+    expect(screen.queryByText("QUOTATION")).toBeNull();
   });
 });

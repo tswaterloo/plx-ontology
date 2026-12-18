@@ -139,6 +139,8 @@ describe("AskSidePanelContent lightbox, 2-row header, and clipboard safety", () 
     const lightbox = await screen.findByTestId("side-panel-lightbox");
     expect(within(lightbox).getByTestId("sheet-editor-stub")).toHaveTextContent("file:f_0123456789abcdef01234567|");
     expect(within(lightbox).queryByTestId("side-panel-edit")).toBeNull();
+    // the editor carries its own Download: the header's is not drawn beside it (one, not two)
+    expect(within(lightbox).queryByTestId("spreadsheet-download")).toBeNull();
     await user.click(within(lightbox).getByTestId("close-side-panel"));
     await waitFor(() => expect(screen.queryByTestId("side-panel-lightbox")).toBeNull());
     expect(screen.queryByTestId("sheet-editor-stub")).toBeNull();
@@ -146,13 +148,16 @@ describe("AskSidePanelContent lightbox, 2-row header, and clipboard safety", () 
     await user.click(screen.getByTestId("side-panel-expand"));
     const again = await screen.findByTestId("side-panel-lightbox");
     expect(within(again).queryByTestId("sheet-editor-stub")).toBeNull();
+    expect(within(again).getByTestId("spreadsheet-download")).toBeInTheDocument();   // the viewer keeps its Download
   });
 
-  it("has no Edit for a file the editor does not open (a CSV, a document)", async () => {
-    for (const [name, kind] of [["export.csv", "csv"], ["Memo.docx", "docx"]] as const) {
+  it("has Edit for every kind an editor opens (a workbook, a document, a deck, a PDF, text) and none for a CSV", async () => {
+    for (const [name, kind, edits] of [["export.csv", "csv", false], ["Memo.docx", "docx", true], ["Deck.pptx", "pptx", true],
+      ["COA.pdf", "pdf", true], ["Notes.md", "md", true]] as const) {
       const { unmount } = render(<AskSidePanelContent artifact={{ ...DOC_ARTIFACT, id: name, title: name,
         documents: [{ name, kind, size: 10, download_url: "/api/instruct/files/f_0123456789abcdef01234567" }] }} />);
-      expect(screen.queryByTestId("side-panel-edit")).toBeNull();
+      if (edits) expect(screen.getByTestId("side-panel-edit")).toBeInTheDocument();
+      else expect(screen.queryByTestId("side-panel-edit")).toBeNull();
       unmount();
     }
   });

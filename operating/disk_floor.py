@@ -56,3 +56,22 @@ def mount_floor_bytes(mount: str, environ: Mapping[str, str] = os.environ) -> in
     if gb < 0 or not math.isfinite(gb * 1024 ** 3):
         gb = DISK_FLOOR_GB.get(mount, DISK_FLOOR_GB["/"])
     return int(gb * 1024 ** 3)
+
+
+# A ZFS pool's floor is a share of the pool, not a fixed size: ZFS allocation slows sharply
+# once a pool is ~80% full (the ZFS plan record, "ZFS needs 20%
+# free"), and the pool grows when its vdev does (the plan's step 6 takes it from a 600 GB
+# file to the whole /data disk), so a fixed number would be wrong after that step.
+# ``PLX_DISK_FLOOR_GB_ZFS_<POOL>`` overrides one pool.
+ZFS_FREE_SHARE = 0.20
+
+
+def zfs_floor_bytes(pool: str, pool_size: int, environ: Mapping[str, str] = os.environ) -> int:
+    """The floor of ZFS pool `pool` of `pool_size` bytes: ``ZFS_FREE_SHARE`` of it."""
+    try:
+        gb = float(environ.get(f"PLX_DISK_FLOOR_GB_ZFS_{pool.upper()}", ""))
+    except ValueError:
+        gb = -1.0
+    if gb < 0 or not math.isfinite(gb * 1024 ** 3):
+        return int(pool_size * ZFS_FREE_SHARE)
+    return int(gb * 1024 ** 3)

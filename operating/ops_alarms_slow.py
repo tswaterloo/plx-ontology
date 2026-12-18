@@ -43,7 +43,8 @@ FORECAST_TIERS = ((3, "critical"), (7, "high"))   # days left -> level; else war
 # completed days' lows over ``CAPACITY_WINDOW_DAYS`` and over ``CAPACITY_RECENT_DAYS``.
 CAPACITY_KEEP_DAYS, CAPACITY_WINDOW_DAYS, CAPACITY_RECENT_DAYS = 400, 28, 7
 CAPACITY_MIN_DAYS = 7
-CAPACITY_DISKS = ("/", "/data", "/data2")
+# "postgres": the disk of the data directory (``pg_disk``; the ZFS pool since 12-17)
+CAPACITY_DISKS = ("/", "/data", "/data2", "postgres")
 
 
 def disk_usage(path: str) -> tuple[int, int]:
@@ -52,21 +53,92 @@ def disk_usage(path: str) -> tuple[int, int]:
     return found.used, found.free
 
 
-PG_SIZE_SQL = "SELECT pg_database_size(current_database())"
+# The Postgres forecast reads the disk its data directory is on, in bytes on that disk.
+# 12-18: it read pg_database_size (logical bytes, counting the plx_data2 tablespace on /data2
+# and every byte ZFS compresses ~2.3x away) against the free space of /data, while the data
+# directory is the ZFS dataset plx/pg mounted below /data/pg (a directory only postgres may
+# enter): "about 11 GB/day, 5 days left" while the pool had 311 GB available and grew
+# ~1.3 GB/day on disk.
+PG_DATA_DIR_SQL = "SELECT current_setting('data_directory')"
+MOUNTINFO = "/proc/self/mountinfo"
+# the unit's PATH has no sbin; the ZFS userland is installed to /usr/local/sbin
+ZFS_PATH = "/usr/local/sbin:/usr/sbin:/sbin"
 
 
-def pg_size(dsn: str) -> int:
-    import psycopg  # optional
-    with psycopg.connect(dsn, connect_timeout=5) as conn:
-        return int(conn.execute(PG_SIZE_SQL).fetchone()[0])
+def mount_entry(path: str, mountinfo: str) -> tuple[str, str, str]:
+    """(mount point, file system type, source) of the mount holding `path`, from the text
+    of /proc/self/mountinfo: the longest mount point that is `path` or one of its parents.
+    No stat of `path` (the data directory is readable by postgres only); the last mount
+    over a point wins, as the kernel's does."""
+    if not os.path.isabs(path):
+        raise LookupError(f"not an absolute path: {path!r}")
+    best: Optional[tuple[str, str, str]] = None
+    target = os.path.normpath(path)
+    for line in mountinfo.splitlines():
+        head, sep, tail = line.partition(" - ")
+        fields, rest = head.split(), tail.split()
+        if not sep or len(fields) < 5 or len(rest) < 2:
+            continue
+        point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4])
+        inside = point == "/" or target == point or target.startswith(point.rstrip("/") + "/")
+        if inside and (best is None or len(point) >= len(best[0])):
+            best = (point, rest[0], rest[1])
+    if best is None:
+        raise LookupError(f"no mount holds {path}")
+    return best
+
+
+def _zfs(argv: Sequence[str], run: Optional[Callable[[Sequence[str]], str]]) -> list[int]:
+    """The numbers of one ``zfs``/``zpool ... -Hp -o`` line (exact bytes)."""
+    if run is None:
+        tool = shutil.which(argv[0], path=os.environ.get("PATH", "") + ":" + ZFS_PATH)
+        if tool is None:
+            raise FileNotFoundError(f"{argv[0]} not found")
+        run = lambda a: subprocess.run([tool, *a[1:]], capture_output=True, text=True,  # noqa: E731
+                                       timeout=20, check=True).stdout
+    return [int(x) for x in run(argv).split()]
+
+
+def pg_disk(dsn: str, environ: Mapping[str, str],
+            run: Optional[Callable[[Sequence[str]], str]] = None,
+            mountinfo: Optional[str] = None) -> dict[str, Any]:
+    """{used, free, floor, where} in bytes on the disk that holds the Postgres data directory
+    (``PLX_OPS_PG_DATA_DIR``, else the server's own ``data_directory``). On ZFS: ``used`` is
+    the pool's allocated bytes (every dataset of the pool spends the same free space),
+    ``free`` the dataset's available bytes, ``floor`` the pool's
+    (``disk_floor.zfs_floor_bytes``); elsewhere the mount's own figures and floor. Raises
+    when any of it cannot be read: a guessed disk is never sampled."""
+    from operating.disk_floor import mount_floor_bytes, zfs_floor_bytes
+    data_dir = environ.get(PG_DATA_ENV)
+    if not data_dir:
+        import psycopg  # optional
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            data_dir = str(conn.execute(PG_DATA_DIR_SQL).fetchone()[0])
+    if mountinfo is None:
+        mountinfo = Path(MOUNTINFO).read_text()
+    point, fstype, source = mount_entry(data_dir, mountinfo)
+    if fstype == "zfs":
+        pool = source.split("/")[0]
+        (free,) = _zfs(["zfs", "list", "-Hp", "-o", "available", source], run)
+        size, alloc = _zfs(["zpool", "list", "-Hp", "-o", "size,allocated", pool], run)
+        return {"used": alloc, "free": free, "floor": zfs_floor_bytes(pool, size, environ),
+                "where": f"ZFS {source} (pool {pool})"}
+    found = shutil.disk_usage(point)
+    return {"used": found.used, "free": found.free,
+            "floor": mount_floor_bytes(point, environ), "where": point}
 
 
 TABLES_EVERY_HOURS, TABLES_TOP, GROWERS_SHOWN = 6, 60, 3
 # the largest tables and materialized views by their whole size (heap, indexes, TOAST): a
 # catalog read, no table scanned
+# only the tables stored in the data directory (pg_default): the Postgres forecast is that
+# disk's, and a table in another tablespace (raw_store on /data2) grows another disk
 PG_TABLES_SQL = """SELECT n.nspname || '.' || c.relname, pg_total_relation_size(c.oid)
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('r', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND coalesce(nullif(c.reltablespace, 0),
+               (SELECT dattablespace FROM pg_database WHERE datname = current_database()))
+      = (SELECT oid FROM pg_tablespace WHERE spcname = 'pg_default')
 ORDER BY 2 DESC LIMIT %s"""
 
 
@@ -205,23 +277,29 @@ def growth_rate(points: Sequence[tuple[float, float]]) -> tuple[float, float, fl
     return max(net, typical), net, typical
 
 
-def growth_floors(environ: Mapping[str, str]) -> dict[str, float]:
+def growth_floors(environ: Mapping[str, str],
+                  pg_disk_: Optional[Mapping[str, Any]] = None) -> dict[str, float]:
     """The floor (bytes) of each forecast target's file system: the one table in
-    ``operating.disk_floor`` (``/data``'s is the disk budget's)."""
+    ``operating.disk_floor`` (``/data``'s is the disk budget's); Postgres's is the one its
+    last disk reading found (``pg_disk``), absent until there is one."""
     from operating.disk_floor import disk_floor_bytes, mount_floor_bytes
-    return {"/data": float(disk_floor_bytes(environ.get(DISK_ENV) or "/data", environ)),
-            "/data2": float(mount_floor_bytes("/data2", environ)),
-            "/": float(disk_floor_bytes("/", environ)),
-            "postgres": float(disk_floor_bytes(environ.get(PG_DATA_ENV) or "/data/pg",
-                                               environ))}
+    out = {"/data": float(disk_floor_bytes(environ.get(DISK_ENV) or "/data", environ)),
+           "/data2": float(mount_floor_bytes("/data2", environ)),
+           "/": float(disk_floor_bytes("/", environ))}
+    if pg_disk_ and pg_disk_.get("floor") is not None:
+        out["postgres"] = float(pg_disk_["floor"])
+    return out
 
 
 def growth_sample(held: dict[str, Any], now: datetime, probes: "Probes",
                   environ: Mapping[str, str], dsn: Optional[str]) -> dict[str, Any]:
     """Adds one sample per target (data, mounted cold volume, root, Postgres) when the last
     is ``GROWTH_EVERY_MINUTES`` old; keeps ``GROWTH_KEEP_DAYS``. A sample is
-    ``[epoch, used, free]``; for Postgres ``used`` is the database's size and ``free`` its
-    data directory's filesystem's free space. An unreadable target adds nothing."""
+    ``[epoch, used, free]`` in bytes on that disk; Postgres's is ``pg_disk``'s (the disk
+    of its data directory), kept in ``held["pg_disk"]`` with where it was read and its
+    floor. When that place changes (a move to another disk or pool) the Postgres series
+    and its daily lows start again: two disks' bytes are never one trend. An unreadable
+    target adds nothing; Postgres's says why in ``held["pg_disk"]["error"]``."""
     growth: dict[str, list[list[float]]] = {k: list(v) for k, v in
                                             (held.get("growth") or {}).items()}
     stamp = now.timestamp()
@@ -232,8 +310,7 @@ def growth_sample(held: dict[str, Any], now: datetime, probes: "Probes",
     if os.path.ismount("/data2"):
         targets_["/data2"] = lambda: probes.disk_usage("/data2")
     if dsn:
-        pg_dir = environ.get(PG_DATA_ENV) or "/data/pg"
-        targets_["postgres"] = lambda: (probes.pg_size(dsn), probes.disk_usage(pg_dir)[1])
+        targets_["postgres"] = lambda: _pg_disk_sample(held, probes, environ, dsn, growth)
     for name, read in targets_.items():
         series = growth.setdefault(name, [])
         if series and stamp - series[-1][0] < GROWTH_EVERY_MINUTES * 60:
@@ -242,9 +319,26 @@ def growth_sample(held: dict[str, Any], now: datetime, probes: "Probes",
             used, free = read()
         except Exception:  # noqa: BLE001 - a probe that cannot answer adds no sample
             continue
-        series.append([stamp, float(used), float(free)])
+        growth[name].append([stamp, float(used), float(free)])
     keep = stamp - GROWTH_KEEP_DAYS * 86400
     return {k: [p for p in v if p[0] >= keep] for k, v in growth.items()}
+
+
+def _pg_disk_sample(held: dict[str, Any], probes: "Probes", environ: Mapping[str, str],
+                    dsn: str, growth: dict[str, list[list[float]]]) -> tuple[int, int]:
+    before = held.get("pg_disk") or {}
+    try:
+        found = dict(probes.pg_disk(dsn, environ))
+    except Exception as exc:  # noqa: BLE001 - said in the forecast, no sample added
+        held["pg_disk"] = {**before, "error": f"{type(exc).__name__}: {exc}"[:200]}
+        raise
+    if found.get("where") != before.get("where"):
+        growth["postgres"] = []
+        lows = held.get("capacity_lows")
+        if isinstance(lows, dict):
+            lows.pop("postgres", None)
+    held["pg_disk"] = {"where": found["where"], "floor": found["floor"]}
+    return found["used"], found["free"]
 
 
 def table_sample(held: dict[str, Any], now: datetime, read: Callable[[], dict[str, int]]
@@ -265,15 +359,22 @@ def table_sample(held: dict[str, Any], now: datetime, read: Callable[[], dict[st
 
 
 def top_growers(series: Sequence[Sequence[Any]], now: datetime) -> list[tuple[str, float]]:
-    """(table, bytes a day) of the tables that grew most between the window's first sample
-    and the newest (at least a day apart), largest first; [] with less than a day."""
+    """(table or folder, bytes a day) of those that grew most from their first sample in the
+    window to the newest (at least a day apart), largest first; [] with less than a day.
+    One that arrived inside the window is measured from its first sample, never from 0: its
+    arrival is a step, not a rate (12-18: the Postgres pool's 600 GB file, written once on
+    12-17 and the same size since, read as "/data/zfs +218.1 GB/day")."""
     since = now.timestamp() - GROWTH_WINDOW_DAYS * 86400
     points = [x for x in series if x[0] >= since]
     if len(points) < 2 or points[-1][0] - points[0][0] < 86400:
         return []
-    days = (points[-1][0] - points[0][0]) / 86400
-    first, last = points[0][1], points[-1][1]
-    grown = [(name, (size - first.get(name, 0)) / days) for name, size in last.items()]
+    end, last = points[-1][0], points[-1][1]
+    grown = []
+    for name, size in last.items():
+        start = next(x for x in points if name in x[1])
+        if end - start[0] < 86400:
+            continue    # arrived under a day ago: no rate yet
+        grown.append((name, (size - start[1][name]) / ((end - start[0]) / 86400)))
     return sorted([g for g in grown if g[1] > 0], key=lambda g: -g[1])[:GROWERS_SHOWN]
 
 
@@ -285,7 +386,8 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
                     t: Mapping[str, float],
                     floors: Optional[Mapping[str, float]] = None,
                     growers: Sequence[tuple[str, Optional[float]]] = (),
-                    dir_growers: Sequence[tuple[str, Optional[float]]] = ()) -> list[Check]:
+                    dir_growers: Sequence[tuple[str, Optional[float]]] = (),
+                    pg_disk_: Optional[Mapping[str, Any]] = None) -> list[Check]:
     """``disk_forecast:<target>``: the box's disk alarm (owner 12-15: it replaced the
     percentage-used warning): the days left until its free space reaches the floor of its
     file system (``floors``: target -> bytes, ``operating.disk_floor``, the line under which
@@ -295,7 +397,8 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
     breach under ``disk_forecast_days`` (10; high under 7, critical under 3; already under
     the floor is 0 days). Above the floor, unknown while there are fewer than ``GROWTH_MIN_SAMPLES``
     samples over ``GROWTH_MIN_SPAN_HOURS``. ``growers`` (``top_growers``) are named in the
-    Postgres forecast: the tables to look at first."""
+    Postgres forecast: the tables to look at first. ``pg_disk_`` (``held["pg_disk"]``) names
+    the disk the Postgres forecast read; a failed read is said, unknown, never skipped."""
     bound = t["disk_forecast_days"]
     out = []
     since = now.timestamp() - GROWTH_WINDOW_DAYS * 86400
@@ -306,10 +409,14 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
         key = f"disk_forecast:{name}"
         floor = float((floors or {}).get(name) or 0.0)
         # A measured floor breach needs no trend history.
+        failed = (pg_disk_ or {}).get("error") if name == "postgres" else None
         if not points or (points[-1][2] > floor and (
                 len(points) < GROWTH_MIN_SAMPLES or
                 points[-1][0] - points[0][0] < GROWTH_MIN_SPAN_HOURS * 3600)):
-            if name != "postgres" or points:
+            if failed:
+                out.append(_check(key, None, bound, None, "days",
+                                  f"the Postgres data directory's disk is unreadable ({failed})"))
+            elif name != "postgres" or points:
                 out.append(_check(key, None, bound, None, "days", "collecting samples"))
             continue
         rate, net, typical = growth_rate([(p[0], p[1]) for p in points])
@@ -319,7 +426,9 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
         gb_net, gb_typical = round(net / 1024 ** 3, 1), round(typical / 1024 ** 3, 1)
         basis = (f"typical hourly growth; net {gb_net:+,.1f} GB/day after frees"
                  if gb_typical > gb_net else "")
-        what = "the Postgres database's disk" if name == "postgres" else name
+        where = (pg_disk_ or {}).get("where") if name == "postgres" else None
+        what = (f"the Postgres database's disk ({where})" if where else
+                "the Postgres database's disk" if name == "postgres" else name)
         line = f"its {_gb(floor)} floor" if floor else "full"
         note = _swing_note(points) if name == "/data" else ""
         if free <= floor:
@@ -347,6 +456,8 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
                       + (f"; {basis}" if basis else "") + ")")
         if note:
             detail += "; " + note
+        if failed:
+            detail += f"; its newest reading failed ({failed})"
         if name in ("/data", "postgres"):
             named = growers if name == "postgres" else dir_growers
             if named:
@@ -630,8 +741,9 @@ def slow_checks(held: dict[str, Any], now: datetime, t: Mapping[str, float],
     if dir_unread:
         dir_growers.append((dir_unread, None))
     held["capacity_lows"] = capacity_lows(held, held["growth"])
-    floors = growth_floors(environ)
-    return (forecast_checks(held["growth"], now, t, floors, growers, dir_growers)
+    floors = growth_floors(environ, held.get("pg_disk"))
+    return (forecast_checks(held["growth"], now, t, floors, growers, dir_growers,
+                            held.get("pg_disk"))
             + capacity_checks(held["capacity_lows"], now, t, floors)
             + [mount_check(read_fstab(environ.get("PLX_OPS_FSTAB") or FSTAB))]
             + (pg_health_checks(pg, t) if dsn else []) + [drift_check(drift, t)])

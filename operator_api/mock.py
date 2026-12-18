@@ -758,6 +758,27 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
                                           elapsed_ms=ms())
             yield "documents", m.DocumentsEvent(documents=made)
             self._pause()
+        # a document, a deck or a Markdown note asked for: a real file of that kind, so the
+        # document editor opens and saves it (e2e/doc-editor-mouse.spec.ts)
+        q = request.question.lower()
+        kind = ("docx" if re.search(r"word document|docx|memo", q) else
+                "pptx" if re.search(r"\bdeck\b|slides|pptx|presentation", q) else
+                "md" if re.search(r"markdown|\.md\b", q) else None)
+        if kind:
+            from operating import plain_files
+            text = ("# Late soap order\n\nThe lavender soap bars from Maple Leaf Soapworks are two days late.\n\n"
+                    "Chase the supplier for a new ship date.\n\n| PO | Supplier | Due |\n|---|---|---|\n"
+                    "| PO-1042 | Maple Leaf Soapworks | Dec 16 |\n")
+            data = (plain_files._docx(text) if kind == "docx" else plain_files._pptx(text) if kind == "pptx"
+                    else ("# Late soap order\n\nThe lavender soap bars from **Maple Leaf Soapworks** are two days late.\n\n"
+                          "- Chase the supplier for a new ship date\n- Tell the customer\n").encode())
+            name = {"docx": "Late soap order.docx", "pptx": "Late soap order.pptx", "md": "Late soap order.md"}[kind]
+            kept = self._uploads().prepare(reader.key, name=name, kind=kind, data=data, target=None)
+            made = [m.AskDocument(name=name, kind=kind, size=len(data),
+                                  download_url=f"/api/instruct/files/{kept['file_id']}")]
+            yield "status", m.StatusEvent(step="answering", message=f"Building {name}", elapsed_ms=ms())
+            yield "documents", m.DocumentsEvent(documents=made)
+            self._pause()
         entities = []
         if build is _late_answer or build is _landed_answer:
             entities.append(m.UnderstoodEntity(text="the soap order", resolved=PO_REF))

@@ -2,7 +2,6 @@
 
 import { SlideSeg } from "@/app/(w)/glass";
 import { ArrowUpRight, Building2, Calendar, ChevronLeft, ChevronRight, ListChecks, Lock, MapPin, Search, Truck, Users, Video, X } from "@/lib/icons";
-import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { useRead } from "@/lib/use-read";

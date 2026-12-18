@@ -4,6 +4,7 @@
 // with a desktop side-by-side master-detail split pane (mobile slide-over sheet), zero duplicate
 // items across tabs, inline draft editing, 1-click Undo, and 2 secondary controls (Automations,
 // Memory). Legacy ?tab= and ?show= query parameters remain 100% compatible.
+import { fastLazy } from "@/lib/fast-lazy";
 import {
   Activity,
   ArrowUp,
@@ -27,7 +28,6 @@ import {
   Workflow,
   X,
 } from "@/lib/icons";
-import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -98,13 +98,13 @@ const loadTimeSaved = () => import("@/components/time-saved");
 const loadWorkLogRow = () => import("@/components/work-log");
 const loadWorkflowStudio = () => import("./studio");
 
-const AuditView = dynamic(() => loadAuditView().then((m) => m.AuditView));
-const AutopilotView = dynamic(() => loadAutopilotView().then((m) => m.AutopilotView));
-const AssistMemoryView = dynamic(() => loadAssistMemoryView().then((m) => m.AssistMemoryView));
-const AutopilotScorecardPanel = dynamic(() => loadAutopilotScorecard().then((m) => m.AutopilotScorecardPanel));
-const TimeSavedPanel = dynamic(() => loadTimeSaved().then((m) => m.TimeSavedPanel));
-const WorkLogRow = dynamic(() => loadWorkLogRow().then((m) => m.WorkLogRow));
-const WorkflowStudio = dynamic(() => loadWorkflowStudio().then((m) => m.WorkflowStudio));
+const AuditView = fastLazy(() => loadAuditView().then((m) => m.AuditView));
+const AutopilotView = fastLazy(() => loadAutopilotView().then((m) => m.AutopilotView));
+const AssistMemoryView = fastLazy(() => loadAssistMemoryView().then((m) => m.AssistMemoryView));
+const AutopilotScorecardPanel = fastLazy(() => loadAutopilotScorecard().then((m) => m.AutopilotScorecardPanel));
+const TimeSavedPanel = fastLazy(() => loadTimeSaved().then((m) => m.TimeSavedPanel));
+const WorkLogRow = fastLazy(() => loadWorkLogRow().then((m) => m.WorkLogRow));
+const WorkflowStudio = fastLazy(() => loadWorkflowStudio().then((m) => m.WorkflowStudio));
 
 export type PrimaryTab = "ready" | "waiting" | "working" | "history";
 export type ToolTab = "automations" | "memory";

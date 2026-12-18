@@ -390,10 +390,8 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
                 table = name
             else:
                 table = nxt
-            write.execute(f"DELETE FROM {S}.class_counts WHERE view = %s", (name,))
-            write.execute(f"INSERT INTO {S}.class_counts (view, access_class, col_class, "
-                          f"rows) SELECT %s, access_class, col_class, count(*) FROM "
-                          f"{S}.{table} GROUP BY 2, 3", (name,))
+            from operating.pg import door as _door
+            _door.recount(write, S, name, table)
             rows = int(write.execute(f"SELECT coalesce(sum(rows), 0) FROM {S}.class_counts "
                                      "WHERE view = %s", (name,)).fetchone()[0])
             if known is None:

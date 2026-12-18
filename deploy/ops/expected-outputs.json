@@ -1044,6 +1044,18 @@
   },
   {
    "kind": "pg",
+   "target": "search.chunk_bits",
+   "watch": false,
+   "why": "search index: kept current by triggers on the follower's own writes to search.chunks and search.chunk_vectors (migration 0157), so it is as fresh as they are: its follower alarms as search_follow_lag and search_follow_last_pass"
+  },
+  {
+   "kind": "pg",
+   "target": "search.chunk_bits_kinds",
+   "watch": false,
+   "why": "per-kind fill state written only when an operator runs python3 -m operating.pg.chunk_bits fill or switch; no schedule (a kind not filled is read from the vector partitions instead, never stale)"
+  },
+  {
+   "kind": "pg",
    "target": "search.chunk_groups",
    "watch": false,
    "why": "search index: its follower alarms as search_follow_lag and search_follow_last_pass"

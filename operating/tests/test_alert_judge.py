@@ -240,6 +240,35 @@ class SpendLastsTheDay(unittest.TestCase):
         self.assertIn(f"{aj.SOURCES_OFF_ENV}=mission_control", unit)
 
 
+class AFailedCallSaysWhy(unittest.TestCase):
+    """12-17/18: three runs failed as "ModelFailed: success" (an error reply's subtype); the
+    CLI's own error line was dropped and the judge backed off 21 h with no reason anyone could
+    read. The failure now carries the CLI's error line; a good reply still answers."""
+
+    def _call(self, reply):
+        import subprocess
+        from operating import chat_ask_model as cam
+
+        def runner(argv, **kw):
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(reply), stderr="")
+        with mock.patch.object(cam, "credential_path_safe", return_value=True):
+            return aj.claude_call("haiku", run=runner)("system", "prompt")
+
+    def test_an_error_reply_names_the_cli_error(self):
+        with self.assertRaises(aj.ModelFailed) as got:
+            self._call({"type": "result", "subtype": "success", "is_error": True,
+                        "result": "Claude AI usage limit reached|1766073600"})
+        self.assertEqual(str(got.exception), "success: Claude AI usage limit reached|1766073600")
+        with self.assertRaises(aj.ModelFailed) as got:
+            self._call({"type": "result", "subtype": "error_max_turns", "is_error": False})
+        self.assertEqual(str(got.exception), "error_max_turns: no result text")
+        with self.assertRaises(aj.ModelFailed) as got:
+            self._call([])
+        self.assertIn("no JSON object", str(got.exception))
+        self.assertEqual(self._call({"subtype": "success", "is_error": False,
+                                     "result": "{}"})["result"], "{}")
+
+
 class OnPostgres(unittest.TestCase):
     """The run end to end on a throwaway database."""
 

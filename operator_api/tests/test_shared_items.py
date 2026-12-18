@@ -620,6 +620,34 @@ class SharedItemsTests(unittest.TestCase):
         mine = self.ben.get("/api/shared/made").json()
         self.assertEqual(([i["file_id"] for i in mine["items"]], mine["not_kept"],
                           mine["not_kept_reason"], mine["gone"]), ([ids["f_9"]], 0, None, []))
+        # the sidebar's one request for many files decides each as its own thumbnail read
+        # does (withheld, or the name), leaves out a file that is not theirs (Ben's, one
+        # never saved, an invented id) and reads the door state once, not once per file
+        self.ana.app.state.shared_items.decisions._kept.clear()
+        self.ana.app.state.shared_items.decisions._marks.clear()
+        reads = []
+        self.backend._ask_door_mark = lambda who: (reads.append(1), "door-1")[1]
+        try:
+            ask = [ids["f_1"], ids["f_2"], ids["f_3"], ids["f_bens"], ids["f_gone"],
+                   ids["f_9"], "f_" + "1" * 24]
+            q = "&".join(f"file={f}" for f in ask + [ids["f_1"]])      # a repeat: said once
+            got = self.ana.get(f"/api/shared/made/decided?{q}").json()["items"]
+        finally:
+            del self.backend._ask_door_mark
+        self.assertEqual([i["file_id"] for i in got], [ids["f_1"], ids["f_2"], ids["f_3"]])
+        by = {i["file_id"]: i for i in got}
+        self.assertEqual((by[ids["f_1"]]["name"], by[ids["f_1"]]["withheld"]),
+                         ("PO tracker", None))   # its shared item's title: the library's name for it
+        self.assertEqual((by[ids["f_3"]]["name"], by[ids["f_3"]]["withheld"]),
+                         (None, "A source of this answer is no longer open to you."))
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(self.ana.get("/api/shared/made/decided").json(), {"items": []})
+        # at most 40 files a request: 40 answer, 41 are refused whole, never cut unsaid
+        many = "&".join(f"file=f_{i:024d}" for i in range(40))
+        self.assertEqual(self.ana.get(f"/api/shared/made/decided?{many}").status_code, 200)
+        self.assertEqual(self.ana.get(f"/api/shared/made/decided?{many}&file=f_{40:024d}").status_code, 422)
+        self.assertEqual(self.ben.get(f"/api/shared/made/decided?file={ids['f_1']}").json(),
+                         {"items": []})                           # never another person's
 
     def test_made_by_me_answers_at_once_and_each_card_is_decided_by_its_own_read(self) -> None:
         """The listing decides nothing (it took 1-2.3 s live deciding every answer): at

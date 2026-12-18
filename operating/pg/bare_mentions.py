@@ -468,6 +468,20 @@ def table_exists(conn: Any) -> bool:
     return conn.execute("SELECT to_regclass(%s)", (TABLE,)).fetchone()[0] is not None
 
 
+def _staged_with_progress(counts: Iterable[int], total: int) -> int:
+    """The staged row count, with a line on stderr (the unit's journal) at every tenth of the
+    ranges: 12-17 and 12-18 the nightly build ran into its 3 h timeout having said nothing, so
+    nobody could tell how far it got or how fast it went."""
+    started, staged, step = time.monotonic(), 0, max(1, total // 10)
+    for done, n in enumerate(counts, 1):
+        staged += n
+        if done % step == 0 or done == total:
+            took = time.monotonic() - started
+            print(f"bare_mentions build: {done} of {total} ranges staged ({staged} rows) in "
+                  f"{took:.0f} s", file=sys.stderr, flush=True)
+    return staged
+
+
 def build(workers: int, state: str | None, limit: int | None = None, step: int = 2000
           ) -> dict[str, int]:
     """Link every current mail into :data:`NEXT`, version ranges side by side, then
@@ -504,11 +518,11 @@ def build(workers: int, state: str | None, limit: int | None = None, step: int =
             ranges = [(a, min(a + step, hi + 1), state, recorded_at)
                       for a in range(lo, hi + 1, step)]
             if workers <= 1:
-                staged = sum(map(_build_range, ranges))
+                staged = _staged_with_progress(map(_build_range, ranges), len(ranges))
             else:
                 with ProcessPoolExecutor(max_workers=workers,
                                          **parent_watch.pool_init()) as pool:
-                    staged = sum(pool.map(_build_range, ranges))
+                    staged = _staged_with_progress(pool.map(_build_range, ranges), len(ranges))
         report = merge(conn)
         report["staged"] = staged
         if report["pending"]:

@@ -416,11 +416,33 @@ def index(write: Any, schema: str, name: str, v: bv.View) -> None:
     write.execute(f"ANALYZE {schema}.{name}")
 
 
-def recount(write: Any, schema: str, name: str, table: str | None = None) -> None:
-    """The view's class counts, from its served table or (``table``) the build's own."""
-    write.execute(f"DELETE FROM {schema}.{COUNTS} WHERE view = %s", (name,))
-    write.execute(f"INSERT INTO {schema}.{COUNTS} SELECT %s, access_class, col_class, "
-                  f"count(*) FROM {schema}.{table or name} GROUP BY 2, 3", (name,))
+def recount(write: Any, schema: str, name: str, table: str | None = None) -> dict[str, int]:
+    """The view's class counts, from its served table or (``table``, in ``schema``) the
+    build's own, written by difference: the table is counted once and only a class that
+    appeared, disappeared or changed count is written; an unchanged class is not touched
+    (not even locked: the changed classes are chosen before the INSERT, so ``ON CONFLICT``
+    never locks a kept row). 12-18 (db-growth): a DELETE + INSERT of every class on every
+    build re-wrote ~152k rows an hour for ~93k live (WAL shipped to the standby, dead rows).
+    Returns {"deleted", "written"}: classes removed, classes inserted or changed."""
+    for part in (schema, name, table or name):
+        if not part or not part.replace("_", "").isalnum():
+            raise ValueError(f"door_recount_bad_name: {part!r}")
+    c = f"{schema}.{COUNTS}"
+    found = write.execute(
+        f"WITH n AS MATERIALIZED (SELECT access_class, col_class, count(*)::bigint AS rows "
+        f"FROM {schema}.{table or name} GROUP BY 1, 2), "
+        f"gone AS (DELETE FROM {c} c WHERE c.view = %(v)s AND NOT EXISTS "
+        "(SELECT 1 FROM n WHERE n.access_class = c.access_class "
+        "AND n.col_class = c.col_class) RETURNING 1), "
+        f"put AS (INSERT INTO {c} (view, access_class, col_class, rows) "
+        "SELECT %(v)s, n.access_class, n.col_class, n.rows FROM n WHERE NOT EXISTS "
+        f"(SELECT 1 FROM {c} c WHERE c.view = %(v)s AND c.access_class = n.access_class "
+        "AND c.col_class = n.col_class AND c.rows = n.rows) "
+        "ON CONFLICT (view, access_class, col_class) DO UPDATE SET rows = EXCLUDED.rows "
+        "RETURNING 1) "
+        "SELECT (SELECT count(*) FROM gone), (SELECT count(*) FROM put)",
+        {"v": name}).fetchone()
+    return {"deleted": int(found[0]), "written": int(found[1])}
 
 
 # Empirical Postgres planner crossover thresholds on ``biz.lineage`` (37.3M rows, GIN on

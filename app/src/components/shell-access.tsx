@@ -1,6 +1,6 @@
 "use client";
 
-import dynamic from "next/dynamic";
+import { fastLazy } from "@/lib/fast-lazy";
 import { usePathname } from "next/navigation";
 
 /** Whether this reader holds a team grant (a declared full-read grant or the owner): Team approvals. */
@@ -14,7 +14,7 @@ export function isOpsReader(me: { ops_reader?: boolean } | null | undefined): bo
   return !!me?.ops_reader;
 }
 
-const LazyAdminAlarm = dynamic(() => import("./shell").then((m) => m.AdminAlarm));
+const LazyAdminAlarm = fastLazy(() => import("./shell").then((m) => m.AdminAlarm));
 
 const ADMIN_PATHS = ["/ops", "/data-health", "/feedback", "/notes", "/trust"];
 

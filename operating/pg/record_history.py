@@ -425,6 +425,13 @@ def load(dsn: str, files: Sequence[str], schema: str | None = None, *,
     stale: list[str] = []           # stored histories whose sources moved: shown with their age
     seen: dict[str, Any] = {}       # the head (its watermarks) each stale verdict was made on
     reset: list[str] = []           # whose audience moved: taken out until rebuilt (fail closed)
+    # one line per record: a record built twice in the files of one load (two runs of the
+    # resident builder, or two shards, before the box fetched either) is taken from its last
+    # line in file order, the newer build. 12-17..18: both were staged, every item of such a
+    # record joined its key twice ("21933 history items read, 41717 staged"), every batch of
+    # 40 was refused and loaded file by file, too slow for the builders' 300 s fetch lease.
+    latest: dict[str, dict[str, Any]] = {}
+    built_twice = 0
     for path in files:
         with open(path, encoding="utf-8") as fh:
             for raw in fh:
@@ -436,18 +443,27 @@ def load(dsn: str, files: Sequence[str], schema: str | None = None, *,
                     seen.update(line.get("stale_deps") or {})
                     reset += [k for k in line.get("reset") or ()]
                     continue
-                if "error" in line:
-                    failed.append(line["record_id"])
-                    errors[line["record_id"]] = str(line["error"])
-                    continue
-                try:
-                    got, c = items(line)
-                except (ValueError, KeyError, TypeError) as exc:
-                    refused[line.get("record_id", "?")] = f"{type(exc).__name__}: {exc}"
-                    continue
-                rows += got
-                corr += c
-                keys.append(line["record_id"])
+                rid = str(line.get("record_id", "?"))
+                if rid in latest:
+                    built_twice += 1
+                    del latest[rid]     # re-inserted: the order is the newest line's
+                latest[rid] = line
+    if built_twice:
+        LOG.info("history: %d records built more than once in these %d files: the last "
+                 "line of each taken", built_twice, len(files))
+    for line in latest.values():
+        if "error" in line:
+            failed.append(line["record_id"])
+            errors[line["record_id"]] = str(line["error"])
+            continue
+        try:
+            got, c = items(line)
+        except (ValueError, KeyError, TypeError) as exc:
+            refused[line.get("record_id", "?")] = f"{type(exc).__name__}: {exc}"
+            continue
+        rows += got
+        corr += c
+        keys.append(line["record_id"])
     AS_OF[0] = dt.datetime.now(dt.timezone.utc).isoformat()
     with psycopg.connect(dsn, autocommit=True) as pg:
         # the disk floor and WAL budget for what this load writes: measured on the full PO fill

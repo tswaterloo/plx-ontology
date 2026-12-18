@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -127,9 +128,28 @@ class LoadDistributionTest(unittest.TestCase):
                              text=True, timeout=30)
         self.assertEqual(got.stdout.split(), ["24", "20"], got.stderr)
         self.assertIn('mem_reserve=$(mem_reserve_of "$host")', spark_run)
-        self.assertIn("MemoryHigh=", spark_run)
-        self.assertIn("MemorySwapMax=", spark_run)
-        self.assertIn("CPUWeight=", spark_run)
+        # since the signed job protocol (ee771fc523) the run's scope is made on the Spark by the
+        # run handler (deploy/spark/spark_job.py h_run) from the SCOPE_* inputs spark_run.sh signs
+        for var in ("SCOPE_RESERVE_GB=$mem_reserve", "SCOPE_CAP_GB=$mem_cap",
+                    "SCOPE_HIGH_PERCENT=$mem_high_percent", "SCOPE_CPU_WEIGHT=$cpu_weight",
+                    "SCOPE_SWAP_MAX=$swap_max"):
+            self.assertIn(var, spark_run)
+        spark_job = (DEPLOY / "spark/spark_job.py").read_text()
+        h_run = re.search(r"(?ms)^def h_run\(.*?^def ", spark_job)
+        self.assertIsNotNone(h_run, "spark_job.py: h_run")
+        for prop in ("CPUWeight=", "MemoryHigh=", "MemoryMax=", "MemorySwapMax=", '"choom", "-n", "800"'):
+            self.assertIn(prop, h_run.group(0))
+        sys.path.insert(0, str(DEPLOY / "spark"))
+        try:
+            import spark_job  # noqa: E402  (the handler's own limits, as it runs them)
+        finally:
+            sys.path.pop(0)
+        # 128 GB available, sb4ec's 24 GB reserve: MemoryMax 104, MemoryHigh 85% of it
+        self.assertEqual(spark_job.scope_limits(128, 24, None, 90), (104, 88))
+        # a caller's cap that fits: its own 90%
+        self.assertEqual(spark_job.scope_limits(128, 24, 40, 90), (40, 36))
+        # a tight Spark never gets a cap under 4 GB
+        self.assertEqual(spark_job.scope_limits(10, 24, None, 85), (4, 3))
         # Reject bad --mem-cap / --cpu-weight before touching ssh
         env = {k: v for k, v in os.environ.items() if "SECRET" not in k and "TOKEN" not in k}
         env["PLX_SPARK_SSH_CONFIG"] = "/nonexistent"

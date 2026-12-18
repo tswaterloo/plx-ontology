@@ -361,7 +361,8 @@ class Probes:
     cpus: Callable[[], Optional[int]] = os.cpu_count
     pg_follow: bool = True   # ops_health's Postgres-copy check opens its own connection
     disk_usage: Callable[[str], tuple[int, int]] = field(default=lambda p: disk_usage(p))
-    pg_size: Callable[[str], int] = field(default=lambda dsn: pg_size(dsn))
+    pg_disk: Callable[[str, Mapping[str, str]], dict[str, Any]] = field(
+        default=lambda dsn, environ: pg_disk(dsn, environ))
     dir_sizes: Callable[[], dict[str, int]] = field(default=lambda: dir_sizes())
     pg_tables: Callable[[str], dict[str, int]] = field(
         default=lambda dsn: pg_table_sizes(dsn))
@@ -1595,10 +1596,10 @@ from .ops_alarms_slow import (  # noqa: E402,F401
     DISK_ENV, DRIFT_EVERY_DAYS, FORECAST_TIERS, GROWTH_EVERY_MINUTES, GROWTH_KEEP_DAYS,
     GROWTH_MIN_SAMPLES, GROWTH_MIN_SPAN_HOURS, GROWTH_WINDOW_DAYS, PG_DATA_ENV,
     CAPACITY_KEEP_DAYS, capacity_checks, capacity_lows,
-    PG_HEALTH_EVERY_MINUTES, PG_HEALTH_SQL, PG_SIZE_SQL, _gb, _norm, _PIN, _slope_per_day,
+    PG_HEALTH_EVERY_MINUTES, PG_HEALTH_SQL, PG_DATA_DIR_SQL, _gb, _norm, _PIN, _slope_per_day,
     disk_usage, drift_check, drift_findings, forecast_checks, growth_floors, growth_rate,
     growth_sample,
-    mount_check, pg_health_checks, pg_health_probe, pg_size, pg_table_sizes, slow_checks,
+    mount_check, pg_health_checks, pg_health_probe, pg_disk, pg_table_sizes, mount_entry, slow_checks,
     dir_sample, dir_sizes, table_sample, top_growers)
 from .ops_alarms_pauses import (  # noqa: E402,F401
     MAINTENANCE_FILE, MAINTENANCE_KEYS, MAX_PAUSE_HOURS, PAUSE_FILE, UNPAUSABLE, _et,
@@ -1780,7 +1781,7 @@ def _public(incident: Mapping[str, Any]) -> dict[str, Any]:
     return {k: incident[k] for k in keep if k in incident}
 
 
-SLOW_KEYS = ("growth", "capacity_lows", "table_sizes", "dir_sizes", "pg_health", "drift", "load_samples",
+SLOW_KEYS = ("growth", "pg_disk", "capacity_lows", "table_sizes", "dir_sizes", "pg_health", "drift", "load_samples",
              "truth_checked", "timer_runs", _invoices.HELD_KEY, _outputs.HELD_KEY,
              _unknown.HELD_KEY)
 

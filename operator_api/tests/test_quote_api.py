@@ -248,6 +248,10 @@ class QuoteToolTests(unittest.TestCase):
     def test_the_ask_offers_the_tool(self):
         names = {t.spec["name"] for t in self.backend.assistant_tools(self.ana)}
         self.assertIn("plx.quote", names)
+        # the layout a person keeps for quotes (layout_choices, said in their context) comes
+        # before the company's sent quotations: the tool never steers past their choice
+        said = quote_api.SPEC["description"]
+        self.assertLess(said.index("quote layout this person keeps"), said.index("company's own sent quotations"))
 
 
 if __name__ == "__main__":

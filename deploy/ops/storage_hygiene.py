@@ -682,6 +682,24 @@ def _same_tree(src: Path, dst: Path) -> str | None:
     return None
 
 
+def _not_removable(path: Path) -> str | None:
+    """The first folder that keeps this user from removing ``path`` once it is copied (its
+    parent, or a folder under it this user cannot write or search), else None. 12-18: a
+    root-owned folder under /data/scratch/box-isolation-1210 let the copy and the symlink
+    succeed and then failed the removal of the original, which stayed beside the symlink
+    as ``.offloading`` and failed the whole run."""
+    need = os.W_OK | os.X_OK
+    if not os.access(path.parent, need):
+        return str(path.parent)
+    if path.is_symlink() or not path.is_dir():
+        return None
+    for root, dirs, _files in os.walk(path, followlinks=False):
+        if not os.access(root, need):
+            return root
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+    return None
+
+
 def _remove(path: Path) -> None:
     if path.is_dir() and not path.is_symlink():
         shutil.rmtree(path)
@@ -761,6 +779,12 @@ def hygiene_offload(
         if stat.S_ISDIR(mode) and \
                 any(os.path.lexists(entry / name) for name in never_names):
             continue   # holds the live memory: its closed children move, never the whole
+        if entry.name.endswith(".offloading") and not dry_run:
+            # an original whose removal failed after its verified copy and symlink: said every
+            # run until a person removes it (never moved again, never silently kept)
+            report["skipped"].append({"entry": str(entry), "why": "the original of a moved entry, "
+                                      "left after its removal failed: a person removes it"})
+            continue
         if entry.name in never_names or entry.name.endswith(".offloading") or \
                 is_link or os.path.realpath(entry.parent) != str(entry.parent) or \
                 any(str(entry).startswith(d + os.sep) for d in moved_dirs):
@@ -781,6 +805,12 @@ def hygiene_offload(
             continue
         if any(h == prefix or h.startswith(prefix + os.sep) for h in held):
             report["skipped"].append({"entry": str(entry), "why": "held open by a process"})
+            continue
+        blocked = _not_removable(entry)
+        if blocked is not None:
+            report["skipped"].append({"entry": str(entry), "why": f"{blocked} is not this "
+                                      "user's to write: the original could not be removed "
+                                      "after the copy"})
             continue
         free = shutil.disk_usage(parent).free
         if free - size < floor_gb * 1e9:

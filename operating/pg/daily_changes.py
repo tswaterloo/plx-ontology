@@ -240,10 +240,7 @@ def regroup(write: Any, regroup_chunk: int = REGROUP_CHUNK) -> dict[str, Any]:
             f"n.changed, n.removed, n.access_class, n.handle FROM dc_full n WHERE NOT EXISTS "
             f"(SELECT 1 FROM biz.{TABLE} d WHERE {same})").rowcount
         total = write.execute(f"SELECT count(*) FROM biz.{TABLE}").fetchone()[0]
-        write.execute("DELETE FROM biz.class_counts WHERE view = %s", (TABLE,))
-        write.execute("INSERT INTO biz.class_counts (view, access_class, col_class, rows) "
-                      f"SELECT %s, access_class, col_class, count(*) FROM biz.{TABLE} "
-                      "GROUP BY 2, 3", (TABLE,))
+        door.recount(write, "biz", TABLE)
         if revoked:
             door.bump_revoked(write, "biz")
         write.execute(f"UPDATE biz.{MARK} SET orphans = %s WHERE id = 1", (orphans,))

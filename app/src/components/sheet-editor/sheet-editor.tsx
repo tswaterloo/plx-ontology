@@ -22,9 +22,9 @@ import type { SheetHost } from "./host";
 import { loadOfficeFonts } from "@/lib/office-fonts";
 import { bookFonts, type EditableWorkbook, type SheetVersion } from "./model";
 
-const BTN =
+export const BTN =
   "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-bg px-2 text-[12px] font-medium text-fg transition-colors duration-150 hover:border-border-strong hover:bg-surface-2 disabled:opacity-50 cursor-pointer";
-const ICON_BTN = "inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-surface-2 hover:text-fg disabled:opacity-40 cursor-pointer";
+export const ICON_BTN = "inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-surface-2 hover:text-fg disabled:opacity-40 cursor-pointer";
 
 /** The API's answer, decoded when it came in the compact wire form (`wire-codec`). */
 async function json<T>(path: string, init: Parameters<typeof apiJson>[1] = {}): Promise<T> {
@@ -45,7 +45,7 @@ interface Saved {
 
 type Status = { kind: "idle" | "saving" | "saved" | "dirty" | "error"; text: string; conflict?: boolean };
 
-function when(at: string | null): string {
+export function when(at: string | null): string {
   if (!at) return "As Ask made it";
   const d = new Date(at);
   return Number.isNaN(d.getTime()) ? at : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
@@ -238,6 +238,7 @@ export function SheetEditor({
       ref={root}
       data-testid="sheet-editor"
       data-full={full || undefined}
+      data-unsaved={dirty ? "true" : undefined}
       className={cn("flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-bg", full && "shadow-2xl", className)}
     >
       <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border px-2 py-1.5" role="toolbar" aria-label={`${name}: editing`}>
