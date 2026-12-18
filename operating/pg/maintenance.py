@@ -306,13 +306,15 @@ def _old_snapshot(conn: Any, older_than_s: float) -> tuple[str, int, float] | No
 
 def _reindex_one(conn: Any, index: str, max_density: float, lock_wait_s: int,
                  max_load: float, load_wait_s: float,
-                 load: Any = None, sleep: Any = None) -> dict:
+                 load: Any = None, sleep: Any = None, tablespace: str | None = None) -> dict:
     """One index: measured, then rebuilt with ``REINDEX INDEX CONCURRENTLY`` (readers and
     writers go on; it waits for older transactions) once the box's load is under
     ``max_load`` and the standby's WAL lag under the WAL budget. A failed rebuild's invalid
     copy is dropped before the error goes up, or, when the same old transaction blocks the
     drop, named in the error and dropped first by the next run (the slice fails: the run
-    exits 1, its unit alarms)."""
+    exits 1, its unit alarms). ``tablespace``: the copy is built there instead (a move,
+    ``operating.pg.fast_space``): never measured for density (any access method), and an
+    index already there is left."""
     import time as _time
     load, sleep = load or _load, sleep or _time.sleep
     if conn.execute("SELECT to_regclass(%s) IS NULL", (index,)).fetchone()[0]:
@@ -331,9 +333,17 @@ def _reindex_one(conn: Any, index: str, max_density: float, lock_wait_s: int,
         for left in _leftovers(conn, index):
             conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {_quoted(left)}")
     before = int(conn.execute("SELECT pg_relation_size(%s::regclass)", (index,)).fetchone()[0])
-    density = _density(conn, index)
-    if density is not None and density >= max_density:
-        return {"skipped": "dense", "density": round(density, 1), "bytes_before": before}
+    if tablespace is None:
+        density = _density(conn, index)
+        if density is not None and density >= max_density:
+            return {"skipped": "dense", "density": round(density, 1), "bytes_before": before}
+        statement = f"REINDEX INDEX CONCURRENTLY {_quoted(index)}"
+    else:
+        density = None
+        if _tablespace_of(conn, index) == tablespace:
+            return {"skipped": "in_place", "tablespace": tablespace, "bytes_before": before}
+        statement = (f'REINDEX (TABLESPACE "{tablespace.replace(chr(34), chr(34) * 2)}") '
+                     f"INDEX CONCURRENTLY {_quoted(index)}")
     waited = 0.0
     while load() >= max_load:
         if waited >= load_wait_s:
@@ -377,7 +387,7 @@ def _reindex_one(conn: Any, index: str, max_density: float, lock_wait_s: int,
             continue
         conn.execute(f"SET lock_timeout = {int(lock_wait_s * 1000)}")
         try:
-            conn.execute(f"REINDEX INDEX CONCURRENTLY {_quoted(index)}")
+            conn.execute(statement)
             break
         except Exception as error:
             busy = type(error).__name__ == "LockNotAvailable"
@@ -411,9 +421,22 @@ def _reindex_one(conn: Any, index: str, max_density: float, lock_wait_s: int,
             wait_a_minute(f"reindex_lock_busy: {index}: its lock wait ran out "
                           f"({lock_wait_s} s)")
     after = int(conn.execute("SELECT pg_relation_size(%s::regclass)", (index,)).fetchone()[0])
-    return {"bytes_before": before, "bytes_after": after, "freed_mb": (before - after) >> 20,
-            "density": None if density is None else round(density, 1),
-            "measured": "pgstatindex" if density is not None else "estimate"}
+    out = {"bytes_before": before, "bytes_after": after, "freed_mb": (before - after) >> 20,
+           "density": None if density is None else round(density, 1),
+           "measured": "pgstatindex" if density is not None else "estimate"}
+    if tablespace is not None:
+        now = _tablespace_of(conn, index)
+        if now != tablespace:   # REINDEX returned without the move: never reported as moved
+            raise RuntimeError(f"reindex_not_moved: {index} is in {now}, not {tablespace}")
+        out["tablespace"] = now
+    return out
+
+
+def _tablespace_of(conn: Any, relation: str) -> str:
+    """The tablespace a relation's files are in (``pg_default`` for the database's own)."""
+    return conn.execute(
+        "SELECT coalesce(t.spcname, 'pg_default') FROM pg_class c LEFT JOIN pg_tablespace t "
+        "ON t.oid = c.reltablespace WHERE c.oid = %s::regclass", (relation,)).fetchone()[0]
 
 
 def reindex(conn: Any, indexes: str | None = None, skip: str | None = None,

@@ -480,11 +480,33 @@ def exclude(write: Any, schema: str, *, only: str | None = None, record: bool = 
         raise ValueError("a staged exclusion names one view and records nothing")
     lineage_ref = staged[1] if staged else f"{schema}.{LINEAGE}"
     view_only = "AND l.view = %(only)s" if only else ""
+    stage_rows = ""
+    if staged is not None and lineage_ref == f"{schema}.{LINEAGE}":
+        # the served lineage itself (``page_items.apply``: a stage of a few pages against the
+        # view's 2.3M lineage rows): only the stage's own rows are decided here, so only their
+        # lineage is read (12-18: every apply read the whole view's lineage three times,
+        # ~800 MB a statement, the box's largest steady reader)
+        stage_rows = f" AND l.handle IN (SELECT st.handle FROM {staged[0]} st)"
+        view_only += stage_rows
     among_list = list(among) if among is not None else None
     params: dict[str, Any] = {"only": only, "among": among_list or []}
     with write.transaction():
         ensure(write, schema)
         set_stamp = exclusion_stamp(write)   # first: a set grown after it stays refused
+        if staged is not None and lineage_ref == f"{schema}.{LINEAGE}":
+            write.execute(f"ANALYZE {staged[0]}")   # a fresh stage has no statistics
+        if among_list is None:
+            # The whole set, when it is small, is tested as ``among``: the lineage's object-id
+            # indexes find its rows in milliseconds, where the per-row probe below reads every
+            # lineage row (of the view) to find none (12-18: 12 objects in the set, 2.3M rows
+            # read per call). Read after the stamp, as the probe would read it: a set grown in
+            # between only makes the decision stricter. A larger set keeps the probe.
+            ids = [r[0] for r in write.execute(
+                f"SELECT DISTINCT object_id FROM {EXCLUDED} LIMIT {_GIN_AMONG_MAX + 1}"
+            ).fetchall()]
+            if len(ids) <= _GIN_AMONG_MAX:
+                among_list = ids
+                params["among"] = ids
         if among_list is not None and not among_list:
             if record:
                 write.execute(f"UPDATE {schema}.{STATE} SET excluded_at = %s", (set_stamp,))
@@ -559,7 +581,8 @@ def exclude(write: Any, schema: str, *, only: str | None = None, record: bool = 
                               (col, col, view, handles))
             gone += owner_only(write, schema, target,
                                f"SELECT l.handle FROM {lineage_ref} l WHERE "
-                               f"l.view = %(view)s AND {view_hit}", {**params, "view": view})
+                               f"l.view = %(view)s AND {view_hit}{stage_rows}",
+                               {**params, "view": view})
             if not staged:
                 recount(write, schema, view)
         if gone and not staged:

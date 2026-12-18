@@ -488,6 +488,11 @@ Changed:
 - chunk_bits tables in the outputs registry
 - Editor polish: decks draw tables/charts/groups, Word table styles, links/fields/tracked changes editable around kept pieces, formatted Markdown editor, unsaved-close prompt
 
+## Update 2026-12-18
+Changed:
+- Portal mirror: a relation is small by every row it holds (missing ones too), each close range gets its own lock wait, resume-counter write is a typed busy
+- stops whole-cycle write-lock holds
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

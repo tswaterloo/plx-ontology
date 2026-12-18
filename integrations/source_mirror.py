@@ -3421,10 +3421,10 @@ class SourceMirror(AbsenceScans):
         if absence_rotation_seconds is not None and rotation_deadline is not None:
             closing, closes_done = self._start_closes(audience.tenant, names, catalog,
                                                       rotation_deadline)
-        # mirrored relations small enough to read whole every call (never-captured ones
-        # are filled whole anyway)
+        # relations small enough to read whole every call, by every row held (``_held_rows``)
+        held_rows = self._held_rows() if full_below_rows is not None else {}
         whole = frozenset(name for name in names if full_below_rows is not None
-                          and 0 < sizes.get(name, 0) <= full_below_rows)
+                          and 0 < held_rows.get(name, 0) <= full_below_rows)
         step = dict(actor=actor, tenant=audience.tenant, full=full, full_names=whole,
                     absence_scan=absence_scan, catalog=catalog, deadline=deadline,
                     lock_credit=_LockCredit(LOCK_WAIT_RUN_CAP_SECONDS),

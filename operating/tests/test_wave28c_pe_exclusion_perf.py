@@ -462,6 +462,74 @@ class Wave28CPostgresExclusionTests(unittest.TestCase):
                 2,
             )
 
+    def test_door_exclude_whole_set_small_uses_index_large_keeps_probe(self) -> None:
+        """The whole set (``among=None``) of at most ``_GIN_AMONG_MAX`` objects is tested by
+        the lineage's object-id indexes (``&&``), a larger one by the per-row probe; both
+        decide the same rows (12-18: 12 objects in the live set, the probe read every lineage
+        row of the view to find none)."""
+        from unittest import mock
+        for limit, indexed in ((door._GIN_AMONG_MAX, True), (1, False)):
+            with self.subTest(limit=limit), _scratch_door_db() as conn:
+                conn.execute(
+                    "INSERT INTO ontology.people_excluded_objects (l1_handle, object_id, reason) "
+                    "VALUES ('l1:1', 'obj:a1', 'own_unit'), ('l1:2', 'obj:a2', 'participant')")
+                conn.execute(
+                    "INSERT INTO biz.orders (handle, note, access_class, col_class) VALUES "
+                    "('o1', 'n1', 1, 0), ('o2', 'n2', 1, 0), ('o3', 'n3', 1, 0)")
+                conn.execute(
+                    "INSERT INTO biz.lineage (view, handle, object_ids, read_ids, col_objects) "
+                    "VALUES ('orders', 'o1', ARRAY['obj:a1'], '{}', '{}'), "
+                    "('orders', 'o2', ARRAY['obj:ok'], ARRAY['obj:a2'], '{}'), "
+                    "('orders', 'o3', ARRAY['obj:ok'], '{}', '{\"note\": [\"obj:a1\"]}')")
+                proxy = _SQLRecorderProxy(conn)
+                with mock.patch.object(door, "_GIN_AMONG_MAX", limit):
+                    moved = door.exclude(proxy, "biz")
+                self.assertEqual(moved, 3)   # o1, o2 the owner's; o3's note emptied
+                got = dict(conn.execute(
+                    "SELECT handle, (access_class, note)::text FROM biz.orders").fetchall())
+                self.assertEqual(got, {"o1": "(2,n1)", "o2": "(2,n2)", "o3": "(1,)"})
+                sel = [q for q, _ in proxy.calls if "SELECT DISTINCT l.view FROM biz.lineage" in q]
+                self.assertEqual(len(sel), 1)
+                self.assertEqual("&&" in sel[0], indexed)
+                self.assertEqual("JOIN ontology.people_excluded_objects" in sel[0], not indexed)
+                self.assertEqual(
+                    conn.execute("SELECT excluded_at FROM biz.door_state").fetchone()[0],
+                    '["tag-v1", 42]')
+
+    def test_door_exclude_staged_on_served_lineage_reads_and_decides_stage_rows_only(self) -> None:
+        """``staged=(stage, '<schema>.lineage')`` (``page_items.apply``): only the stage's rows'
+        lineage is read and decided; the served lineage's other rows of the view are not read
+        (every apply used to read the whole view's lineage three times) and not changed."""
+        with _scratch_door_db() as conn:
+            conn.execute(
+                "INSERT INTO ontology.people_excluded_objects (l1_handle, object_id, reason) "
+                "VALUES ('l1:1', 'obj:x', 'own_unit')")
+            conn.execute("CREATE UNLOGGED TABLE biz.orders_stage (LIKE biz.orders INCLUDING DEFAULTS)")
+            conn.execute(
+                "INSERT INTO biz.orders_stage (handle, note, access_class, col_class) VALUES "
+                "('s1', 'n1', 1, 0), ('s2', 'n2', 1, 0), ('s3', 'n3', 1, 0)")
+            conn.execute(
+                "INSERT INTO biz.lineage (view, handle, object_ids, read_ids, col_objects) VALUES "
+                "('orders', 's1', ARRAY['obj:x'], '{}', '{}'), "
+                "('orders', 's2', ARRAY['obj:ok'], '{}', '{\"note\": [\"obj:x\"]}'), "
+                "('orders', 's3', ARRAY['obj:ok'], '{}', '{}'), "
+                "('orders', 'other', ARRAY['obj:x'], '{}', '{\"note\": [\"obj:x\"]}')")
+            proxy = _SQLRecorderProxy(conn)
+            gone = door.exclude(proxy, "biz", only="orders", record=False,
+                                staged=("biz.orders_stage", "biz.lineage"))
+            self.assertEqual(gone, 2)   # s1 the owner's, s2's note emptied
+            got = dict(conn.execute(
+                "SELECT handle, (access_class, note)::text FROM biz.orders_stage").fetchall())
+            self.assertEqual(got, {"s1": "(2,n1)", "s2": "(1,)", "s3": "(1,n3)"})
+            # the served row outside the stage: its lineage untouched
+            self.assertEqual(conn.execute(
+                "SELECT col_objects FROM biz.lineage WHERE handle = 'other'").fetchone()[0],
+                {"note": ["obj:x"]})
+            reads = [q for q, _ in proxy.calls if "FROM biz.lineage l" in q]
+            self.assertEqual(len(reads), 3)   # the views, the cells, the owner's rows
+            for q in reads:
+                self.assertIn("l.handle IN (SELECT st.handle FROM biz.orders_stage st)", q)
+
 
 if __name__ == "__main__":
     unittest.main()

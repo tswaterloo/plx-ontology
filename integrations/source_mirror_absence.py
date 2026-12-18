@@ -205,6 +205,12 @@ class AbsenceScans:
                 elif seen_before and not was_seen:
                     missing.add(key)
             keyed = "relation = ? AND key_json IN (SELECT value FROM json_each(?))"
+            # Each range is its own write and waits for the lock under its own allowance
+            # (``LOCK_WAIT_ALLOWANCE_SECONDS``): the close runs beside the refreshes for
+            # the whole budget, so a wait summed over its hundreds of ranges failed it as
+            # ``mirror_store_busy`` after a few minutes of other writers (12-17/18). The
+            # budget still bounds every wait (``_begin``).
+            self._lock_wait = 0.0
             with self._write():
                 self._pin_binding(tenant)
                 moved = 0   # rows this range marks absent, less those it lifts
@@ -379,8 +385,12 @@ class AbsenceScans:
         if row is not None and (row["catalog_revision"] == revision
                                 or (row["pages"] and row["cursor"] is None)):
             self._health()
-            self._db.execute("UPDATE absence_scan SET resumed = resumed + 1 WHERE scan_id = ?",
-                             (row["scan_id"],))
+            # under the lock rules of the run (``_write``): a bare statement waited out the
+            # connection's busy timeout and raised an untyped "database is locked"
+            # (internal_error in the sync's report) behind a long writer
+            with self._write():
+                self._db.execute("UPDATE absence_scan SET resumed = resumed + 1 "
+                                 "WHERE scan_id = ?", (row["scan_id"],))
             return dict(row)
         if row is not None:
             self._end_scan(row["scan_id"], "abandoned")
@@ -519,6 +529,26 @@ class AbsenceScans:
             self._lock_scope = None
         item["seconds"] = round(self._monotonic() - started, 3)
         return item
+
+    def _held_rows(self) -> dict[str, int]:
+        """relation -> every row this file holds of it, present and absent (and the rows
+        of its traversal in progress, if more): what a whole read's close reads again
+        under the write lock (the merge's missing rows, the recount), so ``sync`` decides
+        by it which relations are small enough to read whole (``full_below_rows``).
+
+        12-18: once their key scans had marked the ETL re-inserted copies gone, five
+        relations served 6-25k rows each from 2.6-9.1M held, so by their present rows
+        they were read whole every cycle; the close of each such read recounted all its
+        held rows inside the write lock (public.app_production_task's held it 12+ minutes
+        a time; a 12-17 read took 8 h), the other workers' refreshes failed
+        ``store_busy`` and the closes of scans 41 and 941 never got the lock."""
+        held = {relation: int(present or 0) + int(absent or 0)
+                for relation, present, absent in self._db.execute(
+                    "SELECT relation, row_count, absent_count FROM relation_state")}
+        for relation, received in self._db.execute(
+                "SELECT relation, rows_received FROM sync_progress"):
+            held[relation] = max(held.get(relation, 0), int(received))
+        return held
 
     def presence_confirmed(self) -> dict[str, dict[str, Any]]:
         """:func:`presence_confirmed` of this mirror."""

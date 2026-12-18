@@ -817,6 +817,127 @@ class AbsenceTests(SyncTestCase):
             with self.subTest(bad=bad), self.assertRaises(MirrorError):
                 mirror.sync(OPS, relations=names, full_below_rows=bad)
 
+    def test_a_relation_small_only_by_its_present_rows_is_not_read_whole(self):
+        """12-18: key scans marked most rows of five ETL re-inserted relations gone (e.g.
+        24,544 present of 9.1M held); by present rows each was read whole every sync, and
+        each such read's close recounted every held row inside the write lock for 12+
+        minutes, so the other refreshes and the scans' closes failed on a busy store.
+        Small is every row the file holds of it; a truly small relation is still whole."""
+        generated_relation(self.fake, "public.shrunk", 12)
+        generated_relation(self.fake, "public.small", 5, start=100)
+        mirror = self.mirror()
+        names = ["public.shrunk", "public.small"]
+        mirror.sync(OPS, relations=names)
+        self.fake.tables["public.shrunk"] = self.fake.tables["public.shrunk"][9:]
+        self.clock.advance(5)
+        self.assertEqual(mirror.scan_absence(OPS, "public.shrunk")["keys_missing"], 9)
+        self.assertEqual(tuple(self.db().execute(
+            "SELECT row_count, absent_count FROM relation_state WHERE relation = ?",
+            ("public.shrunk",)).fetchone()), (3, 9))
+        self.clock.advance(60)
+        result = mirror.sync(OPS, relations=names, full_below_rows=10)
+        runs = {run["relation"]: run["mode"] for run in result["runs"]}
+        self.assertEqual(runs, {"public.shrunk": "incremental",
+                                "public.small": "full_traversal"})
+        self.assertEqual(result["read_whole"], 1)
+        # the marks stand and the present rows are served as before
+        self.assertEqual(set(self.by_id(mirror.rows(OPS, "public.shrunk", max_staleness=3600))),
+                         {9, 10, 11})
+        result = mirror.sync(OPS, relations=names, full_below_rows=12)
+        self.assertEqual({run["relation"]: run["mode"] for run in result["runs"]},
+                         {"public.shrunk": "full_traversal", "public.small": "full_traversal"})
+
+    def test_a_close_waiting_for_the_lock_at_every_range_still_completes(self):
+        """12-17/18: the close of scan 41 ran beside four refresh workers; its waits for
+        the write lock were summed over all its ranges against one 120 s allowance, so it
+        failed as mirror_store_busy minutes into every sync. Each range now has its own
+        allowance: a close whose every range waits completes, each key counted once; a
+        range that waits past the allowance still fails typed, and resumes."""
+        import threading
+        import integrations.source_mirror as smod
+        import integrations.source_mirror_absence as sm
+        for n in (1, 10, 60):
+            with self.subTest(n=n):
+                self.path = Path(self.directory.name) / f"waits-{n}.sqlite"
+                name = f"public.waits{n}"
+                generated_relation(self.fake, name, n + 6)
+                mirror = self.mirror()
+                mirror.sync(OPS, relations=[name])
+                gone = {r["id"] for r in self.fake.tables[name][:n]}
+                self.fake.tables[name] = [r for r in self.fake.tables[name]
+                                          if r["id"] not in gone]
+                self.clock.advance(5)
+                real_rows, held = mirror._range_rows, {"seconds": 0.12}
+
+                def rows_then_another_writer(*args):
+                    # another connection takes the write lock as each range is read and
+                    # keeps it a while: the range's write waits for it every time
+                    out = real_rows(*args)
+                    taken = threading.Event()
+
+                    def hold():
+                        other = sqlite3.connect(str(self.path), timeout=5)
+                        other.execute("BEGIN IMMEDIATE")
+                        taken.set()
+                        time.sleep(held["seconds"])
+                        other.execute("ROLLBACK")
+                        other.close()
+                    threading.Thread(target=hold, daemon=True).start()
+                    taken.wait(5)
+                    return out
+                ranges = (n + 6 + 2) // 3
+                with patch.object(sm, "SCAN_FINISH_KEYS", 3), \
+                        patch.object(smod, "LOCK_WAIT_ALLOWANCE_SECONDS", 0.5), \
+                        patch.object(mirror, "_range_rows", side_effect=rows_then_another_writer):
+                    if ranges * held["seconds"] > 0.5:   # summed waits pass the allowance
+                        scan = mirror.scan_absence(OPS, name)
+                        self.assertEqual((scan["state"], scan["keys_missing"]),
+                                         ("complete", n))
+                    held["seconds"] = 1.0                # one range waits past it: typed
+                    generated_relation(self.fake, f"{name}b", 4, start=5000)
+                    mirror.sync(OPS, relations=[f"{name}b"])
+                    self.fake.tables[f"{name}b"].pop()
+                    self.clock.advance(5)
+                    with self.assertRaises(MirrorError) as caught:
+                        mirror.scan_absence(OPS, f"{name}b")
+                    self.assertEqual(caught.exception.code, "mirror_store_busy")
+                self.assertEqual(mirror.scan_absence(OPS, f"{name}b")["keys_missing"], 1)
+                if ranges * 0.12 > 0.5:
+                    self.assertEqual(set(self.by_id(mirror.rows(OPS, name, max_staleness=3600))),
+                                     {r["id"] for r in self.fake.tables[name]})
+                mirror.close()
+
+    def test_a_resumed_scan_behind_a_long_writer_fails_typed_never_internal(self):
+        """The resume count of a scan was written outside the lock rules: behind a writer
+        holding the file past the connection's busy timeout it raised a bare "database is
+        locked", reported as internal_error. It now fails as mirror_store_busy."""
+        import integrations.source_mirror as smod
+        import integrations.source_mirror_absence as sm
+        generated_relation(self.fake, "public.big", 30)
+        mirror = self.mirror(_busy_timeout_ms=100)
+        mirror.sync(OPS, relations=["public.big"])
+        self.fake.tables["public.big"] = self.fake.tables["public.big"][4:]
+        self.clock.advance(5)
+        calls = []
+        with patch.object(sm, "SCAN_FINISH_KEYS", 10), \
+                patch.object(mirror, "_past", side_effect=lambda d: (
+                    calls.append(d) or len(calls) > 1) if d is not None else False):
+            with self.assertRaises(MirrorError):   # keys read, close cut short
+                mirror._scan_absence("public.big", "plx", deadline=1e18)
+        catalog = mirror._catalog(force=True)[0]
+        holder = sqlite3.connect(str(self.path), timeout=0)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            with patch.object(smod, "LOCK_WAIT_ALLOWANCE_SECONDS", 0.3):
+                item = mirror._rotation_scan("public.big", "plx", None, catalog,
+                                             mirror._monotonic() + 600)
+        finally:
+            holder.execute("ROLLBACK")
+        self.assertEqual((item["outcome"], item["error_code"]), ("failed", "mirror_store_busy"))
+        scan = mirror.scan_absence(OPS, "public.big")
+        self.assertEqual((scan["state"], scan["keys_missing"]), ("complete", 4))
+
     def test_rotation_confirms_every_relation_oldest_first_and_counts_deletions(self):
         # 12-08 audit: 36 large Portal relations had no deletion check since Oct 28-30
         # (incremental refreshes never see a delete). The rotation key-scans each in turn,
