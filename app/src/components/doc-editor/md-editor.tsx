@@ -61,7 +61,8 @@ const BlockIds = Extension.create({
   addGlobalAttributes: () => [{ types: MD_BLOCKS.filter((t) => t !== "mdRaw"), attributes: { bid: { default: null, rendered: false, keepOnSplit: false } } }],
 });
 
-export function MdEditor({ blocks, onChange, onReady, handleRef }: { blocks: MdBlock[]; onChange: () => void; onReady: () => void; handleRef: Ref<MdHandle> }) {
+/** ``readOnly``: the file shown formatted as it reads, nothing typed into it (the file viewer). */
+export function MdEditor({ blocks, onChange, onReady, handleRef, readOnly = false }: { blocks: MdBlock[]; onChange: () => void; onReady: () => void; handleRef: Ref<MdHandle>; readOnly?: boolean }) {
   const changed = useRef(onChange);
   changed.current = onChange;
   const ready = useRef(onReady);
@@ -85,7 +86,12 @@ export function MdEditor({ blocks, onChange, onReady, handleRef }: { blocks: MdB
       Placeholder.configure({ placeholder: "Start writing" }),
     ],
     content: toMarkdownDoc(blocks),
-    editorProps: { attributes: { class: "md-content", spellcheck: "true", "data-testid": "doc-editor-content", role: "textbox", "aria-multiline": "true" } },
+    editable: !readOnly,
+    editorProps: {
+      attributes: readOnly
+        ? { class: "md-content", "data-testid": "md-view-content" }
+        : { class: "md-content", spellcheck: "true", "data-testid": "doc-editor-content", role: "textbox", "aria-multiline": "true" },
+    },
     onUpdate: () => changed.current(),
     onSelectionUpdate: () => changed.current(),
   });

@@ -168,6 +168,13 @@ class TileInsights(unittest.TestCase):
         got = self.b.insight_result(reader(A), tid, stored_only=True)
         self.assertEqual(got.drawn.series[0].values, [784783.24])
         self.assertEqual(got.drawn.labels, ["November 2026"])
+        # the period the model gave with its card is said with the figure, as it said it
+        # (12-18 walk: such a card read "ask again to update"); a card that named none: none
+        self.assertEqual(got.period, "November 2026")
+        bare = figure_card(chart=panels(cad_last=12.5))
+        bare["period"] = ""
+        self.assertIsNone(self.b.insight_result(
+            reader(A), self.tile(A, "Revenue, no period?", bare), stored_only=True).period)
         # two series ending at the figure: which one is not the host's to pick
         both = panels()
         both["panels"][1]["series"][0]["values"][-1] = 784783.24

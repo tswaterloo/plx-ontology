@@ -3637,7 +3637,8 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
     from operating.pg import business_views_code as code
     adopted = code.adopt(meta, SCHEMA, VIEWS)   # built before fingerprints: no rebuild
     recoded = code.code_changed(meta, SCHEMA, VIEWS)
-    stale = stale_views(meta, VIEWS, now, when, force)
+    judged: dict[str, Any] = {}   # read views changed: kept or rebuilt by their probes
+    stale = stale_views(meta, VIEWS, now, when, force, said=judged)
     from operating.pg import parties
     party_found = parties.lookup(meta)   # {} until the parties are built (migration 0066)
     party_digest = parties.digest(party_found) if party_found else None
@@ -3714,6 +3715,7 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
                 except Exception as exc:  # noqa: BLE001 - recorded per view, the rest go on
                     failures[n] = f"{type(exc).__name__}: {str(exc)}"
                 done([n], at, mark)
+    out.update(judged)
     if swept:
         out["swept"] = swept
     if adopted:

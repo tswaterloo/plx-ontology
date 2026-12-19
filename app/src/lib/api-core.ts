@@ -263,6 +263,15 @@ let callsOpen = 0;
 /** Waits before a read refused with 503 `access_check_unavailable` is sent again (the server's
  *  permission inputs failed for a moment); after these it is shown as that plain, retryable notice. */
 const ACCESS_CHECK_RETRY_MS = [1000, 3000];
+/** A 503 whose server said when to try again (``Retry-After``: Postgres at its connection
+ *  limit or not taking connections for a moment, 12-18 walk) is read again after that many
+ *  seconds, at most `RETRY_AFTER_MOST_S`, as often as `ACCESS_CHECK_RETRY_MS` allows. */
+const RETRY_AFTER_MOST_S = 5;
+function retryAfterMs(res: Response): number | null {
+  if (res.status !== 503) return null;
+  const said = Number(res.headers.get("Retry-After"));
+  return Number.isFinite(said) && said > 0 ? Math.min(said, RETRY_AFTER_MOST_S) * 1000 : null;
+}
 async function isAccessCheckUnavailable(res: Response): Promise<boolean> {
   try {
     const body = (await res.clone().json()) as { error?: { code?: unknown } };
@@ -390,9 +399,11 @@ export async function call(path: string, init: RequestInit & { json?: unknown; a
     // the server could not check this person's access just now (its directory or Portal read
     // failed): the same read again shortly, never "no access"
     for (const wait of ACCESS_CHECK_RETRY_MS) {
-      if (res.status !== 503 || method !== "GET" || !(await isAccessCheckUnavailable(res))) break;
+      if (res.status !== 503 || method !== "GET") break;
+      const after = (await isAccessCheckUnavailable(res)) ? wait : retryAfterMs(res);
+      if (after === null) break;
       void res.body?.cancel?.().catch(() => undefined);
-      await new Promise((r) => setTimeout(r, wait));
+      await new Promise((r) => setTimeout(r, after));
       if (ctl.signal.aborted) break;
       res = await send();
     }

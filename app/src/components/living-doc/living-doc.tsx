@@ -180,6 +180,9 @@ function DocEditor({ initial, onClose }: { initial: LivingDocData; onClose?: () 
   const modeRef = useRef<"edit" | "suggest">(initial.mode);
 
   const editor = useEditor({
+    // TipTap's own stylesheet is an inline <style> the app's content security policy refuses
+    // (a console error on every page that mounts one); its rules are in living-doc.css
+    injectCSS: false,
     extensions: docExtensions(),
     content: initial.content as JSONContent,
     immediatelyRender: false,
@@ -391,7 +394,7 @@ function HistoryPanel({ doc, onRestore, onClose }: { doc: LivingDocData; onResto
 }
 
 function VersionPreview({ content }: { content: PMNode }) {
-  const editor = useEditor({ extensions: docExtensions({ placeholder: "" }), content: content as JSONContent, editable: false, immediatelyRender: false }, [content]);   // remade per version
+  const editor = useEditor({ injectCSS: false, extensions: docExtensions({ placeholder: "" }), content: content as JSONContent, editable: false, immediatelyRender: false }, [content]);   // remade per version
   return <div className="ld-preview ld-doc"><EditorContent editor={editor} /></div>;
 }
 

@@ -10,6 +10,9 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/api", async (orig) => ({ ...(await orig<object>()), ...api }));
 
+const docs = vi.hoisted(() => ({ openEditableDoc: vi.fn() }));
+vi.mock("@/components/doc-editor/model", async (orig) => ({ ...(await orig<object>()), openEditableDoc: docs.openEditableDoc }));
+
 import { FileViewer, viewOf } from "./file-viewer";
 import { dpiFor } from "./page-viewer";
 import { OpenInOffice, officeApp } from "./open-in-office";
@@ -62,6 +65,36 @@ describe("FileViewer", () => {
     expect(viewOf("Memo", "docx")).toBe("pages");
     expect(viewOf("Deck.pptx")).toBe("pages");
     expect(viewOf("photo.png")).toBeNull();
+    // 12-18 walk: a Markdown file Ask made showed nothing of itself
+    expect(viewOf("library-check.md")).toBe("text");
+    expect(viewOf("notes", "txt")).toBe("text");
+  });
+
+  it("shows a Markdown file formatted as it reads, nothing typed into it, and a text file as its lines", async () => {
+    docs.openEditableDoc.mockResolvedValue({ head: "file:f_1", doc: { kind: "markdown", blocks: [
+      { id: "m1", node: { type: "heading", attrs: { level: 1 }, content: [{ type: "text", text: "Library check" }] } },
+      { id: "m2", node: { type: "bulletList", content: [{ type: "listItem", content: [{ type: "paragraph", content: [{ type: "text", text: "Open it from Artifacts" }] }] }] } },
+    ] } });
+    const { unmount } = render(<FileViewer handle="file:f_000000000000000000000002" name="library-check.md" kind="md" />);
+    const shown = await screen.findByTestId("md-view-content");
+    expect(within(shown).getByRole("heading", { name: "Library check" })).toBeTruthy();
+    expect(within(shown).getByText("Open it from Artifacts")).toBeTruthy();
+    expect(shown.getAttribute("contenteditable")).toBe("false");
+    expect(docs.openEditableDoc).toHaveBeenCalledWith("file:f_000000000000000000000002", expect.anything());
+    unmount();
+    docs.openEditableDoc.mockResolvedValue({ head: "file:f_3", doc: { kind: "text", body: [
+      { t: "box", id: "b", paras: [{ css: "", runs: [{ text: "first line", b: false, i: false, u: false, css: "" }] },
+                               { css: "", runs: [{ text: "second line", b: false, i: false, u: false, css: "" }] }] },
+    ] } });
+    render(<FileViewer handle="file:f_000000000000000000000003" name="notes.txt" />);
+    expect((await screen.findByTestId("text-view-content")).textContent).toBe("first line\nsecond line");
+  });
+
+  it("says a Markdown file it could not read, with a retry, never a blank panel", async () => {
+    docs.openEditableDoc.mockRejectedValue(new ApiError(503, "busy"));
+    render(<FileViewer handle="file:f_000000000000000000000004" name="notes.md" />);
+    expect((await screen.findByRole("alert")).textContent).toContain("could not be shown");
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
   });
 
   it("lays a workbook out with its formats, merges and frozen header, and every row is reachable", async () => {

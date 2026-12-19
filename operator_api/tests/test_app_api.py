@@ -501,9 +501,17 @@ class AskStream(unittest.TestCase):
             '.s.PGSQL.5432" failed: FATAL:  sorry, too many clients already')
         wrapped = sqlite3.OperationalError("postgres: reconnect failed: OperationalError")
         wrapped.__cause__ = refused
+        # 12-18 walk: a planned Postgres stop gave a file's versions and document 500s
+        stopping = psycopg.OperationalError(
+            'connection failed: connection to server on socket "/var/run/postgresql/'
+            '.s.PGSQL.5432" failed: FATAL:  the database system is shutting down')
+        starting = sqlite3.OperationalError("postgres: reconnect failed: OperationalError")
+        starting.__cause__ = psycopg.OperationalError(
+            "connection failed: FATAL:  the database system is starting up")
         cases = [refused, wrapped,
                  sqlite3.OperationalError("postgres: OperationalError: connection failed: "
-                                          "FATAL:  sorry, too many clients already")]
+                                          "FATAL:  sorry, too many clients already"),
+                 stopping, starting]
         for error in cases:
             class Odd(MockBackend):
                 def home(self, reader, error=error):
@@ -519,6 +527,7 @@ class AskStream(unittest.TestCase):
             self.assertEqual(home.headers.get("Retry-After"), "5")
             self.assertNotIn("incident", home.text)
             self.assertNotIn("too many clients", home.text)
+            self.assertNotIn("database system", home.text)
 
         # any other failure, a connection one too (wrong password, server down, the
         # store's reconnect refused for it): an incident, logged, never hidden as busy

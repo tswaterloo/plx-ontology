@@ -15100,6 +15100,11 @@ export type components = {
              * @description Per row: the Team key of the person it is about (open /team), or null.
              */
             people: (string | null)[];
+            /**
+             * Period
+             * @description The period a tile's figure is for, in the words its model gave with the card (e.g. 'November 2026'); null when it named none.
+             */
+            period?: string | null;
             /** Question */
             question?: string | null;
             /** Read At */
@@ -21318,11 +21323,6 @@ export type components = {
          *     how many late purchase orders this reader may see and the suppliers with the most.
          */
         Sidebar: {
-            /**
-             * Assist Ready
-             * @description Count of Assist prepared items/replies when already warm in memory (null if unread).
-             */
-            assist_ready?: number | null;
             freshness?: components["schemas"]["Freshness"];
             /**
              * Home Decisions

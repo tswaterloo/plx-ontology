@@ -145,6 +145,59 @@ class DumpRaceTest(unittest.TestCase):
                          {n for n, v in counts.items() if v is not None})
         self.assertEqual(self.dumped_rows("keep.t"), 3)
 
+    def test_a_job_s_unlogged_stage_is_left_out_by_the_one_rule_and_its_drop_never_waits(self):
+        # 12-19: plx-history-pull's DROP TABLE biz.page_items_stage_history queued behind the
+        # dump's hold and pg_dump's LOCK TABLE behind the DROP: two nights without a dump. Any
+        # unlogged table is a job's stage, whatever its name (one with pattern characters too)
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute("CREATE UNLOGGED TABLE keep.page_stage AS SELECT g AS n "
+                      "FROM generate_series(1, 4) g")
+            c.execute('CREATE UNLOGGED TABLE keep."odd*.stage""x" (n bigserial, v text)')
+            c.execute('INSERT INTO keep."odd*.stage""x" (v) VALUES (\'a\')')
+            c.execute('CREATE TABLE keep."odd_.stage""x" AS SELECT 1 AS n')   # logged: kept
+            # an unlogged table a kept view reads: its definition must come back, so kept
+            c.execute("CREATE UNLOGGED TABLE keep.viewed AS SELECT 1 AS n")
+            c.execute("CREATE VIEW keep.reads_viewed AS SELECT n FROM keep.viewed")
+        real = plx_backup._hold
+        dropped: list = []
+
+        def hold_then_drop(conn, lock_wait):
+            held = real(conn, lock_wait)
+            with psycopg.connect(self.dsn, autocommit=True) as job:   # the job's next stage
+                job.execute("SET lock_timeout = '2s'")
+                job.execute("DROP TABLE IF EXISTS keep.page_stage")
+                job.execute('DROP TABLE keep."odd*.stage""x"')
+            dropped.append(1)
+            return held
+
+        races: list = []
+        with mock.patch.object(plx_backup, "_hold", hold_then_drop):
+            counts = plx_backup._dump(self.dsn, self.target, races=races)
+        self.assertEqual((races, dropped), ([], [1]))
+        mine = {k: v for k, v in counts.items() if k.split(".")[0] in ("keep", "raw")}
+        self.assertEqual(mine, {"keep.t": 3, "keep.s": 2, "raw.r": None, 'keep.odd_.stage"x': 1,
+                                "keep.viewed": 1})
+        toc = self.toc()
+        self.assertEqual({n for k, n in toc if k == "TABLE"}, set(counts))
+        listed = subprocess.run([f"{self.pg_bin}/pg_restore", "-l", str(self.target)],
+                                capture_output=True, text=True, check=True).stdout
+        self.assertNotIn("page_stage", listed)
+        self.assertNotIn("odd*", listed)   # the table and its owned sequence
+        # a restore of the set brings the kept definitions up and counts what was counted
+        db, dsn = pg_testdb.create_db()
+        self.addCleanup(pg_testdb.drop_db, db)
+        server = {k: os.environ[v] for k, v in (("host", "PGHOST"), ("port", "PGPORT"))
+                  if os.environ.get(v)}
+        target = psycopg.conninfo.make_conninfo(dsn, **server)
+        subprocess.run([f"{self.pg_bin}/pg_restore", "--exit-on-error", "--no-owner",
+                        "--no-tablespaces", "-d", target, str(self.target)], check=True,
+                       capture_output=True)
+        with psycopg.connect(target) as conn:
+            back = plx_backup.table_counts(conn, skip_schemas=["raw"])
+            self.assertEqual(conn.execute("SELECT n FROM keep.reads_viewed").fetchall(), [(1,)])
+        self.assertEqual({k: v for k, v in back.items() if k.split(".")[0] in ("keep", "raw")},
+                         mine)
+
     def test_a_table_swapped_after_the_snapshot_is_never_dumped_empty(self):
         real = plx_backup._hold
         swaps = []
@@ -283,6 +336,20 @@ class TransientNamesTest(unittest.TestCase):
             self.assertFalse(set(suffix) & set('*?".'), suffix)
         self.assertTrue(plx_backup.transient("x__next"))
         self.assertFalse(plx_backup.transient("next_steps"))
+        self.assertTrue(plx_backup.transient("any_name", "u"))
+        self.assertFalse(plx_backup.transient("any_name", "u", needed=True))
+
+    def test_no_migration_makes_an_unlogged_table(self):
+        # a restore leaves every unlogged table out: one a migration made (not its job) would
+        # be missing after a restore while the migration ledger says it ran
+        import re
+        found = []
+        for path in sorted((ROOT / "operating").glob("**/migrations/*.sql")):
+            text = re.sub(r"/\*.*?\*/", " ", path.read_text(encoding="utf-8"), flags=re.S)
+            text = re.sub(r"--[^\n]*", " ", text)
+            if re.search(r"\bUNLOGGED\b", text, re.I):
+                found.append(path.name)
+        self.assertEqual(found, [])
 
 
 class _FakePg:

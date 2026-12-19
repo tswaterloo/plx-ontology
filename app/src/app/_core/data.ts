@@ -369,6 +369,60 @@ export function dedupeAssistQueues(args: {
   return { readyJobs, workingJobs, finishedJobs, readyItems, readySuggestions, waitingItems, jobByItem };
 }
 
+/** How many rows Assist's "Needs you" lists: the ready jobs, one row per conversation of the
+ *  items whose next move is the reader's (``foldConversations``: an item with no thread is its
+ *  own row) and the ready suggestions. The one count: the Needs you tab and the sidebar badge
+ *  both say it (12-18 walk: the badge said 5 on Home, 24 on Assist). */
+export function needsYouCount(q: Pick<DeduplicatedAssistQueues, "readyJobs" | "readyItems" | "readySuggestions">): number {
+  const threads = new Set<string>();
+  let single = 0;
+  for (const i of q.readyItems) {
+    if (i.thread) threads.add(i.thread);
+    else single += 1;
+  }
+  return q.readyJobs.length + threads.size + single + q.readySuggestions.length;
+}
+
+/** The sidebar's Assist count away from the Assist page: the same reads and the same queues
+ *  as ``useAssist`` (``dedupeAssistQueues`` then ``needsYouCount``), the items the reader acted
+ *  on in this session left out as there. Undefined until every read is in (no number rather
+ *  than a different one); ``enabled`` false reads nothing. */
+export function useAssistNeedsYouCount(enabled: boolean): number | undefined {
+  const scope = viewingAs()?.key ?? "me";
+  const off = () => Promise.resolve(null);
+  const jobs = useLoad<AssistJobs | null>(
+    (s) => (enabled ? getAssistJobs(s) : off()),
+    [scope, enabled],
+    () => (!enabled || viewingAs() ? undefined : peekFresh?.<AssistJobs>("/api/assist/jobs") ?? peekSessionFresh?.<AssistJobs>("/api/assist/jobs", 30_000)),
+  );
+  const items = useLoad<DraftList | null>(
+    (s) => (enabled ? getAutopilotDrafts(s) : off()),
+    [scope, enabled],
+    () => (!enabled || viewingAs() ? undefined : peekFresh?.<DraftList>("/api/autopilot/drafts")),
+  );
+  const suggestions = useLoad<Suggestions | null>(
+    (s) => (enabled ? getSuggestions(s, true) : off()),
+    [scope, enabled],
+    () => (!enabled || viewingAs() ? undefined : peekFresh?.<Suggestions>("/api/suggestions")),
+  );
+  const states = useLoad<Record<string, ActionResult> | null>(
+    (s) => (enabled && !viewingAs() ? getActionStates(s).then((r) => r.cards ?? {}) : Promise.resolve(enabled ? {} : null)),
+    [scope, enabled],
+  );
+  return useMemo(() => {
+    if (!enabled || !jobs.data || !items.data || !suggestions.data || !states.data) return undefined;
+    const gone = new Set(readStoredHistory(scope).map((h) => h.item.item_id));
+    return needsYouCount(
+      dedupeAssistQueues({
+        jobs: jobs.data.jobs ?? [],
+        items: (items.data.items ?? []).filter((i) => !gone.has(i.item_id)),
+        suggestions: suggestions.data.items ?? [],
+        actionStates: states.data,
+      }),
+    );
+  }, [enabled, scope, jobs.data, items.data, suggestions.data, states.data]);
+}
+
 export function useAssist(opts?: { onJobReady?: (job: AssistJob) => void }) {
   const onJobReadyRef = useRef(opts?.onJobReady);
   onJobReadyRef.current = opts?.onJobReady;

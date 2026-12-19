@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from pathlib import Path
 import unittest
+from unittest import mock
 
 from operating import exclusion_leak
 from operating.pg import access_classes as ac
@@ -172,7 +173,13 @@ class Wave28CSourceGuardTests(unittest.TestCase):
         self.assertNotIn("pe_arr", (ROOT / "operating/pg/door.py").read_text(encoding="utf-8"))
         self.assertNotIn("array_agg", leak_sql)
         self.assertNotIn("WITH pe AS MATERIALIZED", leak_sql)
-        self.assertNotIn("&&", leak_sql)
+        # && only against a bounded parameter array (the set's ids in parts of door's GIN
+        # bound: SET_CHUNK), never against the set as one array
+        for part in leak_sql.split("&&")[1:]:
+            self.assertTrue(part.lstrip().startswith("%s::text[]"), part[:60])
+        from operating import exclusion_leak
+        from operating.pg import door
+        self.assertEqual(exclusion_leak.SET_CHUNK, door._GIN_AMONG_MAX)
 
 
 @unittest.skipIf(psycopg is None or pg_testdb is None, "psycopg/pg_testdb unavailable")
@@ -180,7 +187,7 @@ class Wave28CPostgresExclusionTests(unittest.TestCase):
     def test_exclusion_leak_exact_semantics_nulls_empty_owner_and_indexed_plan(self) -> None:
         """``exclusion_leak.business_unmarked`` handles NULL arrays, empty arrays, NULL elements,
         ``object_ids`` matches, ``read_ids`` matches, excludes owner-only rows, catches non-owner
-        rows, and uses ``people_excluded_objects_by_object`` (never ``array_agg``/``&&``)."""
+        rows, and reads the lineage through its GIN indexes, the set's ids in parts."""
         with _scratch_door_db(nullable_lineage_arrays=True) as conn:
             conn.execute(
                 "INSERT INTO biz.orders (handle, note, access_class, col_class) VALUES "
@@ -227,33 +234,31 @@ class Wave28CPostgresExclusionTests(unittest.TestCase):
             # Excludes: h_owner (already OWNER_KEY), h_clean, h_null_both, h_empty, h_null_elem.
             self.assertEqual(leaked, 4)
 
-            # Verify SQL executed joins the unnested ids to people_excluded_objects (one
-            # lineage pass, 12-05), never array_agg/&&
-            leak_sqls = [q for q, _ in proxy.calls if "people_excluded_objects" in q]
+            # every id of the set, in parts: the same count one id a statement (12-18)
+            with mock.patch.object(exclusion_leak, "SET_CHUNK", 1), conn.cursor() as cur:
+                self.assertEqual(exclusion_leak.business_unmarked(cur), 4)
+
+            # the lineage is read through its GIN indexes (``&&`` against a parameter array of
+            # the set's ids), never a whole read that unnests every row (12-18: QueryCanceled
+            # at the 10 min bound under load; the indexed read is 65 ms live)
+            leak_sqls = [q for q, _ in proxy.calls if ".lineage l" in q]
             self.assertTrue(leak_sqls)
             for q in leak_sqls:
-                self.assertIn("unnest(", q)
-                self.assertIn("coalesce(l.object_ids", q)
-                self.assertIn("coalesce(l.read_ids", q)
-                self.assertNotIn("array_agg", q)
-                self.assertNotIn("&&", q)
-
-            # Verify planner uses the hash index people_excluded_objects_by_object
+                self.assertIn("l.object_ids && %s::text[]", q)
+                self.assertIn("l.read_ids && %s::text[]", q)
+                self.assertNotIn("unnest(", q)
+            conn.execute("CREATE INDEX IF NOT EXISTS lineage_object_ids ON biz.lineage USING gin "
+                         "(object_ids)")
+            conn.execute("CREATE INDEX IF NOT EXISTS lineage_read_ids ON biz.lineage USING gin "
+                         "(read_ids)")
             with conn.transaction():
                 conn.execute("SET LOCAL enable_seqscan = off")
-                plan = "\n".join(
-                    r[0] for r in conn.execute(
-                        "EXPLAIN SELECT count(*) FROM biz.orders t "
-                        "JOIN biz.lineage l ON l.view = 'orders' AND l.handle = t.handle "
-                        "JOIN biz.access_classes a ON a.id = t.access_class "
-                        "WHERE NOT (%s = ANY(a.audience_keys)) AND EXISTS ("
-                        "SELECT 1 FROM unnest("
-                        "coalesce(l.object_ids, '{}'::text[]) || coalesce(l.read_ids, '{}'::text[])"
-                        ") AS o(id) JOIN ontology.people_excluded_objects p ON p.object_id = o.id)",
-                        (ac.OWNER_KEY,),
-                    ).fetchall()
-                )
-            self.assertIn("people_excluded_objects_by_object", plan)
+                plan = "\n".join(r[0] for r in conn.execute(
+                    "EXPLAIN SELECT DISTINCT l.view, l.handle FROM biz.lineage l WHERE "
+                    "l.object_ids && %s::text[] OR l.read_ids && %s::text[]",
+                    (["obj:exc1"], ["obj:exc1"])).fetchall())
+            self.assertIn("lineage_object_ids", plan)
+            self.assertIn("lineage_read_ids", plan)
 
             # 3. After door.exclude(), business_unmarked MUST drop to 0
             moved = door.exclude(conn, "biz")

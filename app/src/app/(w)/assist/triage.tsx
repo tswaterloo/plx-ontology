@@ -1438,7 +1438,9 @@ function TriRow({
         </span>
       </button>
       {r.record && (
-        <span className="shrink-0" onClick={(e) => e.stopPropagation()}>
+        // on a phone the record's chip is in the open item, not the row: the row keeps room for
+        // its title (12-18 walk at 390 px: titles cut to "No..." and "DV..." beside the chip)
+        <span className="shrink-0 max-sm:hidden" onClick={(e) => e.stopPropagation()}>
           <Chip id={r.record} />
         </span>
       )}

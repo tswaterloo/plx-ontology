@@ -15,6 +15,8 @@ from operating.tests.test_pg_change_feed import LINK_COLS, _db, _link
 
 LINKS_MIGRATION = (Path(__file__).resolve().parents[1] / "pg" / "migrations" /
                    "0137_change_feed_links.sql")
+PROBES_MIGRATION = (Path(__file__).resolve().parents[1] / "pg" / "migrations" /
+                    "0159_view_probes.sql")
 
 
 class TargetEndFilterUnitTests(unittest.TestCase):
@@ -446,6 +448,161 @@ class ReadsMeasuredWhileABuildRuns(unittest.TestCase):
             self.assertEqual((first.note(), later.note()), (["B.y"], ["B.y"]))
 
 
+class ProbesOfOtherViews(unittest.TestCase):
+    """``business_views_reads`` probes (12-18 live: 42% of rebuild seconds changed no row;
+    the purchase-order, receipt and certificate views rebuilt every run because ``emails``
+    moves in place, the customer views whenever ``customers`` did): a statement naming
+    another view keeps its rows' digest, the caller still reads every row, and only a probe
+    that now gives other rows moves the view; anything not provably a probe never passes."""
+
+    @classmethod
+    def setUpClass(cls):
+        import psycopg
+        cls.dsn = _db(cls, feed=False)
+        with psycopg.connect(cls.dsn, autocommit=True) as c:
+            c.execute("CREATE SCHEMA IF NOT EXISTS biz")
+            for t in ("customers", "suppliers"):
+                c.execute(f"CREATE TABLE biz.{t} (handle text PRIMARY KEY, name text, "
+                          "note text)")
+                c.execute(f"INSERT INTO biz.{t} SELECT 'h' || i, 'name ' || i, 'n' "
+                          "FROM generate_series(1, 61) i")
+            c.execute(PROBES_MIGRATION.read_text(encoding="utf-8"))
+
+    def _keep(self, c, view, read):
+        from operating.pg import business_views as bv, business_views_reads as reads
+        with c.transaction():
+            return reads.keep(c, "biz", view, read, bv.VIEWS)
+
+    def test_reads_of_another_view_are_probes_replayed_by_their_rows(self):
+        import psycopg
+        from operating.pg import business_views_reads as reads
+        reads.hook()
+        sql = "SELECT handle, name FROM biz.customers WHERE handle = ANY(%s)"
+        sets = {n: [f"h{i}" for i in range(1, n + 1)] for n in (1, 10, 60)}
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            with reads.measure() as read:
+                for n, hs in sets.items():   # N = 1 / 10 / 60: every row reaches the caller
+                    got = c.execute(sql, (hs,)).fetchall()
+                    self.assertEqual(sorted(r[0] for r in got), sorted(hs))
+                c.execute("SELECT 1").fetchone()
+            from operating.pg import business_views as bv
+            self.assertEqual(read.probed(bv.VIEWS, "sales_orders"), ["customers"])
+            probed, kept = self._keep(c, "sales_orders", read)
+            self.assertEqual(probed, ["customers"])
+            held = c.execute("SELECT count(*), sum(rows) FROM biz.view_probes WHERE "
+                             "view = 'sales_orders'").fetchone()
+            self.assertEqual(held, (3, 71))
+
+            def same():
+                return reads.probes_same(c, "biz", "sales_orders", ["customers"], kept, 60000)
+            self.assertEqual(same()[0], True, same())
+            # the same build again writes nothing (no WAL for a build that read the same)
+            before = c.execute("SELECT key, xmin::text FROM biz.view_probes ORDER BY 1").fetchall()
+            self.assertEqual(self._keep(c, "sales_orders", read), (probed, kept))
+            self.assertEqual(c.execute("SELECT key, xmin::text FROM biz.view_probes "
+                                       "ORDER BY 1").fetchall(), before)
+            # a column no probe read, a row no probe read: the same rows
+            c.execute("UPDATE biz.customers SET note = 'moved'")
+            c.execute("UPDATE biz.customers SET name = 'other' WHERE handle = 'h61'")
+            self.assertEqual(same()[0], True, same())
+            # a row a probe read: moved (the one-handle read too)
+            c.execute("UPDATE biz.customers SET name = 'renamed' WHERE handle = 'h1'")
+            ok, why = same()
+            self.assertFalse(ok)
+            self.assertIn("other rows", why)
+            c.execute("UPDATE biz.customers SET name = 'name 1' WHERE handle = 'h1'")
+            c.execute("INSERT INTO biz.customers VALUES ('h5x', 'new', 'n')")
+            self.assertTrue(same()[0])   # a row no read asked for
+            # fail closed: a probe row lost, a notes key that is not the rows', a replay that
+            # cannot run
+            key = before[0][0]
+            row = c.execute("SELECT views, client, sql, params, digest, rows FROM "
+                            "biz.view_probes WHERE key = %s", (key,)).fetchone()
+            c.execute("DELETE FROM biz.view_probes WHERE key = %s", (key,))
+            self.assertEqual(same(), (False, "the probes held are not the ones its build kept"))
+            c.execute("INSERT INTO biz.view_probes VALUES ('sales_orders', %s, %s, %s, %s, "
+                      "%s::jsonb, %s, %s)", (key, row[0], row[1], row[2],
+                                             __import__("json").dumps(row[3]), row[4], row[5]))
+            self.assertTrue(same()[0])
+            self.assertFalse(reads.probes_same(c, "biz", "sales_orders", ["customers"], None,
+                                               60000)[0])
+            self.assertEqual(reads.probes_same(c, "biz", "sales_orders", ["suppliers"], kept,
+                                               60000), (False, "no probe of suppliers"))
+            c.execute("ALTER TABLE biz.customers RENAME COLUMN name TO name_was")
+            try:
+                ok, why = same()
+                self.assertFalse(ok)
+                self.assertIn("probe failed", why)
+            finally:
+                c.execute("ALTER TABLE biz.customers RENAME COLUMN name_was TO name")
+            # a replay never writes: a probe whose statement would is refused, a move
+            c.execute("UPDATE biz.view_probes SET sql = 'WITH d AS (DELETE FROM biz.customers "
+                      "RETURNING handle) SELECT * FROM d' WHERE key = %s", (key,))
+            self.assertFalse(same()[0])
+            self.assertEqual(c.execute("SELECT count(*) FROM biz.customers").fetchone()[0], 62)
+            c.execute("DELETE FROM biz.customers WHERE handle = 'h5x'")
+            c.execute("DELETE FROM biz.view_probes")
+
+    def test_a_read_that_is_no_probe_leaves_the_view_to_its_change_time(self):
+        import datetime as dtm
+        import psycopg
+        from operating.pg import business_views as bv, business_views_reads as reads
+        reads.hook()
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            def server():
+                with c.cursor(name="srv", withhold=True) as sc:
+                    sc.execute("SELECT * FROM biz.customers")
+                    return sc.fetchall()
+            cases = {
+                "server cursor": server,
+                "write": lambda: c.execute("UPDATE biz.customers SET note = note "
+                                           "WHERE handle = 'h1'"),
+                "stream": lambda: list(c.cursor().stream("SELECT * FROM biz.customers")),
+                "parameters JSON cannot bind again": lambda: c.execute(
+                    "SELECT * FROM biz.customers WHERE %s::date IS NOT NULL",
+                    (dtm.date(2026, 1, 1),)).fetchall(),
+            }
+            for what, run in cases.items():
+                with self.subTest(what), reads.measure() as read:
+                    c.execute("SELECT handle FROM biz.customers WHERE handle = 'h2'").fetchall()
+                    run()
+                    self.assertEqual(read.probed(bv.VIEWS, "sales_orders"), [])
+            # the same statement read twice with two answers
+            with reads.measure() as read:
+                c.execute("SELECT name FROM biz.customers WHERE handle = 'h3'").fetchall()
+                c.execute("UPDATE biz.customers SET name = 'x' WHERE handle = 'h3'")
+                c.execute("SELECT name FROM biz.customers WHERE handle = 'h3'").fetchall()
+            c.execute("UPDATE biz.customers SET name = 'name 3' WHERE handle = 'h3'")
+            self.assertEqual(read.probed(bv.VIEWS, "sales_orders"), [])
+            # a statement naming the view itself too moves with the view's own rebuild
+            with reads.measure() as read:
+                c.execute("SELECT * FROM biz.customers c JOIN biz.suppliers s USING (handle) "
+                          "WHERE c.handle = 'h4'").fetchall()
+            self.assertEqual(read.probed(bv.VIEWS, "suppliers"), [])
+            self.assertEqual(read.probed(bv.VIEWS, "sales_orders"), ["customers", "suppliers"])
+            # work handed to another process: nothing is probed
+            with reads.measure() as read:
+                c.execute("SELECT * FROM biz.customers WHERE handle = 'h4'").fetchall()
+                reads.elsewhere()
+            self.assertEqual(read.probed(bv.VIEWS, "sales_orders"), [])
+        # the rule: a changed read view not probed (or no judge) is a move, as before
+        from operating.pg import business_views_access as access
+        began = dtm.datetime(2026, 1, 1, tzinfo=dtm.timezone.utc)
+        notes = {access.READ_AT_NOTE: began.isoformat(),
+                 access.READ_VIEWS_NOTE: ["customers", "suppliers"],
+                 access.READ_PROBED_NOTE: ["customers"]}
+        later = {"customers": began + dtm.timedelta(1), "suppliers": began}
+        asked = []
+        self.assertFalse(access.inputs_moved(notes, later, lambda v: asked.append(v) or True))
+        self.assertEqual(asked, [["customers"]])
+        self.assertTrue(access.inputs_moved(notes, later, lambda v: False))
+        self.assertTrue(access.inputs_moved(notes, later))
+        both = dict(later, suppliers=began + dtm.timedelta(1))
+        self.assertTrue(access.inputs_moved(notes, both, lambda v: True))
+        self.assertTrue(access.inputs_moved({**notes, access.READ_PROBED_NOTE: "junk"}, later,
+                                            lambda v: True))
+
+
 class LinkShareFolders(unittest.TestCase):
     def test_a_run_folder_is_private_and_old_leftovers_are_swept(self):
         """A refresh's link folder is made 0700 under the process's own temp folder and goes
@@ -567,6 +724,94 @@ class SharedMemoAndStaleViewPgTests(unittest.TestCase):
                 c.execute("DROP TABLE IF EXISTS assist.po_events")
                 c.execute("DROP TABLE IF EXISTS ontology.change_feed, ontology.change_cycles, "
                           "ontology.change_cursors")
+
+    def test_a_read_view_that_moved_where_no_probe_read_leaves_the_view_as_a_rebuild_makes_it(
+            self):
+        """12-18 live: purchase_orders read ``emails`` (the supplier's mailed dates joined to
+        their message) and was rebuilt every run because ``emails`` moves in place, changing
+        no row. On a real build: the probe is kept; ``emails`` moving in a column the build
+        never read keeps the view, and a rebuild then makes exactly its rows; moving what it
+        read rebuilds it."""
+        import datetime as dtm
+        import json
+        import psycopg
+        from operating.pg import business_views as bv, business_views_access as access
+        from operating.pg import business_views_parallel as par
+        view = "purchase_orders"
+
+        def dump():
+            with psycopg.connect(self.dsn) as c:
+                return sorted(map(repr, c.execute(f"SELECT * FROM {bv.SCHEMA}.{view}")))
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute(PROBES_MIGRATION.read_text(encoding="utf-8"))
+            c.execute("CREATE SCHEMA IF NOT EXISTS assist")
+            c.execute("CREATE TABLE IF NOT EXISTS assist.po_events (source text NOT NULL, "
+                      "message_key text NOT NULL, handles text[] NOT NULL, said_at timestamptz "
+                      "NOT NULL, events jsonb NOT NULL DEFAULT '[]'::jsonb, status text NOT "
+                      "NULL, read_at timestamptz NOT NULL DEFAULT now(), "
+                      "PRIMARY KEY (source, message_key))")
+            kept_notes = c.execute(f"SELECT notes FROM {bv.SCHEMA}.state WHERE view = 'emails'"
+                                   ).fetchone()
+            mail, other = "graph-mail://probe/1", "graph-mail://probe/2"
+            for h, oid in ((mail, "Email:probe-1"), (other, "Email:probe-2")):
+                c.execute(f"INSERT INTO {bv.SCHEMA}.emails (handle, object_ids, message_id, "
+                          "subject) VALUES (%s, ARRAY[%s], %s, 's')", (h, oid, h))
+            c.execute("INSERT INTO assist.po_events (source, message_key, handles, said_at, "
+                      "events, status) VALUES ('emails', 'm-probe', ARRAY[%s], now(), %s::jsonb, "
+                      "'ok')", (mail, json.dumps([{"po": "po-x", "kind": "eta",
+                                                   "date": "2026-02-01",
+                                                   "eta_means": "arrive"}])))
+        try:
+            _got, failed = par._each(self.dsn, [view], self.schema, self.as_of, None)
+            self.assertEqual(failed, {})
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                notes, digest = c.execute(f"SELECT notes, digest FROM {bv.SCHEMA}.state "
+                                          "WHERE view = %s", (view,)).fetchone()
+                notes = notes if isinstance(notes, dict) else json.loads(notes or "{}")
+                self.assertIn("emails", notes[access.READ_VIEWS_NOTE])
+                self.assertEqual(notes[access.READ_PROBED_NOTE], ["emails"])
+                self.assertTrue(c.execute(f"SELECT count(*) FROM {bv.SCHEMA}.view_probes WHERE "
+                                          "view = %s AND rows > 0", (view,)).fetchone()[0])
+                after = (dtm.datetime.now(dtm.timezone.utc) + dtm.timedelta(minutes=1))
+                c.execute(f"UPDATE {bv.SCHEMA}.state SET notes = notes || %s::jsonb WHERE "
+                          "view = 'emails'", (json.dumps({access.CHANGED_AT_NOTE:
+                                                          after.isoformat()}),))
+
+                def judge():
+                    said: dict = {}
+                    got = access.stale_views(c, {view: bv.VIEWS[view]}, digest, self.as_of,
+                                             said=said)
+                    return got, said
+                before = dump()
+                c.execute(f"UPDATE {bv.SCHEMA}.emails SET subject = 'moved' WHERE handle = %s",
+                          (mail,))   # a column no probe read
+                c.execute(f"UPDATE {bv.SCHEMA}.emails SET object_ids = ARRAY['Email:x'] WHERE "
+                          "handle = %s", (other,))   # a row no probe read
+                got, said = judge()
+                self.assertEqual(got, [], said)
+                self.assertEqual(list(said), ["inputs_same"])
+                self.assertEqual(said["inputs_same"][view]["views"], ["emails"])
+            _got, failed = par._each(self.dsn, [view], self.schema, self.as_of, None)
+            self.assertEqual(failed, {})
+            self.assertEqual(dump(), before)   # kept as a rebuild makes it
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                c.execute(f"UPDATE {bv.SCHEMA}.state SET notes = notes || %s::jsonb WHERE "
+                          "view = 'emails'", (json.dumps({access.CHANGED_AT_NOTE: (
+                              dtm.datetime.now(dtm.timezone.utc) + dtm.timedelta(minutes=1)
+                          ).isoformat()}),))
+                c.execute(f"UPDATE {bv.SCHEMA}.emails SET object_ids = ARRAY['Email:moved'] "
+                          "WHERE handle = %s", (mail,))   # what the build read of it
+                got, said = judge()
+                self.assertEqual(got, [view], said)
+                self.assertIn("other rows", said["inputs_moved"][view]["why"])
+        finally:
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                c.execute("DROP TABLE IF EXISTS assist.po_events")
+                c.execute(f"DELETE FROM {bv.SCHEMA}.emails WHERE handle LIKE 'graph-mail://probe/%'")
+                if kept_notes is not None:   # the other tests' emails as it was
+                    c.execute(f"UPDATE {bv.SCHEMA}.state SET notes = %s::jsonb WHERE "
+                              "view = 'emails'", (json.dumps(kept_notes[0]),))
+            par._each(self.dsn, [view], self.schema, self.as_of, None)   # read nothing of it
 
     def test_a_link_of_a_type_no_build_read_leaves_the_view_as_a_rebuild_makes_it(self):
         """The precise rule's claim on real builds: every view whose build read named link

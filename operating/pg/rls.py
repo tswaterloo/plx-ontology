@@ -667,8 +667,16 @@ def _enable_table(write: Any, table: str) -> None:
     """RLS on (not FORCE: the owner and superusers keep reading), then, and only then, the
     reader role's grant (a covered table is one the API reads; a build's swap grants
     ``MIRROR_OF`` only after its views are made, so that grant is not waited for)."""
-    write.execute(f"ALTER TABLE {_q(table)} ENABLE ROW LEVEL SECURITY")
-    write.execute(f"GRANT SELECT ON {_q(table)} TO {READER_ROLE}")
+    # each only when not so already: ALTER TABLE takes an ACCESS EXCLUSIVE lock even when it
+    # changes nothing, and a refresh calling this every cycle queued behind the nightly dump's
+    # ACCESS SHARE and blocked every reader of the table behind it (12-19)
+    on, granted = write.execute(
+        "SELECT c.relrowsecurity, has_table_privilege(%s, c.oid, 'SELECT') FROM pg_class c "
+        "WHERE c.oid = to_regclass(%s)", (READER_ROLE, table)).fetchone() or (False, False)
+    if not on:
+        write.execute(f"ALTER TABLE {_q(table)} ENABLE ROW LEVEL SECURITY")
+    if not granted:
+        write.execute(f"GRANT SELECT ON {_q(table)} TO {READER_ROLE}")
 
 
 def apply(write: Any, schema: str | None = None, **members: Any) -> dict[str, Any]:

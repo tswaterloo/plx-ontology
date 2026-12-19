@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -117,6 +118,45 @@ class PathMap(unittest.TestCase):
                               "sh", "-c", "echo $HOME; echo ${LD_PRELOAD:+preload}"],
                              capture_output=True, text=True, env=env, timeout=30)
         self.assertEqual(got.stdout.split(), [str(self.rw), "preload"])
+
+    def test_claude_started_directly_gets_the_spark_paths(self):
+        # 12-17: a job's own `HOME=/var/lib/plx-autopilot/claude-home claude -p` answered
+        # "Not logged in" on sb4ec: Claude's file access never goes through the map
+        fake = self.tmp / "fake-claude"
+        fake.write_text("#!/bin/sh\necho \"$HOME\"; echo \"$CLAUDE_CONFIG_DIR\"; echo \"$1\"; "
+                        "echo \"$OTHER\"; echo ${LD_PRELOAD:+preload}\n")
+        fake.chmod(0o755)
+        shim = self.tmp / "claude-stand-in"
+        shim.write_text(remote.CLAUDE_SHIM_PRELOAD.replace("@REAL@", repr(str(fake))))
+        shim.chmod(0o755)
+        env = {"PATH": "/usr/bin:/bin", "PLX_PATHMAP": f"/var/lib/home={self.rw}=rw",
+               "LD_PRELOAD": str(self.so), "HOME": "/var/lib/home",
+               "CLAUDE_CONFIG_DIR": "/var/lib/home/.claude", "OTHER": "/var/lib/homeless"}
+        got = subprocess.run([str(shim), "--add-dir=/var/lib/home/x"], capture_output=True,
+                             text=True, env=env, timeout=30)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual(got.stdout.split("\n")[:5],
+                         [str(self.rw), f"{self.rw}/.claude", "--add-dir=/var/lib/home/x",
+                          "/var/lib/homeless", "preload"])
+
+    def test_no_sandbox_runs_start_claude_through_its_stand_in(self):
+        ai = self.tmp / "ai"
+        (ai / "bin").mkdir(parents=True, exist_ok=True)
+        real = ai / "bin" / "claude-9"
+        real.write_text("#!/bin/sh\n")
+        if not (ai / "bin" / "claude").exists():
+            (ai / "bin" / "claude").symlink_to(real.name)
+        tests = self.tmp / "tests"
+        (tests / "venv").mkdir(parents=True, exist_ok=True)
+        with unittest.mock.patch.object(remote, "AI", ai), \
+                unittest.mock.patch.object(remote, "TESTS", tests), \
+                unittest.mock.patch.object(remote, "RUN", self.tmp / "run"):
+            def claude_src(sandbox):
+                binds = remote.mounts({"state": "none"}, self.tmp, self.tmp, sandbox=sandbox)
+                return next(src for src, dst, _ in binds if dst == "/usr/local/bin/claude")
+            self.assertEqual(claude_src(True), str(real))
+            self.assertEqual(claude_src(False), str(ai / "shim" / "claude"))
+            self.assertIn(repr(str(real)), (ai / "shim" / "claude").read_text())
 
     def test_the_mode_is_built_from_the_same_binds_as_the_sandbox(self):
         binds = [("/s/a", "/data/a", True), ("/s/b", "/data/b", False)]

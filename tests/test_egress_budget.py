@@ -29,9 +29,30 @@ def tracked_units() -> list[Path]:
     return [ROOT / p for p in out if p.endswith(".service")]
 
 
-def _code(text: str) -> str:
+def _py_without_comments(text: str) -> str:
+    """A Python file with its comments taken out, trailing ones too (12-18: the trailing
+    comment "# spark_run.sh: the run did not start" in spark_run_remote.py, reached through
+    install.py's imports, made plx-host-drift look like a box-to-Spark unit). A file the
+    tokenizer cannot read is kept whole (it then matches as before: never fewer units)."""
+    import io
+    import tokenize
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (tokenize.TokenError, SyntaxError, IndentationError):
+        return text
+    lines = text.splitlines(keepends=True)
+    for tok in reversed([t for t in tokens if t.type == tokenize.COMMENT]):
+        row, col = tok.start
+        line = lines[row - 1]
+        lines[row - 1] = line[:col] + line[col + len(tok.string):]
+    return "".join(lines)
+
+
+def _code(text: str, python: bool = False) -> str:
     """Lines that run: no comments, no docstring prose (a module's doc naming another
     file is not a call of it)."""
+    if python:
+        text = _py_without_comments(text)
     out, in_doc = [], False
     for line in text.splitlines():
         stripped = line.strip()
@@ -66,7 +87,7 @@ def unit_text(path: Path, depth: int = 3) -> str:
             for hit in ROOT.joinpath("deploy").rglob(name):
                 if hit not in seen:
                     seen.add(hit)
-                    body = _code(hit.read_text(errors="replace"))
+                    body = _code(hit.read_text(errors="replace"), python=hit.suffix == ".py")
                     text += "\n" + body
                     frontier += "\n" + body
     return text
@@ -87,6 +108,14 @@ class BudgetRatchet(unittest.TestCase):
             self.assertTrue(entry.get("what"), name)
             self.assertTrue(name in names or entry["what"].startswith("host-only"),
                             f"{name}: no such unit in deploy/ (or say host-only)")
+
+    def test_a_trailing_comment_is_no_path_but_code_is(self):
+        said = 'X = 94   # spark_run.sh: the run did not start\n'
+        ran = 'CMD = ["bash", "deploy/spark/spark_run.sh"]  # the job\n'
+        self.assertIsNone(SPARK_PATH.search(_code(said, python=True)))
+        self.assertIsNotNone(SPARK_PATH.search(_code(ran, python=True)))
+        # a file the tokenizer cannot read keeps its trailing comments (never fewer units)
+        self.assertIsNotNone(SPARK_PATH.search(_code("x = (1  # spark_run.sh\n", python=True)))
 
     def test_a_measured_budget_holds_every_run_it_measured(self):
         # 12-15: the restore test's 12.5 GB/day budget sat under its own measured runs (a

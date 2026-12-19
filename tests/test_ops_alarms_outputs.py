@@ -35,6 +35,16 @@ _DROP = re.compile(r"drop\s+table\s+(?:if\s+exists\s+)?([\w.,\s]+?)(?:cascade|;)
 
 def migration_tables() -> set[str]:
     """Tables the migrations create and do not drop (partitions belong to their parent)."""
+    created, dropped = _migration_ddl()
+    return created - dropped
+
+
+def migration_created() -> set[str]:
+    """Every table some migration creates, dropped later or not."""
+    return _migration_ddl()[0]
+
+
+def _migration_ddl() -> tuple[set[str], set[str]]:
     created, dropped = set(), set()
     files = sorted((ROOT / "operating" / "pg" / "migrations").glob("*.sql")) + sorted(
         (ROOT / "operating" / "jobq" / "migrations").glob("*.sql"))
@@ -49,7 +59,7 @@ def migration_tables() -> set[str]:
                 name = name.strip().lower()
                 if name:
                     dropped.add(name if "." in name else "public." + name)
-    return created - dropped
+    return created, dropped
 
 
 def state_stores() -> set[str]:
@@ -71,6 +81,16 @@ class RatchetTest(unittest.TestCase):
                          "deploy/ops/expected-outputs.json")
         self.assertEqual(sorted(state_stores() - stores), [],
                          "add a row for each state store to deploy/ops/expected-outputs.json")
+
+    def test_no_row_names_a_table_a_migration_dropped(self) -> None:
+        # 12-18: five rows (item_acl_state, item_audiences, write_journal, matter_places,
+        # person_profiles) outlived the migrations that dropped their tables (0145, 0146);
+        # a row for a table that cannot exist reads as a watched output that is not there
+        pg = {r["target"] for r in outputs.load_table({})["outputs"]
+              if r["kind"] == "pg" and r.get("database", "plx") == "plx"}
+        self.assertEqual(sorted(pg & (migration_created() - migration_tables())), [],
+                         "remove the row of each dropped table from "
+                         "deploy/ops/expected-outputs.json")
 
     def test_the_audit_producers_are_watched(self) -> None:
         watched = {r["producer"] for r in outputs.load_table({})["outputs"]

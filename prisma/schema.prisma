@@ -2,7 +2,7 @@
 // Source: the production structure (a structure-only dump restored into a
 // throwaway cluster), which equals operating/pg/migrations plus
 // PRODUCTION_ONLY_INDEXES in tools/gen_prisma.py.
-// Migrations: sha256 8ec44ef63e127e6ec0c514b2f8177f962d2b282f13f64f1d7c48bf230bc97014 (operating/pg/migrations).
+// Migrations: sha256 8e8721d1f38e7e4c41701bb0f7c592e4740a6fa56de7012e4988bb9ef99e34a9 (operating/pg/migrations).
 // The Workbench does not use Prisma Client: this file describes the database for
 // readers who know Prisma. Reads go through operating/ (docs/data-model.md).
 //
@@ -177,6 +177,14 @@ model chunk_words {
   chunk    text_chunks             @relation("chunk_words_chunk", fields: [chunk_id], references: [chunk_id])
 
   @@index([words], map: "chunk_words_words", type: Gin)
+  @@schema("ontology")
+}
+
+model chunked_checkpoints {
+  name       String   @id
+  value      Json
+  updated_at DateTime @default(now()) @db.Timestamptz(6)
+
   @@schema("ontology")
 }
 

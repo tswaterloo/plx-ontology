@@ -50,6 +50,7 @@ class Panels(unittest.TestCase):
         self.store = TileStore(self.b.data_dir)
         pa._LINKED.clear()
         tiles._UNSETTLED.clear()
+        tiles._DECIDED.clear()
 
     def pin(self, who, pid, card, *, question=None, text="The answer."):
         question = question or pa.panels()[pid]["question"]
@@ -129,8 +130,8 @@ class Panels(unittest.TestCase):
             def _dispatch_sidebar_warm(self, reader):
                 pass
 
-            def _cached_sidebar_counts(self, reader):
-                return None, None
+            def _cached_home_decisions(self, reader):
+                return None
 
             def freshness(self, *a, **k):
                 return m.Freshness()

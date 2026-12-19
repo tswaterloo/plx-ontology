@@ -296,16 +296,18 @@ def serve(directory: Path, sock_path: Path, keyring: Any, *, allowed_uids: set[i
             sock_path.unlink()
 
 
-def available_gb(path: str = "/proc/meminfo") -> Optional[float]:
-    """The host's MemAvailable in GB (None when it cannot be read: the guard then refuses)."""
+def available_gb(path: Optional[str] = None, arcstats: Optional[str] = None
+                 ) -> Optional[float]:
+    """The host's available memory in GB, as ``operating.host_memory`` defines it (the one
+    definition: ``MemAvailable`` plus the ZFS ARC above its floor, which the ARC gives back on
+    demand); None when ``MemAvailable`` cannot be read (the guard then refuses or waits)."""
+    from operating import host_memory
     try:
-        with open(path) as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) / (1 << 20)
-    except (OSError, ValueError, IndexError):
+        got, _parts = host_memory.read(path or host_memory.MEMINFO,
+                                       arcstats or host_memory.ARCSTATS)
+    except (OSError, ValueError):
         return None
-    return None
+    return None if got is None else got / (1 << 30)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -329,11 +331,29 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--min-available-gb", type=float,
                     help="refuse to load (exit 4) while the host's MemAvailable is under this: "
                          "the index is locked in memory and cannot be reclaimed")
+    ap.add_argument("--wait-available", type=float, default=0.0,
+                    help="seconds to wait for --min-available-gb before refusing (exit 4); "
+                         "the start's timeout is extended while it waits (0: refuse at once)")
+    ap.add_argument("--wait-poll", type=float, default=30.0,
+                    help="seconds between two looks at MemAvailable while waiting")
+    ap.add_argument("--meminfo", help="tests only: a meminfo file")
+    ap.add_argument("--arcstats", help="tests only: a ZFS arcstats file")
     ap.add_argument("--words-only", action="store_true",
                     help="serve the word list alone: headers, sign bits and vectors not opened")
     args = ap.parse_args(argv)
     if args.min_available_gb is not None:
-        have = available_gb()
+        # a start (a deploy, the nightly build, a host install) waits for the memory instead
+        # of failing: 12-19 01:51 UTC its 3rd start in 3 h gave up for good (start-limit-hit)
+        # and exact word search fell back to the database for 40 min
+        have = available_gb(args.meminfo, args.arcstats)
+        until = time.monotonic() + max(0.0, args.wait_available)
+        while (have is None or have < args.min_available_gb) and time.monotonic() < until:
+            print(f"sealed search: MemAvailable {have} GB is under --min-available-gb "
+                  f"{args.min_available_gb}: waiting", file=sys.stderr, flush=True)
+            sd_notify(f"EXTEND_TIMEOUT_USEC={int((args.wait_poll + 60) * 1e6)}\n"
+                      f"STATUS=waiting for {args.min_available_gb:g} GB of memory (has {have})")
+            time.sleep(args.wait_poll)
+            have = available_gb(args.meminfo, args.arcstats)
         if have is None or have < args.min_available_gb:
             print(f"sealed search: MemAvailable {have} GB is under --min-available-gb "
                   f"{args.min_available_gb}: not loading (the index would be locked in a box "

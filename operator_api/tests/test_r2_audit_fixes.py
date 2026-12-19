@@ -123,22 +123,10 @@ class P04ViewAsTests(unittest.TestCase):
 
 class P1WeeklyReviewAssistTrustOpsTests(unittest.TestCase):
 
-    def test_assist_test_artifact_job_filter_and_sidebar_alignment(self) -> None:
+    def test_assist_test_artifact_job_filter(self) -> None:
         self.assertTrue(assist_jobs.is_test_job({"text": "Follow up", "origin": "test"}))
         self.assertFalse(assist_jobs.is_test_job({"text": "New Assist screen test", "origin": None}))
         self.assertFalse(assist_jobs.is_test_job({"text": "Follow up with Croda", "origin": "person"}))
-
-        class FakeScreens(bs.ScreensMixin):
-            def _held_good(self, key):   # the warm inbox is empty: the badge counts the jobs
-                return ("ts", SimpleNamespace(items=[])) if key[2][0] == "assist_drafts" else None
-            def assist_jobs(self, _reader):
-                return {"jobs": [
-                    {"text": "A smoke job", "origin": "test", "pieces": [{"status": "prepared", "decision": None}]},
-                    {"text": "Follow up with Croda", "pieces": [{"status": "prepared", "decision": None}]},
-                ]}
-
-        _, assist_ready = FakeScreens()._cached_sidebar_counts(SimpleNamespace(key="r1", mode="dev"))
-        self.assertEqual(assist_ready, 1)
 
 
     def test_trust_suppresses_stale_meetings_failure_and_dedupes_alerts(self) -> None:

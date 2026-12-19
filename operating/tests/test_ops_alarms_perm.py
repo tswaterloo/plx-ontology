@@ -569,9 +569,11 @@ class PgDiskTest(unittest.TestCase):
         env = {"PLX_OPS_PG_DATA_DIR": "/data/pg/17/main"}
         got = slow.pg_disk("dbname=x", env, run=run, mountinfo=MOUNTINFO)
         self.assertEqual(got, {"used": 286 * self.gb, "free": 311 * self.gb,
-                               "floor": 128 * self.gb, "where": "ZFS plx/pg (pool plx)"})
+                               "floor": 128 * self.gb, "where": "ZFS plx/pg (pool plx)",
+                               "pool": "plx"})
         self.assertEqual(calls, [["zfs", "list", "-Hp", "-o", "available", "plx/pg"],
-                                 ["zpool", "list", "-Hp", "-o", "size,allocated", "plx"]])
+                                 ["zpool", "list", "-Hp", "-o", "size,allocated", "plx"],
+                                 ["zpool", "list", "-v", "-H", "-P", "plx"]])
         got = slow.pg_disk("dbname=x", dict(env, PLX_DISK_FLOOR_GB_ZFS_PLX="50"), run=run,
                            mountinfo=MOUNTINFO)
         self.assertEqual(got["floor"], 50 * self.gb)
@@ -579,6 +581,20 @@ class PgDiskTest(unittest.TestCase):
         got = slow.pg_disk("dbname=x", {"PLX_OPS_PG_DATA_DIR": "/srv/pg"}, run=run,
                            mountinfo=MOUNTINFO)
         self.assertEqual((got["where"], got["floor"]), ("/", 10 * self.gb))
+
+    def test_the_vdev_files_mount_is_read_from_real_zpool_output(self):
+        # `zpool list -v -H -P` puts each vdev on a tab-indented line (read on the box 12-19)
+        from operating import ops_alarms_slow as slow
+        out = ("plx\t596G\t253G\t343G\t-\t-\t25%\t42%\t1.00x\tONLINE\t-\n"
+               "\t/dev/loop9\t600G\t253G\t343G\t-\t-\t25%\t42.5%\t-\tONLINE\t-\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "loop9", "loop").mkdir(parents=True)
+            Path(tmp, "loop9", "loop", "backing_file").write_text("/data/zfs/plx.img\n")
+            info = Path(tmp, "mountinfo")
+            info.write_text(MOUNTINFO)
+            with patch.object(slow, "MOUNTINFO", str(info)):
+                self.assertEqual(slow.pool_backing_mounts("plx", lambda a: out, sys_block=tmp),
+                                 ["/data"])
 
     def test_a_reading_that_fails_is_said_and_adds_no_sample(self):
         from operating import ops_alarms_slow as slow
@@ -631,6 +647,127 @@ class PgDiskTest(unittest.TestCase):
         held["growth"] = slow.growth_sample(held, later + timedelta(hours=1), P(), {},
                                             "dbname=x")
         self.assertEqual(len(held["growth"]["postgres"]), 1)      # moved: starts again
+
+
+class ColdPoolForecastTest(unittest.TestCase):
+    """12-18: the source mirror moved into the cold pool plx2, a preallocated file on /data2.
+    /data2's file system no longer sees it grow; the pool is forecast as a disk of its own,
+    and the Postgres pool is counted once (as ``postgres``)."""
+    gb = 1024 ** 3
+
+    def probes(self, pools):
+        gb = self.gb
+
+        class P:
+            def disk_usage(self, path):
+                return (10 * gb, 90 * gb)
+
+            def pg_disk(self, dsn, environ):
+                return {"used": 286 * gb, "free": 311 * gb, "floor": 128 * gb,
+                        "where": "ZFS plx/pg (pool plx)", "pool": "plx"}
+
+            def zfs_pools(self):
+                if isinstance(pools, Exception):
+                    raise pools
+                return pools(self)
+
+            def pool_mounts(self, pool):
+                return []
+        return P()
+
+    def test_each_other_pool_is_a_disk_with_its_share_floor_and_its_own_days(self):
+        from operating import ops_alarms_slow as slow
+        gb, held, start = self.gb, {}, NOW - timedelta(days=2)
+        step = {"h": 0}
+        # plx2: 300 GB, 2 GB/day allocated (one sample an hour); plx: the Postgres pool
+        probes = self.probes(lambda p: {"plx": (640 * gb, 286 * gb, 354 * gb),
+                                        "plx2": (300 * gb, (20 + step["h"] / 12) * gb,
+                                                 (280 - step["h"] / 12) * gb)})
+        for h in range(49):
+            step["h"] = h
+            held["growth"] = slow.growth_sample(held, start + timedelta(hours=h), probes, {},
+                                                "dbname=x")
+        self.assertNotIn("zfs:plx", held["growth"])          # the postgres target is that pool
+        self.assertEqual(len(held["growth"]["zfs:plx2"]), 49)
+        self.assertEqual(held["zfs_pools"], {"sizes": {"plx2": 300 * gb}})
+        floors = slow.growth_floors({}, held["pg_disk"], held["zfs_pools"])
+        self.assertEqual(floors["zfs:plx2"], 60 * gb)        # disk_floor.ZFS_FREE_SHARE
+        got = {c["name"]: c for c in slow.forecast_checks(
+            held["growth"], NOW, T, floors, (), (), held["pg_disk"], held["zfs_pools"])}
+        cold = got["disk_forecast:zfs:plx2"]
+        # (276 free - 60 floor) / 2 a day
+        self.assertAlmostEqual(cold["value"], 108.0, delta=0.5)
+        self.assertIn("ZFS pool plx2", cold["detail"])
+        held["capacity_lows"] = slow.capacity_lows(held, held["growth"])
+        self.assertIn("zfs:plx2", held["capacity_lows"])
+        cap = {c["name"]: c for c in slow.capacity_checks(held["capacity_lows"], NOW, T, floors)}
+        self.assertEqual(cap["disk_capacity:zfs:plx2"]["state"], "unknown")   # 7 days needed
+
+    def test_a_failed_pool_read_is_said_never_dropped(self):
+        from operating import ops_alarms_slow as slow
+        gb = self.gb
+        held = {"growth": {"zfs:plx2": [[NOW.timestamp() - 7200 - h * 3600, 20 * gb, 280 * gb]
+                                        for h in range(30, -1, -1)]},
+                "zfs_pools": {"sizes": {"plx2": 300 * gb}}}
+        broken = self.probes(OSError("zpool: cannot open /dev/zfs"))
+        held["growth"] = slow.growth_sample(held, NOW, broken, {}, "dbname=x")
+        self.assertIn("cannot open /dev/zfs", held["zfs_pools"]["error"])
+        self.assertEqual(held["zfs_pools"]["sizes"], {"plx2": 300 * gb})   # floors kept
+        got = {c["name"]: c for c in slow.forecast_checks(
+            held["growth"], NOW, T, slow.growth_floors({}, held["pg_disk"], held["zfs_pools"]),
+            (), (), held["pg_disk"], held["zfs_pools"])}["disk_forecast:zfs:plx2"]
+        self.assertIn("its newest reading failed (OSError: zpool: cannot open /dev/zfs)",
+                      got["detail"])
+        # a host without the ZFS userland has no pools: no target, nothing to say
+        with patch.object(slow.shutil, "which", return_value=None):
+            self.assertEqual(slow.zfs_pools(), {})
+
+
+class SharedBudgetTest(unittest.TestCase):
+    """12-19: the pools' file vdevs are trimmed, so the space a pool does not use is free on
+    the file system holding its file. Pool and file system are one budget: a pool never counts
+    more room than that file system has above its own floor."""
+    gb = 1024 ** 3
+
+    def test_a_trimmed_pool_counts_only_what_its_file_system_has_above_its_floor(self):
+        from operating import ops_alarms_slow as slow
+        gb = self.gb
+        # /data: 95 GB free, floor 60 -> 35 GB of room; the pool alone says 262 GB above its floor
+        usage = lambda m: (800 * gb, 95 * gb)  # noqa: E731
+        free, why = slow.shared_free(262 * gb, ["/data"], {}, usage)
+        self.assertEqual(free, 35 * gb)
+        self.assertIn("shares /data: 35 GB above its floor", why)
+        # a file system with more room than the pool leaves the pool's own figure
+        self.assertEqual(slow.shared_free(20 * gb, ["/data"], {}, usage), (20 * gb, ""))
+        # under its floor: no room, never negative
+        self.assertEqual(slow.shared_free(262 * gb, ["/data"], {}, lambda m: (0, 50 * gb))[0], 0)
+
+    def test_the_postgres_pool_and_each_other_pool_are_read_as_one_budget(self):
+        from operating import ops_alarms_slow as slow
+        gb = self.gb
+        run, _ = zfs_run(311 * gb, 640 * gb, 286 * gb)
+        with patch.object(slow, "pool_backing_mounts", return_value=["/data"]), \
+                patch.object(slow, "disk_usage", return_value=(800 * gb, 95 * gb)):
+            got = slow.pg_disk("dbname=x", {"PLX_OPS_PG_DATA_DIR": "/data/pg/17/main"},
+                               run=run, mountinfo=MOUNTINFO)
+        # floor 128 (20% of 640) + /data's 35 GB of room
+        self.assertEqual((got["free"], got["floor"]), (163 * gb, 128 * gb))
+        self.assertIn("shares /data", got["where"])
+
+        class P:
+            def disk_usage(self, path):
+                return (10 * gb, 90 * gb)
+
+            def zfs_pools(self):
+                return {"plx2": (300 * gb, 60 * gb, 240 * gb)}
+
+            def pool_mounts(self, pool):
+                return ["/data2"]
+        held = {}
+        with patch.object(slow, "disk_usage", return_value=(500 * gb, 40 * gb)):
+            held["growth"] = slow.growth_sample(held, NOW, P(), {}, None)
+        # plx2 floor 60; /data2 has 40 - 10 (its floor) = 30 GB of room -> free 90, not 240
+        self.assertEqual(held["growth"]["zfs:plx2"][-1][2], 90.0 * gb)
 
 
 class DirSizesTest(unittest.TestCase):

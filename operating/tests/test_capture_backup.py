@@ -4,10 +4,12 @@ kept and a changed one rewritten, a piece that would break the disk floor is ski
 the restore test, and a copy older than 36 hours fails it too."""
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import gzip
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -249,52 +251,125 @@ class CaptureBackupTest(unittest.TestCase):
         self.assertGreater(shared, len(before) // 2)
         self.assertEqual(self.cb.restore_test()[0], 0)
 
-    def test_blob_read_failure_and_tar_exit_one_preserve_the_previous_shard(self):
+    def _open_hook(self, on_open):
+        """``os.open`` as the backup sees it, ``on_open(relative name)`` called before a
+        shard member under the fixture's blob store opens (the capture acting meanwhile)."""
+        real = os.open
+        blobs = str(self.blobs.resolve()) + "/"
+
+        def hooked(path, flags, *a, **kw):
+            text = str(path)
+            if text.startswith(blobs) and "dir_fd" not in kw:
+                on_open(text[len(blobs):])
+            return real(path, flags, *a, **kw)
+        return mock.patch.object(self.cb.os, "open", side_effect=hooked)
+
+    def test_a_shard_the_capture_changes_while_it_is_read_is_archived_whole(self):
+        # 12-19: the SharePoint capture dropped two read originals (.dropped written, bytes
+        # unlinked) while their shards were tarred; tar read source_unreadable/source_changed
+        # and no run completed for 28 h. Probed at 1, 10 and 60 blobs in a shard.
+        held_db = sqlite3.connect(self.state / "mail-capture/capture.db")
+        self.addCleanup(held_db.close)
+        held_db.execute("CREATE TABLE blobs (sha256 TEXT)")
+        for count in (1, 10, 60):
+            with self.subTest(count=count):
+                shard = self.blobs / "cc"
+                shutil.rmtree(shard, ignore_errors=True)
+                shard.mkdir()
+                names = [f"cc{i:04d}" for i in range(count)]
+                held_db.execute("DELETE FROM blobs")
+                held_db.executemany("INSERT INTO blobs VALUES (?)", [(n,) for n in names])
+                held_db.commit()
+                for name in names:
+                    (shard / name).write_bytes(name.encode() * 50)
+                dropped = set(names[::7])   # dropped before their turn: successor archived
+
+                def capture_acts(rel):
+                    base = rel.split("/", 1)[1]
+                    if base in dropped and (shard / base).exists():
+                        (shard / (base + ".dropped")).write_bytes(b"readings " + base.encode())
+                        (shard / base).unlink()
+                    if base.endswith(".dropped") and count > 1 and (shard / names[1]).exists():
+                        # compressed after tar read it (the old source_changed): kept as read
+                        (shard / (names[1] + ".z")).write_bytes(b"compressed")
+                        (shard / names[1]).unlink()
+
+                with self.stage_free, self._open_hook(capture_acts):
+                    code, out = self.cb.backup()
+                self.assertEqual((code, out["skipped"]), (0, {}), out)
+                key = "blobs/mail-cc.tar.zst"
+                held = subprocess.check_output(["tar", "--zstd", "-tf", str(self.root / key)]
+                                               ).decode().splitlines()
+                want = [f"cc/{n}" for n in names if n not in dropped] + \
+                    sorted(f"cc/{n}.dropped" for n in dropped)
+                # every blob once, none lost, none twice (order: the earlier listing's)
+                self.assertEqual((sorted(held), len(set(held))), (sorted(want), len(want)))
+                code, checked = self.cb.restore_test()
+                self.assertEqual((code, checked["problems"]), (0, []), checked)
+                # the next run: the forms now on disk, nothing counted lost
+                with self.stage_free:
+                    code, out = self.cb.backup()
+                self.assertEqual((code, out["skipped"]), (0, {}), out)
+                self.assertEqual(self.cb.restore_test()[0], 0)
+
+    def test_a_blob_gone_with_no_other_form_or_unreadable_keeps_the_old_shard_and_says_why(self):
         with self.stage_free:
             self.assertEqual(self.cb.backup()[0], 0)
         key = "blobs/mail-aa.tar.zst"
         cache = self.root / "lists/blobs_mail-aa.tar.zst.gz"
         held = (self.root / key).read_bytes(), cache.read_bytes()
         before = json.loads((self.root / "manifest.json").read_text())["pieces"][key]
-        (self.blobs / "aa/aa00.z").write_bytes(b"still on disk")
-        start = subprocess.Popen
-        for fault in ("unreadable", "changed"):
-            (self.blobs / f"bb/bb-{fault}.z").write_bytes(b"new")
-            seen = []
+        (self.blobs / "aa/aa00.z").write_bytes(b"new")   # the shard changed: rewritten
+        real = os.open
+        target = str((self.blobs / "aa/aa01.z").resolve())
 
-            def inject(args, *a, **kw):
-                if args[0] != "tar" or "-T" not in args:
-                    return start(args, *a, **kw)
-                listing = Path(args[args.index("-T") + 1])
-                if "aa/aa00.z" not in listing.read_text().splitlines():
-                    return start(args, *a, **kw)
-                self.assertNotIn("--ignore-failed-read", args)
-                seen.append(True)
-                if fault == "unreadable":
-                    # An actual tar read failure, while all scanned files still stat.
-                    listing.write_text(listing.read_text() + "aa/absent.z\n")
-                proc = start(args, *a, **kw)
-                if fault == "changed":
-                    wait = proc.wait
-                    proc.wait = lambda *a, **kw: wait(*a, **kw) or 1
-                return proc
+        def denied(path, flags, *a, **kw):
+            if str(path) == target:
+                raise PermissionError(13, "Permission denied")
+            return real(path, flags, *a, **kw)
 
+        def vanished(path, flags, *a, **kw):
+            if str(path) == target:   # gone with no successor; the store cannot say why
+                Path(target).rename(self.tmp / "aside")
+            return real(path, flags, *a, **kw)
+
+        for fault, opener, reason in (
+                ("unreadable", denied, "source_unreadable:PermissionError:aa/aa01.z"),
+                ("gone", vanished, "source_missing:1")):
             with self.subTest(fault=fault), self.stage_free, \
-                    mock.patch.object(subprocess, "Popen", side_effect=inject):
+                    mock.patch.object(self.cb.os, "open", side_effect=opener):
                 code, out = self.cb.backup()
-                self.assertEqual(seen, [True])
-                self.assertEqual((code, out["skipped"]), (3, {key: "source_unreadable"}))
-                self.assertEqual(((self.root / key).read_bytes(), cache.read_bytes()), held)
-                self.assertFalse((self.root / (key + ".tmp")).exists())
-                manifest = json.loads((self.root / "manifest.json").read_text())
-                self.assertFalse(manifest["complete"])
-                self.assertEqual(manifest["pieces"][key], before)
-                self.assertIn(f"bb/bb-{fault}.z", self.cb.Run(self.root, self.tmp / "stage", 0)
-                              .old_names("blobs/mail-bb.tar.zst"))
-            self.assertEqual(self.cb.restore_test()[0], 1)
+            self.assertEqual((code, out["skipped"]), (3, {key: reason}))
+            self.assertEqual(((self.root / key).read_bytes(), cache.read_bytes()), held)
+            self.assertFalse((self.root / (key + ".tmp")).exists())
+            self.assertEqual(json.loads((self.root / "manifest.json").read_text())
+                             ["pieces"][key], before)
+            # the restore test fails and names the reason on stderr
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.cb.main(["restore-test"]), 1)
+            self.assertIn(f"skipped:{key}:{reason}", err.getvalue())
+        (self.tmp / "aside").rename(target)
         with self.stage_free:
             self.assertEqual(self.cb.backup()[0], 0)
         self.assertEqual(self.cb.restore_test()[0], 0)
+
+    def test_the_restore_test_checks_the_names_the_backup_listed_not_only_their_count(self):
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[0], 0)
+        key = "blobs/mail-aa.tar.zst"
+        work = self.tmp / "other"
+        (work / "aa").mkdir(parents=True)
+        for name in ("aa/zz01.z", "aa/zz02.z"):   # as many members, other names
+            (work / name).write_bytes(b"x")
+        subprocess.run(["tar", "--zstd", "-C", str(work), "-cf", str(self.root / key),
+                        "aa/zz01.z", "aa/zz02.z"], check=True)
+        manifest = json.loads((self.root / "manifest.json").read_text())
+        manifest["pieces"][key]["sha256"] = hashlib.sha256(
+            (self.root / key).read_bytes()).hexdigest()
+        (self.root / "manifest.json").write_text(json.dumps(manifest))
+        code, out = self.cb.restore_test()
+        self.assertEqual((code, out["problems"]), (1, [f"names:{key}"]))
 
     def test_loose_log_still_accepts_tar_exit_one(self):
         start = subprocess.Popen

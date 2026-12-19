@@ -345,6 +345,15 @@ def meminfo() -> str:
     return Path("/proc/meminfo").read_text()
 
 
+def arcstats() -> Optional[str]:
+    """The ZFS ARC's counters; None without ZFS (``operating.host_memory``)."""
+    from operating import host_memory
+    try:
+        return Path(host_memory.ARCSTATS).read_text()
+    except FileNotFoundError:
+        return None
+
+
 from operating.ops_alarms_memory import (  # noqa: E402,F401 - read as ops_alarms.*
     CGROUP_DEPTH, TOP_CONSUMERS, _stat_bytes, memory_consumers)
 
@@ -355,6 +364,7 @@ class Probes:
     journal: Callable[[str, str], str] = journalctl
     pg: Callable[[str, float], dict[str, Any]] = pg_probe
     meminfo: Callable[[], str] = meminfo
+    arcstats: Callable[[], Optional[str]] = arcstats
     disk_free: Callable[[str], int] = field(default=lambda p: shutil.disk_usage(p).free)
     consumers: Callable[[], dict[str, list[dict[str, Any]]]] = memory_consumers
     loadavg: Callable[[], tuple[float, float, float]] = os.getloadavg
@@ -363,6 +373,8 @@ class Probes:
     disk_usage: Callable[[str], tuple[int, int]] = field(default=lambda p: disk_usage(p))
     pg_disk: Callable[[str, Mapping[str, str]], dict[str, Any]] = field(
         default=lambda dsn, environ: pg_disk(dsn, environ))
+    zfs_pools: Callable[[], dict[str, tuple[int, int, int]]] = field(default=lambda: zfs_pools())
+    pool_mounts: Callable[[str], list[str]] = field(default=lambda pool: pool_backing_mounts(pool))
     dir_sizes: Callable[[], dict[str, int]] = field(default=lambda: dir_sizes())
     pg_tables: Callable[[str], dict[str, int]] = field(
         default=lambda dsn: pg_table_sizes(dsn))
@@ -968,7 +980,7 @@ def upkeep_blocked(dsn: str) -> dict[str, dict[str, dict]]:
     with psycopg.connect(dsn, connect_timeout=5, autocommit=True,
                          options="-c statement_timeout=5000 "
                                  "-c default_transaction_read_only=on") as conn:
-        if not conn.execute("SELECT to_regclass('ontology.load_state') IS NOT NULL"
+        if not conn.execute("SELECT to_regclass(%s) IS NOT NULL", (chunked.CHECKPOINT_TABLE,)
                             ).fetchone()[0]:
             return {}
         return chunked.blocked_notes(conn)
@@ -1327,14 +1339,12 @@ def served_lag_checks(state: Path, now: datetime, t: Mapping[str, float]) -> lis
 
 
 
-def _available_gb(text: str) -> Optional[float]:
-    for line in text.splitlines():
-        if line.startswith("MemAvailable:"):
-            try:
-                return round(int(line.split()[1]) / 1024 ** 2, 2)
-            except (IndexError, ValueError):
-                return None
-    return None
+def _available_gb(text: str, arcstats: Optional[str] = None) -> Optional[float]:
+    """Available memory (``operating.host_memory``: MemAvailable plus the ZFS ARC above its
+    floor), in GB."""
+    from operating import host_memory
+    got, _ = host_memory.available(text, arcstats)
+    return None if got is None else round(got / 1024 ** 3, 2)
 
 
 def disk_checks(state: Path, t: Mapping[str, float], probes: Probes,
@@ -1375,7 +1385,7 @@ def memory_checks(now: datetime, t: Mapping[str, float], probes: Probes,
     warn, bound, window = (t["memory_warn_gb"], t["memory_available_gb"],
                            t["memory_low_minutes"])
     try:
-        gb = _available_gb(probes.meminfo())
+        gb = _available_gb(probes.meminfo(), probes.arcstats())
     except OSError:
         gb = None
     kept = [s for s in samples if isinstance(s, list) and len(s) == 2
@@ -1600,6 +1610,7 @@ from .ops_alarms_slow import (  # noqa: E402,F401
     disk_usage, drift_check, drift_findings, forecast_checks, growth_floors, growth_rate,
     growth_sample,
     mount_check, pg_health_checks, pg_health_probe, pg_disk, pg_table_sizes, mount_entry, slow_checks,
+    zfs_pools, pool_backing_mounts, shared_free,
     dir_sample, dir_sizes, table_sample, top_growers)
 from .ops_alarms_pauses import (  # noqa: E402,F401
     MAINTENANCE_FILE, MAINTENANCE_KEYS, MAX_PAUSE_HOURS, PAUSE_FILE, UNPAUSABLE, _et,
@@ -1781,7 +1792,7 @@ def _public(incident: Mapping[str, Any]) -> dict[str, Any]:
     return {k: incident[k] for k in keep if k in incident}
 
 
-SLOW_KEYS = ("growth", "pg_disk", "capacity_lows", "table_sizes", "dir_sizes", "pg_health", "drift", "load_samples",
+SLOW_KEYS = ("growth", "pg_disk", "zfs_pools", "capacity_lows", "table_sizes", "dir_sizes", "pg_health", "drift", "load_samples",
              "truth_checked", "timer_runs", _invoices.HELD_KEY, _outputs.HELD_KEY,
              _unknown.HELD_KEY)
 

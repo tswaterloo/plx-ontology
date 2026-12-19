@@ -42,8 +42,10 @@ SCHEMA = "plx-exclusion-leak/v1"
 HOME, STATUS = "exclusion-leak", "status.json"
 # each statement's bound, on both connections (the counts and the purge's dry run)
 STATEMENT_TIMEOUT_MS = 600_000
-# work_mem of the one lineage pass (business_unmarked); hash_mem_multiplier 2 gives its hash 512 MB
-LINEAGE_PASS_WORK_MEM = "256MB"
+# ids of the set per indexed lineage read (business_unmarked), every id read in parts: the
+# bound under which the planner keeps the GIN bitmap read (``door._GIN_AMONG_MAX``, measured
+# there: past ~100 ids it may flip to a linear overlap filter over every row)
+from operating.pg.door import _GIN_AMONG_MAX as SET_CHUNK  # noqa: E402
 
 
 def _prefix_range(prefix: str) -> tuple[str, str]:
@@ -84,33 +86,33 @@ def _schemas(cur: Any) -> list[str]:
 def business_unmarked(cur: Any) -> int:
     """Rows of the DOOR v2 schemas built from the set whose class is not the owner's.
 
-    One pass over each schema's lineage finds every (view, handle) built from an object of
-    the set (a hash join of the unnested object and read ids against
-    ontology.people_excluded_objects: one sequential read, ~4 min for 36M lineage rows on the
-    box, 12-05); then each view counts, among its own rows of those handles, the ones whose
-    class is not the owner's. 12-05: the per-view form (each view's rows joined to the lineage,
-    every row probing the set's index) passed 10 min on biz.records alone once it grew to 10M
-    rows, and the whole scan failed (QueryCanceled). Never an array overlap against the set as one
-    text[] (an O(rows * 1.28M) filter)."""
+    Each schema's lineage is read through its GIN indexes on ``object_ids`` and ``read_ids``
+    (array overlap against the set's ids, ``SET_CHUNK`` ids a statement, every id of the set in some
+    statement): a bitmap read of only the rows naming an object of the set. 12-18: the
+    earlier whole read of the lineage (every row's ids unnested and hashed against the set,
+    ~4 min idle on 13.7M rows, 16 GB) ran past the 10 min statement bound under the pool's
+    I/O load and the scan failed (QueryCanceled); the indexed read is 65 ms live (12 ids,
+    1,349 + 1,331 rows). Then each view counts, among its own rows of those handles, the ones
+    whose class is not the owner's."""
     from operating.pg.access_classes import OWNER_KEY
     total = 0
-    # the set's hash (1.28M ids: ~330 MB) must stay in memory: under the unit's 32 MB the
-    # join spilled the unnested lineage to disk past the role's 4 GB temp_file_limit
-    cur.execute(f"SET work_mem = '{LINEAGE_PASS_WORK_MEM}'")
+    cur.execute("SELECT object_id FROM ontology.people_excluded_objects ORDER BY object_id")
+    ids = [row[0] for row in cur.fetchall()]
     for schema in _schemas(cur):
         tables = set(_tables(cur, schema))
-        cur.execute(
-            f"SELECT DISTINCT l.view, l.handle FROM {schema}.lineage l CROSS JOIN LATERAL "
-            "unnest(coalesce(l.object_ids, '{}'::text[]) || coalesce(l.read_ids, '{}'::text[])) "
-            "AS o(id) WHERE o.id IN (SELECT p.object_id FROM ontology.people_excluded_objects p)")
-        hits: dict[str, list[str]] = {}
-        for view, handle in cur.fetchall():
-            hits.setdefault(view, []).append(handle)
+        hits: dict[str, set[str]] = {}
+        for i in range(0, len(ids), SET_CHUNK):
+            part = ids[i:i + SET_CHUNK]
+            cur.execute(
+                f"SELECT DISTINCT l.view, l.handle FROM {schema}.lineage l WHERE "
+                "l.object_ids && %s::text[] OR l.read_ids && %s::text[]", (part, part))
+            for view, handle in cur.fetchall():
+                hits.setdefault(view, set()).add(handle)
         for view in sorted(tables & set(hits)):
             cur.execute(
                 f"SELECT count(*) FROM {schema}.{view} t JOIN {schema}.access_classes a "
                 "ON a.id = t.access_class WHERE t.handle = ANY(%s::text[]) "
-                "AND NOT (%s = ANY(a.audience_keys))", (hits[view], OWNER_KEY))
+                "AND NOT (%s = ANY(a.audience_keys))", (sorted(hits[view]), OWNER_KEY))
             total += int(cur.fetchone()[0])
     return total
 

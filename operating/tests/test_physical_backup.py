@@ -109,10 +109,18 @@ class PolicyTest(unittest.TestCase):
         self.assertIn("base-20261122T1353Z", [d["name"] for d in pl["delete"]])
         self.assertEqual(pl["wal"][0]["before"], seg(0x7FB, 0x10))
         # still over with one base: never dropped, a page, and a new base not due yet (young)
-        pl = pb.plan(inv(bases, before, used=int(3.99 * TB)), NOW, pb.Policy(keep=2),
-                     reserve=int(2 * TB))
+        full = inv(bases, before, used=int(3.99 * TB))
+        full["wal"]["plx-backup/wal-1122"]["bytes"] = 820 * 10 ** 9   # 700 GB of it before the cut
+        pl = pb.plan(full, NOW, pb.Policy(keep=2), reserve=int(2 * TB))
         self.assertEqual(pl["keep"], ["base-20261201T1700Z"])
         self.assertTrue(any("stays over" in p for p in pl["problems"]))
+        # and says how much of the used disk is the backup's own (the rest it cannot free):
+        # the kept base and the 120 GB of WAL after the cut, of 3.99 TB less what it frees
+        kept_bytes = next(b["bytes"] for b in bases if b["name"] == "base-20261201T1700Z")
+        freed = sum(d["bytes"] for d in pl["delete"]) + sum(w["bytes"] for w in pl["wal"])
+        self.assertIn(f"(base backups and WAL {(kept_bytes + 120 * 10 ** 9) / 1e9:,.0f} GB of "
+                      f"{(int(3.99 * TB) - freed) / 1e9:,.0f} GB used)",
+                      next(p for p in pl["problems"] if "stays over" in p))
         self.assertIsNone(pl["due"])
 
     def test_no_verified_base_deletes_nothing_but_dead_bases_and_no_wal(self):
@@ -214,6 +222,21 @@ class PolicyTest(unittest.TestCase):
                      pb.Policy(keep=2, base_days=7))
         self.assertIn("7 days", pl["due"])
         self.assertEqual(pb.policy_from_env({}).limit_pct, targets({})["host_disk_used_pct"])
+
+    def test_a_weekly_base_is_due_at_the_cycle_a_week_on_not_a_day_later(self):
+        """12-18: base-20261211T0435Z, the daily cycle at 04:30 UTC a week on found it 5 min
+        short of 7 days ("not_due") and the base waited for 12-19: 8 days of WAL."""
+        from datetime import datetime, timezone
+        s = seg(1, 1)
+        bases = [base("base-20261211T0435Z", start=s, verified="y")]
+        p = pb.Policy(keep=2, base_days=7)
+        due = {}
+        for day, hh, mm in ((17, 4, 30), (18, 4, 30), (18, 4, 39)):
+            at = datetime(2026, 12, day, hh, mm, tzinfo=timezone.utc)
+            due[(day, hh, mm)] = pb.plan(inv(bases, {s: {"count": 0, "bytes": 0}}), at, p)["due"]
+        self.assertIsNone(due[(17, 4, 30)])               # six days on: not yet
+        self.assertIn("7 days", due[(18, 4, 30)])         # the cycle a week on takes it
+        self.assertIn("7 days", due[(18, 4, 39)])         # also when the timer runs late
 
 
 class FakeEnv(pb.Env):

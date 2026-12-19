@@ -45,6 +45,15 @@ CAPACITY_KEEP_DAYS, CAPACITY_WINDOW_DAYS, CAPACITY_RECENT_DAYS = 400, 28, 7
 CAPACITY_MIN_DAYS = 7
 # "postgres": the disk of the data directory (``pg_disk``; the ZFS pool since 12-17)
 CAPACITY_DISKS = ("/", "/data", "/data2", "postgres")
+# Every other ZFS pool on the box is a disk of its own, "zfs:<pool>": its file vdev is
+# preallocated, so the file system under it never sees what grows inside (12-18: the source
+# mirror moved into the cold pool plx2 on /data2). Its floor is ``disk_floor.zfs_floor_bytes``.
+ZFS_TARGET = "zfs:"
+
+
+def targets_of(growth: Mapping[str, Any]) -> tuple[str, ...]:
+    """The forecast and capacity targets: the fixed disks, then each pool kept in ``growth``."""
+    return CAPACITY_DISKS + tuple(sorted(k for k in growth if k.startswith(ZFS_TARGET)))
 
 
 def disk_usage(path: str) -> tuple[int, int]:
@@ -121,11 +130,79 @@ def pg_disk(dsn: str, environ: Mapping[str, str],
         pool = source.split("/")[0]
         (free,) = _zfs(["zfs", "list", "-Hp", "-o", "available", source], run)
         size, alloc = _zfs(["zpool", "list", "-Hp", "-o", "size,allocated", pool], run)
-        return {"used": alloc, "free": free, "floor": zfs_floor_bytes(pool, size, environ),
-                "where": f"ZFS {source} (pool {pool})"}
+        floor = zfs_floor_bytes(pool, size, environ)
+        # one budget with the file system under a trimmed file vdev: the pool's own room above
+        # its floor never counts more than that file system has above its floor
+        capped, why = shared_free(free - floor, pool_backing_mounts(pool, run), environ)
+        out = {"used": alloc, "free": capped + floor, "floor": floor,
+               "where": f"ZFS {source} (pool {pool})", "pool": pool}
+        if why:
+            out["where"] += f"; {why}"
+        return out
     found = shutil.disk_usage(point)
     return {"used": found.used, "free": found.free,
             "floor": mount_floor_bytes(point, environ), "where": point}
+
+
+def pool_backing_mounts(pool: str, run: Optional[Callable[[Sequence[str]], str]] = None,
+                        sys_block: str = "/sys/block") -> list[str]:
+    """The mount points holding the files behind `pool`'s loop-device vdevs ([] for vdevs that
+    are disks). Since 12-19 the pools' file vdevs are trimmed (``zpool trim``, autotrim): the
+    space a pool does not use is a hole in its file, free on that file system, so the pool and
+    the file system spend one budget."""
+    if run is None:
+        tool = shutil.which("zpool", path=os.environ.get("PATH", "") + ":" + ZFS_PATH)
+        if tool is None:
+            return []
+        run = lambda a: subprocess.run([tool, *a[1:]], capture_output=True, text=True,  # noqa: E731
+                                       timeout=20, check=True).stdout
+    mounts: list[str] = []
+    for line in run(["zpool", "list", "-v", "-H", "-P", pool]).splitlines():
+        # `-H` output puts each vdev on a tab-indented line: the first field after whitespace
+        fields = line.split()
+        dev = fields[0] if fields else ""
+        if not dev.startswith("/dev/loop"):
+            continue
+        try:
+            backing = Path(sys_block, dev.rsplit("/", 1)[1], "loop", "backing_file").read_text().strip()
+        except OSError:
+            continue
+        point = mount_entry(backing, Path(MOUNTINFO).read_text())[0]
+        if point not in mounts:
+            mounts.append(point)
+    return mounts
+
+
+def shared_free(free: int, mounts: Sequence[str], environ: Mapping[str, str],
+                usage: Callable[[str], tuple[int, int]] = lambda m: disk_usage(m)) -> tuple[int, str]:
+    """A pool's free bytes capped by what each file system holding its vdev files has above
+    its own floor (the one floor table, ``disk_floor``): a trimmed file vdev grows into that
+    file system, which other files fill too. Returns (free, what capped it or "")."""
+    from operating.disk_floor import mount_floor_bytes
+    best, why = free, ""
+    for point in mounts:
+        room = usage(point)[1] - mount_floor_bytes(point, environ)
+        if room < best:
+            best, why = max(room, 0), f"shares {point}: {room / 1024 ** 3:,.0f} GB above its floor"
+    return best, why
+
+
+def zfs_pools(run: Optional[Callable[[Sequence[str]], str]] = None) -> dict[str, tuple[int, int, int]]:
+    """{pool: (size, allocated, free)} in bytes of every imported ZFS pool; {} on a host
+    without the ZFS userland. A failing ``zpool`` raises (said in the pool forecasts)."""
+    if run is None:
+        tool = shutil.which("zpool", path=os.environ.get("PATH", "") + ":" + ZFS_PATH)
+        if tool is None:
+            return {}
+        run = lambda a: subprocess.run([tool, *a[1:]], capture_output=True, text=True,  # noqa: E731
+                                       timeout=20, check=True).stdout
+    out: dict[str, tuple[int, int, int]] = {}
+    for line in run(["zpool", "list", "-Hp", "-o", "name,size,allocated,free"]).splitlines():
+        name, *numbers = line.split("\t")
+        if name and len(numbers) == 3:
+            size, alloc, free = (int(x) for x in numbers)
+            out[name] = (size, alloc, free)
+    return out
 
 
 TABLES_EVERY_HOURS, TABLES_TOP, GROWERS_SHOWN = 6, 60, 3
@@ -278,16 +355,21 @@ def growth_rate(points: Sequence[tuple[float, float]]) -> tuple[float, float, fl
 
 
 def growth_floors(environ: Mapping[str, str],
-                  pg_disk_: Optional[Mapping[str, Any]] = None) -> dict[str, float]:
+                  pg_disk_: Optional[Mapping[str, Any]] = None,
+                  pools: Optional[Mapping[str, Any]] = None) -> dict[str, float]:
     """The floor (bytes) of each forecast target's file system: the one table in
     ``operating.disk_floor`` (``/data``'s is the disk budget's); Postgres's is the one its
-    last disk reading found (``pg_disk``), absent until there is one."""
+    last disk reading found (``pg_disk``), absent until there is one; each other pool's
+    (``held["zfs_pools"]``) its share of the pool's size."""
     from operating.disk_floor import disk_floor_bytes, mount_floor_bytes
+    from operating.disk_floor import zfs_floor_bytes
     out = {"/data": float(disk_floor_bytes(environ.get(DISK_ENV) or "/data", environ)),
            "/data2": float(mount_floor_bytes("/data2", environ)),
            "/": float(disk_floor_bytes("/", environ))}
     if pg_disk_ and pg_disk_.get("floor") is not None:
         out["postgres"] = float(pg_disk_["floor"])
+    for pool, size in ((pools or {}).get("sizes") or {}).items():
+        out[ZFS_TARGET + pool] = float(zfs_floor_bytes(pool, int(size), environ))
     return out
 
 
@@ -320,8 +402,43 @@ def growth_sample(held: dict[str, Any], now: datetime, probes: "Probes",
         except Exception:  # noqa: BLE001 - a probe that cannot answer adds no sample
             continue
         growth[name].append([stamp, float(used), float(free)])
+    _pool_samples(held, probes, growth, stamp)
     keep = stamp - GROWTH_KEEP_DAYS * 86400
     return {k: [p for p in v if p[0] >= keep] for k, v in growth.items()}
+
+
+def _pool_samples(held: dict[str, Any], probes: "Probes", growth: dict[str, list[list[float]]],
+                  stamp: float) -> None:
+    """One ``zfs:<pool>`` sample ``[epoch, allocated, free]`` per pool other than the one
+    holding Postgres (that one is the ``postgres`` target), each ``GROWTH_EVERY_MINUTES``;
+    sizes and a failed read are kept in ``held["zfs_pools"]`` (the floors; said in the check)."""
+    due = [k for k in growth if k.startswith(ZFS_TARGET)]
+    if due and all(growth[k] and stamp - growth[k][-1][0] < GROWTH_EVERY_MINUTES * 60
+                   for k in due) and not (held.get("zfs_pools") or {}).get("error"):
+        return
+    before = held.get("zfs_pools") or {}
+    try:
+        found = probes.zfs_pools()
+    except Exception as exc:  # noqa: BLE001 - said in each pool's forecast, no sample added
+        held["zfs_pools"] = {**before, "error": f"{type(exc).__name__}: {exc}"[:200]}
+        return
+    pg_pool = (held.get("pg_disk") or {}).get("pool")
+    sizes = {}
+    from operating.disk_floor import zfs_floor_bytes
+    cap_error = ""
+    for pool, (size, alloc, free) in sorted(found.items()):
+        if pool == pg_pool:
+            continue
+        sizes[pool] = size
+        floor = zfs_floor_bytes(pool, size, os.environ)
+        try:
+            free = shared_free(free - floor, probes.pool_mounts(pool), os.environ)[0] + floor
+        except Exception as exc:  # noqa: BLE001 - said in the pool's forecast; uncapped sample
+            cap_error = f"its file system share unreadable ({type(exc).__name__}: {exc})"[:200]
+        series = growth.setdefault(ZFS_TARGET + pool, [])
+        if not series or stamp - series[-1][0] >= GROWTH_EVERY_MINUTES * 60:
+            series.append([stamp, float(alloc), float(free)])
+    held["zfs_pools"] = {"sizes": sizes, **({"error": cap_error} if cap_error else {})}
 
 
 def _pg_disk_sample(held: dict[str, Any], probes: "Probes", environ: Mapping[str, str],
@@ -337,7 +454,8 @@ def _pg_disk_sample(held: dict[str, Any], probes: "Probes", environ: Mapping[str
         lows = held.get("capacity_lows")
         if isinstance(lows, dict):
             lows.pop("postgres", None)
-    held["pg_disk"] = {"where": found["where"], "floor": found["floor"]}
+    held["pg_disk"] = {"where": found["where"], "floor": found["floor"],
+                       **({"pool": found["pool"]} if found.get("pool") else {})}
     return found["used"], found["free"]
 
 
@@ -387,7 +505,8 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
                     floors: Optional[Mapping[str, float]] = None,
                     growers: Sequence[tuple[str, Optional[float]]] = (),
                     dir_growers: Sequence[tuple[str, Optional[float]]] = (),
-                    pg_disk_: Optional[Mapping[str, Any]] = None) -> list[Check]:
+                    pg_disk_: Optional[Mapping[str, Any]] = None,
+                    pools: Optional[Mapping[str, Any]] = None) -> list[Check]:
     """``disk_forecast:<target>``: the box's disk alarm (owner 12-15: it replaced the
     percentage-used warning): the days left until its free space reaches the floor of its
     file system (``floors``: target -> bytes, ``operating.disk_floor``, the line under which
@@ -402,20 +521,24 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
     bound = t["disk_forecast_days"]
     out = []
     since = now.timestamp() - GROWTH_WINDOW_DAYS * 86400
-    for name in ("/data", "/", "postgres", "/data2"):
-        if name == "/data2" and not growth.get(name):
+    pools_kept = tuple(k for k in targets_of(growth) if k.startswith(ZFS_TARGET))
+    for name in ("/data", "/", "postgres", "/data2") + pools_kept:
+        if (name == "/data2" or name.startswith(ZFS_TARGET)) and not growth.get(name):
             continue
         points = [p for p in growth.get(name) or () if p[0] >= since]
         key = f"disk_forecast:{name}"
         floor = float((floors or {}).get(name) or 0.0)
         # A measured floor breach needs no trend history.
-        failed = (pg_disk_ or {}).get("error") if name == "postgres" else None
+        failed = ((pg_disk_ or {}).get("error") if name == "postgres" else
+                  (pools or {}).get("error") if name.startswith(ZFS_TARGET) else None)
         if not points or (points[-1][2] > floor and (
                 len(points) < GROWTH_MIN_SAMPLES or
                 points[-1][0] - points[0][0] < GROWTH_MIN_SPAN_HOURS * 3600)):
             if failed:
                 out.append(_check(key, None, bound, None, "days",
-                                  f"the Postgres data directory's disk is unreadable ({failed})"))
+                                  f"the Postgres data directory's disk is unreadable ({failed})"
+                                  if name == "postgres" else
+                                  f"the ZFS pools are unreadable ({failed})"))
             elif name != "postgres" or points:
                 out.append(_check(key, None, bound, None, "days", "collecting samples"))
             continue
@@ -428,7 +551,8 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
                  if gb_typical > gb_net else "")
         where = (pg_disk_ or {}).get("where") if name == "postgres" else None
         what = (f"the Postgres database's disk ({where})" if where else
-                "the Postgres database's disk" if name == "postgres" else name)
+                "the Postgres database's disk" if name == "postgres" else
+                f"ZFS pool {name[len(ZFS_TARGET):]}" if name.startswith(ZFS_TARGET) else name)
         line = f"its {_gb(floor)} floor" if floor else "full"
         note = _swing_note(points) if name == "/data" else ""
         if free <= floor:
@@ -440,6 +564,8 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
                       f"({_gb(free)} free)")
             if note:
                 detail += "; " + note
+            if failed:
+                detail += f"; its newest reading failed ({failed})"
             if name == "/data" and dir_growers:
                 detail += "; growing most: " + ", ".join(
                     d if r is None else f"{d} +{r / 1024 ** 3:.1f} GB/day"
@@ -478,7 +604,7 @@ def capacity_lows(held: Mapping[str, Any], growth: Mapping[str, Sequence[Sequenc
     growth samples folded in (a day's low only ever goes down), ``CAPACITY_KEEP_DAYS``
     kept. The growth series keeps two weeks; these keep the year the plan is about."""
     lows: dict[str, list[list[float]]] = {}
-    for disk in CAPACITY_DISKS:
+    for disk in targets_of({**(held.get("capacity_lows") or {}), **growth}):
         days = {int(p[0]): float(p[1]) for p in (held.get("capacity_lows") or {}).get(disk)
                 or ()}
         for point in growth.get(disk) or ():
@@ -503,12 +629,12 @@ def capacity_checks(lows: Mapping[str, Sequence[Sequence[float]]], now: datetime
     target = t["disk_capacity_days"]
     today = now.timestamp() // 86400 * 86400
     out = []
-    for disk in CAPACITY_DISKS:
+    for disk in targets_of(lows):
         done = [(p[0], p[1]) for p in lows.get(disk) or () if p[0] < today]
         key = f"disk_capacity:{disk}"
         window = [p for p in done if p[0] >= today - CAPACITY_WINDOW_DAYS * 86400]
         if len(window) < CAPACITY_MIN_DAYS:
-            if disk != "/data2" or window:
+            if (disk != "/data2" and not disk.startswith(ZFS_TARGET)) or window:
                 out.append(_check(key, None, target, None, "days",
                                   f"collecting daily lows ({len(window)} of "
                                   f"{CAPACITY_MIN_DAYS} days)"))
@@ -741,9 +867,9 @@ def slow_checks(held: dict[str, Any], now: datetime, t: Mapping[str, float],
     if dir_unread:
         dir_growers.append((dir_unread, None))
     held["capacity_lows"] = capacity_lows(held, held["growth"])
-    floors = growth_floors(environ, held.get("pg_disk"))
+    floors = growth_floors(environ, held.get("pg_disk"), held.get("zfs_pools"))
     return (forecast_checks(held["growth"], now, t, floors, growers, dir_growers,
-                            held.get("pg_disk"))
+                            held.get("pg_disk"), held.get("zfs_pools"))
             + capacity_checks(held["capacity_lows"], now, t, floors)
             + [mount_check(read_fstab(environ.get("PLX_OPS_FSTAB") or FSTAB))]
             + (pg_health_checks(pg, t) if dsn else []) + [drift_check(drift, t)])

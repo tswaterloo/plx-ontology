@@ -8,6 +8,7 @@ from __future__ import annotations
 import shutil
 import sys
 import types
+from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
@@ -175,6 +176,43 @@ class ChunkedTests(unittest.TestCase):
         self.assertEqual((out["state"], out["done"], out["blocked"]), ("done", 3, []))
         self.assertEqual(ops_alarms.upkeep_blocked_checks(self.dsn, probes), [])  # cleared
         self.assertEqual(self.rows(), [0, 1, 2])
+
+    def test_checkpoints_never_move_the_data_version(self):
+        # 12-18: each maintenance slice's checkpoint in ontology.load_state moved
+        # ontology.sq_data_version(), and the traverse facts' fold then refused
+        # (load_or_migration_since): plx-ontology-pg-follow re-read every link fact in one
+        # 46-min snapshot. Checkpoints and blocked notes live in their own table.
+        migration = (Path(chunked.__file__).parent / "migrations"
+                     / "0160_chunked_checkpoints.sql").read_text()
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            conn.execute("CREATE TABLE free (x int)")
+            conn.execute("CREATE SCHEMA ontology")
+            conn.execute("CREATE TABLE ontology.load_state (name text PRIMARY KEY, value jsonb "
+                         "NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())")
+            conn.execute("INSERT INTO ontology.load_state VALUES "
+                         "('delta:a', '{}', '2026-12-18 10:00+00'), "
+                         "('chunked:old:001', '{}', '2026-12-18 11:00+00'), "
+                         "('chunked-blocked:x', '{}', '2026-12-18 09:00+00')")
+            conn.execute(migration)
+            # the rows written before move; the newest stays, so the version never steps back
+            self.assertEqual(sorted(r[0] for r in conn.execute(
+                "SELECT name FROM ontology.load_state")), ["chunked:old:001", "delta:a"])
+            self.assertEqual(sorted(r[0] for r in conn.execute(
+                "SELECT name FROM ontology.chunked_checkpoints")),
+                ["chunked-blocked:x", "chunked:old:001"])
+            before = conn.execute("SELECT name, value, updated_at FROM ontology.load_state "
+                                  "ORDER BY name").fetchall()
+        out = chunked.run(self.dsn, make_job(n=3, fn=held_unless_free, name="up"),
+                          workers=1, log=QUIET)
+        self.assertEqual((out["done"], [b["key"] for b in out["blocked"]]), (2, ["001"]))
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            after = conn.execute("SELECT name, value, updated_at FROM ontology.load_state "
+                                 "ORDER BY name").fetchall()
+        self.assertEqual(after, before)
+        self.assertEqual(self.marks("up"), 2)
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            # the note moved by 0160 and the one this run wrote, both in the new table
+            self.assertEqual(sorted(chunked.blocked_notes(conn)), ["001", "x"])
 
     def test_stopped_run_resumes_to_full_run(self):
         started = []

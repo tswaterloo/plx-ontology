@@ -262,6 +262,34 @@ describe("a refused Microsoft token is renewed before anyone is signed out", () 
   });
 });
 
+describe("a read Postgres could not take for a moment", () => {
+  afterEach(() => setTokenProvider(null));
+  it("is read again after the Retry-After the server said, never shown as a failure", async () => {
+    const sent: number[] = [];
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      sent.push(Date.now());
+      return sent.length === 1
+        ? new Response(JSON.stringify({ error: { code: "busy", message: "The Workbench is busy right now." } }), { status: 503, headers: { "Content-Type": "application/json", "Retry-After": "1" } })
+        : new Response(JSON.stringify({ ok: 1 }), { status: 200 });
+    }));
+    setTokenProvider(async () => "tok");
+    await expect(getSource("bc://x/busy")).resolves.toBeTruthy();
+    expect(sent).toHaveLength(2);
+    expect(sent[1] - sent[0]).toBeGreaterThanOrEqual(900);
+  });
+
+  it("a busy answer with no Retry-After (a read that ran out of time) is not sent again", async () => {
+    let n = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      n += 1;
+      return new Response(JSON.stringify({ error: { code: "busy", message: "busy" } }), { status: 503, headers: { "Content-Type": "application/json" } });
+    }));
+    setTokenProvider(async () => "tok");
+    await expect(getSource("bc://x/slow")).rejects.toBeInstanceOf(ApiError);
+    expect(n).toBe(1);
+  });
+});
+
 describe("logout (WEB-014)", () => {
   const status = (n: number) => vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { code: "x" } }), { status: n, headers: { "Content-Type": "application/json" } })));
   it("fails when the server could not end the session, and counts an already-ended one as done", async () => {

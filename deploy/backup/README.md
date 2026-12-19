@@ -138,10 +138,11 @@ lock (on SIGTERM it dies holding it). The restore test is not ordered after the 
 beside a long one: it removes only stale locks (`restic unlock`), checks with `--no-lock`,
 and holds the box's maintenance lock, which the copy's publish and prune wait on.
 
-The configured retention count applies within each host and path group. Dated
-inputs can create a group every day. Monitor repository growth and complete
-snapshot age separately. Changing retention scope requires a separate review
-of all groups and protection of the exact tested recovery point.
+Retention keeps the newest `PLX_OFFBOX_KEEP` (7) complete snapshots of the host over all
+input paths, plus the snapshot the last green restore test read (`offbox_restic.retain`,
+forgotten by ID; a listing it cannot read forgets nothing). Until 12-19 restic's own
+`--keep-last` grouped by host and paths, and every night's dated file names made a new
+group, so no night was ever forgotten (449 GB on sb4ec by 12-18).
 
 ## Legacy whole-file off-box copy (15 Nov 2026)
 

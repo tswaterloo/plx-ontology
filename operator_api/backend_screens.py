@@ -655,98 +655,34 @@ class ScreensMixin:
         except Exception:  # noqa: BLE001 - no count said (null), logged
             logging.getLogger("operator_api.sidebar").exception("sidebar late answer unread")
             got = None
-        home_decisions, assist_ready = self._cached_sidebar_counts(reader)
+        home_decisions = self._cached_home_decisions(reader)
         if got is None or got.status != "read":
             return m.Sidebar(recent_questions=recent, freshness=self.freshness(),
-                             home_decisions=home_decisions, assist_ready=assist_ready)
+                             home_decisions=home_decisions)
         return m.Sidebar(
             late_total=got.total, late_suppliers=[
                 m.SupplierLate(supplier=k, late=v) for k, v in got.suppliers[:SIDEBAR_SUPPLIERS]],
             supplier_total=len(got.suppliers), partial=False, recent_questions=recent,
-            freshness=self.freshness(), home_decisions=home_decisions,
-            assist_ready=assist_ready)
+            freshness=self.freshness(), home_decisions=home_decisions)
 
-    def _cached_sidebar_counts(self, reader: Reader) -> tuple[Optional[int], Optional[int]]:
-        """Non-blocking badge counts read strictly from already-warm in-memory caches (<1ms)."""
-        home_decisions: Optional[int] = None
-        assist_ready: Optional[int] = None
+    def _cached_home_decisions(self, reader: Reader) -> Optional[int]:
+        """Home's Needs you count, read strictly from the already-warm screen (<1 ms; None when
+        not warm). Assist's count is not said here: it is the Assist page's Needs you list's
+        own (the app's ``needsYouCount``), counted where that list is built (12-18 walk: a
+        second count here said 5 where Assist listed 24)."""
         held_fn = getattr(self, "_held_good", None)
-        if callable(held_fn):
-            try:
-                held_needs = held_fn((reader.key, reader.mode, ("home_needs",)))
-                if held_needs and hasattr(held_needs[1], "items"):
-                    # one meaning with Home (12-15): the Needs you list's own count, the "N open"
-                    # its header says (the main list; the older and notice folds are not in it)
-                    home_decisions = len(held_needs[1].items)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                from .assist_jobs import is_test_job
-                jobs_cnt: Optional[int] = None
-                jobs_fn = getattr(self, "assist_jobs", None)
-                if callable(jobs_fn):
-                    jobs_res = jobs_fn(reader)
-                    raw_jobs = (
-                        jobs_res.get("jobs")
-                        if isinstance(jobs_res, Mapping)
-                        else getattr(jobs_res, "jobs", None)
-                    )
-                    if raw_jobs is not None:
-                        jobs_cnt = 0
-                        for j in raw_jobs:
-                            if is_test_job(j):
-                                continue
-                            pieces = j.get("pieces") if isinstance(j, Mapping) else getattr(j, "pieces", ())
-                            if any(
-                                (p.get("status") if isinstance(p, Mapping) else getattr(p, "status", None)) == "prepared"
-                                and not (p.get("decision") if isinstance(p, Mapping) else getattr(p, "decision", None))
-                                for p in (pieces or ())
-                            ):
-                                jobs_cnt += 1
-                # one rule with the app's Assist badge (shell.tsx / assist/page.tsx): jobs with
-                # a prepared, undecided piece, replies and your-call items waiting in the inbox,
-                # plus ready-to-send proactive suggestions when warm. Without the inbox warm
-                # the count is not known here (None): the app counts it the same way.
-                held_drafts = (held_fn((reader.key, reader.mode, ("assist_drafts", False, "mine")))
-                               or held_fn((reader.key, reader.mode, ("assist_drafts", False))))
-                draft_items = (getattr(held_drafts[1], "items", None)
-                               if held_drafts else None)
-                if jobs_cnt is not None and draft_items is not None:
-                    ready_sugs = 0
-                    held_sugs = held_fn((reader.key, reader.mode, ("suggestions",)))
-                    sug_items = (getattr(held_sugs[1], "items", None)
-                                 if held_sugs else None)
-                    for s in (sug_items or ()):
-                        ack = s.get("acknowledged") if isinstance(s, Mapping) else getattr(s, "acknowledged", False)
-                        if ack:
-                            continue
-                        draft = s.get("draft") if isinstance(s, Mapping) else getattr(s, "draft", None)
-                        if not draft:
-                            continue
-                        aud = draft.get("audience") if isinstance(draft, Mapping) else getattr(draft, "audience", None)
-                        if aud == "internal":
-                            ready_sugs += 1
-                            continue
-                        to = draft.get("to") if isinstance(draft, Mapping) else getattr(draft, "to", None)
-                        if isinstance(to, str) and "@" in to:
-                            ready_sugs += 1
-                        elif isinstance(to, (list, tuple)) and any(isinstance(x, str) and "@" in x for x in to):
-                            ready_sugs += 1
-                        elif isinstance(to, Mapping):
-                            addr = str(to.get("address") or "").strip()
-                            if "@" in addr:
-                                ready_sugs += 1
-                        elif to is not None:
-                            addr = str(getattr(to, "address", None) or "").strip()
-                            if "@" in addr:
-                                ready_sugs += 1
-                    assist_ready = jobs_cnt + sum(
-                        1 for it in draft_items
-                        if (it.get("kind") if isinstance(it, Mapping) else getattr(it, "kind", None))
-                        in ("reply", "your_call")) + ready_sugs
-            except Exception:  # noqa: BLE001
-                pass
-        return home_decisions, assist_ready
+        if not callable(held_fn):
+            return None
+        try:
+            held_needs = held_fn((reader.key, reader.mode, ("home_needs",)))
+        except Exception:  # noqa: BLE001 - not warm: no count (null), never 0
+            logging.getLogger("operator_api.sidebar").exception("sidebar home count unread")
+            return None
+        if held_needs and hasattr(held_needs[1], "items"):
+            # one meaning with Home (12-15): the Needs you list's own count, the "N open"
+            # its header says (the main list; the older and notice folds are not in it)
+            return len(held_needs[1].items)
+        return None
 
     def _late_trails_ahead(self, reader: Reader) -> int:
         """Read ahead (the warm-up) the evidence trail of the longest late purchase orders

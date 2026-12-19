@@ -194,10 +194,14 @@ def result(face: Mapping[str, Any]) -> m.InsightResult:
         # the model chose no card (or it could not be bound): its own words, whole
         columns, rows = ["answer"], [[str(text)]]
     base.update(about=_basis(face) or base["about"])
+    # the period the model said its figure is for, as it said it (12-18 walk: a card whose
+    # figure had no trend read "From your answer of Dec 9; ask again to update")
+    said = card.get("period") if show == "figure" else None
     return m.InsightResult(
         **base, sql="", columns=columns, rows=rows, people=[None] * len(rows),
         row_count=len(rows), truncated=False, as_of=face.get("as_of"),
         read_at=_iso(face.get("asked_at")) or str(face.get("as_of") or ""),
+        period=str(said)[:120] if isinstance(said, str) and said.strip() else None,
         drawn=m.AskChart(**drawn) if drawn else None)
 
 

@@ -581,14 +581,15 @@ class SharedItemsTests(unittest.TestCase):
         for fid in (ids["f_gone"], ids["f_bens"]):
             self.assertEqual(self.ana.get(f"/api/instruct/files/{fid}").status_code, 404)
             self.assertEqual(self.ana.get(f"/api/shared/made/{fid}/thumb").status_code, 404)
-        self.assertEqual(got["not_kept"], 2)
-        # each said as it is (12-15: "31 files ... were not kept" said neither): one the store
-        # never held is gone; one it holds for Ben is kept under another account
+        # one the store holds for Ben is said as it is (12-15: "31 files ... were not kept"
+        # said neither); one the store never held is no file of the library: not counted,
+        # listed or said (12-18 walk: "5 files ... are gone: never saved" on every visit)
+        self.assertEqual(got["not_kept"], 1)
         self.assertEqual(got["not_kept_reason"],
-                         "1 file made in your chats is gone: its contents were never saved, so "
-                         "it cannot be opened. The chat that made it is still in Ask. "
                          "1 file made in your chats is kept under another account, so it cannot "
                          "be opened here. The chat that made it is still in Ask.")
+        self.assertNotIn("never saved", json.dumps(got))
+        self.assertNotIn(ids["f_gone"], json.dumps(got))
         self.assertEqual(rows[ids["f_1"]]["shared_item"], f"/shared/{shared_id}")
         self.assertEqual((rows[ids["f_2"]]["conversation_id"], rows[ids["f_2"]]["kind"]),
                          ("conv_f", "docx"))
@@ -610,13 +611,13 @@ class SharedItemsTests(unittest.TestCase):
         # title, as an undecided card; never Ben's file's name for a file kept for him
         first = got["gone"]
         self.assertEqual([(g["conversation_id"], g["elsewhere"]) for g in first],
-                         [("conv_f", False), ("conv_f", True)])
+                         [("conv_f", True)])
         for g in first:
             self.assertEqual(g["name"] is None, g["chat_title"] is None)
         self.ana.get(f"/api/shared/made/{ids['f_1']}/thumb?answer=ans_f1")   # decides ans_f1
         later = self.ana.get("/api/shared/made").json()["gone"]
         self.assertEqual(sorted((g["name"], g["chat_title"], g["elsewhere"]) for g in later),
-                         [("Bens copy.docx", "chat conv_f", True), ("Quote.pdf", "chat conv_f", False)])
+                         [("Bens copy.docx", "chat conv_f", True)])
         mine = self.ben.get("/api/shared/made").json()
         self.assertEqual(([i["file_id"] for i in mine["items"]], mine["not_kept"],
                           mine["not_kept_reason"], mine["gone"]), ([ids["f_9"]], 0, None, []))

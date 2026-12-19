@@ -1172,7 +1172,12 @@ class OnePdfReaderTest(unittest.TestCase):
         # reason recorded, for a format whose MarkItDown extra is not installed.
         allowed = {("integrations/doc_convert.py", "convert", "convert_stdlib"),
                    ("integrations/doc_convert.py", "convert", "MarkItDown"),
-                   ("integrations/doc_convert.py", "_import_backend", "MarkItDown")}
+                   ("integrations/doc_convert.py", "_import_backend", "MarkItDown"),
+                   # the document editor opens a PDF's structure (pages' boxes, form fields,
+                   # notes) and clones it into a writer to save an edit: no text is read
+                   # there (its words() reads the page text through read_pages)
+                   ("operating/office_edit.py", "_pdf_open", "PdfReader"),
+                   ("operating/office_edit.py", "_pdf_save", "PdfReader")}
         outside = {entry for entry in readers - allowed
                    if entry[0] != "integrations/document_understanding.py" or
                    entry[1] not in self.READERS}

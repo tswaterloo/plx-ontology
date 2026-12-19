@@ -739,7 +739,7 @@ cold_restart_api() {  # the API restarted in place, then /api/health (the pre-AR
 runs_release() {
   local pid cwd; pid=$(systemctl show "$1" -p MainPID --value 2>/dev/null || true)
   [ -n "$pid" ] && [ "$pid" != 0 ] || return 0
-  cwd=$(sudo -n readlink -e "/proc/$pid/cwd" 2>/dev/null || readlink -e "/proc/$pid/cwd" 2>/dev/null || true)
+  cwd=$(sudo -n readlink -e "$PROC/$pid/cwd" 2>/dev/null || readlink -e "$PROC/$pid/cwd" 2>/dev/null || true)
   local root; root=$(readlink -f "$PLX_RELEASES")   # plx-app runs from <release>/app
   case $cwd in "$root"/?*) cwd=${cwd#"$root"/}; echo "${cwd%%/*}" ;; esac
   return 0
@@ -791,6 +791,28 @@ unit_unchanged() {
   echo "$ran"
 }
 
+# stale_services: every other active long-running plx service (not a oneshot, not started by a
+# timer: those load current on their next run) whose process runs an older release's code that
+# changed since (unit_unchanged), one name a line. LONG_RUNNING alone missed them: 12-18
+# plx-history-pull kept the 12-17 code for 31 h through every deploy, so a landed fix of its
+# refused loads (dcea840a27) never ran and History pages stayed stale. Never here: the API
+# and its slots (the warm switch), plx-ingest (--with-ingest only), the plan residents (their
+# own list below), and a unit whose file says X-PLX-Release-Restart=no (with its reason).
+stale_services() {
+  local u name
+  for u in $(systemctl list-units --plain --no-legend --state=active --type=service 'plx-*.service' 2>/dev/null | awk '{print $1}'); do
+    name=${u%.service}
+    case " $LONG_RUNNING plx-ingest " in *" $name "*) continue ;; esac
+    case $name in plx-api@*|plx-plan-resident@*|plx-api-check@*) continue ;; esac
+    [ "$(systemctl show "$u" -p Type --value 2>/dev/null)" = oneshot ] && continue
+    [ -n "$(systemctl show "$u" -p TriggeredBy --value 2>/dev/null)" ] && continue
+    [ -n "$(runs_release "$u")" ] || continue          # not a release's code (a tunnel, a proxy)
+    systemctl cat "$u" 2>/dev/null | grep -q '^X-PLX-Release-Restart=no' && continue
+    unit_unchanged "$u" >/dev/null && continue
+    echo "$name"
+  done
+}
+
 restart() {
   local units="" u cold=0 ingest=0 with=""
   if rolled_back_just_now; then
@@ -806,6 +828,11 @@ restart() {
     with="$with $u"
   done
   for u in $LONG_RUNNING; do [ "$u" = plx-api ] || units="$units $u"; done
+  local stale; stale=$(stale_services | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+  if [ -n "$stale" ]; then
+    echo "$(plx_now) also restarted (they ran an older release's changed code): $stale" >&2
+    units="$units $stale"
+  fi
   # stopped while unused is read before the restart: after it, an API the new release
   # crashes is "activating" or "failed", never a stopped one
   local api_was_active=yes
@@ -999,7 +1026,9 @@ caddy_sends_to_standby() {  # whether the running Caddy's config names the stand
   [[ $config == *\"dial\":\"unix/$STANDBY_SOCKET\"* ]]
 }
 
-mem_available_mb() { awk '/^MemAvailable:/{print int($2/1024)}' "$MEMINFO"; }
+mem_available_mb() {  # operating/host_memory.py: MemAvailable plus the ZFS ARC above its floor
+  python3 -I "$here/../../operating/host_memory.py" mb "$MEMINFO" "${PLX_ARCSTATS:-/proc/spl/kstat/zfs/arcstats}"
+}
 
 api_memory_mb() {  # what the serving API holds now: its cgroup's anonymous memory, else all
   local unit="$API_UNIT"

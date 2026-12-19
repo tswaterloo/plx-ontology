@@ -2089,9 +2089,6 @@ class Sidebar(_Model):
     home_decisions: Optional[int] = Field(
         None, json_schema_extra=_optional,
         description="Count of Home Needs-you decisions when already warm in memory (null if unread).")
-    assist_ready: Optional[int] = Field(
-        None, json_schema_extra=_optional,
-        description="Count of Assist prepared items/replies when already warm in memory (null if unread).")
     reading: bool = _reading()
 
 
@@ -7593,6 +7590,9 @@ class InsightResult(InsightInfo):
                                           "value anywhere): shown instead of an empty chart.")
     as_of: Optional[str] = None
     read_at: str
+    period: Optional[str] = Field(None, json_schema_extra=_optional, description=(
+        "The period a tile's figure is for, in the words its model gave with the card (e.g. "
+        "'November 2026'); null when it named none."))
     drawn: Optional[AskChart] = None
     work: Optional[QueryWork] = Field(None, json_schema_extra=_optional,
                                       description="The views its statement reads and the filters it applies.")

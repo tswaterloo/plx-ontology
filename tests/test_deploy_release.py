@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1128,6 +1129,8 @@ class ReleaseRestart(unittest.TestCase):
                     mint: str = "canary", release_mint: bool = False,
                     release_owner: str = "", probe: str | None = None,
                     mint_version: int = 0, release_mint_version: int = 0,
+                    services: str = "", unit_files: dict[str, str] | None = None,
+                    prepare: Any = None,
                     measures: tuple[str, str] | None = None, follow: int | None = None,
                     host_install: int | None = None, stale: int = 0,
                     proc: str | None = None) -> subprocess.CompletedProcess:
@@ -1152,12 +1155,29 @@ class ReleaseRestart(unittest.TestCase):
                 Path(rel, rid, "operating", "measures.json").write_text(
                     measures[0] if rid == "old" else measures[1])
         os.symlink("new", rel / "current"); os.symlink("old", rel / "previous")
+        if prepare is not None:
+            prepare(rel)
         stubs = Path(tmp, "bin"); stubs.mkdir()
+        Path(tmp, "services").write_text(services)
+        for unit, text in (unit_files or {}).items():
+            Path(tmp, f"services.{unit}").write_text(text)
         calls = Path(tmp, "calls"); calls.write_text("")
         state = Path(tmp, "api-state"); state.write_text(before)
         after = health_after_rollback or health
         scripts = {
             "systemctl": (f'echo "systemctl $*" >> {calls}\n'
+                          # other long-running services (``services``): name type trigger pid
+                          f'svc={tmp}/services; [ -e "$svc" ] || : > "$svc"\n'
+                          'case "$*" in\n'
+                          '  "list-units --plain --no-legend --state=active --type=service plx-*.service")'
+                          ' awk \'{print $1 ".service loaded active running x"}\' "$svc"; exit 0;;\n'
+                          '  "show "*" -p Type --value") if grep -q "^${2%.service} " "$svc"; then'
+                          ' awk -v u="${2%.service}" \'$1==u{print $2}\' "$svc"; exit 0; fi;;\n'
+                          '  "show "*" -p TriggeredBy --value") awk -v u="${2%.service}" \'$1==u && $3!="-"{print $3}\' "$svc"; exit 0;;\n'
+                          '  "show "*" -p MainPID --value") if grep -q "^${2%.service} " "$svc"; then'
+                          ' awk -v u="${2%.service}" \'$1==u{print $4}\' "$svc"; exit 0; fi;;\n'
+                          '  "cat "*) [ -e "$svc.${2%.service}" ] && cat "$svc.${2%.service}"; exit 0;;\n'
+                          'esac\n'
                           'case "$1" in\n'
                           f'  is-active) [ "$(cat {state})" = active ];;\n'
                           f'  restart) echo active > {state};;\n'
@@ -1259,6 +1279,28 @@ class ReleaseRestart(unittest.TestCase):
         self.assertIn("health=200 auth=ok", got.stdout)
         # the job-queue worker loads the new release too (it served a 6 h old one, 11-13)
         self.assertIn("plx-jobq-worker", self.history)
+
+    def test_every_long_running_service_on_old_code_is_restarted(self) -> None:
+        # 12-18: plx-history-pull ran the 12-17 release for 31 h through every deploy (not in
+        # LONG_RUNNING): the landed fix of its refused loads never ran
+        proc = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, proc, True)
+        services = ("plx-history-pull simple - 11\n"         # old code, no timer: restarted
+                    "plx-search-words notify - 12\n"          # says X-PLX-Release-Restart=no
+                    "plx-business-views notify plx-business-views.timer 13\n"   # its next run
+                    "plx-oneshot-thing oneshot - 14\n"
+                    "plx-ts-petra simple - 15\n")              # runs no release's code
+        got = self.run_release(
+            "restart", proc=str(proc), services=services,
+            unit_files={"plx-search-words": "[Unit]\nX-PLX-Release-Restart=no\n"},
+            prepare=lambda rel: [((proc / pid).mkdir(), (proc / pid / "cwd").symlink_to(
+                rel / ("old" if pid != "15" else ".."))) for pid in ("11", "12", "13", "14", "15")])
+        self.assertEqual(got.returncode, 0, got.stderr)
+        restarted = [ln for ln in self.calls.splitlines() if "try-restart" in ln]
+        self.assertTrue(any("plx-history-pull" in ln for ln in restarted), self.calls)
+        for name in ("plx-search-words", "plx-business-views", "plx-oneshot-thing", "plx-ts-petra"):
+            self.assertFalse(any(name in ln for ln in restarted), (name, restarted))
+        self.assertIn("also restarted (they ran an older release's changed code): plx-history-pull",
+                      got.stderr)
 
     def test_a_restart_that_serves_prunes_stale_releases(self) -> None:
         """12-15 live: deploys ran build, switch and restart, never ``deploy``, so its prune

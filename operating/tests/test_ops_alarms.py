@@ -78,6 +78,7 @@ class Fake:
         return ops_alarms.Probes(
             systemctl=self.systemctl, journal=self.journal, pg=self.pg,
             meminfo=lambda: f"MemTotal: 1 kB\nMemAvailable: {int(self.mem_gb * 1024 ** 2)} kB\n",
+            arcstats=lambda: getattr(self, "arcstats", None),
             disk_free=lambda path: int(self.disk_gb * GB), pg_follow=False,
             consumers=self.consumers, loadavg=lambda: (self.load, self.load, self.load),
             cpus=lambda: 16, search_notes=lambda dsn: list(self.notes),
@@ -377,6 +378,21 @@ class AlarmPassTest(unittest.TestCase):
         self.assertEqual(status["open"], [])
         self.assertEqual(sorted(i["key"] for i in status["recovered"][:2]),
                          ["memory_available", "memory_pressure"])
+
+    def test_the_zfs_arc_above_its_floor_counts_as_available(self) -> None:
+        # 12-18: MemAvailable 5.8 GB while the ARC held 12.4 GB (10.3 above c_min); the ARC
+        # gives it back on demand, so it is no memory pressure (operating.host_memory)
+        fake = Fake(mem_gb=5.0)
+        fake.arcstats = ("13 1 0\nname type data\nc_min 4 2147483648\n"
+                         "size 4 12884901888\n")
+        status = self.run_at(fake, 0)
+        self.assertEqual(status["open"], [])
+        fake.arcstats = "c_min 4 2147483648\nsize 4 2147483648\n"   # at its floor: nothing more
+        status = self.run_at(fake, 5)
+        self.assertEqual([i["key"] for i in status["open"]], ["memory_pressure"])
+        self.assertIn("5 GB available", status["open"][0]["line"])
+        fake.arcstats = "size 4 nonsense\n"                          # unreadable: none counted
+        self.assertEqual(ops_alarms._available_gb("MemAvailable: 1048576 kB\n", fake.arcstats), 1.0)
 
     def test_memory_warning_holds_when_the_consumers_or_meminfo_cannot_be_read(self) -> None:
         fake = Fake(mem_gb=7.0)

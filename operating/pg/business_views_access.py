@@ -634,6 +634,12 @@ READ_LINKS_NOTE = "read_links"
 # after that (``CHANGED_AT_NOTE``), whatever the feed says (a view of views, e.g. the
 # certificates' mail parties read from ``emails``)
 READ_VIEWS_NOTE, READ_AT_NOTE = "read_views", "read_at"
+# of those, the ones its build read only through probes (``business_views_reads``: each
+# statement naming one kept with the digest of the rows it gave): a change of one of them
+# after the build began moves the view only when a probe now gives other rows
+READ_PROBED_NOTE = "read_probed"
+# the keys of those probes (``business_views_reads.keys_digest``): the rows held must be them
+PROBE_KEYS_NOTE = "probe_keys"
 # every link type the schema held when a view's read set was measured: a link type outside
 # it (added to the schema since, e.g. a new identity link type) is read as one it read
 READ_LINKS_UNIVERSE_NOTE = "link_types_known"
@@ -755,8 +761,11 @@ def build_many(dsn: str, names: Sequence[str] | None = None, *, schema: Any = No
                     stamp_note["rel_reads"] = rel
                 if n in PO_EVENTS_VIEWS and seen_po_events is not None:
                     stamp_note["po_events"] = seen_po_events.isoformat()
-                write.execute(f"UPDATE {bv.SCHEMA}.state SET notes = notes || %s::jsonb "
-                              "WHERE view = %s", (json.dumps(stamp_note), n))
+                with write.transaction():   # the notes never name probes not kept
+                    stamp_note[READ_PROBED_NOTE], stamp_note[PROBE_KEYS_NOTE] = reads.keep(
+                        write, bv.SCHEMA, n, read, bv.VIEWS)
+                    write.execute(f"UPDATE {bv.SCHEMA}.state SET notes = notes || %s::jsonb "
+                                  "WHERE view = %s", (json.dumps(stamp_note), n))
             except Exception as exc:  # noqa: BLE001 - reported per view to the caller
                 if isinstance(exc, BuildPaused):
                     out.append({"view": n, "paused": str(exc)[:200]})
@@ -857,15 +866,26 @@ def moved_since(conn: Any, seq: Any, types: Sequence[str], *, links: bool = True
     ).fetchone()[0]
 
 
-def inputs_moved(notes: Mapping[str, Any], changed_at: Mapping[str, Any]) -> bool:
+def inputs_moved(notes: Mapping[str, Any], changed_at: Mapping[str, Any],
+                 same: Any = None) -> bool:
     """Whether a view its last build read (``READ_VIEWS_NOTE``) changed after that build
     began (``READ_AT_NOTE``); a view whose change time is unknown counts as changed. A view
-    built before these notes: False here (its feed rule stands, as before)."""
+    built before these notes: False here (its feed rule stands, as before).
+
+    ``same(views)``: whether the probes of those changed views give the rows the build read
+    (``business_views_reads.probes_same``); asked only when every changed view was read
+    through probes alone (``READ_PROBED_NOTE``), else the change time decides."""
     began = _parse_ts(notes.get(READ_AT_NOTE))
     read = notes.get(READ_VIEWS_NOTE)
     if began is None or not isinstance(read, list):
         return False
-    return any(changed_at.get(v) is None or changed_at[v] > began for v in read)
+    moved = [v for v in read if changed_at.get(v) is None or changed_at[v] > began]
+    if not moved:
+        return False
+    probed = notes.get(READ_PROBED_NOTE)
+    if same is None or not isinstance(probed, list) or not set(moved) <= set(probed):
+        return True
+    return not same(moved)
 
 
 PO_EVENTS_VIEWS = frozenset({"purchase_orders", "purchase_order_lines"})
@@ -896,7 +916,7 @@ def _po_events_newest(conn: Any) -> dt.datetime | None:
 
 
 def stale_views(meta: Any, views: Mapping[str, Any], now: str, when: dt.date,
-                force: bool = False) -> list[str]:
+                force: bool = False, said: dict[str, Any] | None = None) -> list[str]:
     """The views to rebuild: missing, built on another day (aging and lateness are by
     day), or (with the change feed) a record of a type the view reads changed since its
     build; without the feed, any view whose store stamp moved. ``purchase_orders`` and
@@ -906,7 +926,10 @@ def stale_views(meta: Any, views: Mapping[str, Any], now: str, when: dt.date,
     (a communications table after the business views of its rank, whose rows it names), so
     a run stopped part way (its time limit) never spends the next run rebuilding the views
     it finished while a missing one waits. A view whose own code changed since its build
-    (``business_views_code``) is rebuilt with the moved ones."""
+    (``business_views_code``) is rebuilt with the moved ones.
+
+    ``said``: filled with each view whose read views changed but whose probes give the same
+    rows (``inputs_same``: kept) or other rows (``inputs_moved``: rebuilt), with why."""
     built = {r[0]: (r[1], r[2], r[3]) for r in meta.execute(
         f"SELECT view, digest, notes, built_at FROM {_bv().SCHEMA}.state")}
     changed_at = {}   # when each view's rows last changed (its build time before that note)
@@ -916,6 +939,21 @@ def stale_views(meta: Any, views: Mapping[str, Any], now: str, when: dt.date,
     feed = feed_head(meta) is not None
     code = set(_code().code_changed(meta, _bv().SCHEMA, views))
     po_ev_at = _po_events_newest(meta) if (PO_EVENTS_VIEWS & set(views)) else None
+    from operating.pg import business_views_reads as reads
+    said = {} if said is None else said
+
+    def probed_same(name: str, notes: Mapping[str, Any]) -> Any:
+        def same(moved: list[str]) -> bool:
+            try:
+                ok, why = reads.probes_same(meta, _bv().SCHEMA, name, moved,
+                                            notes.get(PROBE_KEYS_NOTE),
+                                            _bv().BUILD_STATEMENT_MS)
+            except Exception as exc:  # noqa: BLE001 - not judged: rebuilt, said
+                ok, why = False, f"probe check failed: {type(exc).__name__}: {exc}"[:300]
+            said.setdefault("inputs_same" if ok else "inputs_moved", {})[name] = {
+                "views": moved, "why": why}
+            return ok
+        return same
     out = []
     for at, (name, v) in enumerate(views.items()):
         comms = getattr(v, "fill", None) is not None
@@ -937,7 +975,7 @@ def stale_views(meta: Any, views: Mapping[str, Any], now: str, when: dt.date,
             # built before its reads were measured (the views it reads, the link types):
             # rebuilt once so they are, never judged current without them
             out.append((2, comms, at, name))
-        elif not comms and inputs_moved(notes, changed_at):
+        elif not comms and inputs_moved(notes, changed_at, probed_same(name, notes)):
             # a view it read changed after its build began (a communications table moves in
             # place by its own marks, which name no other view: not this rule; said in
             # ``business_comms``' gap, never half applied)

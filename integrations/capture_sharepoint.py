@@ -326,9 +326,12 @@ source: the estate report names it apart from walk gaps (``estate.roots_incomple
 ``estate.contents_unavailable`` by detail; every root reason in ``estate.root_gaps``).
 
 Storage: ``<state-dir>/sharepoint-capture/`` (SQLite + ``blobs/sha256/``), private
-modes; the state directory must lie outside every git work tree. The store is bounded
-(``max_store_bytes``, default ``MAX_STORE_BYTES``; ``--max-store-bytes``): a blob past it
-ends its root ``store_full``. Each root keeps the bytes of its last complete capture
+modes; the state directory must lie outside every git work tree. The store is bounded by
+its disk: a blob that would take the blobs' file system below its floor
+(``integrations.disk_line``, the one floor table) ends its root ``store_full``;
+``--max-store-bytes`` sets an explicit bound instead (tests, a scratch copy). Originals
+already read are dropped (each run's first step settles any the capture could not drop
+when it read them). Each root keeps the bytes of its last complete capture
 only: once a full walk captured everything, the bytes and text of every version under
 it superseded before that walk started are dropped (``pruned``; a version superseded
 during it keeps its bytes until the next complete walk,
@@ -476,9 +479,12 @@ LINEAGE = "sharepoint"
 SCHEME = "sharepoint"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SCOPE = REPO_ROOT / "integrations" / "sharepoint_capture_scope.json"
-# The store's default bound (SQLite file plus blobs; ``SharePointCaptureStore``, the CLI's
-# ``--max-store-bytes``): a blob past it ends its root ``store_full``.
-MAX_STORE_BYTES = 50_000_000_000
+# The store's bound by default: the disk it lives on, down to the shared disk floor
+# (``integrations.disk_line``; ``SharePointCaptureStore.room``). 12-18: a fixed 50 GB bound
+# (MAX_STORE_BYTES) stopped every library's capture at 18:08 UTC ("CaptureError", 0 of 232
+# current) while 26 GB of it were originals already read. ``--max-store-bytes`` still sets
+# an explicit bound for one run (tests, a scratch copy); none is the default.
+MAX_STORE_BYTES = None
 STALE_HOURS = 7 * 24   # a root's last full walk older than this reads ``stale`` (CLI)
 LIST_PAGE_SIZE = 200
 LIST_MAX_PAGES = 50
@@ -539,6 +545,9 @@ FIRST_PASS_SHARE = 0.5   # the most of the budget left a run's retry-first pass 
 # Named items (module docstring, Named items first): the most of the budget left the pass
 # spends, the most items one run names, and the outcomes it types per item.
 NAMED_PASS_SHARE = 0.5
+# The most of the run's budget its first step spends settling read originals the store still
+# holds (``SharePointCaptureStore.settle_backlog``); the rest resumes next run (``left``).
+SETTLE_PASS_SHARE = 0.1
 MAX_NAMED_ITEMS = 20_000
 NAMED_OUTCOMES = ("captured", "unchanged", "held_fresh", "out_of_scope", "outside_root",
                   "invalid", "not_visible", "not_found", "not_file", "time_budget",
@@ -604,12 +613,10 @@ class _DiskHeadroom:
             p = p.parent
         self.path = str(p)
         if floor_gb is None:
-            raw = os.environ.get("PLX_DISK_FLOOR_GB_DATA", "").strip()
-            try:
-                floor_gb = float(raw) if raw else (40.0 if self.path.startswith("/data/") or self.path == "/data" else 1.0)
-            except ValueError:
-                floor_gb = 40.0
-        self.floor_bytes = int(max(0.0, floor_gb) * self.GB)
+            from .disk_line import disk_floor_bytes
+            self.floor_bytes = disk_floor_bytes(self.path)
+        else:
+            self.floor_bytes = int(max(0.0, floor_gb) * self.GB)
         self._until = 0
 
     def room(self, written: int) -> None:
@@ -839,9 +846,10 @@ def _parsed_acl(text: str, held: dict[str, Any] | None) -> Any:
 class SharePointCaptureStore:
     """The capture store under ``<state_dir>/sharepoint-capture`` (module docstring).
 
-    ``max_store_bytes`` bounds the store (SQLite file plus blobs; default
-    ``MAX_STORE_BYTES``, None: unbounded): a blob that would pass it raises
-    ``CaptureError("store_full")`` and the root stops ``incomplete``. Each root keeps the
+    The store's disk bounds it (``disk_line.room_bytes`` of the blobs' file system, its
+    floor kept); ``max_store_bytes`` (SQLite file plus blobs) bounds it instead when given.
+    A blob past the bound raises ``CaptureError("store_full")`` and the root stops
+    ``incomplete``. Each root keeps the
     bytes of its last complete capture only (:meth:`prune_superseded`).
 
     ``people``: the people guard a member citation's carried mail is decided with
@@ -884,9 +892,15 @@ class SharePointCaptureStore:
         # schema version 1 reads either layout.
         have = {r[1] for r in self.db.execute("PRAGMA table_info(blobs)")}
         with self.db:
-            for column in ("dropped_at TEXT", "stored_bytes INTEGER", "kept_plain_at TEXT"):
+            for column in ("dropped_at TEXT", "stored_bytes INTEGER", "kept_plain_at TEXT",
+                           "kept_reason TEXT"):
                 if column.split()[0] not in have:
                     self.db.execute(f"ALTER TABLE blobs ADD COLUMN {column}")
+            # settling an original reads its versions by content (settle_original,
+            # settle_backlog): by index, not a scan of every version
+            self.db.execute("CREATE INDEX IF NOT EXISTS items_by_content ON "
+                            "items(content_sha256)")
+            self.db.execute("CREATE INDEX IF NOT EXISTS items_by_text ON items(text_sha256)")
 
     def _reopen(self) -> None:
         self.db = sqlite3.connect(self.path, timeout=30)
@@ -943,7 +957,22 @@ class SharePointCaptureStore:
         return sqlite_bytes(self.db) + blobs
 
     def store_full(self) -> bool:
-        return self.max_store_bytes is not None and self.store_bytes() >= self.max_store_bytes
+        if self.max_store_bytes is not None:
+            return self.store_bytes() >= self.max_store_bytes
+        from .disk_line import room_bytes
+        return room_bytes(self.blobs) <= 0
+
+    def _room_for(self, size: int) -> None:
+        """``size`` more bytes fit: under an explicit ``max_store_bytes``, else above the
+        shared disk floor of the store's disk (``disk_line.room_bytes``). Refused
+        ``store_full`` either way (the root stops ``incomplete``, as before), never written."""
+        if self.max_store_bytes is not None:
+            if self.store_bytes() + size > self.max_store_bytes:
+                raise CaptureError("store_full")
+            return
+        from .disk_line import room_bytes
+        if room_bytes(self.blobs) < size:
+            raise CaptureError("store_full")
 
     def put_blob(self, content: bytes, *, kind: str) -> str:
         """Content-addressed bytes (file content and extracted text); one copy per sha256."""
@@ -955,9 +984,8 @@ class SharePointCaptureStore:
                 blob_path(self.blobs, digest, COMPRESSED_SUFFIX).exists():
             return digest   # held compressed
         if known is None or not target.exists():
-            if known is None and self.max_store_bytes is not None and \
-                    self.store_bytes() + len(content) > self.max_store_bytes:
-                raise CaptureError("store_full")
+            if known is None:
+                self._room_for(len(content))
             folder.mkdir(exist_ok=True, mode=0o750)
             os.chmod(folder, blob_dir_mode(folder))
             temporary = folder / f".{digest}.{os.getpid()}.tmp"
@@ -970,8 +998,8 @@ class SharePointCaptureStore:
                 self.db.execute("INSERT OR IGNORE INTO blobs (sha256, kind, bytes, stored_at) "
                                 "VALUES (?,?,?,?)", (digest, kind, len(content), self.now()))
                 # Bytes held again (a dropped original captured anew): settled again later.
-                self.db.execute("UPDATE blobs SET dropped_at=NULL, stored_bytes=NULL WHERE "
-                                "sha256=?", (digest,))
+                self.db.execute("UPDATE blobs SET dropped_at=NULL, stored_bytes=NULL, "
+                                "kept_reason=NULL WHERE sha256=?", (digest,))
         return digest
 
     def put_blob_file(self, src_path: str | Path, digest: str, size: int, *, kind: str) -> str:
@@ -987,9 +1015,8 @@ class SharePointCaptureStore:
             return digest
         if known is None or not target.exists():
             try:
-                if known is None and self.max_store_bytes is not None and \
-                        self.store_bytes() + size > self.max_store_bytes:
-                    raise CaptureError("store_full")
+                if known is None:
+                    self._room_for(size)
                 folder.mkdir(exist_ok=True, mode=0o750)
                 os.chmod(folder, blob_dir_mode(folder))
                 os.chmod(src, BLOB_FILE_MODE)
@@ -1000,8 +1027,8 @@ class SharePointCaptureStore:
             with self.db:
                 self.db.execute("INSERT OR IGNORE INTO blobs (sha256, kind, bytes, stored_at) "
                                 "VALUES (?,?,?,?)", (digest, kind, size, self.now()))
-                self.db.execute("UPDATE blobs SET dropped_at=NULL, stored_bytes=NULL WHERE "
-                                "sha256=?", (digest,))
+                self.db.execute("UPDATE blobs SET dropped_at=NULL, stored_bytes=NULL, "
+                                "kept_reason=NULL WHERE sha256=?", (digest,))
         else:
             src.unlink(missing_ok=True)
         return digest
@@ -1859,8 +1886,42 @@ class SharePointCaptureStore:
         _fsync_dir(raw.parent)
         return "compressed"
 
+    # what keeps an original for good (its bytes are its text, or a container whose members
+    # are cited from them): recorded (``blobs.kept_reason``) so the backlog never reads it
+    # again; cleared when the bytes are stored anew
+    KEPT_FOR_GOOD = ("kept_text", "kept_container")
+
     def settle_original(self, digest: str, *, content: bytes | None = None,
                         defer_ocr: bool = False) -> str:
+        """:meth:`_settle_original`, an outcome that keeps the bytes for good recorded."""
+        outcome = self._settle_original(digest, content=content, defer_ocr=defer_ocr)
+        if outcome in self.KEPT_FOR_GOOD:
+            with self.db:
+                self.db.execute("UPDATE blobs SET kept_reason=? WHERE sha256=?",
+                                (outcome, digest))
+        return outcome
+
+    def settle_backlog(self, stop: Callable[[], bool]) -> dict[str, int]:
+        """Every original over ``DROP_ORIGINALS_ABOVE`` still held and not kept for good,
+        largest first, settled (:meth:`settle_original`: dropped once nothing needs its
+        bytes) until ``stop()``; ``left``: those not reached. 12-18: 3,000+ originals read
+        long ago (a reading another extraction still held at capture, an OCR that ended
+        later, captures before compact storage) were never settled again and held 26 GB of
+        a full store."""
+        rows = [r[0] for r in self.db.execute(
+            "SELECT sha256 FROM blobs WHERE kind='content' AND dropped_at IS NULL AND "
+            "kept_reason IS NULL AND bytes > ? ORDER BY bytes DESC", (DROP_ORIGINALS_ABOVE,))]
+        counts: dict[str, int] = {}
+        for number, digest in enumerate(rows):
+            if stop():
+                counts["left"] = len(rows) - number
+                break
+            outcome = self.settle_original(digest)
+            counts[outcome] = counts.get(outcome, 0) + 1
+        return counts
+
+    def _settle_original(self, digest: str, *, content: bytes | None = None,
+                         defer_ocr: bool = False) -> str:
         """Drop a captured original once nothing needs its bytes, as the mail capture
         does (``MailCaptureStore.settle_original``): over ``DROP_ORIGINALS_ABOVE``
         (256 KiB), not a text, not a container (its members are cited from its bytes),
@@ -2570,7 +2631,12 @@ class SharePointCaptureStore:
         result: dict[str, Any] = {"lineage": LINEAGE, "roots": roots,
                                   "complete": bool(roots) and all(r["complete"] for r in roots)}
         if roots:
+            from .disk_line import room_bytes
             result["store_bound"] = {"max_bytes": self.max_store_bytes,
+                                     "bound": ("max_store_bytes" if self.max_store_bytes
+                                               is not None else "disk_floor"),
+                                     "room_bytes": (None if self.max_store_bytes is not None
+                                                    else max(0, room_bytes(self.blobs))),
                                      "full": self.store_full()}
         return result
 
@@ -4369,6 +4435,17 @@ class SharePointCapture:
             self.close_extractors()
             self.reads.close()   # its reader threads end with the run
 
+    def _settle_backlog(self) -> dict[str, int]:
+        """The run's first step: originals already read are dropped (``settle_backlog``),
+        for at most ``SETTLE_PASS_SHARE`` of the budget left (the run's own deadline and a
+        drain end it too); what it did not reach is counted (``left``), never skipped in
+        silence."""
+        start = self._monotonic()
+        until = (None if self._deadline is None
+                 else start + SETTLE_PASS_SHARE * max(0.0, self._deadline - start))
+        return self.store.settle_backlog(
+            lambda: self._run_spent() or (until is not None and self._monotonic() >= until))
+
     def _walker(self) -> "SharePointCapture":
         """A sibling of this capture for one concurrent walk (``_ConcurrentWalks``): its
         own connection to the store and its own slice, extraction and counts; the same
@@ -4428,6 +4505,7 @@ class SharePointCapture:
         self._downloads_ok = self._reread_streak = 0
         self._reread_failed = set()
         self._discovery_waits = 0
+        settled = self._settle_backlog()
         targets: list[dict[str, Any]] = []
         plans: list[tuple[dict[str, Any], Any, str, str, CaptureTarget]] = []
         walks: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -4826,7 +4904,7 @@ class SharePointCapture:
         bound = [(r["complete"], r["reason"]) for t in targets for r in t["roots"]]
         bound += [(False, t["status"]) for t, target in zip(targets, scope.targets)
                   if "drive_id" not in t for _root in target.folders]
-        result = {"targets": targets,
+        result = {"targets": targets, "originals_settled": settled,
                   "complete": bool(targets) and all(t["complete"] for t in targets)}
         if named is not None:
             result["named_items"] = named
@@ -5127,8 +5205,8 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--runs", type=int, default=2,
                         help="capture runs; run 2+ re-walks and keeps unchanged versions")
     parser.add_argument("--max-store-bytes", type=int, default=MAX_STORE_BYTES,
-                        help="bound on the capture store (SQLite + blobs); default "
-                             "MAX_STORE_BYTES")
+                        help="explicit bound on the capture store (SQLite + blobs); "
+                             "default: the blobs' disk down to its floor")
     parser.add_argument("--verify-sample", type=int, default=None,
                         help="resolve and re-hash at most this many captured handles after "
                              "the run (spread over the index), so the self-check of a large "

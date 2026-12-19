@@ -22,7 +22,11 @@ disk holds one copy plus at most one piece in flight:
 - ``blobs/<store>-<shard>.tar.zst``: each content-addressed blob shard (``sha256/<xx>``),
   rewritten only when its file list changed (blobs never change under a name).
   Surviving names keep their previous tar order and additions follow them, so an
-  insertion near the front of the alphabet need not change the compressed prefix;
+  insertion near the front of the alphabet need not change the compressed prefix.
+  The capture keeps changing a shard while it is read (a read original dropped to its
+  ``.dropped`` form, a text compressed, a version pruned): each member is opened when
+  archived, and a name gone meanwhile has the shard listed again for its successor
+  (``Run.shard_tar``), so a shard is a whole copy of what it held, never skipped for it;
 - ``files.tar.zst``: the loose files (case originals, census and fact files, audit lines);
 - ``lists/<piece>.gz``: the member names of each archive (what the next run must keep);
 - ``manifest.json``: every piece's sha256, sizes, member count and when it was written,
@@ -76,8 +80,9 @@ a superset).
 
 The restore test fails (exit 1) when the newest completed run is older than
 ``PLX_CAPTURE_BACKUP_MAX_AGE_HOURS`` (default 36), a piece is missing, skipped or does not
-match its digest, a compressed frame is corrupt, a shard's member count differs, or a
-restored store fails ``PRAGMA quick_check``. A store is unpacked into the stage only when the
+match its digest, a compressed frame is corrupt, a shard's member count or its member
+names differ from what the backup listed (``listing``), or a restored store fails
+``PRAGMA quick_check``; a failed test names its problems on stderr too. A store is unpacked into the stage only when the
 stage keeps ``STAGE_MARGIN`` free beside it; otherwise its unpacked bytes must match the
 digest of the snapshot that passed ``integrity_check`` (``raw_sha256``; listed in
 ``digest_only``). Prints JSON (counts and sizes, never content).
@@ -98,6 +103,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -162,6 +168,9 @@ ROOT_FLOOR_GB = 10.0
 SHRINK_FLOOR = 0.5
 # what the stage volume (the data volume) keeps free while a database is staged on it
 STAGE_MARGIN = 20 * 10**9
+# A blob shard is listed again after its listing is archived while names in it went meanwhile
+# (``Run.shard_tar``); a shard still losing names after this many listings is skipped, named.
+SHARD_RELISTS = 20
 
 
 def _env(name: str, default: str) -> str:
@@ -264,8 +273,9 @@ def unzstd(path: Path, key: str, sealed: bool, sink: Any) -> int:
         return proc.wait()
 
 
-def tar_members(path: Path, key: str, sealed: bool) -> int | None:
-    """The member count of a held archive piece (None: it does not read)."""
+def tar_listing(path: Path, key: str, sealed: bool) -> tuple[int, str] | None:
+    """A held archive piece's member count and the sha256 of its member names in archive
+    order, one per line (what the backup recorded as ``listing``); None: it does not read."""
     with tempfile.TemporaryFile() as listing:
         tar = subprocess.Popen(["tar", "-tf", "-"], stdin=subprocess.PIPE, stdout=listing)
         try:
@@ -278,7 +288,18 @@ def tar_members(path: Path, key: str, sealed: bool) -> int | None:
         if tar.wait() != 0 or code != 0:
             return None
         listing.seek(0)
-        return sum(1 for line in listing if line.strip())
+        digest, count = hashlib.sha256(), 0
+        for line in listing:
+            if line.strip():
+                digest.update(line)
+                count += 1
+        return count, digest.hexdigest()
+
+
+def tar_members(path: Path, key: str, sealed: bool) -> int | None:
+    """The member count of a held archive piece (None: it does not read)."""
+    found = tar_listing(path, key, sealed)
+    return None if found is None else found[0]
 
 
 def _path(rel: str) -> Path:
@@ -329,6 +350,10 @@ class SnapshotError(Exception):
     """The store could not be read as one consistent snapshot (the piece is skipped)."""
 
 
+class _ShardUnreadable(Exception):
+    """A blob shard's member could not be read whole (the reason names it)."""
+
+
 def _compress_into(reader: Any, target: Path, room: int, label: str = "") -> tuple[int, str] | None:
     """Stream ``reader``'s bytes through zstd into ``target`` (0600); None (and ``target``
     removed) once the compressed bytes would pass ``room``. Returns the plain size and sha256."""
@@ -370,7 +395,7 @@ def _compress_into(reader: Any, target: Path, room: int, label: str = "") -> tup
     if over:
         target.unlink(missing_ok=True)
         return None
-    if isinstance(error, SnapshotError):
+    if isinstance(error, (SnapshotError, _ShardUnreadable)):
         raise error
     if error is not None or code != 0 or "done" not in fed:
         raise SnapshotError(f"compress_failed:{code}:{type(error).__name__ if error else ''}")
@@ -828,25 +853,21 @@ class Run:
         while self.holds:
             self.holds.pop().close()
 
-    def tar(self, key: str, base: Path, names: list[str], raw: int,
-            store: str | None = None) -> None:
+    def tar(self, key: str, base: Path, names: list[str], raw: int) -> None:
+        """The loose files' archive (GNU tar): append-only logs may grow while read, so a
+        file that changed or went is tolerated (exit 1) and only those still present count."""
         tmp = self.root / (key + ".tmp")
-        if store is None:
-            names = sorted(names)   # loose files retain their original ordering
+        names = sorted(names)
         listing = "".join(n + "\n" for n in names)
         with tempfile.NamedTemporaryFile("w", dir=self.stage, delete=False) as handle:
             handle.write(listing)
         try:
             with open(tmp, "wb") as out:
-                # Only the loose files include append-only logs. Every immutable
-                # shard member must be readable and unchanged throughout tar.
-                flags = ["--ignore-failed-read", "--warning=no-file-changed",
-                         "--warning=no-failed-read"] if store is None else ["--verbatim-files-from"]
                 tar = subprocess.Popen(["tar", "-C", str(base), "--no-recursion",
-                                        *flags, "-cf", "-",
+                                        "--ignore-failed-read", "--warning=no-file-changed",
+                                        "--warning=no-failed-read", "-cf", "-",
                                         "-T", handle.name], stdout=subprocess.PIPE,
-                                       stdin=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL if store is not None else None)
+                                       stdin=subprocess.DEVNULL)
                 if SEAL is None:
                     zstd = subprocess.run([*ZSTD, "-c"], stdin=tar.stdout, stdout=out, check=False)
                     zcode = zstd.returncode
@@ -861,25 +882,15 @@ class Run:
                         sealer.close()
                 tar.stdout.close()
                 tcode = tar.wait()
-                if zcode != 0 or (store is None and tcode not in (0, 1)):
+                if zcode != 0 or tcode not in (0, 1):
                     raise RuntimeError(f"archive_failed:{key}")
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
         finally:
             os.unlink(handle.name)
-        if store is not None and tcode != 0:
-            tmp.unlink(missing_ok=True)
-            self.skipped[key] = "source_unreadable"
-            return
-        present = [n for n in names if (base / n).is_file()]
-        if store is not None and len(present) != len(names):
-            # Never publish a different list from the one submitted to tar.
-            tmp.unlink(missing_ok=True)
-            self.skipped[key] = "source_changed"
-            return
-        names = present
-        lost = self.lost(key, names, store)
+        names = [n for n in names if (base / n).is_file()]
+        lost = self.lost(key, names)
         if lost:   # a file gone since the listing: keep the old copy
             tmp.unlink(missing_ok=True)
             self.skipped[key] = f"source_missing:{lost}"
@@ -887,6 +898,140 @@ class Run:
         self.commit(key, tmp, raw, members=len(names),
                     listing=hashlib.sha256(listing.encode()).hexdigest())
         self.save_names(key, names)
+
+    @staticmethod
+    def shard_entries(base: Path, shard: Path) -> list[str]:
+        """Every blob file of a shard directory (``<xx>/<name>``, nested ones too), no
+        symlinks; a nested directory removed while walked is simply not listed."""
+        entries = sorted(f"{shard.name}/{e.name}" for e in os.scandir(shard)
+                         if e.is_file(follow_symlinks=False))
+        for sub in sorted(p for p in shard.iterdir() if p.is_dir()):
+            entries += sorted(str(p.relative_to(base)) for p in sub.rglob("*")
+                              if p.is_file() and not p.is_symlink())
+        return entries
+
+    def shard_tar(self, key: str, base: Path, shard: Path, entries: list[str],
+                  rank: dict[str, int], raw: int, store: str) -> None:
+        """One blob shard's archive, consistent while its capture keeps working on it.
+
+        A capture changes a shard while it is read, by design: an original read is dropped
+        (its ``.dropped`` form written, then the bytes unlinked: the SharePoint and mail
+        settle), a text is compressed (``.z``/``.zst`` written, then the plain one unlinked),
+        a superseded version is pruned, a new blob arrives (12-19: two SharePoint originals
+        dropped at 07:10 and 07:11 UTC while their shards were tarred; GNU tar exit 2 read
+        ``source_unreadable`` and a file gone after tar read it ``source_changed``, and the
+        backup stopped completing). Blob files never change under a name, so each member is
+        whole once opened: the archive is written here (``tarfile``, GNU format) from the
+        listing, each file opened when its turn comes and read through that descriptor. A
+        name gone before it opens is noted; once the listing is done the shard is listed
+        again and every name not yet tried (the successor form of a name that went, a new
+        blob) is archived too, until a listing adds nothing. The members archived are the
+        listing kept, and ``lost`` judges them as before: a digest held in another form, or
+        one its store's database no longer lists, is not lost; one it still lists keeps the
+        old copy (``source_missing``). A file that does not read is named in the reason."""
+        tmp = self.root / (key + ".tmp")
+        archived: list[str] = []
+        state: dict[str, Any] = {"raw": 0, "rounds": 0}
+
+        class _Sink:
+            def __init__(self, write: Any) -> None:
+                self.write = write
+
+        owners: dict[tuple[int, int], tuple[str, str]] = {}
+
+        def owner(uid: int, gid: int) -> tuple[str, str]:
+            """The owner and group names (looked up once per pair, as GNU tar records)."""
+            if (uid, gid) not in owners:
+                import grp
+                import pwd
+                try:
+                    user = pwd.getpwuid(uid).pw_name
+                except KeyError:
+                    user = ""
+                try:
+                    group = grp.getgrgid(gid).gr_name
+                except KeyError:
+                    group = ""
+                owners[uid, gid] = user, group
+            return owners[uid, gid]
+
+        def reader(write: Any) -> tuple[int, str]:
+            tried: set[str] = set()
+            queue = list(entries)
+            out = tarfile.open(fileobj=_Sink(write), mode="w|", format=tarfile.GNU_FORMAT)
+            out.copybufsize = 1 << 20
+            try:
+                while queue:
+                    gone = False
+                    for name in queue:
+                        tried.add(name)
+                        try:
+                            fd = os.open(base / name,
+                                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                        except FileNotFoundError:   # dropped, compressed or pruned since
+                            gone = True
+                            continue
+                        except OSError as exc:
+                            raise _ShardUnreadable(f"{type(exc).__name__}:{name}") from None
+                        with os.fdopen(fd, "rb") as handle:
+                            try:
+                                found = os.fstat(handle.fileno())
+                                if not stat.S_ISREG(found.st_mode):
+                                    continue
+                                info = tarfile.TarInfo(name)
+                                info.size, info.mtime = found.st_size, int(found.st_mtime)
+                                info.mode = stat.S_IMODE(found.st_mode)
+                                info.uid, info.gid = found.st_uid, found.st_gid
+                                info.uname, info.gname = owner(found.st_uid, found.st_gid)
+                                out.addfile(info, handle)
+                            except OSError as exc:
+                                raise _ShardUnreadable(f"{type(exc).__name__}:{name}") from None
+                        archived.append(name)
+                        state["raw"] += info.size
+                    queue = []
+                    if gone:   # list the shard again: what replaced the names that went
+                        state["rounds"] += 1
+                        if state["rounds"] > SHARD_RELISTS:
+                            raise _ShardUnreadable(f"still_changing_after_{SHARD_RELISTS}_listings")
+                        try:
+                            fresh = self.shard_entries(base, shard)
+                        except OSError as exc:
+                            raise _ShardUnreadable(f"{type(exc).__name__}:relist") from None
+                        queue = sorted((n for n in fresh if n not in tried),
+                                       key=lambda n: (rank.get(n, len(rank)), n))
+            finally:
+                out.close()
+            return state["raw"], ""
+
+        try:
+            room = shutil.disk_usage(self.root).free - self.min_free
+            done = _compress_into(reader, tmp, room, label=key)
+        except _ShardUnreadable as exc:
+            tmp.unlink(missing_ok=True)
+            self.skipped[key] = f"source_unreadable:{str(exc)[:160]}"
+            return
+        except SnapshotError as exc:   # zstd or the stream failed: named, the old copy stays
+            tmp.unlink(missing_ok=True)
+            self.skipped[key] = f"archive_failed:{str(exc)[:160]}"
+            return
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        if done is None:
+            self.skipped[key] = "disk_guard"
+            return
+        lost = self.lost(key, archived, store)
+        if lost:   # a blob its store still lists went with no other form: keep the old copy
+            tmp.unlink(missing_ok=True)
+            self.skipped[key] = f"source_missing:{lost}"
+            return
+        if self.over_budget(key, tmp.stat().st_size):
+            tmp.unlink(missing_ok=True)
+            return
+        listing = "".join(n + "\n" for n in archived)
+        self.commit(key, tmp, state["raw"], members=len(archived),
+                    listing=hashlib.sha256(listing.encode()).hexdigest())
+        self.save_names(key, archived)
 
     # ---- what an archive held
     def _names_path(self, key: str) -> Path:
@@ -1084,11 +1229,7 @@ class Run:
             self.skipped[key] = "source_missing"   # a shard gone: its copy stays
         for shard in shards:
             key = f"blobs/{store}-{shard.name}.tar.zst"
-            entries = sorted(f"{shard.name}/{e.name}" for e in os.scandir(shard)
-                             if e.is_file(follow_symlinks=False))
-            for sub in sorted(p for p in shard.iterdir() if p.is_dir()):
-                entries += sorted(str(p.relative_to(base)) for p in sub.rglob("*")
-                                  if p.is_file() and not p.is_symlink())
+            entries = self.shard_entries(base, shard)
             # Rank only the live scan. Never submit a cached name to tar or add a
             # missing member back. Legacy lists already record the sorted tar order.
             previous = self._blob_listing(key)
@@ -1107,13 +1248,12 @@ class Run:
                 if lost:   # a blob its store still lists is gone: the shard is not copied
                     self.skipped[key] = f"source_missing:{lost}"
                     continue
-                try:
-                    raw = sum((base / e).stat().st_size for e in entries)
-                except OSError:
-                    self.skipped[key] = "source_unreadable"
-                    continue
+                raw = 0   # the estimate fits() weighs; a file gone since the scan weighs 0
+                for entry in entries:
+                    with contextlib.suppress(FileNotFoundError):
+                        raw += (base / entry).stat().st_size
                 if self.fits(key, raw):
-                    self.tar(key, base, entries, raw, store)
+                    self.shard_tar(key, base, shard, entries, rank, raw, store)
             except HeldListingUnavailable:
                 self.skipped[key] = "held_blob_listing_unreadable"
 
@@ -1329,8 +1469,16 @@ def restore_test(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
             finally:
                 restored.unlink(missing_ok=True)
         else:
-            if tar_members(path, key, bool(info.get("sealed"))) != info["members"]:
-                problems.append(f"members:{key}")
+            found = tar_listing(path, key, bool(info.get("sealed")))
+            if found is None:
+                problems.append(f"unreadable:{key}")
+            elif found[0] != info["members"]:
+                problems.append(f"members:{key}:{found[0]}!={info['members']}")
+            elif key.startswith("blobs/") and info.get("listing") and found[0] \
+                    and found[1] != info["listing"]:
+                # the very names the backup listed and archived (``lists/``): the set it
+                # promises, not only as many (an empty v1 shard recorded one newline)
+                problems.append(f"names:{key}")
         checked += 1
     return (1 if problems else 0), {"completed_at": done, "age_hours": age_hours,
                                     "checked": checked, "problems": problems[:50],
@@ -1345,6 +1493,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args == ["restore-test"]:
         code, out = restore_test()
+        if code:   # the reason on the failure itself, not only inside the JSON below
+            shown = out.get("problems") or []
+            print(f"capture restore test failed: {out.get('problem_count', len(shown))} "
+                  f"problem(s): {'; '.join(shown[:10])}", file=sys.stderr)
     else:
         try:
             code, out = backup()

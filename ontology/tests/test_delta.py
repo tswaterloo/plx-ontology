@@ -1471,6 +1471,72 @@ class OutOfOrderCaptureTests(unittest.TestCase):
         self.assertEqual(self.state.get("portal_capture"), 3)
 
 
+class LayerMarksTests(unittest.TestCase):
+    """A layer's capture marks come from the mirror's ``relation_state``, read by the
+    projection minutes after the scan. A capture that ended between the two was claimed as
+    served with none of its rows discovered, and the next scan skipped them as at or below
+    the mark (12-17 23:39 UTC: capture 292055, 159 Sage invoice lines of 44 invoices,
+    never served: invoice_lines_reconcile). The layer's marks stop at the scanned cursor."""
+
+    REL = OutOfOrderCaptureTests.REL
+    setUp, write, scan = (OutOfOrderCaptureTests.setUp, OutOfOrderCaptureTests.write,
+                          OutOfOrderCaptureTests.scan)
+
+    def marks(self, held: dict) -> None:
+        self.base.mark.side_effect = lambda source, rel: held.get(rel)
+
+    def test_a_capture_ending_after_the_scan_is_found_by_the_next_one(self):
+        self.write(1, 3)
+        self.scan()
+        self.write(2, 4)                    # ends after the scan, before the projection
+        claimed = {"portal_api": {self.REL: {"last_capture_id": 2, "last_refresh_at": "t"},
+                                  "sage.ap_tcr": {"last_capture_id": 1}}}
+        capped = delta.cap_marks(claimed, {"portal_api": self.state.get("portal_capture")})
+        self.assertEqual(capped["portal_api"][self.REL], {"last_capture_id": 1,
+                                                          "last_refresh_at": "t"})
+        self.assertEqual(capped["portal_api"]["sage.ap_tcr"], {"last_capture_id": 1})
+        self.assertEqual(claimed["portal_api"][self.REL]["last_capture_id"], 2)  # not changed
+        self.marks({r: e["last_capture_id"] for r, e in capped["portal_api"].items()})
+        self.assertEqual(self.scan(), {f"{c}-{i}" for c, n in ((1, 3), (2, 4)) for i in range(n)})
+        # the same scan over the uncapped claim loses capture 2: the defect reproduced
+        fresh = delta.State(Path(self.path).parent / "state2.sqlite")
+        self.addCleanup(fresh.close)
+        fresh.put("portal_capture", 1)
+        self.marks({self.REL: 2})
+        delta.portal_changes(self.path, self.base, fresh, self.plan)
+        self.assertEqual({json.loads(k)["k"] for _, k in fresh.changed("portal_api")}, set())
+
+    def test_no_cursor_or_another_family_caps_nothing(self):
+        claimed = {"portal_api": {self.REL: {"last_capture_id": 9}},
+                   "bc": {"x": {"last_capture_id": 9}}}
+        for through in (None, {}, {"portal_api": None}, {"portal_api": "7"},
+                        {"portal_api": True}):
+            self.assertEqual(delta.cap_marks(claimed, through), claimed)
+        self.assertEqual(delta.cap_marks(claimed, {"portal_api": 7})["bc"],
+                         {"x": {"last_capture_id": 9}})
+
+    def test_the_layer_written_claims_no_capture_past_the_cursor(self):
+        store = Path(self.path).parent / "layer.sqlite"
+        with closing(sqlite3.connect(store)) as c, c:
+            c.executescript("CREATE TABLE object_versions (object_id TEXT, l1_handle TEXT);"
+                            "CREATE TABLE store_meta (key TEXT PRIMARY KEY, value TEXT);")
+            c.execute("INSERT INTO store_meta VALUES ('source_freshness', ?)", (json.dumps(
+                {"portal_api": {self.REL: {"last_capture_id": 292055}}}),))
+            c.execute("INSERT INTO store_meta VALUES ('delta_families', '[\"portal_api\"]')")
+        served = sqlite3.connect(":memory:")
+        self.addCleanup(served.close)
+        served.row_factory = sqlite3.Row
+        served.execute("CREATE TABLE store_meta (key TEXT, value TEXT)")
+        served.execute("INSERT INTO store_meta VALUES ('source_freshness', ?)", (json.dumps(
+            {"portal_api": {self.REL: {"last_capture_id": 291000}}}),))
+        self.base.conn = served
+        delta.finish_store(store, self.base, {}, None, through={"portal_api": 291999})
+        with closing(sqlite3.connect(store)) as c:
+            meta = dict(c.execute("SELECT key, value FROM store_meta"))
+        self.assertEqual(json.loads(meta["source_freshness"])["portal_api"][self.REL]
+                         ["last_capture_id"], 291999)
+
+
 class HeldQueueTests(unittest.TestCase):
     """The held queue (``State.hold``/``take``): N held records come back a batch at a
     time, the longest queued first, none lost or taken twice, the open ones never more

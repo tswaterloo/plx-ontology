@@ -155,6 +155,20 @@ class RlsTests(unittest.TestCase):
 
     # ---------------------------------------------------------------- the rows
 
+    def test_a_second_enable_takes_no_exclusive_lock_while_a_reader_holds_a_table(self):
+        # 12-19: a refresh re-ran ALTER TABLE ... ENABLE ROW LEVEL SECURITY on tables RLS was
+        # already on for; it queued behind the nightly dump's ACCESS SHARE lock for 30 min
+        held = pg_testdb.psycopg.connect(self.su)
+        self.addCleanup(held.close)
+        tables = [t for t in self.rls.covered(self.admin) if self.rls.enforced(t, self.admin)]
+        self.assertTrue(tables)
+        for t in tables:
+            held.execute(f"LOCK TABLE {t} IN ACCESS SHARE MODE")
+        self.admin.execute("SET lock_timeout = '2s'")
+        self.addCleanup(self.admin.execute, "RESET lock_timeout")
+        self.rls.enable(self.admin)   # raises LockNotAvailable if it still ALTERs a held table
+        held.rollback()
+
     def test_the_reader_role_reads_only_its_own_rows_on_every_family(self):
         mine = reader_settings()
         cases = {"SELECT handle FROM biz.emails ORDER BY 1": ["e1"],

@@ -116,6 +116,7 @@ export function SharedDocEditor({ conn, item, readOnly, onComment, onShare }: Sh
   const presence = usePresence(conn);
   const editor = useEditor({
     immediatelyRender: false,
+    injectCSS: false,   // the CSP refuses TipTap's inline <style>; its rules are in living-doc.css
     editable: !readOnly,
     shouldRerenderOnTransaction: false,
     extensions: [

@@ -78,6 +78,17 @@
 .ld-skeleton span:last-child { width: 70%; }
 
 /* the text */
+/* ProseMirror's own base rules, as TipTap injects them (its inline <style> is off: the CSP refuses it) */
+.ld-doc .ProseMirror { position: relative; word-wrap: break-word; white-space: pre-wrap; white-space: break-spaces; -webkit-font-variant-ligatures: none; font-variant-ligatures: none; font-feature-settings: "liga" 0; }
+.ld-doc .ProseMirror [contenteditable="false"] { white-space: normal; }
+.ld-doc .ProseMirror [contenteditable="false"] [contenteditable="true"] { white-space: pre-wrap; }
+.ld-doc .ProseMirror pre { white-space: pre-wrap; }
+.ld-doc img.ProseMirror-separator { display: inline !important; border: none !important; margin: 0 !important; width: 0 !important; height: 0 !important; }
+.ld-doc .ProseMirror-gapcursor { display: none; pointer-events: none; position: absolute; margin: 0; }
+.ld-doc .ProseMirror-gapcursor:after { content: ""; display: block; position: absolute; top: -2px; width: 20px; border-top: 1px solid black; }
+.ld-doc .ProseMirror-hideselection *::selection { background: transparent; }
+.ld-doc .ProseMirror-hideselection * { caret-color: transparent; }
+.ld-doc .ProseMirror-focused .ProseMirror-gapcursor { display: block; }
 .ld-doc .ProseMirror { outline: none; font-size: 15.5px; line-height: 1.65; color: var(--foreground); overflow-wrap: anywhere; min-height: 120px; }
 .ld-doc .ProseMirror > * + * { margin-top: 0.85em; }
 .ld-doc .ProseMirror h1, .ld-doc .ProseMirror h2, .ld-doc .ProseMirror h3 { font-weight: 600; line-height: 1.3; }

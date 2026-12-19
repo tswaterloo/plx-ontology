@@ -281,7 +281,7 @@ class GoneFile(BaseModel):
     conversation_id: Optional[str] = None
     name: Optional[str] = None
     chat_title: Optional[str] = None
-    elsewhere: bool = False          # kept under another account (else: never saved at all)
+    elsewhere: bool = False          # kept under another account (every one listed is)
 
 
 class MadeFiles(BaseModel):
@@ -300,24 +300,20 @@ class MadeFiles(BaseModel):
 
 
 # 12-15: "31 files ... were not kept" said neither what happened nor whether they could come
-# back. A file the store does not hold at all is gone; one it holds for another account is said so.
-GONE_REASON = ("{n} file{s} made in your chats {are} gone: {its} contents were never saved, so "
-               "{it} cannot be opened. The chat{s} that made {them} {are} still in Ask.")
+# back. One the store holds for another account is said so. One the store never held at all is
+# no file of the library (its bytes in its own folder; since 12-15 a link is made only after the one store kept
+# the bytes, ``file_build._keep``): it is logged, never listed or said
 ELSEWHERE_REASON = ("{n} file{s} made in your chats {are} kept under another account, so {it} "
                     "cannot be opened here. The chat{s} that made {them} {are} still in Ask.")
 
 
-def not_kept_reason(gone: int, elsewhere: int) -> Optional[str]:
-    """The library's line for the made files it cannot show (None: none)."""
-    said = []
-    for n, words in ((gone, GONE_REASON), (elsewhere, ELSEWHERE_REASON)):
-        if n:
-            one = n == 1
-            said.append(words.format(n=n, s="" if one else "s", are="is" if one else "are",
-                                     were="was" if one else "were", it="it" if one else "they",
-                                     its="its" if one else "their",
-                                     them="it" if one else "them"))
-    return " ".join(said) or None
+def not_kept_reason(elsewhere: int) -> Optional[str]:
+    """The library's line for the made files it holds under another account (None: none)."""
+    if not elsewhere:
+        return None
+    one = elsewhere == 1
+    return ELSEWHERE_REASON.format(n=elsewhere, s="" if one else "s", are="is" if one else "are",
+                                   it="it" if one else "they", them="it" if one else "them")
 
 
 class SharedVersionIn(BaseModel):
@@ -927,12 +923,16 @@ def install(app: Any, backend: Any, work: Any, auth: Any, reader: Callable[..., 
         missing = [m.file_id for m, _ in found if m.file_id not in held]
         stored = backend.instruct_files_stored(missing) if missing else set()
         lost = sum(1 for f in missing if f not in stored)
-        gone = len(missing)
-        gone_rows = [(m, aid) for m, aid in found if m.file_id not in held and not m.removed]
+        gone = len(missing) - lost      # kept, under another account
+        gone_rows = [(m, aid) for m, aid in found
+                     if m.file_id not in held and m.file_id in stored and not m.removed]
         found = [(m, aid) for m, aid in found if m.file_id in held]
-        if gone:
-            LOG.info("shared made: %d made file(s) not opened for their reader (%d not stored)",
-                     gone, lost)
+        if missing:
+            # a file link is only made after its bytes are stored (12-15), so a file with no
+            # stored bytes now was lost after it was saved: loud, never only an info line
+            (LOG.warning if lost else LOG.info)(
+                "shared made: %d made file(s) not opened for their reader (%d with no stored "
+                "bytes: not listed; %d kept under another account)", len(missing), lost, gone)
         lap("built")
         peek = shared.decisions.peek(who)
         items = []
@@ -949,11 +949,11 @@ def install(app: Any, backend: Any, work: Any, auth: Any, reader: Callable[..., 
             gone_list.append(GoneFile(at=made.at, conversation_id=made.conversation_id,
                                       name=made.name if said else None,
                                       chat_title=made.chat_title if said else None,
-                                      elsewhere=made.file_id in stored))
+                                      elsewhere=True))
         lap("decided")
         out = _json(MadeFiles(
             items=items, total=len(items), removed=removed, not_kept=gone,
-            not_kept_reason=not_kept_reason(lost, gone - lost), gone=gone_list))
+            not_kept_reason=not_kept_reason(gone), gone=gone_list))
         out.headers["Server-Timing"] = ", ".join(f"{k};dur={v}" for k, v in spent.items())
         return out
 

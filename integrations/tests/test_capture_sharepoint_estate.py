@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
+from unittest import mock
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from integrations import capture_sharepoint as cs
@@ -1199,19 +1200,31 @@ class EstateDiscoveryTests(EstateCase):
 class EstateStoreTests(EstateCase):
     def test_the_store_is_bounded_by_default_and_keeps_only_the_last_complete_capture(self):
         # Decision 28e628682928: the estate store had no bound unless one was passed, and
-        # kept the bytes of every version ever captured.
+        # kept the bytes of every version ever captured. 12-18: its fixed 50 GB bound
+        # stopped every library; the bound is now the blobs' disk down to its floor (the
+        # one floor table, integrations.disk_line), an explicit bound only when given.
+        from integrations import disk_line
         with tempfile.TemporaryDirectory() as tmp:
             store = cs.SharePointCaptureStore(Path(tmp) / "state")
             self.addCleanup(store.db.close)
-            self.assertEqual(store.max_store_bytes, cs.MAX_STORE_BYTES)
+            self.assertIsNone(store.max_store_bytes)
             parser = argparse.ArgumentParser()
             cs.add_cli_arguments(parser)
-            self.assertEqual(parser.get_default("max_store_bytes"), cs.MAX_STORE_BYTES)
-            store.store_bytes = lambda: cs.MAX_STORE_BYTES - 3   # the default bound holds
-            store.put_blob(b"abc", kind="content")
-            with self.assertRaises(cs.CaptureError) as refused:
-                store.put_blob(b"four", kind="content")
-            self.assertEqual(str(refused.exception), "store_full")
+            self.assertIsNone(parser.get_default("max_store_bytes"))
+            room = [3]
+            with mock.patch.object(disk_line, "room_bytes", lambda path, *a: room[0]):
+                store.put_blob(b"abc", kind="content")              # fits above the floor
+                with self.assertRaises(cs.CaptureError) as refused:
+                    store.put_blob(b"four", kind="content")         # would go below it
+                self.assertEqual(str(refused.exception), "store_full")
+                room[0] = 0
+                self.assertTrue(store.store_full())
+            bounded = cs.SharePointCaptureStore(Path(tmp) / "state2", max_store_bytes=1)
+            self.addCleanup(bounded.db.close)
+            bounded.max_store_bytes = bounded.store_bytes() + 5
+            bounded.put_blob(b"abc", kind="content")
+            with self.assertRaises(cs.CaptureError):
+                bounded.put_blob(b"0123456789", kind="content")     # an explicit bound holds
         capture = self.capture()
         capture.run(estate_scope())
         old = self.store.current(ts.DRIVE, "01FILEB")

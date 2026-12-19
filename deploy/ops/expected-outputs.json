@@ -389,12 +389,6 @@
   },
   {
    "kind": "pg",
-   "target": "assist.matter_places",
-   "watch": false,
-   "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
-  },
-  {
-   "kind": "pg",
    "target": "assist.matters",
    "watch": false,
    "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
@@ -411,12 +405,6 @@
     "min_rows": 1
    },
    "why": "what recorded meetings settled (migration 0150): the host cycle's meeting step (operating.meeting_followup.cycle, run by plx-proactive-whole every 4 h) reads each new Teams transcript once with a model and publishes its items (operating.pg.meeting_notes.publish). Late only after a transcript was made in the window and no item was published for 3 days. 12-17: main's box unit ran publish with no database (not_configured, 0 rows); fix/meeting-publish-1216 resolves the host's database, so this alarm is open until it lands."
-  },
-  {
-   "kind": "pg",
-   "target": "assist.person_profiles",
-   "watch": false,
-   "why": "Assist rows written when a person acts, or by the workers watched as assist_worker_runs and reading_runs"
   },
   {
    "kind": "pg",
@@ -465,12 +453,6 @@
    "target": "assist.write_classes",
    "watch": false,
    "why": "lookup rows written by migrations, not on a schedule"
-  },
-  {
-   "kind": "pg",
-   "target": "assist.write_journal",
-   "watch": false,
-   "why": "the confirmed-writes journal: written only when a person confirms a write"
   },
   {
    "kind": "pg",
@@ -822,19 +804,7 @@
   },
   {
    "kind": "pg",
-   "target": "ontology.item_acl_state",
-   "watch": false,
-   "why": "item audience rows: written when captured items carry permissions; their capture alarms as capture:<source>"
-  },
-  {
-   "kind": "pg",
    "target": "ontology.item_audience_rosters",
-   "watch": false,
-   "why": "item audience rows: written when captured items carry permissions; their capture alarms as capture:<source>"
-  },
-  {
-   "kind": "pg",
-   "target": "ontology.item_audiences",
    "watch": false,
    "why": "item audience rows: written when captured items carry permissions; their capture alarms as capture:<source>"
   },
@@ -891,6 +861,12 @@
    "target": "ontology.load_state",
    "watch": false,
    "why": "written by the delta's apply of captured records; its stops alarm as delta_last_cycle, delta_cycle_runtime, served_lag:<source> and applied_lag"
+  },
+  {
+   "kind": "pg",
+   "target": "ontology.chunked_checkpoints",
+   "watch": false,
+   "why": "the chunked maintenance runner's per-slice checkpoints (operating/pg/chunked.py; migration 0160): written only while a maintenance run works, so a quiet table is normal; a run's failure alarms as its unit and pg_upkeep_blocked"
   },
   {
    "kind": "pg",

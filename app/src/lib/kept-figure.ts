@@ -11,10 +11,19 @@ export function keptFigureWords(fixedDates?: string | null, asOf?: string | null
 }
 
 /** A Home card from one of the person's own questions (a tile: answered when they ask, never
- *  asked again ahead of them) whose answer named no period or trend: it says it is as of that
- *  answer and how to update it, never a bare date that reads stale (12-16: "Gross margin" read
- *  only "As of Dec 9, 12:14 PM" beside cards with a comparison and a trend line). */
-export function askedFigureWords(asOf?: string | null): string {
-  const read = asOf ? asOf.replace(/^As of /, "") : "";
-  return read ? `From your answer of ${read}; ask again to update` : "From your answer; ask again to update";
+ *  asked again ahead of them) whose figure has no trend: the period its model said the figure is
+ *  for and the day it was answered, plainly (12-18 walk: "From your answer of Dec 9, 12:14 PM;
+ *  ask again to update" read as a broken card beside cards that name their month). `answeredAt`:
+ *  the answer's time (ISO); `period`: the model's own words for the period, when it gave one. */
+export function askedFigureWords(answeredAt?: string | null, period?: string | null, now: Date = new Date()): string {
+  const at = answeredAt ? new Date(answeredAt) : null;
+  const valid = at && !Number.isNaN(at.getTime()) ? at : null;
+  const sameYear = valid ? valid.getFullYear() === now.getFullYear() : true;
+  const day = valid
+    ? valid.toLocaleDateString("en-US", { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }), timeZone: "America/New_York" })
+    : null;
+  const said = period?.trim();
+  if (said && day) return `${said} · answered ${day}`;
+  if (said) return said;
+  return day ? `Answered ${day}` : "From your answer";
 }

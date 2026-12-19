@@ -188,6 +188,66 @@ class CompactTests(tsp.CaptureCase):
                         self.assertEqual(page["row"]["content_text"].strip(),
                                          f"Purchase order PO{200000 + i}")
 
+    def test_an_original_read_but_never_settled_is_dropped_by_a_later_run(self):
+        """12-18: 3,000+ originals already read (a reading another extraction held at
+        capture, an OCR that ended later, captures before compact storage) were never
+        settled again and filled the store. Each run's first step settles them; one kept
+        for good (a container) is recorded and never read again; 1, 10 and 60 of them:
+        each dropped once, none lost, each one's text still its own."""
+        for n in (1, 10, 60):
+            with self.subTest(files=n):
+                if n != 1:
+                    self.tearDown()
+                    self.setUp()
+                for i in range(n):
+                    self.drive.file(f"01S{i:03d}", f"po-{i}.pdf", "01AOS",
+                                    pdf([["cover"], [f"Purchase order PO{300000 + i}"]]))
+                self.drive.file("01BZIP", "bundle.zip", "01AOS",
+                                _zip({"a.txt": b"PO300999", "pad.bin": bytes(range(256)) * 40}),
+                                mime="application/zip")
+                with mock.patch.object(cs, "DROP_ORIGINALS_ABOVE", 10), \
+                        mock.patch.object(cs.SharePointCaptureStore, "_settle_original",
+                                          lambda *a, **k: "kept_pending"):
+                    first = self.capture().run(tsp.scope())   # read, nothing settled
+                self.assertEqual(dropped_items(self.store), [])
+                self.assertEqual(self.root(first)["counts"]["originals_dropped"], 0)
+                with mock.patch.object(cs, "DROP_ORIGINALS_ABOVE", 10):
+                    second = self.capture().run(tsp.scope())
+                mine = [f"01S{i:03d}" for i in range(n)]
+                self.assertEqual(dropped_items(self.store),
+                                 sorted(mine + ["01FILEA", "01FILEC"]))
+                settled = second["originals_settled"]
+                self.assertEqual(settled.get("dropped"), n + 2)
+                self.assertEqual(settled.get("kept_container"), 1)
+                self.assertNotIn("left", settled)
+                with fresh_memos():
+                    for i in range(n):
+                        page = self.store.resolve(self.handle(f"01S{i:03d}") + "#page=2",
+                                                  QUALITY, tsp.reader_audience())
+                        self.assertEqual(page["row"]["content_text"].strip(),
+                                         f"Purchase order PO{300000 + i}")
+                with mock.patch.object(cs, "DROP_ORIGINALS_ABOVE", 10), \
+                        mock.patch.object(cs.SharePointCaptureStore, "_settle_original",
+                                          side_effect=AssertionError("read again")):
+                    third = self.capture().run(tsp.scope())
+                self.assertEqual(third["originals_settled"], {})
+
+    def test_the_settle_step_stops_at_its_share_and_counts_the_rest(self):
+        for i in range(3):
+            self.drive.file(f"01T{i}", f"t-{i}.pdf", "01AOS", pdf([["x"], [f"PO40000{i}"]]))
+        with mock.patch.object(cs, "DROP_ORIGINALS_ABOVE", 10), \
+                mock.patch.object(cs.SharePointCaptureStore, "_settle_original",
+                                  lambda *a, **k: "kept_pending"):
+            self.capture().run(tsp.scope())
+        held = self.store.db.execute(
+            "SELECT count(*) FROM blobs WHERE kind='content' AND dropped_at IS NULL AND "
+            "kept_reason IS NULL AND bytes > 10").fetchone()[0]
+        self.assertGreaterEqual(held, 3)
+        with mock.patch.object(cs, "DROP_ORIGINALS_ABOVE", 10):
+            got = self.store.settle_backlog(lambda: True)
+        self.assertEqual(got, {"left": held})         # nothing reached is said, not skipped
+        self.assertEqual(dropped_items(self.store), [])
+
     def test_deferred_ocr_drops_a_pending_scan_and_a_later_walk_refetches_it(self):
         scan = tsp._scanned_or_skip(self)
         self.drive.file("01SCAN", "scan.pdf", "01AOS", scan)

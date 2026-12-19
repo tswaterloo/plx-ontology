@@ -811,6 +811,32 @@ class ApplyTests(_PgCase):
         self.assertEqual(self.reading_of(), {})
         self.assertEqual(self.store(), before)
 
+    def test_the_timer_apply_waits_out_a_long_delta_cycle_and_refuses_one_stuck(self):
+        """12-19 00:47 UTC: a 62-103 min delta cycle (a 107k-record Portal burst) held the
+        delta lock; the apply waited 5 min, refused, and the readings stayed unattached.
+        The timer's apply now outlasts such a cycle; a delta stuck past the wait refuses."""
+        import psycopg
+        self.seed(1, record_type="CertificateOfAnalysis")
+        holder = psycopg.connect(self.dsn, autocommit=True)
+        self.addCleanup(holder.close)
+        for held_minutes, refused in ((62, False), (dr.APPLY_LOCK_WAIT / 60 + 5, True)):
+            holder.execute("SELECT pg_advisory_lock(hashtext('ontology_delta'))")
+            clock = [0.0]
+
+            def sleep(s, clock=clock, until=held_minutes * 60):
+                clock[0] += s
+                if clock[0] >= until:
+                    holder.execute("SELECT pg_advisory_unlock_all()")
+            with unittest.mock.patch.object(dr.time, "monotonic", lambda: clock[0]), \
+                    unittest.mock.patch.object(dr.time, "sleep", sleep):
+                if refused:
+                    with self.assertRaises(dr.Refused):
+                        dr.apply(self.dsn)
+                else:
+                    self.assertEqual(dr.apply(self.dsn)["dry_run"], False)
+            self.assertGreaterEqual(clock[0], min(held_minutes * 60, dr.APPLY_LOCK_WAIT))
+            holder.execute("SELECT pg_advisory_unlock_all()")
+
     def test_the_migration_leaves_the_hide_list_as_it_stood(self):
         self.assertIn("SupplierInvoice:old:1", self.listed())
         self.assertEqual(self.conn.execute(f"SELECT count(*) FROM {dr.UNDO} WHERE run_id = "

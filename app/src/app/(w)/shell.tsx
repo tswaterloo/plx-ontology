@@ -14,7 +14,7 @@ import { unpinPage, usePins } from "@/lib/pins";
 import { useSaved } from "@/lib/saved";
 import { unpinFromSidebar, useSidebarPins, type SidebarPinKind } from "@/lib/sidebar-pins";
 import { onViewingAs, viewingAs, type ViewingAs } from "@/lib/view-as";
-import { cancelPrefetchRecords, getAssistJobs, getAutopilotDrafts, getHomeNeeds, getSidebar, markShellHydrated, peekFresh, peekSessionFresh, prefetchRecord, prefetchRouteData, shouldSkipPrefetch, suggest, type AssistJobs, type DraftList } from "@/lib/api";
+import { cancelPrefetchRecords, getHomeNeeds, getSidebar, markShellHydrated, peekFresh, peekSessionFresh, prefetchRecord, prefetchRouteData, shouldSkipPrefetch, suggest } from "@/lib/api";
 import { HOVER_PREFETCH_MS } from "@/lib/prefetch";
 import { plainError } from "@/lib/errors";
 import { resetReady, watchReady } from "@/lib/ready";
@@ -25,7 +25,7 @@ import { prefersReducedMotion } from "@/lib/liquid-glass-optics";
 import { formatPersonName } from "@/lib/format";
 import { Backdrop } from "./backdrop";
 import { ChartBar, ChatCircleText, FileText as FileGlyph, House, Pulse, Tray, UsersThree } from "@/lib/nav-icons";
-import { useMe } from "../_core/data";
+import { useAssistNeedsYouCount, useMe } from "../_core/data";
 
 export { buildFreshnessNotice } from "./shell-admin-alarm";
 export { isAllowedInViewAs } from "./shell-view-as-gate";
@@ -243,24 +243,20 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
     (s) => (va ? Promise.resolve(null) : getSidebar(s).catch(() => null)),
     [va?.key],
   );
-  const sbCounts = sidebar.data as (SidebarResponse & { home_decisions?: number | null; assist_ready?: number | null }) | null;
-  const hasServerCounts = !va && sbCounts?.home_decisions != null && sbCounts?.assist_ready != null;
+  const sbCounts = sidebar.data as (SidebarResponse & { home_decisions?: number | null }) | null;
+  const hasServerCounts = !va && sbCounts?.home_decisions != null;
   const needFallback = Boolean(va) || (!sidebar.loading && !hasServerCounts);
   const onHome = path === "/";
   const onHomeOrQuality = onHome || path.startsWith("/quality");
   const onAssist = path.startsWith("/assist");
   // Keep fallback loads sticky across route changes so navigating off / never clears sidebar counts.
   const [seenHome, setSeenHome] = useState(onHomeOrQuality);
-  const [seenAssist, setSeenAssist] = useState(onAssist);
   useEffect(() => {
     if (onHomeOrQuality) setSeenHome(true);
-    if (onAssist) setSeenAssist(true);
-  }, [onHomeOrQuality, onAssist]);
+  }, [onHomeOrQuality]);
   // While on `/`, Home itself fetches `/api/home/needs` and publishes the exact count via
   // `publishHomeDecisions`, so Sidebar never fires a competing `/api/home/needs` fetch.
   const needsFallbackKey = needFallback ? (onHome ? "on-home" : seenHome || !!va ? "hq" : "other") : "srv";
-  const jobsFallbackKey = needFallback ? (seenHome || seenAssist ? "hqa" : "other") : "srv";
-  const draftsFallbackKey = needFallback ? (seenAssist ? "a" : "other") : "srv";
   const needs = useLoad(
     (s) => {
       if (hasServerCounts) return Promise.resolve(null as HomeNeeds | null);
@@ -272,26 +268,9 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
     },
     [va?.key, needsFallbackKey],
   );
-  const jobs = useLoad(
-    (s) => {
-      if (viewingAs() || hasServerCounts) return Promise.resolve(null as AssistJobs | null);
-      const cached = peekFresh<AssistJobs>("/api/assist/jobs") ?? peekSessionFresh<AssistJobs>("/api/assist/jobs", 300_000);
-      if (cached) return Promise.resolve(cached);
-      if (needFallback && (seenHome || seenAssist)) return getAssistJobs(s);
-      return Promise.resolve(null as AssistJobs | null);
-    },
-    [va?.key, jobsFallbackKey],
-  );
-  const drafts = useLoad(
-    (s) => {
-      if (viewingAs() || hasServerCounts) return Promise.resolve(null as DraftList | null);
-      const cached = peekFresh<DraftList>("/api/autopilot/drafts");
-      if (cached) return Promise.resolve(cached);
-      if (needFallback && seenAssist) return getAutopilotDrafts(s);
-      return Promise.resolve(null as DraftList | null);
-    },
-    [va?.key, draftsFallbackKey],
-  );
+  // Assist's count is the Needs you list's own (``needsYouCount``): published by the Assist
+  // page while it is open, read from the same queues everywhere else
+  const assistNeedsYou = useAssistNeedsYouCount(hydrated && !onAssist);
   // Persist last known non-null counts per viewer key so badge counts stay consistent across all routes
   // and never oscillate between Decisions (replies + tasks) and Batch holds across reloads.
   const vaScope = va?.key ?? "";
@@ -336,14 +315,7 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
     ? publishedAssist.n
     : undefined;
   const liveHome = exactHome !== undefined ? exactHome : sbCounts?.home_decisions ?? undefined;
-  const liveAssist =
-    exactAssist !== undefined
-      ? exactAssist
-      : sbCounts?.assist_ready ??
-        (jobs.data?.jobs || drafts.data?.items
-          ? (jobs.data?.jobs?.filter((j) => j.pieces.some((p) => p.status === "prepared" && !p.decision)).length ?? 0) +
-            (drafts.data?.items?.filter((i) => i.kind === "reply" || i.kind === "your_call").length ?? 0)
-          : undefined);
+  const liveAssist = exactAssist !== undefined ? exactAssist : assistNeedsYou;
   useEffect(() => {
     setKeptCounts((prev) => {
       if (prev.va !== vaScope) {

@@ -17,8 +17,12 @@ config. restic cuts files into content-defined chunks and stores each chunk once
 (AES-256 + Poly1305) under a key opened by the password, which lives only on this box and
 its escrow host (never on the data host: refused). The capture backup writes its zstd pieces
 ``--rsyncable`` so a piece that changed in a few places still shares its unchanged chunks.
-Retention asks for the newest PLX_OFFBOX_KEEP complete snapshots per host and input
-path group. Dated filenames split those groups, so this does not bound total space.
+Retention (``retain``): the newest PLX_OFFBOX_KEEP complete snapshots of the host, over ALL
+its input paths, plus the snapshot the last green restore test checked (never forgotten, even
+when newer copies outnumber the keep). Each night's set has dated file names, so restic's own
+``forget --keep-last`` (grouped by host AND paths) saw one snapshot per group and kept every
+night for good: 12 complete snapshots, 449 GB on sb4ec by 12-18, growing ~10 GB a night.
+The snapshots to forget are named by ID; a listing that cannot be read forgets nothing.
 
 Where (``PLX_OFFBOX_RESTIC_REPO``): unset (the default) = the sftp repository on the first of
 PLX_OFFBOX_HOSTS (a Spark: every byte leaves AWS at $0.09/GB, ~10-30 GB a night). Set to an S3
@@ -602,11 +606,7 @@ def copy(cfg: Settings) -> tuple[int, dict[str, Any]]:
             if unlocked.returncode != 0:
                 problems.append(f"restic_unlock_failed:{unlocked.returncode}:"
                                 f"{unlocked.stderr.decode(errors='replace')[-300:]}")
-            pruned = repo.restic("forget", "--host", "plx-box", "--tag", "complete", "--keep-last",
-                                 str(cfg.keep), "--prune", "--max-unused", "unlimited")
-            if pruned.returncode != 0:   # restic's own words: the cause, not only its code
-                problems.append(f"restic_prune_failed:{pruned.returncode}:"
-                                f"{pruned.stderr.decode(errors='replace')[-300:]}")
+            problems.extend(retain(repo, cfg))
     out = {"format": "restic", "host": host, "pg_set": stamp, "capture": meta,
            "files": len(items), "files_selected": len(paths),
            "files_copied": summary.get("total_files_processed") if summary.get("snapshot_id") else None,
@@ -623,6 +623,60 @@ def copy(cfg: Settings) -> tuple[int, dict[str, Any]]:
     oc._write_json(cfg.state / "status.json", out)
     oc._write_json(cfg.state / "state.json", {"host": host, "format": "restic"})
     return (0 if out["status"] in ("green", "seeding") else 1), out
+
+
+def _tested_snapshot(cfg: Settings) -> str | None:
+    """The snapshot the last green restore test read back (``restore-status.json``)."""
+    try:
+        rec = json.loads((cfg.state / "restore-status.json").read_text())
+    except (OSError, ValueError):
+        return None
+    sid = rec.get("snapshot_id") if isinstance(rec, dict) and rec.get("status") == "green" else None
+    return sid if isinstance(sid, str) and re.fullmatch(r"[a-f0-9]{64}", sid) else None
+
+
+def forget_plan(snaps: Any, keep: int, tested: str | None) -> list[str]:
+    """IDs of the complete snapshots to forget: all but the newest ``keep`` of the host (any
+    input paths) and the restore-tested one. Pure. Raises ValueError on a listing it cannot
+    read in full (a missing time or ID, a naive time), so nothing is forgotten on a guess."""
+    if not isinstance(snaps, list):
+        raise ValueError("snapshot listing is not a list")
+    dated = []
+    for s in snaps:
+        sid, when = (s or {}).get("id"), (s or {}).get("time")
+        if not (isinstance(sid, str) and re.fullmatch(r"[a-f0-9]{64}", sid)
+                and isinstance(when, str)):
+            raise ValueError(f"unreadable snapshot {str(s)[:120]}")
+        t = dt.datetime.fromisoformat(when.replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            raise ValueError(f"snapshot {sid[:8]} has no time zone")
+        if "complete" not in (s.get("tags") or []) or s.get("hostname") != "plx-box":
+            continue   # only the host's complete snapshots count (and only they are forgotten)
+        dated.append((t, sid))
+    dated.sort(reverse=True)
+    kept = {sid for _, sid in dated[:max(1, keep)]} | ({tested} if tested else set())
+    return [sid for _, sid in dated if sid not in kept]
+
+
+def retain(repo: "Repo", cfg: Settings) -> list[str]:
+    """Forget the complete snapshots :func:`forget_plan` names and prune the repository.
+    Returns the problems (restic's own words); an unreadable listing forgets nothing."""
+    got = repo.restic("snapshots", "--json", "--host", "plx-box", "--tag", "complete")
+    try:
+        if got.returncode != 0:
+            raise ValueError(f"exit {got.returncode}: {got.stderr.decode(errors='replace')[-200:]}")
+        gone = forget_plan(json.loads(got.stdout), cfg.keep, _tested_snapshot(cfg))
+    except ValueError as exc:
+        return [f"restic_retention_unread:{str(exc)[:200]}"]
+    if not gone:
+        return []
+    pruned = repo.restic("forget", "--prune", "--max-unused", "unlimited", *gone)
+    if pruned.returncode != 0:   # restic's own words: the cause, not only its code
+        return [f"restic_prune_failed:{pruned.returncode}:"
+                f"{pruned.stderr.decode(errors='replace')[-300:]}"]
+    print(f"offbox_restic: forgot {len(gone)} snapshot(s) beyond the newest {cfg.keep}: "
+          + " ".join(g[:8] for g in gone), file=sys.stderr, flush=True)
+    return []
 
 
 def _write_progress(cfg: Settings, rec: dict[str, Any]) -> None:

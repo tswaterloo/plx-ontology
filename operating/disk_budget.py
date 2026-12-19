@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-FLOOR_GB = 60.0          # the standby / WAL line; the only floor
+from integrations.disk_line import FLOOR_GB, floor_gb  # noqa: E402,F401 - the one floor
 DEFAULT_TTL_S = 3600
 STATE_NAME = "disk-budget.json"
 PATH = "/data"
@@ -49,17 +49,6 @@ class Granted:
     job: str
     gb: float
     until: float
-
-
-def floor_gb(environ: Mapping[str, str] = os.environ) -> float:
-    raw = (environ.get("PLX_DISK_FLOOR_GB_DATA") or "").strip()
-    try:
-        value = float(raw) if raw else FLOOR_GB
-    except ValueError:
-        raise RuntimeError(f"PLX_DISK_FLOOR_GB_DATA must be a number of GB, not {raw!r}")
-    if not math.isfinite(value) or value < 0:
-        raise RuntimeError("PLX_DISK_FLOOR_GB_DATA must be finite and non-negative")
-    return value
 
 
 def _state_file(environ: Mapping[str, str] = os.environ) -> Path:

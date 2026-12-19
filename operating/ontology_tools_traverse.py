@@ -4709,13 +4709,24 @@ def catch_up_pg_facts(dsn: str, layers: str | Path | None = None, *,
                 cur.execute("SELECT name, value FROM ontology.load_state WHERE (extract(epoch "
                             "FROM updated_at) * 1000)::bigint > %s ORDER BY updated_at, name",
                             (before,))
-                rows = cur.fetchall()
+                written = cur.fetchall()
+                rows = [row for row in written if not _removal_only(*row)]
                 names = [row[0] for row in rows]
                 if any(name != "delta_layers" and not name.startswith("delta:")
                        for name in names):
                     return _refused(why, "load_or_migration_since")
                 applied = [name.split(":", 1)[1] for name in names
                            if name.startswith("delta:")]
+                if not applied and not rows and written:
+                    # only removals since: the kept facts hold for this version as they are
+                    old = _load_facts(marker, earlier)
+                    if not old:
+                        return _refused(why, "kept_facts_unreadable")
+                    _save_facts(marker, identity, old)
+                    _LOADED.clear()
+                    if why is not None:
+                        why["catch_up"] = "removals_only"
+                    return True
                 if not applied:
                     return _refused(why, "no_layer_since")
                 counts = {name.split(":", 1)[1]: (json.loads(value) if isinstance(
@@ -4753,6 +4764,20 @@ def catch_up_pg_facts(dsn: str, layers: str | Path | None = None, *,
     finally:
         reader.close()
         _trim_heap()
+
+
+def _removal_only(name: str, value: Any) -> bool:
+    """A Portal mass removal's progress row (``operating.pg.mass_removal``): it only marks
+    objects ``missing_from_source_since`` and adds their removal rows; the objects, their
+    versions and links stay as history, so the kept facts (which only ever hold more than
+    the rows: ``_merged_facts``) stay true and need no re-read (12-18: scan 41's apply made
+    plx-ontology-pg-follow re-read every link fact in one 46-min snapshot). Its re-projected
+    objects reach the facts through the delta layer that projects them. An undo (objects
+    served again) is not a removal: the version is then read in full."""
+    if not name.startswith("mass_removal:"):
+        return False
+    held = json.loads(value) if isinstance(value, str) else value
+    return isinstance(held, dict) and not held.get("undone")
 
 
 def _refused(why: dict[str, Any] | None, reason: str) -> bool:   # never refused in silence

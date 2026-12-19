@@ -1,7 +1,7 @@
 """Unit tests for operator_api performance infrastructure:
 - Streaming-safe GZip middleware (compresses JSON >= 512 B, never buffers SSE/NDJSON)
 - Parallel & canonical-slice late_list in ScreensMixin
-- Non-blocking cached sidebar counts (home_decisions, assist_ready)
+- Non-blocking cached sidebar count (home_decisions)
 """
 from __future__ import annotations
 
@@ -60,46 +60,30 @@ class SidebarCachedCountsTests(unittest.TestCase):
             SimpleNamespace(kind="alert", object_type="Customer", alert_kind="price_below_typical"),
             SimpleNamespace(kind="waiting", object_type="PurchaseOrder"),
         ])
-        drafts = SimpleNamespace(items=[
-            SimpleNamespace(kind="reply"),
-            SimpleNamespace(kind="your_call"),
-            SimpleNamespace(kind="todo"),
-        ])
-
         class _FakeScreens(ScreensMixin):
             def _held_good(self, key: tuple):
                 if key[2] == ("home_needs",):
                     return ("ts", needs)
-                if key[2] == ("assist_drafts", False):
-                    return ("ts", drafts)
                 return None
 
-            def assist_jobs(self, _reader):
-                return {
-                    "jobs": [
-                        {"pieces": [{"status": "prepared", "decision": None}]},
-                        {"pieces": [{"status": "prepared", "decision": "approved"}]},
-                    ]
-                }
-
         reader = SimpleNamespace(key="r1", mode="dev")
-        home_dec, assist_rdy = _FakeScreens()._cached_sidebar_counts(reader)
+        home_dec = _FakeScreens()._cached_home_decisions(reader)
         # one meaning with Home (12-15): the Needs you list's own count ("N open"), every item
         # of its main list whatever its section (the badge said 5 beside "22 open")
         self.assertEqual(home_dec, 5)
-        # 1 prepared undecided job + the reply and your-call items in the inbox (the app's Assist badge)
-        self.assertEqual(assist_rdy, 3)
 
-    def test_assist_count_unknown_until_the_inbox_is_warm(self) -> None:
-        class _ColdInbox(ScreensMixin):
+    def test_home_count_unknown_until_home_is_warm(self) -> None:
+        class _Cold(ScreensMixin):
             def _held_good(self, key: tuple):
-                return None if (key[2] and key[2][0] == "assist_drafts") else ("ts", SimpleNamespace(items=[]))
+                return None
 
-            def assist_jobs(self, _reader):
-                return {"jobs": [{"pieces": [{"status": "prepared", "decision": None}]}]}
+        self.assertIsNone(_Cold()._cached_home_decisions(SimpleNamespace(key="r1", mode="dev")))
 
-        _home, assist_rdy = _ColdInbox()._cached_sidebar_counts(SimpleNamespace(key="r1", mode="dev"))
-        self.assertIsNone(assist_rdy)
+    def test_the_sidebar_says_no_assist_count_of_its_own(self) -> None:
+        # 12-18 walk: the server's own Assist count (5) disagreed with Assist's list (24); the
+        # one count is the Assist list's (the app's needsYouCount)
+        from operator_api import models as m
+        self.assertNotIn("assist_ready", m.Sidebar.model_fields)
 
 
 class ETagAndHotReadCacheTests(unittest.TestCase):

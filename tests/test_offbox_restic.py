@@ -24,6 +24,11 @@ class FakeRepo:
     held_password = False
     sizes = [1000, 1000 + 5_000_000, 1000 + 5_000_000]
     prune_error = b""
+    # nine older complete nights, each under its own dated paths (one restic group apiece)
+    older = [{"id": f"{d:02d}" + "c"*62, "tags": ["complete", f"pg-202612{d:02d}T081713Z"],
+              "hostname": "plx-box", "time": f"2026-12-{d:02d}T12:00:00.5+00:00",
+              "paths": [f"input/data/backups/daily/plx-202612{d:02d}T081713Z.dump"]}
+             for d in range(5, 14)]
 
     def __init__(self, cfg, host):
         self.cfg, self.host, self.calls = cfg, host, []
@@ -59,9 +64,11 @@ class FakeRepo:
         if args[0] == "tag" and self.fault == "tag":
             return CompletedProcess(args, 1, b"", b"")
         if args[0] == "snapshots":
-            snaps = [{"original": "a"*64, "id": "b"*64, "tags": ["complete"]}]
+            snaps = [{"original": "a"*64, "id": "b"*64, "tags": ["complete", "pg-20261218T102704Z"],
+                      "hostname": "plx-box", "time": "2026-12-18T12:23:45.123456789+00:00",
+                      "paths": ["input/data/backups/daily/plx-20261218T102704Z.dump"]}]
             n = {"missing": 0, "ambiguous": 2}.get(self.fault, 1)
-            return CompletedProcess(args, 0, json.dumps(snaps*n).encode(), b"")
+            return CompletedProcess(args, 0, json.dumps(snaps*n + self.older).encode(), b"")
         if args[0] == "forget" and self.prune_error:
             return CompletedProcess(args, 1, b"", self.prune_error)
         return CompletedProcess(args, 0, b"", b"")
@@ -306,7 +313,9 @@ class Copy(unittest.TestCase):
         self.assertEqual(r.copy(r.Settings())[1]["status"], "green")
         forget = [c for c in FakeRepo.last.calls if c[0] == "forget"][0]
         self.assertIn("unlimited", forget)                # never repack (repacking uploads)
-        self.assertEqual(forget[forget.index("--tag") + 1], "complete")   # only complete ones count
+        # only complete snapshots, named by ID: the newest 7 of 10 stay, the 3 oldest go
+        self.assertEqual([a for a in forget if len(a) == 64],
+                         [f"{d:02d}" + "c"*62 for d in (7, 6, 5)])
         with mock.patch.object(FakeRepo, "held_password", True), self.assertRaises(r.Fail):
             r.copy(r.Settings())
         with mock.patch.object(r, "escrow", lambda cfg, pw: ["escrow_password_differs:s7d3d"]):
@@ -324,6 +333,55 @@ class Copy(unittest.TestCase):
         self.assertEqual((code, out["status"]), (1, "failed"))
         self.assertTrue(any(p.startswith("restic_prune_failed:1:") and "already locked" in p
                             for p in out["problems"]), out["problems"])
+
+
+class RetentionAcrossDatedNights(unittest.TestCase):
+    """Each night's set has dated file names, so restic's own keep-last (per host and paths)
+    kept every night for good (12-18: 12 complete snapshots, 449 GB on sb4ec). The newest
+    PLX_OFFBOX_KEEP of the host count over all paths; the restore-tested one always stays."""
+
+    def snaps(self, days):
+        return [{"id": f"{d:02d}" + "e"*62, "tags": ["complete", f"pg-d{d}"], "hostname": "plx-box",
+                 "time": f"2026-12-{d:02d}T12:00:00.123456789+00:00",
+                 "paths": [f"input/data/backups/daily/plx-202612{d:02d}.dump"]} for d in days]
+
+    def test_the_newest_keep_stay_over_all_paths_and_the_tested_one_is_never_forgotten(self):
+        snaps = self.snaps(range(1, 13))
+        sid = {d: f"{d:02d}" + "e"*62 for d in range(1, 13)}
+        self.assertEqual(r.forget_plan(snaps, 7, None), [sid[d] for d in (5, 4, 3, 2, 1)])
+        # the last green restore test read night 2: it stays though 10 newer ones exist
+        self.assertEqual(r.forget_plan(snaps, 7, sid[2]), [sid[d] for d in (5, 4, 3, 1)])
+        # never below one, and other hosts or unfinished snapshots are never forgotten
+        other = [{**snaps[0], "id": "f"*64, "hostname": "elsewhere"},
+                 {**snaps[1], "id": "9"*64, "tags": ["incomplete"]}]
+        self.assertEqual(r.forget_plan(snaps[:3] + other, 0, None), [sid[2], sid[1]])
+
+    def test_a_listing_it_cannot_read_forgets_nothing(self):
+        good = self.snaps([1, 2])
+        for bad in ({"not": "a list"}, good + [{"id": "zz", "time": "2026-12-03T00:00:00Z"}],
+                    good + [{**good[0], "id": "1"*64, "time": "2026-12-03T00:00:00"}],
+                    good + [{**good[0], "id": "2"*64, "time": None}]):
+            with self.assertRaises(ValueError):
+                r.forget_plan(bad, 1, None)
+
+        class Repo:
+            calls = []
+
+            def restic(self, *args, **kw):
+                self.calls.append(args)
+                return CompletedProcess(args, 0, b"[{]", b"")
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, d)
+        cfg = mock.Mock(keep=1, state=d)
+        repo = Repo()
+        problems = r.retain(repo, cfg)
+        self.assertTrue(problems and problems[0].startswith("restic_retention_unread:"), problems)
+        self.assertNotIn("forget", [c[0] for c in repo.calls])
+        # a green restore test's snapshot is read from its status; any other status names none
+        (d / "restore-status.json").write_text(json.dumps({"status": "green", "snapshot_id": "3"*64}))
+        self.assertEqual(r._tested_snapshot(cfg), "3"*64)
+        (d / "restore-status.json").write_text(json.dumps({"status": "failed", "snapshot_id": "3"*64}))
+        self.assertIsNone(r._tested_snapshot(cfg))
 
 
 if __name__ == "__main__":

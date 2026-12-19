@@ -52,15 +52,32 @@ const mockMeetingsState = vi.hoisted(() => ({
   calendar_note: null as string | null,
 }));
 
+// Assist's queues as the sidebar reads them away from the Assist page: one ready job, a
+// conversation with a drafted reply and a to-do (one row), a decision in another conversation
+// and a to-do of its own: Needs you lists 4 rows (the old server count said 3: no to-dos)
+const mockAssist = vi.hoisted(() => ({
+  jobs: [
+    { job_id: "j1", text: "Prepare the spring price list", status: "finished", pieces: [{ status: "prepared", decision: null, title: "Price list" }] },
+  ],
+  items: [
+    { item_id: "i1", kind: "reply", thread: "th-1", subject: "Delivery window for the pallets", body: "Tuesday works." },
+    { item_id: "i2", kind: "todo", thread: "th-1", subject: "Send the pallet count" },
+    { item_id: "i3", kind: "your_call", thread: "th-2", subject: "Approve the new carrier", options: [{ label: "Yes", reply: "Approved." }] },
+    { item_id: "i4", kind: "todo", thread: null, subject: "Renew the freight insurance" },
+  ],
+}));
+
 vi.mock("@/lib/api", async (orig) => {
   const actual = await orig<typeof import("@/lib/api")>();
   return {
     ...actual,
     afterPageReads: () => Promise.resolve(),
-    getSidebar: () => Promise.resolve({ home_decisions: 2, assist_ready: 1 }),
+    getSidebar: () => Promise.resolve({ home_decisions: 2 }),
     getHomeNeeds: () => Promise.resolve({ items: [] }),
-    getAssistJobs: () => Promise.resolve({ status: "ok", reason: "", jobs: [] }),
-    getAutopilotDrafts: () => Promise.resolve({ items: [] }),
+    getAssistJobs: () => Promise.resolve({ status: "ok", reason: "", jobs: mockAssist.jobs }),
+    getAutopilotDrafts: () => Promise.resolve({ items: mockAssist.items }),
+    getSuggestions: () => Promise.resolve({ items: [] }),
+    getActionStates: () => Promise.resolve({ cards: {} }),
     getOpsAlarms: () => Promise.resolve({ configured: false, open: [], checks: [] }),
     getInsights: () => Promise.resolve({ items: [], measures: [] }),
     getLateList: () => Promise.resolve({ items: [], total: 0 }),
@@ -318,6 +335,17 @@ describe("Track O4-FE: Clean 6-item sidebar, sidebar pins, Cmd+K Workspaces, and
     expect(screen.queryByRole("combobox", { name: "Search or ask" })).toBeNull();
   });
 
+  it("says Assist's Needs you count away from Assist: the same rows the Assist list shows", async () => {
+    window.sessionStorage.clear();
+    nav.path = "/";
+    render(
+      <WShell>
+        <div>Body</div>
+      </WShell>,
+    );
+    expect(await screen.findByTestId("nav-count-assist")).toHaveTextContent("4");
+  });
+
   it("syncs the sidebar Assist badge immediately via publishAssistReady and clears it at 0", async () => {
     window.sessionStorage.clear();
     nav.path = "/assist";
@@ -326,7 +354,6 @@ describe("Track O4-FE: Clean 6-item sidebar, sidebar pins, Cmd+K Workspaces, and
         <div>Body</div>
       </WShell>,
     );
-    expect(await screen.findByTestId("nav-count-assist")).toHaveTextContent("1");
     publishAssistReady("", 4);
     await waitFor(() => expect(screen.getByTestId("nav-count-assist")).toHaveTextContent("4"));
     publishAssistReady("", 0);

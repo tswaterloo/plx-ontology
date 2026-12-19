@@ -1,0 +1,16 @@
+# The Postgres ZFS pool: loop devices for its file vdevs, import, mount of the data directory
+# (deploy/ops/zfs/plx-zfs-pool.sh; runbook docs/runbooks/zfs-postgres.md).
+[Unit]
+Description=PLX ZFS pool for Postgres (file vdevs, import, mount)
+DefaultDependencies=no
+After=local-fs.target systemd-udev-settle.service
+Before=postgresql@17-main.service plx-ingest.service plx-api.service plx-autopilot-fast-serve.service
+RequiresMountsFor=/data /data2
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/plx-zfs/plx-zfs-pool.sh
+
+[Install]
+WantedBy=multi-user.target

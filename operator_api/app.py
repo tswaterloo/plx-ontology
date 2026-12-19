@@ -353,16 +353,28 @@ READ_TIMEOUT = UserFacing("timeout", "That took too long to read. Try again in a
 # incident, so a misconfiguration is logged, never hidden as busy.
 # Matched on the error's words too, as libpq gives no SQLSTATE before a session.
 _DB_REFUSED = ("too many clients", "remaining connection slots are reserved")
+# Postgres not taking connections for a moment: shutting down, starting up, in recovery
+# (SQLSTATE 57P03 ``cannot_connect_now``; 12-18 walk: a planned Postgres stop gave a file's
+# versions and its document 500 incidents). Busy, try again (503 with Retry-After), logged as
+# a warning; a wrong password or an unreachable server is still an incident.
+_DB_NOT_NOW = ("the database system is shutting down", "the database system is starting up",
+               "the database system is in recovery mode", "the database system is not yet "
+               "accepting connections", "the database system is not accepting connections")
 
 
 def _db_refused(error: BaseException) -> bool:
     """``error`` or what it was raised from is Postgres refusing a connection at its
-    connection limit."""
+    connection limit, or not taking connections for a moment (``_DB_NOT_NOW``)."""
     seen = 0
     while error is not None and seen < 8:
-        if getattr(error, "sqlstate", None) == "53300" \
-                or type(error).__name__ == "TooManyConnections" \
+        if getattr(error, "sqlstate", None) in ("53300", "57P03") \
+                or type(error).__name__ in ("TooManyConnections", "CannotConnectNow") \
                 or any(w in str(error) for w in _DB_REFUSED):
+            return True
+        if any(w in str(error) for w in _DB_NOT_NOW):
+            log.warning(
+                "postgres not taking connections now: answered busy (503): %s",
+                type(error).__name__)
             return True
         error = error.__cause__ or error.__context__  # type: ignore[assignment]
         seen += 1

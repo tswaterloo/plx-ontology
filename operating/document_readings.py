@@ -175,7 +175,12 @@ MAP_BATCH = 40             # readings mapped to record types in one call (step 2
 QUOTE_MIN_CHARS = 3
 NEAR = 3                   # a quote's words must stand within this many times its length
 ESCALATE_ENV = "PLX_DOC_READINGS_ESCALATE"
-LOCK_WAIT = 300.0
+LOCK_WAIT = 300.0          # a hand-run undo waits this long for a running delta cycle
+# The timer's apply waits out a whole delta cycle: on 12-18 a burst of 107k Portal records
+# made cycles of 62-103 min (they hold the lock throughout), so a 5-minute wait refused at
+# every 3-hourly run (00:47 UTC 12-19: unit failed, readings loaded but never attached).
+# Under the 3-hour timer slot; a delta stuck longer than this is a failure worth the page.
+APPLY_LOCK_WAIT = 7200.0
 _HOLD = "SELECT pg_try_advisory_lock(hashtext('ontology_delta'))"
 _RELEASE = "SELECT pg_advisory_unlock(hashtext('ontology_delta'))"
 
@@ -1159,7 +1164,7 @@ _READ_OBJECTS = (
 
 
 def apply(dsn: str, *, share: Optional[float] = None, dry_run: bool = False,
-          lock_wait: float = LOCK_WAIT, now: Optional[dt.datetime] = None) -> dict[str, Any]:
+          lock_wait: float = APPLY_LOCK_WAIT, now: Optional[dt.datetime] = None) -> dict[str, Any]:
     """Attach every ok reading to the live objects holding its document (module docstring:
     one ``document_object_types`` row each, the rows it changes kept for undo), in one
     transaction under the delta's lock; ``dry_run`` rolls it back (the counts are what a

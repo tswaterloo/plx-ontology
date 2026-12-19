@@ -66,6 +66,15 @@ describe("LivingDoc", () => {
     expect(api.openDoc).toHaveBeenCalledWith({ file_id: "f_0123456789abcdef01234567" }, expect.anything());
   });
 
+  it("puts no inline <style> in the page (the app's CSP refuses it: a console error on every open, 12-18 walk)", async () => {
+    api.openDoc.mockResolvedValue(DOC);
+    document.head.querySelectorAll("style[data-tiptap-style]").forEach((s) => s.remove());
+    render(<LivingDoc origin={{ file_id: "f_0123456789abcdef01234567" }} name="Memo.docx" />);
+    const doc = await screen.findByTestId("living-doc");
+    await waitFor(() => expect(within(doc).getByRole("heading", { level: 1 })).toHaveTextContent("Late supplier memo"));
+    expect(document.head.querySelector("style[data-tiptap-style]")).toBeNull();
+  });
+
   it("saves from its revision, and a document changed elsewhere is reloaded and said, never written over", async () => {
     api.openDoc.mockResolvedValue(DOC);
     api.saveDoc.mockResolvedValueOnce({ ok: true, doc: { ...DOC, rev: 4, mode: "suggest" } });

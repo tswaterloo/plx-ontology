@@ -1998,11 +1998,15 @@ def words(data: bytes, name: str) -> str:
                 walk(x)
     walk(model)
     if kind(name) == "pdf":
-        from pypdf import PdfReader
+        # the page text through the one PDF reading (document_understanding.read_pages)
+        from integrations.document_understanding import read_pages
         try:
-            out += [(pg.extract_text() or "") for pg in PdfReader(io.BytesIO(data)).pages]
+            reading = read_pages(data, "pdf")
         except Exception as exc:  # noqa: BLE001 - said: the names come from notes and fields only
             raise EditRefused("unreadable", f"This PDF's text could not be read ({type(exc).__name__}).") from None
+        if reading.failure:
+            raise EditRefused("unreadable", f"This PDF's text could not be read ({reading.failure}).")
+        out.append(reading.text)
     return "\n".join(out)
 
 

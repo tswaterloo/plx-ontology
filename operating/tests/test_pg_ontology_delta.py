@@ -711,6 +711,35 @@ class DeltaToPostgresTests(unittest.TestCase):
         later: dict = {}
         self.assertFalse(tt.catch_up_pg_facts(self.dsn, why=later))
         self.assertEqual(later, {"catch_up": "kept_for_a_later_version"})
+        tt._save_facts(marker, identity, kept)
+        import psycopg
+        # a Portal mass removal since (operating.pg.mass_removal: objects marked, nothing
+        # deleted) keeps the facts true: carried to the new version, nothing read (12-18:
+        # scan 41's apply made pg-follow re-read every link fact for 46 min); its undo
+        # (objects served again) and any other write are read in full
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            pg.execute("INSERT INTO ontology.load_state (name, value, updated_at) VALUES "
+                       "('mass_removal:9', '{\"complete\": true}', now() + interval '1 s')")
+        removal: dict = {}
+        with mock.patch.object(tt, "_owned_facts", side_effect=AssertionError("read")):
+            self.assertTrue(tt.catch_up_pg_facts(self.dsn, why=removal))
+        self.assertEqual(removal, {"catch_up": "removals_only"})
+        self.assertEqual(tt._read_facts(*tt._store_identity_of(self.dsn)), kept)
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            pg.execute("UPDATE ontology.load_state SET value = '{\"undone\": true}', "
+                       "updated_at = now() + interval '2 s' WHERE name = 'mass_removal:9'")
+        undone: dict = {}
+        self.assertFalse(tt.catch_up_pg_facts(self.dsn, why=undone))
+        self.assertEqual(undone, {"catch_up": "load_or_migration_since"})
+        marker, identity = tt._store_identity_of(self.dsn)
+        tt._save_facts(marker, identity, kept)
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            pg.execute("DELETE FROM ontology.load_state WHERE name = 'mass_removal:9'")
+            pg.execute("INSERT INTO ontology.load_state (name, value, updated_at) VALUES "
+                       "('migration:x', '{}', now() + interval '3 s')")
+        other: dict = {}
+        self.assertFalse(tt.catch_up_pg_facts(self.dsn, why=other))
+        self.assertEqual(other, {"catch_up": "load_or_migration_since"})
         # a fold never waits on another process holding the facts lock: refused, said
         import fcntl
         holder = os.open(f"{marker}.lock", os.O_RDWR | os.O_CREAT, 0o600)

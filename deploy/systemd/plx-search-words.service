@@ -11,13 +11,21 @@
 # with this process's 7.5 GB locked; the kernel killed ingest and delta, then this process, and
 # Restart= reloaded 7-8 GB into the same full box 11 times. Now: it refuses to load unless the
 # box has --min-available-gb free (the compact form: 3.6 GB measured + a margin); it is the first the OOM killer
-# takes (OOMScoreAdjust, above ingest and delta), never Postgres or the API; and a failed start
-# waits 15 min, at most 2 starts in 3 hours, then stays failed (OnFailure alarm).
+# takes (OOMScoreAdjust, above ingest and delta), never Postgres or the API. A start WAITS for
+# that memory (--wait-available 30 min, the start timeout extended while it waits, nothing
+# loaded), then exits 4 and is tried again 15 min later, for as long as it takes. The old
+# "at most 2 starts in 3 hours" counted deliberate starts too (two deploy restarts and a host
+# install's): the third gave up for good (start-limit-hit) and exact word search
+# fell back to the database until a person started it 40 min later. A load into a full box
+# (the OOM incident above, which the limit stood for) cannot happen: nothing loads below the floor.
 [Unit]
 Description=PLX search word index process (exact BM25 in memory)
+# not restarted by every deploy (plx-release stale_services): a start loads the whole index and
+# needs --min-available-gb free; plx-search-words-build restarts it onto each night's index
+X-PLX-Release-Restart=no
 After=postgresql.service
-StartLimitIntervalSec=3h
-StartLimitBurst=2
+# no give-up count: the memory wait above is what keeps a start from loading into a full box
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify
@@ -33,7 +41,7 @@ Environment=PGAPPNAME=%N
 Environment=PLX_CRYPTO_LOCAL_DEV=1
 # two malloc arenas: the load's scratch is given back (16 arenas kept it on the box)
 Environment=MALLOC_ARENA_MAX=2
-ExecStart=/data/venv/bin/python3 -m operating.sealed_search.server --dir /data/plx-state/search-words/current --socket /run/plx-search-words/a.sock --dev-key-file /data/plx-state/search-words/dev.key --follow-dsn default --words-only --min-available-gb 10 --allowed-user plx-workbench --allowed-user @PLX_USER@
+ExecStart=/data/venv/bin/python3 -m operating.sealed_search.server --dir /data/plx-state/search-words/current --socket /run/plx-search-words/a.sock --dev-key-file /data/plx-state/search-words/dev.key --follow-dsn default --words-only --min-available-gb 10 --wait-available 1800 --allowed-user plx-workbench --allowed-user @PLX_USER@
 RuntimeDirectory=plx-search-words
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes

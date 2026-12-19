@@ -1,0 +1,16 @@
+# The cold ZFS pool plx2 on /data2 (the source mirror): loop device for its file vdev, import,
+# mounts (deploy/ops/zfs/plx-zfs-cold.sh; runbook docs/runbooks/zfs-postgres.md).
+[Unit]
+Description=PLX cold ZFS pool on /data2 (file vdev, import, mounts)
+DefaultDependencies=no
+After=local-fs.target systemd-udev-settle.service plx-zfs-pool.service
+Before=plx-ingest.service plx-api.service
+RequiresMountsFor=/data /data2
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/plx-zfs/plx-zfs-cold.sh
+
+[Install]
+WantedBy=multi-user.target

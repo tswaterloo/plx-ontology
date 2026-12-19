@@ -149,6 +149,9 @@ class Tiles(unittest.TestCase):
         self.addCleanup(env.stop)
         self.h = Harness(self)
         self.a = self.h.who(A)
+        for kept in (tiles._UNSETTLED, tiles._DECIDED):
+            kept.clear()
+            self.addCleanup(kept.clear)
 
     def ask(self, who, *ids):
         """The person asks (adds the tile or presses Ask again): ``TileStore.ask``."""
@@ -317,6 +320,58 @@ class Tiles(unittest.TestCase):
                 self.assertEqual(len(self.h.asked), 2 + n)
                 self.h.backend.ask_withheld = lambda *a, **k: self.fail("same mark: no re-read")
                 self.assertEqual(self.h.board(self.a)[REV]["text"], f"answer {2 + n} for {A}")
+
+    def test_a_slow_recheck_never_holds_the_page_and_its_decision_is_taken_next_look(self):
+        # 12-18 walk: Insights a skeleton for 23.5 s while four own tiles were re-read under
+        # a moved door on a busy Postgres (all four "not settled": shown anyway)
+        import threading
+        import time as _time
+        from operator_api import ask_reopen
+        self.ask(self.a, REV)
+        b = self.h.who(B)
+        self.ask(b, REV)
+        tiles.run_due(self.h.backend)
+        release = threading.Event()
+        reads = []
+
+        def slow(*_a, **_k):
+            reads.append(1)
+            release.wait(10)
+            return ask_reopen.SOURCE_CLOSED
+        self.h.backend.ask_withheld = slow
+        self.h.doors[A] = "door-a-slow"
+        with mock.patch.object(tiles, "RECHECK_WAIT_SECONDS", 0.2):
+            began = _time.monotonic()
+            face = self.h.board(self.a)[REV]
+            again = self.h.board(self.a)[REV]       # a second look while it is read: one read
+            took = _time.monotonic() - began
+        self.assertLess(took, 2.0)
+        # not decided yet: the reader's own answer shown, as an unsettled one is
+        self.assertEqual((face["status"], face["text"]), ("ready", f"answer 1 for {A}"))
+        self.assertEqual(again["text"], f"answer 1 for {A}")
+        self.assertEqual(len(reads), 1)
+        release.set()
+        for _ in range(100):
+            if not tiles._RUNNING:
+                break
+            _time.sleep(0.02)
+        # decided in the background: a positive loss, taken by the next look, never read again
+        face = self.h.board(self.a)[REV]
+        self.assertIsNone(face["text"])
+        self.assertEqual(face["status"], "failed")
+        self.assertIn(ask_reopen.reason(ask_reopen.SOURCE_CLOSED), face["note"])
+        self.assertEqual(len(reads), 1)
+        # a shared tile's recipient: nothing shown while its re-check runs (fail closed)
+        release.clear()
+        reads.clear()
+        self.h.backend.ask_withheld = lambda *a, **k: (release.wait(10), None)[1]
+        self.h.doors[B] = "door-b-slow"
+        with mock.patch.object(tiles, "RECHECK_WAIT_SECONDS", 0.2):
+            shared = [t for t in tiles.board(self.h.backend, b)["tiles"] if t["kind"] == "shared"]
+        self.assertTrue(shared)
+        for t in shared:
+            self.assertIsNone(t["text"])
+        release.set()
 
     def test_a_shared_tile_seen_by_its_recipient_keeps_the_strict_recheck(self):
         from operator_api import ask_reopen

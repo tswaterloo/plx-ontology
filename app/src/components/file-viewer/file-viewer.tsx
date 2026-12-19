@@ -2,18 +2,25 @@
 
 import { useState, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
+import { fastLazy } from "@/lib/fast-lazy";
 import { PageViewer } from "./page-viewer";
 import { WorkbookGrid } from "./workbook-grid";
 
+const TextViewer = fastLazy(() => import("./text-viewer").then((m) => m.TextViewer));
+
 const SHEETS = /\.(xlsx|xlsm|csv)$/i;
 const PAGES = /\.(pdf|docx?|pptx?|odt|odp|ods|rtf|xls)$/i;
+const TEXT = /\.(md|markdown|txt)$/i;
 
 /** What the viewer shows a file as: a workbook as its grid (its pages one click away), an
- *  office file or PDF as its pages; anything else has no view here. */
-export function viewOf(name: string, kind?: string): "sheet" | "pages" | null {
+ *  office file or PDF as its pages, a Markdown or text file as it reads; anything else has no
+ *  view here. */
+export function viewOf(name: string, kind?: string): "sheet" | "pages" | "text" | null {
   const k = (kind || "").toLowerCase();
   if (["xlsx", "xlsm", "csv"].includes(k) || SHEETS.test(name)) return "sheet";
   if (["pdf", "docx", "doc", "pptx", "ppt", "odt", "odp", "ods", "rtf", "xls"].includes(k) || PAGES.test(name)) return "pages";
+  // a Markdown or text file as it reads (the editor's converter; no page printer reads them)
+  if (["md", "markdown", "txt"].includes(k) || TEXT.test(name)) return "text";
   return null;
 }
 
@@ -40,6 +47,7 @@ export function FileViewer({
   const [as, setAs] = useState<"sheet" | "pages">("sheet");
   if (view === null) return <>{fallback ?? null}</>;
   if (view === "pages") return <PageViewer handle={handle} fallback={fallback} className={className} />;
+  if (view === "text") return <TextViewer handle={handle} name={name} className={className} />;
   return (
     <div data-testid="file-viewer" className={cn("flex min-h-0 flex-1 flex-col", className, reader && "reader-workbook")} data-view={as}>
       <div role="tablist" aria-label="View" className="flex shrink-0 items-center gap-1 border-b border-border px-3 pt-1.5 text-[12px]">

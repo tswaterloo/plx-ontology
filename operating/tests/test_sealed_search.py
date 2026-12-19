@@ -967,9 +967,54 @@ class SearchProcessTest(unittest.TestCase):
         self.assertIn("MemAvailable", p.stderr.read())
         self.assertFalse(sock.exists())
         from operating.sealed_search import server
-        self.assertIsNone(server.available_gb(str(self.tmp / "no-meminfo")))
+        none = str(self.tmp / "no-arcstats")
+        self.assertIsNone(server.available_gb(str(self.tmp / "no-meminfo"), none))
         (self.tmp / "meminfo").write_text("MemTotal: 64771524 kB\nMemAvailable: 1048576 kB\n")
-        self.assertEqual(server.available_gb(str(self.tmp / "meminfo")), 1.0)
+        self.assertEqual(server.available_gb(str(self.tmp / "meminfo"), none), 1.0)
+        # the one definition (operating.host_memory): the ZFS ARC above its floor counts
+        (self.tmp / "arcstats").write_text(
+            f"13 1 0x01 1 1 1 1\nname type data\nsize 4 {5 << 30}\nc_min 4 {1 << 30}\n")
+        self.assertEqual(server.available_gb(str(self.tmp / "meminfo"),
+                                             str(self.tmp / "arcstats")), 5.0)
+
+    def test_a_start_waits_for_the_memory_then_loads_and_refuses_only_after_the_wait(self):
+        """12-19 8:51 PM ET: a third start in 3 h hit the start limit and stayed down 40 min. A
+        start now waits (--wait-available) while MemAvailable is under the floor, loads nothing
+        meanwhile, and serves once the memory is there; after the wait it still refuses (4)."""
+        import time as _time
+        info = self.tmp / "meminfo-wait"
+        info.write_text("MemTotal: 64771524 kB\nMemAvailable: 1048576 kB\n")      # 1 GB
+        none = str(self.tmp / "no-arcstats")
+        p, sock = self._start("wait-load", "--min-available-gb", "2", "--wait-available", "60",
+                              "--wait-poll", "0.2", "--meminfo", str(info), "--arcstats", none)
+        _time.sleep(1.5)
+        self.assertIsNone(p.poll())               # still waiting, not failed
+        self.assertFalse(sock.exists())           # nothing loaded or bound while it waits
+        info.write_text("MemTotal: 64771524 kB\nMemAvailable: 4194304 kB\n")      # 4 GB
+        deadline = _time.monotonic() + 60
+        while not sock.exists() and p.poll() is None and _time.monotonic() < deadline:
+            _time.sleep(0.2)
+        self.assertTrue(sock.exists())
+        p.terminate()
+        p.wait(timeout=30)
+        info.write_text("MemTotal: 64771524 kB\nMemAvailable: 1048576 kB\n")
+        p, sock = self._start("wait-refuse", "--min-available-gb", "2", "--wait-available", "0.5",
+                              "--wait-poll", "0.1", "--meminfo", str(info), "--arcstats", none)
+        self.assertEqual(p.wait(timeout=60), 4)
+        self.assertIn("waiting", p.stderr.read())
+        self.assertFalse(sock.exists())
+        # 1 GB MemAvailable but 3 GB of ARC above its floor: over the 2 GB floor, it loads
+        arc = self.tmp / "arcstats-wait"
+        arc.write_text(f"13 1 0x01 1 1 1 1\nname type data\nsize 4 {4 << 30}\nc_min 4 {1 << 30}\n")
+        p, sock = self._start("wait-arc", "--min-available-gb", "2", "--wait-available", "0.5",
+                              "--wait-poll", "0.1", "--meminfo", str(info), "--arcstats", str(arc))
+        deadline = _time.monotonic() + 60
+        while not sock.exists() and p.poll() is None and _time.monotonic() < deadline:
+            _time.sleep(0.2)
+        self.assertTrue(sock.exists())
+        p.terminate()
+        p.wait(timeout=30)
+        self.assertNotIn("waiting", p.stderr.read())   # it never waited: the ARC counted
 
     def test_lock_is_deferred_only_when_the_cgroup_cannot_swap(self):
         from operating.sealed_search import server

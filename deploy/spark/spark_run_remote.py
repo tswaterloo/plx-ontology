@@ -81,16 +81,8 @@ exec "$@"
 # path map to the process it starts. The box's evals start Claude as `sudo -n -u X env -i
 # HOME=... claude`; `env -i` clears LD_PRELOAD, so without this Claude would look for
 # /var/lib/plx-workbench (which only exists on the box) instead of the Spark's copy.
-SUDO_SHIM_PRELOAD = """#!/usr/bin/python3
-import os, re, sys
-a = sys.argv[1:]
-while a:
-    if a[0] in ("-n", "-E", "-H"): a = a[1:]
-    elif a[0] in ("-u", "-g"): a = a[2:]
-    elif a[0] == "--": a = a[1:]; break
-    elif a[0].startswith("-"): a = a[1:]
-    else: break
-if not a: sys.exit(2)
+# The path map as a program outside it sees the Spark's paths (both stand-ins below).
+_MAP_PY = """import os, re, sys
 maps = sorted((m.split("=")[:2] for m in os.environ.get("PLX_PATHMAP", "").split(":") if m.count("=") == 2),
               key=lambda m: -len(m[0]))
 def real(v):
@@ -102,12 +94,31 @@ def real(v):
             val = src + val[len(dst):]
             break
     return f"{k}={val}" if eq else val
+"""
+SUDO_SHIM_PRELOAD = "#!/usr/bin/python3\n" + _MAP_PY + """a = sys.argv[1:]
+while a:
+    if a[0] in ("-n", "-E", "-H"): a = a[1:]
+    elif a[0] in ("-u", "-g"): a = a[2:]
+    elif a[0] == "--": a = a[1:]; break
+    elif a[0].startswith("-"): a = a[1:]
+    else: break
+if not a: sys.exit(2)
 a = [a[0]] + [real(x) for x in a[1:]]
 if os.path.basename(a[0]) == "env" and "-i" in a[1:3]:
     keep = [f"{k}={os.environ[k]}" for k in ("LD_PRELOAD", "PLX_PATHMAP") if k in os.environ]
     i = a.index("-i") + 1
     a = a[:i] + keep + a[i:]
 os.execvp(a[0], a)
+"""
+# no-sandbox mode: Claude is one self-contained binary whose file access does not go through
+# the C library, so the map never reaches it. A job that starts it directly (``HOME=/var/lib/
+# plx-autopilot/claude-home claude -p ...``, the product's own model calls) made it look for a
+# home that exists only on the box: every call answered "Not logged in" on sb4ec (12-09,
+# 12-17). This stand-in for /usr/local/bin/claude gives it the Spark's paths in every
+# environment value and argument that names a mapped path, then starts the real binary.
+CLAUDE_SHIM_PRELOAD = "#!/usr/bin/python3\n" + _MAP_PY + """REAL = @REAL@
+env = {k: real(f"{k}={v}").partition("=")[2] for k, v in os.environ.items()}
+os.execve(REAL, [REAL] + [real(x) for x in sys.argv[1:]], env)
 """
 
 
@@ -457,15 +468,25 @@ def mounts(spec: dict, wt: Path, pg: Path | None = None, sandbox: bool = True
         _fail("no standby socket folder given for /run/postgresql")
     out.append((str(pg), "/run/postgresql", True))
     claude = AI / "bin" / "claude"
+    shim = AI / "shim"
+    shim.mkdir(parents=True, exist_ok=True)
     if claude.exists():
-        out.append((str(claude.resolve()), "/usr/local/bin/claude", True))
+        target = str(claude.resolve())
+        if not sandbox:
+            # the map cannot reach Claude's own file access: its stand-in hands it the Spark's
+            # paths (CLAUDE_SHIM_PRELOAD); the same stand-in answers ``claude`` on the PATH
+            # runs beside each other share the folder: written whole, then renamed
+            part = shim / f".claude.{os.getpid()}"
+            part.write_text(CLAUDE_SHIM_PRELOAD.replace("@REAL@", repr(target)))
+            os.chmod(part, 0o755)
+            os.replace(part, shim / "claude")
+            target = str(shim / "claude")
+        out.append((target, "/usr/local/bin/claude", True))
     for name, target in (("plx-workbench", "/var/lib/plx-workbench"),
                          ("autopilot", "/var/lib/plx-autopilot/claude-home")):
         home = AI / "home" / name
         (home / ".claude").mkdir(parents=True, exist_ok=True)
         out.append((str(home), target, False))
-    shim = AI / "shim"
-    shim.mkdir(parents=True, exist_ok=True)
     (shim / "sudo").write_text(SUDO_SHIM if sandbox else SUDO_SHIM_PRELOAD)
     os.chmod(shim / "sudo", 0o755)
     # The shim also stands in for the Spark's own sudo, so a job that sets its own PATH (a

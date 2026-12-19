@@ -11,7 +11,7 @@ hard links in ``<dir>/weekly/``):
 - ``plx-<stamp>.dump``: ``pg_dump -Fc`` of the database, taken on an exported snapshot whose
   relations are all locked and checked against it first (``_hold``: a table swapped in after
   the snapshot would dump empty; the attempt is thrown away and tried again, ``_dump``), the
-  transient build tables (``TRANSIENT_TABLE_SUFFIXES``) left out: every
+  transient tables (``transient``: unlogged stages, swap-in builds) left out: every
   schema's DDL (and the extensions), but no table data of the schemas named in
   ``PLX_BACKUP_PG_SCHEMA_ONLY`` (default ``search,ontology,raw_store``: ~100 GB, rebuilt from
   the captures by the projection build and the search follower; raw_store, the source
@@ -316,47 +316,110 @@ def _is_sqlite(path: Path) -> bool:
         return handle.read(16) == b"SQLite format 3\x00"
 
 
-# Tables a job builds beside a table and swaps in (``operating/pg/raw_sources.py``
-# ``NEXT_SUFFIX``, ``raw_store.<table>__next``; a test keeps the two equal): transient, held
-# under an ACCESS EXCLUSIVE lock while indexed and dropped or renamed within the hour, so
-# never backed up: neither dumped (``--exclude-table``) nor counted (``table_counts``), the
-# counted set is the dumped set. 12-14: pg_dump waited 300 s on one and failed, then listed
-# one that was dropped before its LOCK TABLE ("does not exist") on the next two attempts.
+# Transient tables: a job's own working tables, made and dropped (or swapped in) by the job,
+# never backed up: neither dumped (``--exclude-table``, by exact name) nor locked (``_hold``)
+# nor counted (``table_counts``, so the restore test's counted set is the dumped set). One
+# rule, read from the catalog under the dump's snapshot (``_catalog``), never a list of names:
+#   * an UNLOGGED table (``relpersistence = 'u'``): Postgres itself keeps no promise for its
+#     rows (empty after any crash), so nothing may depend on them; every job's stage is one
+#     (12-19: plx-history-pull's DROP of biz.page_items_stage_history queued behind our hold
+#     and pg_dump's LOCK TABLE behind the DROP: two nights without a dump);
+#   * a table built beside the one it replaces (``operating/pg/raw_sources.py``
+#     ``NEXT_SUFFIX``, logged; a test keeps the two equal; 12-14: pg_dump waited 300 s on one);
+# unless a kept object needs its definition (a view's or policy's rule, a constraint, a
+# trigger, a default, an inheritance or partition link, a function body): it is then kept,
+# so a restore never misses a definition a kept one names. A sequence owned by a transient
+# table goes with it. No migration may make an unlogged table (a test checks): a restore
+# leaves the unlogged ones out, and every job makes its own stage.
 TRANSIENT_TABLE_SUFFIXES = ("__next",)
 # The relations whose definitions a dump reads after its snapshot (tables, views,
 # materialized views): ``_hold`` locks and checks them all; only tables are counted.
 TABLE_KINDS = ("r", "p")
 HELD_KINDS = ("r", "p", "v", "m")
+_LISTED_KINDS = ("r", "p", "v", "m", "S")
 
 
-def transient(name: str) -> bool:
-    return name.endswith(TRANSIENT_TABLE_SUFFIXES)
+def transient(name: str, persistence: str = "p", needed: bool = False) -> bool:
+    """The one rule (above) for a table: ``persistence`` its ``relpersistence``; ``needed``
+    whether a kept object needs its definition."""
+    return not needed and (persistence == "u" or name.endswith(TRANSIENT_TABLE_SUFFIXES))
 
 
-def _exclude_transient() -> list[str]:
-    """pg_dump's arguments leaving out the transient tables (``*`` any characters; the
-    suffixes hold no pattern character, a test checks it)."""
-    return [f"--exclude-table=*.*{suffix}" for suffix in TRANSIENT_TABLE_SUFFIXES]
+# Every relation outside the system schemas, under the snapshot: oid, schema, name, file
+# node, kind, persistence, whether an object outside it needs its definition (a dependency
+# of a rule, policy, constraint, trigger, default, extended statistic, or any other object
+# than a relation or type; an inheritance or partition link either way), the owning table
+# of a sequence.
+_CATALOG_SQL = """
+WITH rel AS (
+  SELECT c.oid, n.nspname, c.relname, c.relfilenode, c.relkind, c.relpersistence
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE c.relkind = ANY(%(kinds)s) AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+    AND n.nspname NOT LIKE 'pg_toast%%' AND n.nspname NOT LIKE 'pg_temp%%'),
+needs AS (
+  SELECT d.refobjid AS needed, CASE d.classid
+      WHEN 'pg_rewrite'::regclass THEN (SELECT ev_class FROM pg_rewrite WHERE oid = d.objid)
+      WHEN 'pg_policy'::regclass THEN (SELECT polrelid FROM pg_policy WHERE oid = d.objid)
+      WHEN 'pg_constraint'::regclass THEN (SELECT conrelid FROM pg_constraint WHERE oid = d.objid)
+      WHEN 'pg_trigger'::regclass THEN (SELECT tgrelid FROM pg_trigger WHERE oid = d.objid)
+      WHEN 'pg_attrdef'::regclass THEN (SELECT adrelid FROM pg_attrdef WHERE oid = d.objid)
+      WHEN 'pg_statistic_ext'::regclass
+        THEN (SELECT stxrelid FROM pg_statistic_ext WHERE oid = d.objid)
+      ELSE 0 END AS needer
+  FROM pg_depend d
+  WHERE d.refclassid = 'pg_class'::regclass AND d.refobjid IN (SELECT oid FROM rel)
+    AND d.classid NOT IN ('pg_class'::regclass, 'pg_type'::regclass)
+  UNION ALL SELECT inhparent, inhrelid FROM pg_inherits
+  UNION ALL SELECT inhrelid, inhparent FROM pg_inherits)
+SELECT r.oid, r.nspname, r.relname, r.relfilenode, r.relkind, r.relpersistence,
+  EXISTS (SELECT 1 FROM needs x WHERE x.needed = r.oid AND x.needer IS DISTINCT FROM r.oid),
+  CASE WHEN r.relkind = 'S' THEN (SELECT min(d.refobjid) FROM pg_depend d
+      WHERE d.classid = 'pg_class'::regclass AND d.objid = r.oid
+        AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')) END
+FROM rel r ORDER BY 2, 3"""
+
+
+def _catalog(conn: psycopg.Connection
+             ) -> tuple[list[tuple[int, str, str, int, str]], list[tuple[str, str]]]:
+    """The kept relations ``(oid, schema, name, filenode, kind)`` and the transient ones
+    ``(schema, name)`` (tables and their sequences), as the transaction's snapshot sees them
+    (``filenode``: the snapshot's ``relfilenode``, 0 for a relation without storage)."""
+    rows = conn.execute(_CATALOG_SQL, {"kinds": list(_LISTED_KINDS)}).fetchall()
+    gone = {int(oid) for oid, _s, name, _f, kind, persistence, needed, _o in rows
+            if kind in TABLE_KINDS and transient(name, persistence, needed)}
+    kept, left_out = [], []
+    for oid, schema, name, node, kind, _p, _n, owner in rows:
+        if int(oid) in gone or (owner is not None and int(owner) in gone):
+            left_out.append((schema, name))
+        else:
+            kept.append((int(oid), schema, name, int(node), kind))
+    return kept, left_out
+
+
+def _pattern(schema: str, name: str) -> str:
+    """A pg_dump pattern naming exactly ``schema.name`` (inside double quotes every pattern
+    character is literal; a double quote is doubled)."""
+    return ".".join('"' + part.replace('"', '""') + '"' for part in (schema, name))
+
+
+def _exclude_transient(left_out: list[tuple[str, str]]) -> list[str]:
+    """pg_dump's arguments leaving out the transient relations, by exact name: pg_dump reads
+    the catalog under the same snapshot, so it lists exactly these."""
+    return [f"--exclude-table={_pattern(schema, name)}" for schema, name in left_out]
 
 
 def _relations(conn: psycopg.Connection, kinds: tuple[str, ...]
                ) -> list[tuple[int, str, str, int]]:
-    """``(oid, schema, name, filenode)`` of every relation of ``kinds`` outside the system
-    schemas, without the transient tables, as the transaction's snapshot sees them
-    (``filenode``: the snapshot's ``relfilenode``, 0 for a relation without storage)."""
-    rows = conn.execute(
-        "SELECT c.oid, n.nspname, c.relname, c.relfilenode FROM pg_class c JOIN pg_namespace n "
-        "ON n.oid = c.relnamespace WHERE c.relkind = ANY(%s) AND n.nspname NOT IN "
-        "('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%%' "
-        "AND n.nspname NOT LIKE 'pg_temp%%' ORDER BY 2, 3", (list(kinds),)).fetchall()
-    return [(int(oid), schema, name, int(node)) for oid, schema, name, node in rows
-            if not transient(name)]
+    """``(oid, schema, name, filenode)`` of every kept relation of ``kinds`` (``_catalog``)."""
+    return [(oid, schema, name, node) for oid, schema, name, node, kind in _catalog(conn)[0]
+            if kind in kinds]
 
 
 def table_counts(conn: psycopg.Connection, *,
                  skip_schemas: list[str] | tuple[str, ...] = ()) -> dict[str, int | None]:
-    """Exact row count of every ordinary table outside the system schemas and the transient
-    tables; None for a table of ``skip_schemas`` (its data is not dumped: not counted)."""
+    """Exact row count of every ordinary table outside the system schemas, without the
+    transient tables (``transient``); None for a table of ``skip_schemas`` (its data is not
+    dumped: not counted)."""
     return {f"{schema}.{name}": None if schema in skip_schemas else conn.execute(
         sql.SQL("SELECT count(*) FROM {}.{}").format(sql.Identifier(schema),
                                                      sql.Identifier(name))).fetchone()[0]
@@ -474,7 +537,7 @@ def _dump_once(dsn: str, target: Path, recipient: Any, sealed: dict[str, Any],
             _hold(conn, lock_wait)
             counts = table_counts(conn, skip_schemas=skip)
             argv = [_pg_bin("pg_dump"), "-Fc", "--snapshot", snapshot,
-                    f"--lock-wait-timeout={lock_wait}", *_exclude_transient(),
+                    f"--lock-wait-timeout={lock_wait}", *_exclude_transient(_catalog(conn)[1]),
                     *(f"--exclude-table-data={schema}.*" for schema in skip)]
             _run_pg_dump(argv, dsn, target, recipient, sealed)
         finally:
@@ -543,7 +606,7 @@ def _dump(dsn: str, target: Path, recipient: Any = None,
     every table whose data is dumped, so the counts describe exactly the dumped data. Every
     relation the dump reads is locked and checked against the snapshot first (``_hold``).
     The tables of the ``_schema_only`` schemas are dumped without data (count: None); the
-    transient tables (``TRANSIENT_TABLE_SUFFIXES``) not at all. With a ``recipient`` the
+    transient tables (``transient``) not at all. With a ``recipient`` the
     dump streams from pg_dump's stdout into the sealed file: no plaintext copy on any disk.
 
     A schema change met (``DumpRace``) throws the attempt away and tries again after

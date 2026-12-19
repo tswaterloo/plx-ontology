@@ -13,8 +13,6 @@
      overwritten by stale precomputed ``biz.plan_section_items`` trails.
    - ``WorkspaceBackend._precomputed_po_trails`` reconciles stale trail lateness
      against live governed ``biz.purchase_orders`` (respecting reader ACLs).
-   - ``ScreensMixin._cached_sidebar_counts`` includes warm ready-to-send suggestions
-     in ``assist_ready`` so Home's Assist badge matches ``/assist``'s ``Needs you`` count.
 """
 from __future__ import annotations
 
@@ -30,7 +28,6 @@ from operating import proactive_suggestions as ps
 from operator_api import ask_reopen as ar
 from operator_api import ask_reopen_door as ard
 from operator_api import backend as be
-from operator_api import backend_screens as bs
 from operator_api.workspace import door_ahead
 
 
@@ -627,36 +624,6 @@ class HomeAssistParityTests(unittest.TestCase):
             with contextlib.suppress(Exception):
                 pool_for(dsn).close()
             pg_testdb.drop_db(name)
-
-    def test_cached_sidebar_counts_includes_warm_ready_suggestions(self) -> None:
-        drafts = NS(items=[NS(kind="reply")])
-        sugs = NS(
-            items=[
-                # Ready vendor chase (addressed email)
-                NS(acknowledged=False, draft=NS(audience="vendor", to=NS(address="a@vendor.com"))),
-                # Ready internal margin review
-                NS(acknowledged=False, draft=NS(audience="internal", to=None)),
-                # Unaddressed customer draft -> NOT ready to send
-                NS(acknowledged=False, draft=NS(audience="customer", to=NS(address=None))),
-                # Acknowledged -> NOT counted
-                NS(acknowledged=True, draft=NS(audience="internal", to=None)),
-            ]
-        )
-
-        class FakeScreens(bs.ScreensMixin):
-            def _held_good(self, key):
-                if key[2] == ("assist_drafts", False, "mine"):
-                    return ("ts", drafts)
-                if key[2] == ("suggestions",):
-                    return ("ts", sugs)
-                return None
-
-            def assist_jobs(self, _reader):
-                return {"jobs": [{"pieces": [{"status": "prepared", "decision": None}]}]}
-
-        _home, assist_ready = FakeScreens()._cached_sidebar_counts(NS(key="r1", mode="dev"))
-        # 1 job + 1 inbox reply + 2 ready-to-send unacknowledged suggestions = 4
-        self.assertEqual(assist_ready, 4)
 
 
 if __name__ == "__main__":

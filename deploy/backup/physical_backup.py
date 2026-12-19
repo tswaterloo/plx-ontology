@@ -33,7 +33,8 @@ Retention policy (``plan``, pure):
   (``reserve``), the oldest kept base goes (with its WAL) while more than one is kept. Still
   above: a new base is due early (it frees the WAL before it) once the newest is
   ``MIN_BASE_GAP_HOURS`` old; the disk alarm pages either way.
-* A new base is due when none counts or the newest is ``physical_base_days`` (7) old.
+* A new base is due when none counts or the newest reaches ``physical_base_days`` (7) at
+  this daily cycle (within half a cycle, ``CYCLE_HOURS``), so bases come every 7 days, not 8.
 
 Every deletion is logged (path, bytes, why, Eastern time) to ``deletions.jsonl`` beside the
 status. The Spark side re-checks the plan before deleting (``spark/phys_remote.py prune``).
@@ -66,6 +67,11 @@ STATE_ENV = "PLX_PHYSBACKUP_STATE"
 STATE_DIR = "~/.local/state/plx-physbackup"
 PARTIAL_HOURS = 24          # an unfinished base older than this is dead (a run lasts ~2 h)
 MIN_BASE_GAP_HOURS = 24     # never take bases back to back to chase the disk
+# plx-physical-backup.timer runs the cycle once a day (11:30 PM ET, up to 10 min late). A base
+# is due at the cycle nearest its ``base_days`` age, not the first one past it: a base taken
+# at 04:35 UTC is 5 minutes short of 7 days at the 04:30 cycle a week later, so "past 7 days"
+# meant every 8 days, and 8 days of WAL (577 GB on 12-18) on the backup disk.
+CYCLE_HOURS = 24
 RESTORE_FACTOR = 1.10       # restored data directory vs the box's database size
 BASE_FACTOR = 1.25          # the next base vs the newest one (no base yet: DB size x 0.4)
 REMOTE = HERE / "spark" / "phys_remote.py"
@@ -250,12 +256,19 @@ def plan(inv: dict[str, Any], now: datetime, p: Policy, reserve: int = 0) -> dic
         due_reason = None   # check or finish the newer base first
     elif t_usable is None:
         due_reason = "no verified base"
-    elif now - t_usable >= timedelta(days=p.base_days):
-        due_reason = f"newest verified base is {p.base_days:g} days old"
+    elif now - t_usable >= timedelta(days=p.base_days) - timedelta(hours=CYCLE_HOURS / 2):
+        due_reason = f"newest verified base reaches {p.base_days:g} days at this cycle"
     elif over and t_any and now - t_any >= timedelta(hours=p.min_base_gap_hours):
         due_reason = f"disk still over {p.limit_pct:g}% with one base: a new base frees its WAL"
     if over:
-        problems.append(f"the backup disk stays over {p.limit_pct:g}% after the policy")
+        # what the policy can free is the backup's own: say its share, so a disk filled by
+        # other data is seen as that (12-18: backups 0.73 of 3.40 TB used on sb4ec)
+        gone = {d["name"] for d in delete}
+        own = sum(int(b.get("bytes") or 0) for b in bases if b["name"] not in gone) + sum(
+            int(w.get("bytes") or 0) for w in wal.values()) - cut_bytes
+        problems.append(f"the backup disk stays over {p.limit_pct:g}% after the policy "
+                        f"(base backups and WAL {own / 1e9:,.0f} GB of "
+                        f"{(disk['used'] - freed - cut_bytes) / 1e9:,.0f} GB used)")
     return {"keep": keep, "delete": delete, "wal": wal_actions, "due": due_reason,
             "kinds": kinds, "newest_usable": newest_usable, "problems": problems,
             "newest_usable_at": t_usable.isoformat() if t_usable else None,

@@ -464,11 +464,66 @@ UNSETTLED_SECONDS = 600.0
 _UNSETTLED_KEPT = 1024
 _UNSETTLED: "OrderedDict[tuple, float]" = OrderedDict()
 _UNSETTLED_LOCK = threading.Lock()
+# how long a page waits for its re-checks (12-18 walk: Insights a skeleton for 23.5 s while
+# four own tiles were re-read under a busy Postgres, all four "not settled", so shown anyway).
+# What is not decided by then is shown as an unsettled one is (``_face``: the reader's own,
+# shown; a shared tile's recipient, not shown) and decided in the background; the next look
+# takes the decision (``_DECIDED``)
+RECHECK_WAIT_SECONDS = 1.0
+_DECIDED_KEPT = 1024
+# each decided re-check: (reader, tile, answer, the mark it was pinned under, the live mark)
+# -> (``"open"`` or ``"lost"``, the loss's reason)
+_DECIDED: "OrderedDict[tuple, tuple[str, Optional[str]]]" = OrderedDict()
+# the re-checks being read now, one run per reader and live mark: a page read twice at once
+# (the list and the dashboard stream) waits on the same run
+_RUNNING: dict[tuple, threading.Event] = {}
+
+
+def _decide(backend: Any, who: Reader, store: TileStore,
+            pending: list[tuple[str, Mapping[str, Any], str, tuple]], door: str,
+            budget: Any) -> dict[str, int]:
+    """Each pending re-check decided the one way a kept Ask answer is shown again; every
+    outcome kept (``_DECIDED`` or ``_UNSETTLED``) and logged as one line."""
+    from . import ask_reopen
+    counts = {"rechecked": 0, "open": 0, "lost": 0, "unsettled": 0}
+    lost_reasons = _lost_reasons()
+    for tid, answer, was, memo in pending:
+        counts["rechecked"] += 1
+        why = ask_reopen.withheld_now(backend, who, answer, budget=budget)
+        if why is None:
+            try:
+                store.restamp(who.key, tid, door_mark=door, was=was)
+            except Exception:  # noqa: BLE001 - decided open all the same; said in the log
+                LOG.exception("tiles: an open re-check could not be kept on its row")
+            outcome: Optional[tuple[str, Optional[str]]] = ("open", None)
+            counts["open"] += 1
+        elif ask_reopen.reason(why) in lost_reasons:
+            # a decision outside ask_reopen.REASONS is a closed source (``reason``), never
+            # "unsettled" and shown
+            outcome = ("lost", ask_reopen.reason(why))
+            counts["lost"] += 1
+        else:
+            outcome = None
+            counts["unsettled"] += 1
+            with _UNSETTLED_LOCK:
+                _UNSETTLED[memo] = time.monotonic()
+                while len(_UNSETTLED) > _UNSETTLED_KEPT:
+                    _UNSETTLED.popitem(last=False)
+        if outcome is not None:
+            with _UNSETTLED_LOCK:
+                _DECIDED[memo] = outcome
+                while len(_DECIDED) > _DECIDED_KEPT:
+                    _DECIDED.popitem(last=False)
+    if counts["rechecked"]:
+        LOG.info("tiles: %d pinned answer(s) under a moved door re-checked: %d open, %d lost, "
+                 "%d not settled", counts["rechecked"], counts["open"], counts["lost"],
+                 counts["unsettled"])
+    return counts
 
 
 def recheck(backend: Any, who: Reader, store: TileStore, held: dict[str, dict[str, Any]],
-            door: Optional[str], strict: Iterable[str] = (), budget: Any = None
-            ) -> dict[str, int]:
+            door: Optional[str], strict: Iterable[str] = (), budget: Any = None,
+            wait: Optional[float] = None) -> dict[str, int]:
     """Pinned answers read under another door mark than the reader's live one, decided again
     the one way a kept Ask answer is shown again (``ask_reopen.withheld_now``: its sources
     and query results under the reader's access now; the owner's full door reads nothing).
@@ -476,45 +531,75 @@ def recheck(backend: Any, who: Reader, store: TileStore, held: dict[str, dict[st
     positively shows a loss (``LOST``) is marked on the row (``_LOST_KEY``) and not shown,
     and nothing is asked: the person's Ask again asks it. Any other outcome leaves the row as
     it is: shown to its own reader (``_face``), not to a shared tile's recipient (``strict``:
-    those tile ids). Never wants a run (12-09: the withhold-and-re-ask loop)."""
-    from . import ask_reopen
-    counts = {"rechecked": 0, "open": 0, "lost": 0, "unsettled": 0}
+    those tile ids). Never wants a run (12-09: the withhold-and-re-ask loop).
+
+    The page waits ``wait`` seconds at most (``RECHECK_WAIT_SECONDS``) for the re-reads, which
+    run on (one run per reader and live mark) and are kept: a row not decided by then stays
+    as it is, exactly as an unsettled one, and the next look takes the decision."""
+    import contextvars
+    counts = {"rechecked": 0, "open": 0, "lost": 0, "unsettled": 0, "deciding": 0}
     if door is None:
         return counts
-    budget = budget or ask_reopen.Budget()
-    lost_reasons = _lost_reasons()
     strict = set(strict)
+    pending: list[tuple[str, Mapping[str, Any], str, tuple]] = []
+    rows: dict[str, tuple] = {}
+    now = time.monotonic()
     for tid, row in held.items():
         answer, was = row.get("answer"), row.get("door_mark")
         if answer is None or not was or was == door:
             continue
         memo = (who.key, tid, str(answer.get("answer_id") or ""), was, door)
+        rows[tid] = memo
         with _UNSETTLED_LOCK:
+            decided = _DECIDED.get(memo)
             at = _UNSETTLED.get(memo)
-        if at is not None and time.monotonic() - at < UNSETTLED_SECONDS:
-            counts["unsettled"] += 1      # decided the same moments ago: not read again
+        if decided is None and not (at is not None and now - at < UNSETTLED_SECONDS):
+            pending.append((tid, answer, was, memo))
+    if pending:
+        run = (who.key, door, tuple(sorted(p[3] for p in pending)))
+        with _UNSETTLED_LOCK:
+            done = _RUNNING.get(run)
+            start = done is None
+            if start:
+                done = _RUNNING[run] = threading.Event()
+
+        def work() -> None:
+            try:
+                _decide(backend, who, store, pending, door, budget)
+            except Exception:  # noqa: BLE001 - every row stays as it is (unsettled); said
+                LOG.exception("tiles: pinned answers under a moved door not re-checked")
+            finally:
+                with _UNSETTLED_LOCK:
+                    _RUNNING.pop(run, None)
+                done.set()
+        if start:
+            ctx = contextvars.copy_context()
+            threading.Thread(target=ctx.run, args=(work,), name="tiles-recheck",
+                             daemon=True).start()
+        limit = RECHECK_WAIT_SECONDS if wait is None else wait
+        if not done.wait(limit):
+            LOG.info("tiles: %d re-check(s) not decided in %.1f s: shown as before, decided "
+                     "in the background", len(pending), limit)
+    for tid, memo in rows.items():
+        with _UNSETTLED_LOCK:
+            decided = _DECIDED.get(memo)
+            at = _UNSETTLED.get(memo)
+        row = held[tid]
+        if decided is None:
+            if at is not None:
+                counts["unsettled"] += 1
+            else:
+                counts["deciding"] += 1
             continue
         counts["rechecked"] += 1
-        why = ask_reopen.withheld_now(backend, who, answer, budget=budget)
-        if why is None:
-            if store.restamp(who.key, tid, door_mark=door, was=was):
-                row["door_mark"] = door
+        if decided[0] == "open":
+            row["door_mark"] = door
             counts["open"] += 1
-        elif ask_reopen.reason(why) in lost_reasons:
-            # a decision outside ask_reopen.REASONS is a closed source (``reason``), never
-            # "unsettled" and shown
-            row[_LOST_KEY] = ask_reopen.reason(why)
-            counts["lost"] += 1
         else:
-            counts["unsettled"] += 1
-            with _UNSETTLED_LOCK:
-                _UNSETTLED[memo] = time.monotonic()
-                while len(_UNSETTLED) > _UNSETTLED_KEPT:
-                    _UNSETTLED.popitem(last=False)
-    if counts["rechecked"]:
-        LOG.info("tiles: %d pinned answer(s) under a moved door re-checked: %d open, %d lost, "
-                 "%d not settled (own: shown; shared: %d not shown)", counts["rechecked"],
-                 counts["open"], counts["lost"], counts["unsettled"],
+            row[_LOST_KEY] = decided[1]
+            counts["lost"] += 1
+    if strict and counts["deciding"] + counts["unsettled"]:
+        LOG.info("tiles: shared: %d not shown under a moved door until decided",
                  sum(1 for t in strict if t in held and held[t].get("door_mark") != door))
     return counts
 

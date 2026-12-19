@@ -229,27 +229,6 @@ class Bug6DataHealthAndAssistDedupeBadgeTests(unittest.TestCase):
                 self.assertEqual(rows[sys_name].capture, "failed", sys_name)
                 self.assertIn("Meetings", rows[sys_name].state_words, sys_name)
 
-    def test_cached_sidebar_counts_reads_three_tuple_assist_drafts_cache_key(self) -> None:
-        drafts = SimpleNamespace(items=[
-            SimpleNamespace(kind="reply"),
-            SimpleNamespace(kind="your_call"),
-            SimpleNamespace(kind="todo"),
-        ])
-
-        class FakeScreens(bs.ScreensMixin):
-            def _held_good(self, key):
-                if key[2] == ("assist_drafts", False, "mine"):
-                    return ("ts", drafts)
-                return None
-
-            def assist_jobs(self, _reader):
-                return {"jobs": [{"pieces": [{"status": "prepared", "decision": None}]}]}
-
-        _home, assist_ready = FakeScreens()._cached_sidebar_counts(SimpleNamespace(key="r1", mode="dev"))
-        # Sidebar Assist badge is the app's: the prepared undecided job plus the inbox's
-        # reply and your-call items (not the todo), read from the kept "mine" inbox.
-        self.assertEqual(assist_ready, 3)
-
     def test_assist_dedupe_collapses_legacy_queue_cards_by_thread_keys(self) -> None:
         rishi_matter = m.AutopilotPrepared(
             item_id="a8b765b2bcff88244e449e4f",

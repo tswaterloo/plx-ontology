@@ -1607,7 +1607,7 @@ function MeasureKpi({ m, lay, editing, catalog, measures, onSetAlert, siblingKpi
   const asOfSaid = r.data?.as_of ? asOfWords(r.data.as_of) : null;
   const keptWords = f?.period ? null
     : item?.saved ? keptFigureWords(item.fixed_dates, asOfSaid)
-    : item?.asked ? askedFigureWords(asOfSaid)
+    : item?.asked ? askedFigureWords(r.data?.as_of, (r.data as { period?: string | null } | null)?.period)
     : null;
   const period = f ? (f.period ? (f.running ? `So far in ${f.period}` : f.period) : keptWords ?? asOfWords(r.data?.as_of)) : missing ? "Pick another metric" : stuck ? "Not available now: still being prepared" : updating ? "Updating, it fills in shortly" : r.error ? "Not available now" : "";
   const deltas = f ? kpiDeltas(f) : [];

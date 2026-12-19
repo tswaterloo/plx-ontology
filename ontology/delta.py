@@ -2629,7 +2629,8 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
         reads = None
         if not force_changed and not compact_only:
             reads = cycle_reads(report, _left_open(report, fresh, undecided))
-        owned_ids = finish_store(store, base, mine, reads)
+        owned_ids = finish_store(store, base, mine, reads,
+                                 through={"portal_api": state.get("portal_capture")})
         if kept_records:
             # the owned objects whose served links to unowned objects stay as served
             # (``ontology.delta_kept``; read by ``operating.pg.ontology_delta``)
@@ -3595,13 +3596,39 @@ def create_owned(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE TABLE delta_owned (object_id TEXT PRIMARY KEY)")
 
 
+def cap_marks(fresh: Mapping[str, Any], through: Mapping[str, Any] | None
+              ) -> dict[str, Any]:
+    """``source_freshness`` with each relation's ``last_capture_id`` of a family in
+    ``through`` no later than that family's scanned-through capture (an int; anything else
+    caps nothing). Pure; a lowered mark only lets the next scan find a row again."""
+    out = {family: (dict(rels) if isinstance(rels, Mapping) else rels)
+           for family, rels in fresh.items()}
+    for family, limit in (through or {}).items():
+        rels = out.get(family)
+        if not isinstance(limit, int) or isinstance(limit, bool) or not isinstance(rels, dict):
+            continue
+        for rel, entry in rels.items():
+            mark = entry.get("last_capture_id") if isinstance(entry, Mapping) else None
+            if isinstance(mark, int) and mark > limit:
+                rels[rel] = {**entry, "last_capture_id": limit}
+    return out
+
+
 def finish_store(store: Path, base: Base, changed: Mapping[str, Sequence[Any]],
-                 reads: Mapping[str, Any] | None = None) -> dict[str, tuple[str, Any]]:
+                 reads: Mapping[str, Any] | None = None,
+                 through: Mapping[str, Any] | None = None) -> dict[str, tuple[str, Any]]:
     """Mark the objects of the changed records as owned and give the delta store the served
     generation's meta (its digest, so readers apply it only over that generation), with the
     delta's own capture freshness for the families it read, and what the cycle read of
     each source (``reads``, :func:`cycle_reads`; none: no ``READS_KEY``, never the base's
-    copy)."""
+    copy).
+
+    ``through``: per family, the capture its discovery has scanned through (the Portal
+    mirror's cursor, ``portal_capture``). The layer's freshness never claims a capture past
+    it (:func:`cap_marks`): the projection reads the mirror's ``relation_state`` minutes
+    after the scan, and a capture that ended between the two was claimed as served
+    without a row of it discovered; the next scan skipped its rows as at or below the
+    mark (12-17 23:39 UTC: 159 Sage invoice lines of 44 invoices, never served)."""
     conn = sqlite3.connect(store, isolation_level=None)
     try:
         conn.execute("BEGIN")
@@ -3632,7 +3659,7 @@ def finish_store(store: Path, base: Base, changed: Mapping[str, Sequence[Any]],
         merged = dict(theirs)
         families = set()
         try:
-            fresh = json.loads(mine.get("source_freshness") or "{}")
+            fresh = cap_marks(json.loads(mine.get("source_freshness") or "{}"), through)
             families = set(fresh)
             base_fresh = json.loads(theirs.get("source_freshness") or "{}")
             for family, rels in fresh.items():

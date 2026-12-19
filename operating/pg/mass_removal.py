@@ -371,8 +371,11 @@ def _progress(cur: Any, scan_id: int) -> dict[str, Any]:
 
 
 def _record(cur: Any, scan_id: int, value: Mapping[str, Any]) -> None:
+    # an unchanged record is not written again: every load_state write moves the data
+    # version (ontology.sq_data_version), which every reader of it takes for new data
     cur.execute("INSERT INTO ontology.load_state (name, value) VALUES (%s, %s) ON CONFLICT "
-                "(name) DO UPDATE SET value = excluded.value, updated_at = now()",
+                "(name) DO UPDATE SET value = excluded.value, updated_at = now() "
+                "WHERE ontology.load_state.value IS DISTINCT FROM excluded.value",
                 (f"{PREFIX}{int(scan_id)}", json.dumps(dict(value), sort_keys=True)))
 
 

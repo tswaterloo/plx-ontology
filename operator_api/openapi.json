@@ -20695,6 +20695,18 @@
             "title": "People",
             "type": "array"
           },
+          "period": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The period a tile's figure is for, in the words its model gave with the card (e.g. 'November 2026'); null when it named none.",
+            "title": "Period"
+          },
           "question": {
             "anyOf": [
               {
@@ -36658,18 +36670,6 @@
         "additionalProperties": false,
         "description": "The sidebar's numbers on every page, small and kept per reader (never Home's lists):\nhow many late purchase orders this reader may see and the suppliers with the most.",
         "properties": {
-          "assist_ready": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Count of Assist prepared items/replies when already warm in memory (null if unread).",
-            "title": "Assist Ready"
-          },
           "freshness": {
             "$ref": "#/components/schemas/Freshness"
           },

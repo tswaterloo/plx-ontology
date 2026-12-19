@@ -191,7 +191,8 @@ function InsightsPageInner() {
                 ) : (
                   <>
                     <SlidersHorizontal className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-                    Customize layout
+                    {/* on a phone the icon alone (its title says it): the header's search stays on screen */}
+                    <span className="max-sm:sr-only">Customize layout</span>
                   </>
                 )}
               </button>

@@ -493,6 +493,16 @@ Changed:
 - Portal mirror: a relation is small by every row it holds (missing ones too), each close range gets its own lock wait, resume-counter write is a typed busy
 - stops whole-cycle write-lock holds
 
+## Update 2026-12-19
+Changed:
+- Business views: a view whose read view moved is rebuilt only when what it read moved (probes, migration 0159)
+- Living/shared doc editors put no inline <style> in the page (CSP console error on every Ask page)
+- alarm table drops rows of five tables migrations dropped, with a ratchet
+- People-exclusion leak scan reads the lineage through its GIN indexes (set ids in parts of door's GIN bound): 0.5 s live instead of a whole 16 GB read that timed out
+- People-exclusion leak scan through the lineage GIN indexes (0.5 s live, was a 16 GB whole read that timed out)
+- open decision record for SharePoint at its 50 GB store bound
+- SharePoint store: read originals dropped automatically each run (settle backlog, kept-for-good recorded), bounded by the one disk floor table (integrations.disk_line) instead of a fixed 50 GB
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

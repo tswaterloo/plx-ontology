@@ -10,7 +10,8 @@ job carried its own marks, budget and stop logic, or none. Here every job is the
   object/link type or a table, and a ``weight``, its rows or pages). Slices run on
   ``workers`` connections, heaviest first (so one big type never runs alone at the end).
 * **A committed checkpoint per slice**: a transactional slice's statements and its
-  checkpoint row (``ontology.load_state``, ``chunked:<job>:<key>``) commit together, so a
+  checkpoint row (``ontology.chunked_checkpoints``, ``chunked:<job>:<key>``; never
+  ``ontology.load_state``, whose rows say the DATA changed: migration 0160) commit together, so a
   killed run loses only the slices in flight and a rerun of the same job skips every slice
   done (resume equals a full run). A non-transactional slice (``VACUUM``,
   ``... CONCURRENTLY``, an external command) is checkpointed right after it; it must be
@@ -74,8 +75,8 @@ from typing import Any, Callable, Iterable, Sequence
 from operating import disk_budget
 
 PREFIX = "chunked:"
-CHECKPOINT_TABLE = "ontology.load_state"
-CHECKPOINT_DDL = ("CREATE TABLE IF NOT EXISTS ontology.load_state "
+CHECKPOINT_TABLE = "ontology.chunked_checkpoints"
+CHECKPOINT_DDL = ("CREATE TABLE IF NOT EXISTS ontology.chunked_checkpoints "
                   "(name text PRIMARY KEY, value jsonb NOT NULL, "
                   "updated_at timestamptz NOT NULL DEFAULT now())")
 DEFAULT_STATEMENT_SECONDS = 600.0
@@ -439,7 +440,7 @@ def _install_signals(stop: Stop) -> Callable[[], None]:
 def _job_lock(dsn: str, job: Job) -> Any:
     """A session holding the job's advisory lock, or None when another run holds it."""
     conn = _connect(dsn, autocommit=True)
-    if not _has_table(conn):   # a scratch database: the served one holds it (0006)
+    if not _has_table(conn):   # a scratch database: the served one holds it (0160)
         conn.execute("CREATE SCHEMA IF NOT EXISTS ontology")
         conn.execute(CHECKPOINT_DDL)
     key = int.from_bytes(hashlib.sha256((PREFIX + job.name).encode()).digest()[:8],
