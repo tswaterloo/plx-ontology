@@ -77,6 +77,11 @@ class Model:
         return "\n".join(s + "\n" + p for s, p in self.seen)
 
 
+def aj_et():
+    from zoneinfo import ZoneInfo
+    return ZoneInfo("America/New_York")
+
+
 def pid(text, name):
     """The P id an item's text gives ``name`` (people involved) or the directory does."""
     m = re.search(r"(P\d+)\]? " + re.escape(name), text)
@@ -806,6 +811,91 @@ class OnPostgres(unittest.TestCase):
         decided = sum(p.count("[C") for s, p in m.seen + m2.seen
                       if s not in (aj.SHORTLIST_SYSTEM, aj.SHORTLIST_FIRST))
         self.assertEqual(decided, 2)                       # each record decided once
+
+    def _position(self):
+        return self.conn.execute("SELECT position FROM ontology.change_cursors WHERE "
+                                 "consumer = 'alert_judge'").fetchone()[0]
+
+    def test_every_paid_run_moves_the_position_and_no_change_is_decided_twice(self):
+        # 12-19: a 20,000-record range was decided a few items a run, the position moved only
+        # when all of it was, and the range was cut from the moving head: new changes
+        # reshuffled it and decided lines were paid for again ($17, the position still)
+        ids = list(range(1, 7))
+        for i in ids:
+            self.record(i, fields={"total": i, "buyer": "ann@ours.example"})
+        self.start()
+        for i in ids:
+            self.change([i], str(i * 10))                  # each moves differently: no group
+        self.env[aj.MAX_CHANGES_ENV] = "3"                 # two ranges
+        self.env[aj.PAGE_CHARS_ENV] = "300"                # one item per page
+        self.env[aj.RUN_USD_ENV] = "0.025"                 # one or two decisions a run
+        seen: list = []
+        positions = [self._position()]
+        for n in range(12):
+            m = Model(alert_for("Ann"))
+            got = self.judge_run(m)
+            seen += m.seen
+            positions.append(self._position())
+            if n == 0:
+                self.assertEqual(got["status"], "deferred", got)
+                self.assertIn("items wait to be decided", got["backlog"]["said"])
+                self.change([1], "999")                    # decided already: a NEW change
+                self.change([7], "5")                      # a record new to the feed
+                self.record(7, fields={"total": 7, "buyer": "ann@ours.example"})
+            if got["status"] == "ok" and not got.get("behind"):
+                break
+        self.assertEqual(got["status"], "ok", got)
+        # every run that paid for a decision moved the position
+        for a, b in zip(positions, positions[1:]):
+            self.assertGreater(b, a, positions)
+        decide = [p for s_, p in seen if s_ not in (aj.SHORTLIST_SYSTEM, aj.SHORTLIST_FIRST)]
+        count = {i: sum(len(re.findall(rf'(?m)^\[C\d+\] [^\n]*"PO{i}"', p)) for p in decide)
+                 for i in range(1, 8)}
+        # each change decided once: record 1 moved twice, every other once
+        self.assertEqual(count, {1: 2, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1}, count)
+        self.assertEqual(len(self.rows()), 7)
+        self.assertEqual(self._position(), self.conn.execute(
+            "SELECT max(seq) FROM ontology.change_feed").fetchone()[0])
+
+    def test_a_paid_first_read_is_finished_and_the_backlog_says_it_cannot_drain_today(self):
+        for i in range(1, 5):
+            self.record(i, fields={"total": i, "buyer": "ann@ours.example"})
+        self.change(range(1, 5), "1")       # a cycle before the start: the run's "since"
+        self.start()
+        for i in range(1, 5):
+            self.change([i], str(i * 10))
+        self.env[aj.PAGE_CHARS_ENV] = "300"                # one item per page
+        # 11 PM ET: 4 runs left today; $0.096 left: a run's share is $0.024, the shared
+        # pass (two pages, $0.02) and one first read; then $0.056 is left for 3 items at
+        # $0.02 each (first read and strong read)
+        self.env[aj.DAY_USD_ENV] = "0.096"
+        late = datetime.now(timezone.utc).astimezone(aj_et()).replace(
+            hour=23, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+
+        class Unsure(Model):                               # the first read is never sure
+            def __call__(self, system, prompt):
+                got = super().__call__(system, prompt)
+                return {**got, "result": got["result"].replace('"sure": true',
+                                                               '"sure": false')}
+        first, strong = Unsure(alert_for("Ann")), Model(alert_for("Ann"))
+        pos = self._position()
+        got = aj.run(self.conn, self.state, self.env, call=first, strong=strong,
+                     door_of=lambda p: self.doors[p.email], now=late)
+        self.assertEqual(got["status"], "deferred", {k: got.get(k) for k in (
+            "feed", "since", "changes", "reused_changes", "shared", "budget")})
+        # the share was spent by the first read of the page; its strong read still ran and
+        # its decision stands
+        self.assertEqual(len(strong.seen), 1, got.get("records"))
+        self.assertEqual(got["records"]["decided"], {"alert": 1}, got)
+        self.assertEqual(len(self.rows()), 1)
+        self.assertGreater(self._position(), pos)          # past the decided record
+        said = got["backlog"]["said"]
+        self.assertIn("3 items wait to be decided", said)
+        self.assertIn("does NOT drain today", said)
+        self.assertFalse(got["backlog"]["drains_today"])
+        reason = self.conn.execute("SELECT reason FROM biz.alert_runs WHERE rule = 'model_alert'"
+                                   ).fetchone()[0]
+        self.assertIn("does NOT drain today", reason)
 
     def test_a_failing_model_backs_off_and_moves_nothing(self):
         self.record(1)

@@ -503,6 +503,15 @@ Changed:
 - open decision record for SharePoint at its 50 GB store bound
 - SharePoint store: read originals dropped automatically each run (settle backlog, kept-for-good recorded), bounded by the one disk floor table (integrations.disk_line) instead of a fixed 50 GB
 
+## Update 2026-12-19
+Changed:
+- Alert judge: every paid decision moves the feed position
+- fixed range per position
+- paid first read finished
+- backlog says if it drains today
+- Portal removals: churning relation applies (present keys = mirror-present
+- gone-since-scan tolerated on honoured pages), ETL plan waits for the mirror (mirror_behind_source), share holds re-planned after a newer scan
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

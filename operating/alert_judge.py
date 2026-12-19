@@ -71,9 +71,18 @@ No rule here decides what matters or who it concerns. The parts:
    $5) and per business day (``PLX_ALERT_JUDGE_DAY_USD``, $30, ET); each run may spend only
    its share of what is left of the day (what is left / the runs left today at the timer's
    ``PLX_ALERT_JUDGE_RUN_MINUTES``, 15), so the day's money lasts the whole day instead of
-   the first two hours. A run its share or a ceiling stopped is recorded ``deferred``; the feed
-   position moves only past what was read (oldest first, ``PLX_ALERT_JUDGE_MAX_CHANGES``
-   changes a run, the rest next run, said).
+   the first two hours. A run its share or a ceiling stopped is recorded ``deferred`` and
+   says whether what waits drains with what is left of the day (``_backlog``: this run's
+   measured cost per decided item; else how many more days at the day ceiling). A run reads
+   a fixed range of the feed (``window``: the first ``PLX_ALERT_JUDGE_MAX_CHANGES`` records
+   to move after the position, the rest in later runs, said), oldest first; the position
+   moves past every change decided, up to the first one not yet decided, so every paid
+   decision moves it or is kept: a change decided past it is remembered by its feed row
+   (state ``judged``) and never shown again; the strong read of what a paid first read was
+   not sure of is finished even when the run's share is spent (12-19: the position moved
+   only when a whole 20,000-record range was decided, which the day's money could not buy,
+   and the range was cut from the moving head, so it reshuffled and decided lines were read
+   afresh: $17 in a day, the position still).
 
 **Who may get it** (permission, fixed): a person is offered to the model only when their door
 (``assist_workflow_door``) may read every record the item shows, with its marked columns
@@ -205,6 +214,7 @@ class Change:
     deltas: dict[str, tuple[Any, Any]] = field(default_factory=dict)   # property: (was, now)
     now: dict[str, Any] = field(default_factory=dict)                  # property: value now
     fact: str = ""                  # kind "current": why it is theirs (what names them)
+    first_seq: int = 0              # its first feed row in the range read (0: ``seq``)
 
 
 @dataclass
@@ -223,13 +233,13 @@ class Batch:
 
 _CHANGED_SQL = """
 WITH f AS (
-  SELECT object_id, max(seq) AS seq,
+  SELECT object_id, max(seq) AS seq, min(seq) AS first_seq,
          (array_agg(kind ORDER BY seq))[1] AS first_kind,
          (array_agg(kind ORDER BY seq DESC))[1] AS last_kind
   FROM ontology.change_feed
   WHERE seq > %(start)s AND seq <= %(end)s AND kind = ANY(%(kinds)s)
   GROUP BY object_id)
-SELECT f.object_id, f.seq,
+SELECT f.object_id, f.seq, f.first_seq,
        CASE WHEN f.last_kind = 'r' THEN 'removed' WHEN f.first_kind = 'n' THEN 'new'
             ELSE 'changed' END AS kind,
        r.handle, r.type, r.system, r.label, r.record_date, r.access_class, r.col_class,
@@ -296,8 +306,8 @@ def changes(conn: Any, start: int, end: int, since: str) -> Batch:
         return batch
     rows = conn.execute(_CHANGED_SQL.replace("{s}", _s()), {"start": start, "end": end,
                                        "kinds": list(CHANGE_KINDS)}).fetchall()
-    for (oid, seq, kind, handle, rtype, system, label, rdate, access, col_class, ai_ok,
-         fields, fields_open, biz, excluded) in rows:
+    for (oid, seq, first_seq, kind, handle, rtype, system, label, rdate, access, col_class,
+         ai_ok, fields, fields_open, biz, excluded) in rows:
         if handle is None:
             batch.not_placed += 1
             continue
@@ -308,8 +318,8 @@ def changes(conn: Any, start: int, end: int, since: str) -> Batch:
             batch.excluded += 1
             continue
         batch.changes.append(Change(
-            object_id=oid, kind=kind, seq=int(seq), handle=handle, type=rtype, system=system,
-            label=label or "", record_date=rdate, access_class=int(access),
+            object_id=oid, kind=kind, seq=int(seq), first_seq=int(first_seq), handle=handle,
+            type=rtype, system=system, label=label or "", record_date=rdate, access_class=int(access),
             col_class=int(col_class or 0), ai_ok=bool(ai_ok),
             fields=dict(fields or {}), fields_open=dict(fields_open or {})))
     moved = [c.object_id for c in batch.changes if c.kind == "changed"]
@@ -320,6 +330,38 @@ def changes(conn: Any, start: int, end: int, since: str) -> Batch:
             c.deltas = deltas.get(c.object_id, {})
             c.now = now.get(c.object_id, {})
     return batch
+
+
+_WINDOW_SQL = """
+SELECT first_seq FROM (
+  SELECT object_id, min(seq) AS first_seq FROM ontology.change_feed
+  WHERE seq > %(start)s AND seq <= %(head)s AND kind = ANY(%(kinds)s)
+  GROUP BY object_id) f
+ORDER BY first_seq OFFSET %(n)s LIMIT 1
+"""
+
+_LEFT_SQL = """
+SELECT count(DISTINCT object_id) FROM ontology.change_feed
+WHERE seq > %(end)s AND seq <= %(head)s AND kind = ANY(%(kinds)s)
+"""
+
+
+def window(conn: Any, start: int, head: int, max_records: int) -> tuple[int, int]:
+    """The feed range one run reads, (start, end], and the records past it: the first
+    ``max_records`` records to move after ``start``, in the order they first moved. ``end`` is
+    fixed by ``start`` and the feed alone (rows below the head never change), so every run
+    from the same position reads the same records with the same lines, and what a run decided
+    is recognised by the next; a newer change to a record in the range is read in a later
+    range, never folded into this one (12-19: the range was cut from (start, head], so each
+    new change reshuffled it and $7.50 of decided lines were read afresh)."""
+    row = conn.execute(_WINDOW_SQL, {"start": start, "head": head, "n": max_records,
+                                     "kinds": list(CHANGE_KINDS)}).fetchone()
+    if not row:
+        return head, 0
+    end = int(row[0]) - 1
+    left = int(conn.execute(_LEFT_SQL, {"end": end, "head": head,
+                                        "kinds": list(CHANGE_KINDS)}).fetchone()[0])
+    return end, left
 
 
 
@@ -1366,13 +1408,18 @@ class Budget:
     runs_left: int = 0
     stopped: str = ""               # why the last check stopped asking
 
-    def check(self) -> None:
+    def check(self, *, finishing: bool = False) -> None:
+        """Raises ``CeilingReached`` when a ceiling stops asking. ``finishing``: the call
+        completes a reading already paid for (the strong read of what the first read of the
+        same page was not sure of); the run's share does not stop it, so the first read's
+        money is never thrown away (the overshoot comes off the later runs' shares, which
+        are cut from what is left of the day); the run's and the day's ceilings still do."""
         why = ""
         if self.run_spent >= self.run_cap:
             why = f"the run's ceiling (${self.run_cap}) is reached"
         elif self.day_spent + self.run_spent >= self.day_cap:
             why = f"the day's ceiling (${self.day_cap}) is reached"
-        elif self.share is not None and self.run_spent >= self.share:
+        elif not finishing and self.share is not None and self.run_spent >= self.share:
             why = (f"this run's share of the day is spent (${self.share.quantize(Decimal('0.001'))}"
                    f": ${max(Decimal(0), self.day_cap - self.day_spent)} left over "
                    f"{self.runs_left} runs today)")
@@ -1393,9 +1440,9 @@ def share_of(day_cap: Decimal, day_spent: Decimal, now: datetime,
 
 
 def _ask(call: Call, system: str, prompt: str, out: Outcome,
-         budget: Optional[Budget] = None) -> str:
+         budget: Optional[Budget] = None, *, finishing: bool = False) -> str:
     if budget is not None:
-        budget.check()
+        budget.check(finishing=finishing)
     out.chars += len(system) + len(prompt)
     reply = call(system, prompt)
     out.calls += 1
@@ -1408,7 +1455,7 @@ def _ask(call: Call, system: str, prompt: str, out: Outcome,
 
 def _strong_ask(strong: Call, system: str, prompt: str, out: Outcome,
                 budget: Optional[Budget]) -> str:
-    text = _ask(strong, system, prompt, out, budget)
+    text = _ask(strong, system, prompt, out, budget, finishing=True)
     out.strong_calls += 1
     return text
 
@@ -1523,6 +1570,7 @@ def shortlist(lines: Sequence[Line], *, call: Optional[Call], since: Optional[st
     out.pages = len(paged)
     kept: list[Line] = []
     unsure: list[Line] = []
+    stopped = ""
     for i, page in enumerate(paged, 1):
         prompt = shortlist_prompt(page, since=since, page_no=i, page_count=len(paged))
         if call is None:
@@ -1532,8 +1580,10 @@ def shortlist(lines: Sequence[Line], *, call: Optional[Call], since: Optional[st
             got, refused, doubt = parse_shortlist_first(
                 _ask(call, SHORTLIST_FIRST, prompt, out, budget), page)
         except CeilingReached as exc:
-            out.status, out.reason = "deferred", str(exc)
-            return [], out
+            # the pages read so far are kept (memo); what they were not sure of is still
+            # read by the strong model below, so the first read's money is not lost
+            stopped = str(exc)
+            break
         except (ModelFailed, ValueError) as exc:
             out.status, out.reason = "failed", f"part {i}: {type(exc).__name__}: {exc}"[:300]
             return [], out
@@ -1570,6 +1620,9 @@ def shortlist(lines: Sequence[Line], *, call: Optional[Call], since: Optional[st
                 kept_ids = {ln.id: ln.note for ln in got}
                 for ln in page:
                     memo.put(ln, ln.id in kept_ids, kept_ids.get(ln.id, ""))
+    if stopped:
+        out.status, out.reason = "deferred", stopped
+        return [], out
     kept = known + kept
     out.kept = len(kept)
     out.status = "measured" if call is None else ("judged" if kept else "nothing_kept")
@@ -2025,7 +2078,7 @@ def _run(conn: Any, state_dir: Path, environ: Mapping[str, str], *,
     now = now or datetime.now(timezone.utc)
     summary: dict[str, Any] = {}
     state = load_state(state_dir) if write else {"position": start, "backoff": {},
-                                                  "spent": {}, "carried": False}
+                                                  "spent": {}, "carried": False, "judged": {}}
     day = _business_day(now)
     state["spent"] = {day: state["spent"].get(day, "0")}      # only today's is kept
     s = setup(conn, state_dir, environ, summary, call=call, strong=strong, door_of=door_of,
@@ -2066,24 +2119,30 @@ def _run(conn: Any, state_dir: Path, environ: Mapping[str, str], *,
             "were judged")}
         LOG.error("alert judge: %s", summary["gap"]["said"])
     since = _since_of(conn, max(position, pruned))
-    batch = changes(conn, max(position, pruned), head, since or _iso(now - timedelta(hours=1)))
-    batch.changes.sort(key=lambda c: c.seq)
     max_changes = max(1, int(environ.get(MAX_CHANGES_ENV) or DEFAULT_MAX_CHANGES))
-    upto = head
-    if len(batch.changes) > max_changes:
-        summary["behind"] = {"changes_left": len(batch.changes) - max_changes, "said": (
-            f"{len(batch.changes) - max_changes} changes past the {max_changes} a run reads "
-            f"({MAX_CHANGES_ENV}) wait for the next run (oldest first, none dropped)")}
-        batch.changes = batch.changes[:max_changes]
-        upto = batch.changes[-1].seq
+    upto, left = window(conn, max(position, pruned), head, max_changes)
+    batch = changes(conn, max(position, pruned), upto, since or _iso(now - timedelta(hours=1)))
+    batch.changes.sort(key=lambda c: c.seq)
+    if left:
+        summary["behind"] = {"changes_left": left, "said": (
+            f"{left} records with changes past the {max_changes} a run reads "
+            f"({MAX_CHANGES_ENV}) wait for a later run (oldest first, none dropped)")}
     sh = shown(batch.changes, sources_off(environ))
+    # a change decided by an earlier run (the record at the same feed row) is not shown
+    # again: each real change is decided once, whatever line it was read on
+    judged: dict[str, int] = {k: int(v) for k, v in (state.get("judged") or {}).items()
+                              if int(v) > position}
+    before = len(sh.seen)
+    sh.seen = [x for x in sh.seen if judged.get(x.change.object_id, -1) < x.change.seq]
     summary.update({"feed": {"from": position, "to": upto, "head": head}, "since": since,
+                    "reused_changes": before - len(sh.seen),
                     "changes": len(batch.changes), "not_placed": batch.not_placed,
                     "not_business": batch.not_business, "excluded": batch.excluded,
                     "not_for_ai": sh.not_for_ai, "sources_off": sh.off,
                     "budget": _budget_said(s.budget)})
     memo = load_memo(state_dir, now) if write else Memo({}, now)
-    lines = lines_of(sh.seen)
+    # in the order the records first moved: what is decided first lets the position move
+    lines = sorted(lines_of(sh.seen), key=_first_moved)
     fresh = [ln for ln in lines if not memo.was_judged(ln)]
     summary["reused_judged"] = len(lines) - len(fresh)
     try:
@@ -2098,6 +2157,7 @@ def _run(conn: Any, state_dir: Path, environ: Mapping[str, str], *,
             ctx = rb.read(conn, sorted({x.change.object_id for ln in kept for x in ln.seen}))
             if ctx.missing:
                 summary["business_views_missing"] = _missing_said(ctx.missing)
+            kept = sorted(kept, key=_first_moved)      # oldest first, as the lines are
             items = items_of(conn, kept, near.opens, s.inv, s.by_email, offer_of(s), ctx,
                              s.readers, near)
             summary["business"] = _business_said(ctx)
@@ -2106,10 +2166,12 @@ def _run(conn: Any, state_dir: Path, environ: Mapping[str, str], *,
             for ln in kept:
                 if ln.id in done:
                     memo.judged(ln)
-            # a line the shared pass did not keep is judged too: nothing to raise
-            kept_ids = {ln.id for ln in kept}
+        # a line the shared pass read and did not keep is judged too: nothing to raise (also
+        # when the pass stopped part way: each finished reading stands)
+        if s.call is not None:
             for ln in fresh:
-                if ln.id not in kept_ids:
+                got = memo.get(ln)
+                if got is not None and not got.get("keep"):
                     memo.judged(ln)
         summary["records"] = rec.as_dict()
         complete = g.status not in ("failed", "deferred") and rec.status not in (
@@ -2118,6 +2180,9 @@ def _run(conn: Any, state_dir: Path, environ: Mapping[str, str], *,
             complete = True          # read and not decided by either model: said, not re-paid
             summary["records"]["said"] = (f"{rec.undecided} records neither model decided: "
                                           "nothing raised for them")
+        if complete:
+            for ln in kept:          # every kept line is read through: none is asked again
+                memo.judged(ln)
         rv_out = Outcome("review", "nothing_changed")
         if complete and s.call is not None and review_due:
             # what this run's decisions wrote is read afresh; an open alert a change touched
@@ -2132,10 +2197,21 @@ def _run(conn: Any, state_dir: Path, environ: Mapping[str, str], *,
     finally:
         if write:
             save_memo(state_dir, memo)      # what was paid for is kept, whatever happened
+    # the position moves past every change decided, up to the first one not yet decided
+    # (in the order the records first moved); what is decided after it is remembered by its
+    # feed row (``judged``) until the position passes it
+    for ln in lines:
+        if memo.was_judged(ln):
+            for x in ln.seen:
+                judged[x.change.object_id] = x.change.seq
+    waiting = [x.change.first_seq or x.change.seq for x in sh.seen
+               if judged.get(x.change.object_id, -1) < x.change.seq]
+    state["position"] = max(position, min(waiting) - 1 if waiting else upto)
+    state["judged"] = {k: v for k, v in judged.items() if v > int(state["position"])}
+    summary["feed"]["moved_to"] = int(state["position"])
+    summary["backlog"] = _backlog(rec, s.budget, left, len(batch.changes))
     failed = g.status == "failed" or rec.status == "failed" or rv_out.status == "failed"
     deferred = not failed and "deferred" in (g.status, rec.status, rv_out.status)
-    if complete:
-        state["position"] = upto
     state["spent"][day] = str(s.budget.day_spent + s.budget.run_spent)
     summary["cost_usd"] = str(s.budget.run_spent)
     summary["day_cost_usd"] = state["spent"][day]
@@ -2170,6 +2246,7 @@ def _run(conn: Any, state_dir: Path, environ: Mapping[str, str], *,
                        f"judged again after {state['backoff']['until']}")
     if deferred:
         reasons.append(f"{s.budget.stopped}: what is left waits for the next run")
+        reasons.append(summary["backlog"]["said"])
     for k in ("behind", "gap"):
         if summary.get(k):
             reasons.append(summary[k]["said"])
@@ -2184,6 +2261,51 @@ def _run(conn: Any, state_dir: Path, environ: Mapping[str, str], *,
                 wr["opened"] + wr["renewed"], wr["closed"] + wr["superseded"],
                 _open_count(conn))
     return summary
+
+
+def _first_moved(ln: Line) -> int:
+    return min(x.change.first_seq or x.change.seq for x in ln.seen)
+
+
+def _backlog(rec: Outcome, b: Budget, records_past: int, records_read: int) -> dict[str, Any]:
+    """Whether what waits can be decided with what is left of today's money, from this run's
+    measured cost per decided item (said plainly; an estimate is called one, with its basis)."""
+    waiting = rec.undecided
+    decided = sum(rec.decided.values())
+    left_today = max(Decimal(0), b.day_cap - b.day_spent - b.run_spent)
+    out: dict[str, Any] = {"items_waiting": waiting, "records_past": records_past,
+                           "left_today_usd": str(left_today.quantize(Decimal("0.01")))}
+    if not waiting and not records_past:
+        out["said"] = "nothing waits"
+        return out
+    past = (f" and {records_past} records with changes past this run's range"
+            if records_past else "")
+    if not decided or rec.cost_usd <= 0:
+        out["said"] = (f"{waiting} items wait to be decided{past}; this run paid for no "
+                       "decision, so what they cost is not measured yet")
+        return out
+    per = rec.cost_usd / decided
+    # the records past the range: as many items per record as this range had (an estimate)
+    more = (round(records_past * rec.items / records_read)
+            if records_past and records_read else 0)
+    need = per * (waiting + more)
+    out.update(usd_per_item=str(per.quantize(Decimal("0.0001"))),
+               need_usd=str(need.quantize(Decimal("0.01"))), items_past_estimate=more)
+    head = (f"{waiting} items wait to be decided" + (
+        f" and about {more} more in the {records_past} records past this range (this "
+        "range's share of items)" if more else past)
+        + f"; at ${per.quantize(Decimal('0.001'))} an item (this run) that is about "
+        f"${need.quantize(Decimal('0.01'))} and ${out['left_today_usd']} is left today")
+    if need <= left_today:
+        out["drains_today"] = True
+        out["said"] = head + ": it drains today"
+    else:
+        days = math.ceil((need - left_today) / b.day_cap) if b.day_cap > 0 else None
+        out["drains_today"] = False
+        out["said"] = head + (": it does NOT drain today" + (
+            f"; about {days} more day(s) at the ${b.day_cap} day ceiling"
+            f" ({DAY_USD_ENV})" if days else "; the day ceiling is 0"))
+    return out
 
 
 def _budget_said(b: Budget) -> dict[str, Any]:

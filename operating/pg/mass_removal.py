@@ -14,13 +14,19 @@ they would have held every other change back for days. Here instead, per scan:
    projector keeps that copy instead (``Projector._collapse_reinserted``), so both go to
    ``ontology.reproject`` and the delta projects them as one record. Most gone keys of such
    a relation are copies the projector never served (12-09: 7,188 served objects over
-   2,632,543 mirrored damage rows): nothing of them is in Postgres. The plan states the
-   share of served objects it removes.
+   2,632,543 mirrored damage rows): nothing of them is in Postgres. That test needs the
+   mirror to hold the copies the Portal serves: refused (``mirror_behind_source``) while
+   the relation's newest scan saw keys the mirror does not hold. The plan states the
+   share of served objects it removes. Its present keys are served keys the mirror holds
+   present; a served key marked by another scan or not mirrored is neither.
 2. ``verify`` (GET-only, the one Workbench API client): ``SAMPLE`` keys to remove and
    ``SAMPLE`` present keys, each read where it would be in the Portal's key order (a
    keyset page from just below the key, the service's documented cursor); every key to
-   remove must be gone and every present one there, else nothing is applied (a scan
+   remove must be gone and at least one present key there, and every present key there
+   or gone with the Portal's rows on both sides of it on a page that followed the cursor
+   (deleted since the scan closed: churn, not a fault), else nothing is applied (a scan
    fault, a truncated read or a probe the service does not honour never wipes live data).
+   A plan removing nothing passes without a probe.
 3. ``apply``: in batches of ``BATCH`` objects, each its own transaction under the delta's
    advisory lock: the object's ``missing_from_source_since`` and an open
    ``object_removals`` row (``missing_from_source``, since the scan's close time: what the
@@ -38,8 +44,10 @@ they would have held every other change back for days. Here instead, per scan:
 ``auto`` (12-16, ``plx-portal-removals.timer``, hourly): the normal path. Every unapplied
 scan is planned, verified and applied in turn with ``AUTO_MAX_SHARE`` as the accepted
 share: a fixed safety bound (never read from the plan, so a scan fault that marks a table
-gone cannot vouch for itself). A scan above it, one whose verify does not pass, one not
-complete or applied then undone is held for a person, with why, in
+gone cannot vouch for itself). A scan above it is held for a person (who reads the plan
+and runs ``run --max-share``) until its relation has a newer complete scan, then planned
+again. One whose verify does not pass, one not complete or applied then undone is held,
+with why, in
 ``<state>/mass-removal/auto.json``, which the alarm names. One run at a time (a lock beside
 it); each apply is the same batched, lock-bounded, resumable apply as by hand.
 
@@ -74,7 +82,7 @@ LOCK = "ontology_delta"
 LOCK_WAIT = "15min"   # Postgres lock safety: a batch never waits longer on the delta
 VERIFY_MAX_AGE_SECONDS = 3600   # an older check may no longer hold: verify again
 PLAN_SCHEMA = "plx-mass-removal-plan/v1"
-VERIFY_SCHEMA = "plx-mass-removal-verify/v1"
+VERIFY_SCHEMA = "plx-mass-removal-verify/v2"
 BASIS = "missing_from_source"
 PREFIX = "mass_removal:"
 # ``auto``'s accepted share: the most of a binding's served objects one scan removes with no
@@ -214,6 +222,57 @@ def _marked(mirror: sqlite3.Connection, relation: str, basis: str,
     return out
 
 
+def _key_states(mirror: sqlite3.Connection, relation: str, basis: str,
+                keys: Sequence[str]) -> tuple[set[str], set[str]]:
+    """Of ``keys``: those the scan (``basis``) marked missing and still are (:func:`_marked`),
+    and those the mirror holds present (a row with no absence mark). A key in neither (marked
+    by another scan or a full read, or one the mirror does not hold at all) is no evidence
+    of what the Portal holds: never sampled as present (12-19: 459 served objects of a
+    12-04 build whose keys the mirror does not hold read gone in the Portal, and scan
+    1140's keys marked by scan 1055 were sampled as present; both failed every verify)."""
+    gone = _marked(mirror, relation, basis, keys)
+    present: set[str] = set()
+    for at in range(0, len(keys), 500):
+        part = json.dumps(list(keys[at:at + 500]))
+        present.update(r[0] for r in mirror.execute(
+            "SELECT DISTINCT key_json FROM row_current WHERE relation = ? AND key_json IN "
+            "(SELECT value FROM json_each(?)) AND absent_since_capture IS NULL",
+            (relation, part)))
+    return gone, present - gone
+
+
+def newest_scan(mirror: sqlite3.Connection, relation: str) -> dict[str, Any] | None:
+    """The relation's newest complete key scan: id, close and how many keys it saw that
+    the mirror did not hold (``keys_unmirrored``); None when it has none."""
+    row = mirror.execute(
+        "SELECT scan_id, finished_at, keys_unmirrored FROM absence_scan WHERE relation = ? "
+        "AND state = 'complete' ORDER BY scan_id DESC LIMIT 1", (relation,)).fetchone()
+    return None if row is None else {"scan_id": int(row[0]), "finished_at": row[1],
+                                     "keys_unmirrored": int(row[2] or 0)}
+
+
+def _mirror_holds_source(mirror: sqlite3.Connection, relation: str,
+                         newest: Mapping[str, Any] | None) -> None:
+    """For an ETL re-inserted relation the twin test (:func:`_twins`) needs the mirror to
+    hold the copies the Portal serves now: refused (``mirror_behind_source``) when the
+    relation's newest complete key scan saw keys the mirror did not hold and no full read
+    has mirrored them since. 12-19: scan 1140 saw 598 new copies not yet mirrored while it
+    marked the copies before them, so scan 1055's plan found no present copy of 570 live
+    sales order lines and would have removed them (held only by the share bound). An
+    incremental refresh is not enough: the ETL inserts copies during it."""
+    if newest is None or not newest["keys_unmirrored"]:
+        return
+    row = mirror.execute("SELECT last_full_traversal_at FROM relation_state WHERE "
+                         "relation = ?", (relation,)).fetchone()
+    full = row[0] if row else None
+    if full and str(full) > str(newest["finished_at"] or ""):
+        return
+    raise Refused("mirror_behind_source",
+                  f"key scan {newest['scan_id']} of {relation} saw "
+                  f"{newest['keys_unmirrored']} keys the mirror does not hold; planned again "
+                  "after a newer scan or full read")
+
+
 def _twins(mirror: sqlite3.Connection, relation: str, keys: set[str]
            ) -> dict[str, str]:
     """Of an ETL re-inserted relation: gone key -> a present key holding the same natural
@@ -255,9 +314,13 @@ def plan(state: Path, dsn: str, scan_id: int, *, schema: Any = None) -> dict[str
                         raise Refused("object_key_unreadable", oid)
                     served[oid] = (binding, key)
         keys = sorted({key for _, key in served.values()})
-        gone = _marked(mirror, relation, basis, keys)
+        newest = newest_scan(mirror, relation)
+        from ontology.project import ETL_REINSERTED
+        if ETL_REINSERTED.get("portal_api", {}).get(relation):
+            _mirror_holds_source(mirror, relation, newest)
+        gone, present = _key_states(mirror, relation, basis, keys)
         twins = _twins(mirror, relation, gone)
-        present_keys = sorted(set(keys) - gone)
+        present_keys = sorted(present)
     remove, reproject = [], set()
     types = dict((b, t) for t, b in bindings)
     for oid, (binding, key) in sorted(served.items()):
@@ -269,9 +332,17 @@ def plan(state: Path, dsn: str, scan_id: int, *, schema: Any = None) -> dict[str
         else:
             remove.append(oid)
     count = len(served)
+    keyed = {key: 0 for key in keys}
+    for _, key in served.values():
+        keyed[key] += 1
     out = {"schema": PLAN_SCHEMA, "scan": scan, "bindings": [b for _, b in bindings],
            "objects_served": count, "objects_to_remove": len(remove),
            "objects_reprojected": len(reproject),
+           # served objects whose key the mirror holds neither present nor marked by this
+           # scan (another scan's or a full read's mark, or not mirrored): not this scan's
+           "objects_not_this_scan": sum(n for key, n in keyed.items()
+                                        if key not in gone and key not in present),
+           "newest_scan": newest["scan_id"] if newest else None,
            "share": (len(remove) / count) if count else 0.0,
            "mirror_share": (scan["keys_missing"] / scan["keys_held"]) if scan["keys_held"]
            else 0.0,
@@ -289,28 +360,41 @@ def _summary(plan_: Mapping[str, Any]) -> dict[str, Any]:
 
 # --------------------------------------------------------------------------- verify
 
+def _below(values: Sequence[Any]) -> list[Any] | None:
+    """The key ``values`` with its last value one step lower (a text key less its last
+    character, a whole number less one); None when it has no such value."""
+    last = values[-1]
+    if isinstance(last, str) and last:
+        return [*values[:-1], last[:-1]]
+    if isinstance(last, int) and not isinstance(last, bool):
+        return [*values[:-1], last - 1]
+    return None
+
+
 def probe_cursor(relation: str, key_columns: Sequence[str], values: Sequence[Any]
                  ) -> str | None:
     """A keyset cursor just below the key ``values`` in the service's documented shape
     (base64url JSON ``{"r", "k", "v"}``, ``workbench_read_api._cursor_key``): its last
-    value one step lower (a text key less its last character, a whole number less one).
-    None when the key has no such value: that key cannot be probed."""
-    last = values[-1]
-    if isinstance(last, str) and last:
-        below: Any = last[:-1]
-    elif isinstance(last, int) and not isinstance(last, bool):
-        below = last - 1
-    else:
+    value one step lower (:func:`_below`). None when the key has no such value: that key
+    cannot be probed."""
+    below = _below(values)
+    if below is None:
         return None
-    payload = {"r": relation, "k": list(key_columns), "v": [*values[:-1], below]}
+    payload = {"r": relation, "k": list(key_columns), "v": below}
     raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
 def probe(client: Any, relation: str, entry: Mapping[str, Any], key_json: str) -> str:
-    """``present``, ``gone`` or ``inconclusive``: the key read where the Portal would hold
-    it (one keyset page from just below it). Gone only when the page does not hold it and
-    either ends or reaches past it."""
+    """The key read where the Portal would hold it (one keyset page from just below it):
+
+    - ``present``: the page holds it;
+    - ``gone``: the page shows the Portal's rows on both sides of where it would be (in
+      this order too, every row after the cursor, one past the key) and not the key;
+    - ``gone_at_end``: the page ends before reaching past the key (the key would be the
+      relation's last): gone, or a read cut short; the two cannot be told apart here;
+    - ``inconclusive``: anything else (a cursor the page does not follow, an order that
+      differs here, a key with no cursor)."""
     key = json.loads(key_json)
     columns = list(entry["key"])
     values = [key.get(c) for c in columns]
@@ -322,41 +406,65 @@ def probe(client: Any, relation: str, entry: Mapping[str, Any], key_json: str) -
     seen = [[row.get(c) for c in columns] for row in page["rows"]]
     if values in seen:
         return "present"
-    if page["next_cursor"] is None:
-        return "gone"
-    # Past the key in the Portal's own order: only when the page, in the order the Portal
-    # gave it, is in this order too (else its collation differs here: undecided).
+    # Only a page in the Portal's own order that starts after the cursor (the service
+    # honoured it) and, in this order too, sorts the same way says where the key would be.
     try:
-        past = bool(seen) and seen == sorted(seen) and seen[-1] > values
+        ordered = seen == sorted(seen) and all(row > _below(values) for row in seen)
+        past = bool(seen) and seen[-1] > values
     except TypeError:
-        past = False
-    return "gone" if past else "inconclusive"
+        return "inconclusive"
+    if not ordered:
+        return "inconclusive"
+    if past:
+        return "gone"
+    return "gone_at_end" if page["next_cursor"] is None else "inconclusive"
+
+
+# what each sampled key may read for a verify to pass: a key to remove gone; a present key
+# there, or gone with the Portal's rows on both sides of it (deleted since the scan closed:
+# a churning relation, 12-19, not a faulty probe; the next scan marks it)
+_REMOVE_OK = frozenset({"gone", "gone_at_end"})
+_PRESENT_OK = frozenset({"present", "gone"})
 
 
 def verify(state: Path, scan_id: int, client: Any, *,
            rng: random.Random | None = None) -> dict[str, Any]:
     """``SAMPLE`` keys to remove and ``SAMPLE`` present keys of the plan, each probed
-    (:func:`probe`); passed only when every key to remove is gone and every present key is
-    there. Written to ``verify.json`` with the plan's digest."""
+    (:func:`probe`). Passed when every key to remove reads gone, every present key reads
+    present or provably gone since the scan (``gone_since_scan``) and, when anything is
+    removed, at least one present key reads present (the probe finds what the Portal
+    holds: a probe the service ignores, a cut-short read or an empty source never
+    passes). A plan that removes nothing passes unprobed (``nothing_to_remove``). Written
+    to ``verify.json`` with the plan's digest."""
     plan_, digest = _read_json(work_dir(state, scan_id) / "plan.json", "plan_missing")
     relation = plan_["scan"]["relation"]
     pick = rng or random.SystemRandom()
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if not plan_["keys_to_remove"]:
+        out = {"schema": VERIFY_SCHEMA, "scan_id": int(scan_id), "relation": relation,
+               "plan_digest": digest, "passed": True, "basis": "nothing_to_remove",
+               "failed_keys": [], "gone_since_scan": [],
+               "sampled": {"to_remove": 0, "present": 0}, "results": {},
+               "verified_at": stamp}
+        _write_json(work_dir(state, scan_id) / "verify.json", out)
+        return {k: v for k, v in out.items() if k != "results"}
     gone_sample = pick.sample(plan_["keys_to_remove"], min(SAMPLE, len(plan_["keys_to_remove"])))
     held_sample = pick.sample(plan_["keys_present"], min(SAMPLE, len(plan_["keys_present"])))
     from integrations.workbench_read_api import served_entry
     entry = served_entry(client.relations(), relation)
     results = {"to_remove": {k: probe(client, relation, entry, k) for k in gone_sample},
                "present": {k: probe(client, relation, entry, k) for k in held_sample}}
-    bad = ([k for k, v in results["to_remove"].items() if v != "gone"]
-           + [k for k, v in results["present"].items() if v != "present"])
-    # a plan removing anything is verified only against keys the Portal still holds: a
-    # probe the service ignores would read every key as gone
-    passed = not bad and (not gone_sample or bool(held_sample))
+    bad = ([k for k, v in results["to_remove"].items() if v not in _REMOVE_OK]
+           + [k for k, v in results["present"].items() if v not in _PRESENT_OK])
+    since = sorted(k for k, v in results["present"].items() if v == "gone")
+    found = any(v == "present" for v in results["present"].values())
+    passed = not bad and found
     out = {"schema": VERIFY_SCHEMA, "scan_id": int(scan_id), "relation": relation,
-           "plan_digest": digest, "passed": passed, "failed_keys": bad,
+           "plan_digest": digest, "passed": passed, "basis": "probed",
+           "failed_keys": bad, "gone_since_scan": since,
+           "no_present_key_found": not found,
            "sampled": {"to_remove": len(gone_sample), "present": len(held_sample)},
-           "results": results,
-           "verified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+           "results": results, "verified_at": stamp}
     _write_json(work_dir(state, scan_id) / "verify.json", out)
     return {k: v for k, v in out.items() if k != "results"}
 
@@ -624,11 +732,18 @@ def auto(state: Path, dsn: str, client: Any, *, max_share: float = AUTO_MAX_SHAR
         except BlockingIOError:
             raise Refused("auto_running", "another automatic apply holds the lock") from None
         scans = []
-        # a scan held for its share stays held (its plan reads the relation's served objects
-        # again, up to 10-30 min for the largest): a person reads the plan; said each run
+        # a scan held for its share stays held while its relation has no newer complete
+        # scan (its plan reads the relation's served objects again, up to 10-30 min for the
+        # largest): a person reads the plan; said each run. A newer scan can change the
+        # plan (12-19: scan 1055's 572 removals were ETL copies whose live copies the
+        # mirror did not hold yet; planned again they are 0), so then it is planned again.
         before = {int(e["scan_id"]): e for e in (read_auto(state) or {}).get("scans") or ()
                   if isinstance(e, dict) and e.get("held") == "share_above_automatic_bound"}
-        for scan in status(state, dsn)["unapplied"]:
+        found = status(state, dsn)["unapplied"]
+        with closing(_ro(mirror_path(state))) as mirror:
+            newest = {r: (newest_scan(mirror, r) or {}).get("scan_id")
+                      for r in {s["relation"] for s in found}}
+        for scan in found:
             sid = int(scan["scan_id"])
             entry: dict[str, Any] = {"scan_id": sid, "relation": scan["relation"],
                                      "keys_missing": scan["keys_missing"],
@@ -639,24 +754,30 @@ def auto(state: Path, dsn: str, client: Any, *, max_share: float = AUTO_MAX_SHAR
                 continue
             held = before.get(sid)
             if held is not None and held.get("closed_at") == scan.get("closed_at") \
-                    and isinstance(held.get("plan"), dict):
+                    and isinstance(held.get("plan"), dict) \
+                    and held["plan"].get("newest_scan") == newest[scan["relation"]]:
                 entry.update(held=held["held"], plan=held["plan"],
                              held_since=held.get("held_since") or held.get("ran_at"))
                 continue
             try:
                 planned = plan(state, dsn, sid)
-                entry["plan"] = {k: planned[k] for k in ("objects_served", "objects_to_remove",
-                                                         "objects_reprojected", "share")}
+                entry["plan"] = {k: planned.get(k) for k in (
+                    "objects_served", "objects_to_remove", "objects_reprojected", "share",
+                    "objects_not_this_scan", "newest_scan")}
                 if planned["share"] > max_share:
                     entry["held"] = "share_above_automatic_bound"
                     entry["held_since"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                     continue
-                if client is None:
+                if client is None and planned["objects_to_remove"]:
                     raise Refused("source_unavailable", "no Workbench API URL or key")
                 checked = verify(state, sid, client)
+                if checked.get("gone_since_scan"):
+                    entry["gone_since_scan"] = len(checked["gone_since_scan"])
                 if not checked["passed"]:
                     entry["held"] = "verify_failed"
                     entry["failed_keys"] = list(checked.get("failed_keys") or ())[:5]
+                    if checked.get("no_present_key_found"):
+                        entry["detail"] = "no sampled present key read present"
                     continue
                 done = apply(state, dsn, sid, max_share=max_share, log=log)
                 entry["applied"] = {k: done.get(k) for k in ("objects_removed", "reprojected",

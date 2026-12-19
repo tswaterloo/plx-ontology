@@ -319,6 +319,75 @@ class MassRemovalTests(PgCase):
         self.assertEqual(refused.exception.code, "binding_key_differs")
 
 
+class ChurnTests(PgCase):
+    """12-19: a relation the Portal keeps deleting from after a scan closes (sales order
+    lines) is applied; only keys the mirror holds present calibrate the probe, and the
+    faults the probe exists for still fail it."""
+
+    def test_keys_deleted_since_the_scan_do_not_fail_the_verify(self):
+        self.delete(range(10))
+        scan = self.scan()
+        self.delete(range(10, 100, 3))      # 30 present keys deleted after the close
+        out = self.plan_verify(scan["scan_id"])
+        self.assertTrue(out["verify"]["passed"], out["verify"])
+        self.assertTrue(out["verify"]["gone_since_scan"])
+        applied = mr.apply(self.state, self.dsn, scan["scan_id"], max_share=1.0)
+        self.assertEqual(applied["objects_removed"], 10)
+        # only the scan's own: the keys gone since wait for the next scan
+        self.assertEqual(set(self.removed()["marks"]), {self.oid(n) for n in range(10)})
+
+    def test_served_keys_the_mirror_does_not_hold_present_are_never_sampled(self):
+        self.delete([1])
+        first = self.scan()
+        self.serve([500])                   # served, never in the mirror (12-04 build)
+        self.delete([2])
+        second = self.scan()
+        out = self.plan_verify(second["scan_id"])
+        self.assertEqual(out["plan"]["objects_to_remove"], 1)
+        self.assertEqual(out["plan"]["objects_not_this_scan"], 2)   # k0001 and k0500
+        plan_ = json.loads((mr.work_dir(self.state, second["scan_id"]) / "plan.json")
+                           .read_text())
+        self.assertNotIn('{"id":"k0001"}', plan_["keys_present"])
+        self.assertNotIn('{"id":"k0500"}', plan_["keys_present"])
+        self.assertTrue(out["verify"]["passed"], out["verify"])
+        self.assertNotEqual(first["scan_id"], second["scan_id"])
+
+    def test_a_read_cut_short_or_a_service_answering_other_rows_never_passes(self):
+        self.delete(range(5))
+        scan = self.scan()
+        real = DocumentedCursorFake._rows
+
+        def cut(fake, name, query):         # every page empty and said to be the last
+            return {**real(fake, name, query), "rows": [], "nextCursor": None}
+
+        def elsewhere(fake, name, query):   # a row past every key, never the asked ones
+            got = real(fake, name, query)
+            return {**got, "rows": [{c: "k9999" if c == "id" else None
+                                     for c in got["columns"]}], "nextCursor": None}
+
+        for fault in (cut, elsewhere):
+            with mock.patch.object(DocumentedCursorFake, "_rows", fault):
+                out = self.plan_verify(scan["scan_id"])
+            self.assertFalse(out["verify"]["passed"], (fault.__name__, out["verify"]))
+            with self.assertRaises(mr.Refused) as refused:
+                mr.apply(self.state, self.dsn, scan["scan_id"], max_share=1.0)
+            self.assertEqual(refused.exception.code, "verify_failed")
+        self.assertTrue(out["verify"]["no_present_key_found"])
+        self.assertEqual(self.removed()["marks"], {})
+
+    def test_a_plan_removing_nothing_passes_without_a_probe(self):
+        self.delete([4])
+        scan = self.scan()
+        with self.pg() as c:                # k0004 no longer served: nothing to remove
+            c.execute("DELETE FROM ontology.objects WHERE object_id = %s", (self.oid(4),))
+        mr.plan(self.state, self.dsn, scan["scan_id"], schema=Schema())
+        checked = mr.verify(self.state, scan["scan_id"], None)
+        self.assertEqual((checked["passed"], checked["basis"]), (True, "nothing_to_remove"))
+        out = mr.auto(self.state, self.dsn, None)
+        self.assertEqual(out["scans"][0]["applied"]["complete"], True, out)
+        self.assertEqual(mr.status(self.state, self.dsn), {"unapplied": []})
+
+
 class ReinsertedCopyTests(PgCase):
     """An ETL re-inserted relation: the served object of a natural record the Portal still
     holds under a newer id is not removed; both go to the delta's re-projection."""
@@ -343,6 +412,40 @@ class ReinsertedCopyTests(PgCase):
         with self.pg() as c:
             queued = {r[0] for r in c.execute("SELECT object_id FROM ontology.reproject")}
         self.assertEqual(queued, {self.oid(0), self.oid(10)})
+
+
+class MirrorBehindTests(PgCase):
+    """12-19, scan 1055: the ETL re-inserted a sales order's lines under new ids; the scan
+    marked the old copies while the new ones were not yet in the mirror, so the plan found
+    no live copy and would have removed 570 live lines. Planned only once the mirror holds
+    what the newest scan saw."""
+
+    rows = 4
+
+    def test_a_plan_waits_until_the_mirror_holds_the_new_copies(self):
+        from ontology import project
+        with mock.patch.dict(project.ETL_REINSERTED["portal_api"],
+                             {REL: frozenset({"id", "created_at", "updated_at"})}):
+            # the ETL: k0000 again as k0010, not yet captured; k0001 truly deleted
+            self.fake.tables[REL].append(line(10, "2026-09-02T00:00:00", name="line 0"))
+            self.delete([0, 1])
+            scan = self.scan()
+            self.assertEqual(scan["keys_unmirrored"], 1)
+            with self.assertRaises(mr.Refused) as refused:
+                mr.plan(self.state, self.dsn, scan["scan_id"], schema=Schema())
+            self.assertEqual(refused.exception.code, "mirror_behind_source")
+            held = mr.auto(self.state, self.dsn, self.client)
+            self.assertEqual(held["scans"][0]["held"], "mirror_behind_source")
+            self.assertEqual(self.removed()["marks"], {})
+            self.clock.advance(60)
+            self.mirror.refresh(OPS, REL, full=True)   # the new copy is captured
+            later = self.scan()             # and a newer scan saw every key mirrored
+            self.assertEqual(later["keys_unmirrored"], 0)
+            out = self.plan_verify(scan["scan_id"])
+            self.assertEqual((out["plan"]["objects_to_remove"],
+                              out["plan"]["objects_reprojected"]), (1, 2))
+            mr.apply(self.state, self.dsn, scan["scan_id"], max_share=1.0)
+        self.assertEqual(set(self.removed()["marks"]), {self.oid(1)})
 
 
 class AutoTests(PgCase):
@@ -378,6 +481,11 @@ class AutoTests(PgCase):
                       "(removes 40.40% of served, over 2%)", line["detail"])
         self.assertIn("a person reads the plan", line["detail"])
         self.assertNotEqual(small["scan_id"], wide["scan_id"])
+        # a newer scan of the relation can change the plan: planned again then
+        self.scan()
+        with mock.patch.object(mr, "plan", side_effect=mr.Refused("planned_again")) as again:
+            mr.auto(self.state, self.dsn, self.client)
+        self.assertTrue(again.called)
 
     def test_a_verify_that_fails_or_no_portal_client_holds_and_removes_nothing(self):
         self.delete([3])
